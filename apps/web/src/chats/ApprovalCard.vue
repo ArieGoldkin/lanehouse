@@ -24,6 +24,10 @@ const clipped = ref(false);
 const feedback = ref("");
 const feedbackId = useId();
 const heading = useId();
+const fieldsId = useId();
+const fieldsHeading = useId();
+const hasUnknownFields = computed(() => !!props.request.unknownFields?.length ||
+  (!props.request.reviewable && props.request.moreUnknownFields));
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
 const isPlan = computed(() => summary.value?.kind === "plan");
 const planHtml = computed(() => props.fileComplete && props.fileText.plan !== undefined ? renderMessage(props.fileText.plan) : undefined);
@@ -64,7 +68,8 @@ defineExpose({ focus, containsFocus });
 </script>
 
 <template>
-  <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
+  <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-describedby="hasUnknownFields ? fieldsId : undefined"
+    :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
     <header class="approval-header">
       <Shield :size="16" aria-hidden="true" />
       <h3 v-if="isPlan" :id="heading">Proposed plan</h3>
@@ -113,6 +118,18 @@ defineExpose({ focus, containsFocus });
       </template>
       <p v-if="request.subagent">Requested by a subagent.</p>
     </div>
+    <section v-if="hasUnknownFields" :id="fieldsId" :aria-labelledby="fieldsHeading" class="approval-fields">
+      <h4 :id="fieldsHeading">New in Claude Code, not known to Lanehouse</h4>
+      <div class="approval-field-scroll" tabindex="0" aria-label="New fields">
+        <dl v-if="request.unknownFields?.length">
+          <div v-for="field in request.unknownFields" :key="field.source + ':' + field.name">
+            <dt>{{ field.source === 'input' ? 'Tool option' : 'Request metadata' }} <code>{{ JSON.stringify(field.name) }}</code></dt>
+            <dd v-if="'value' in field"><code>{{ field.value }}</code></dd>
+          </div>
+        </dl>
+        <p v-if="!request.reviewable && request.moreUnknownFields">Some field names could not be shown.</p>
+      </div>
+    </section>
     <footer class="approval-footer">
       <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.' : 'Could not read all file text.' }}</p>
       <p v-else-if="isPlan && !fileComplete" role="status">Reading plan…</p>
@@ -174,6 +191,21 @@ defineExpose({ focus, containsFocus });
 .approval-body label { color: var(--muted); font-weight: 500; }
 .approval-plan-body { display: block; }
 .approval-body p, .approval-footer p { margin: 0; }
+.approval-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--chats-space-4);
+  min-height: 0;
+  padding: var(--chats-space-4) var(--chats-space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--chats-radius-control);
+  background: var(--panel);
+}
+.approval-field-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.approval-fields h4, .approval-fields dl, .approval-fields dd, .approval-fields p { margin: 0; }
+.approval-fields h4 { font: inherit; font-weight: 600; }
+.approval-fields dt { color: var(--muted); }
+.approval-fields code { white-space: break-spaces; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .approval-footer {
   display: grid;
   gap: var(--chats-space-4);

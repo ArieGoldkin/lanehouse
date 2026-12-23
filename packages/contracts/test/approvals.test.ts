@@ -24,6 +24,20 @@ test("approval actions must match whether the complete input is available", () =
   } }).success).toBe(false);
 });
 
+test("unknown approval fields require complete values on an allow card and only names on a fallback", () => {
+  const field = { source: "input", name: "futureOption", value: '{"value":true}' };
+  const allow = { ...identity, reviewable: true, summary: { kind: "command", command: "printf sample" },
+    actions: ["allow_once", "deny"] };
+  const fallback = { ...identity, reviewable: false, cause: "unsupported_input", actions: ["deny", "open_terminal"] };
+  expect(safeParse(ChatApprovalRequestSchema, { ...allow, unknownFields: [field] }).success).toBe(true);
+  const { value: _, ...name } = field;
+  for (const unknownFields of [[name], Array(6).fill(field), [{ ...field, value: "x".repeat(513) }]]) {
+    expect(safeParse(ChatApprovalRequestSchema, { ...allow, unknownFields }).success).toBe(false);
+  }
+  expect(safeParse(ChatApprovalRequestSchema, { ...fallback, unknownFields: [name], moreUnknownFields: true }).success).toBe(true);
+  expect(safeParse(ChatApprovalRequestSchema, { ...fallback, unknownFields: [field] }).success).toBe(false);
+});
+
 test("approval details validate bounded offsets and exact decision commands", () => {
   const watch = { watchId: crypto.randomUUID(), generation: crypto.randomUUID(), requestId: identity.id, revision: 0 };
   const detail = { ...watch, type: "chat.approval.detail", field: "content", offset: 0 };

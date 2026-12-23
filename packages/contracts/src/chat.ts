@@ -5,6 +5,8 @@ export const CHAT_APPROVAL_FILE_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_PAGE_UNITS = 8192;
 export const CHAT_APPROVAL_PAGE_BYTES = 26 * 1024;
 export const CHAT_APPROVAL_REASON_UNITS = 2000;
+export const CHAT_APPROVAL_UNKNOWN_FIELDS = 5;
+export const CHAT_APPROVAL_UNKNOWN_UNITS = 512;
 export const CHAT_PEEK_REPLY_UNITS = 280;
 export const CHAT_PEEK_VIEW_BYTES = 3 * 1024;
 export const CHAT_ACTIVITY_TOOL_UNITS = 24;
@@ -107,10 +109,19 @@ const approvalFields = {
   reason: v.optional(bounded(512)), blockedPath: v.optional(filled(1024)),
   subagent: v.optional(v.pipe(filled(128), v.regex(/^[a-zA-Z0-9_-]+$/u))),
 };
+const unknownApprovalField = {
+  source: v.picklist(["metadata", "input"]),
+  name: bounded(CHAT_APPROVAL_UNKNOWN_UNITS),
+};
 export const ChatApprovalRequestSchema = v.variant("reviewable", [
   v.strictObject({ ...approvalFields, reviewable: v.literal(true), summary: ChatApprovalSummarySchema,
+    unknownFields: v.optional(v.pipe(v.array(v.strictObject({
+      ...unknownApprovalField, value: filled(CHAT_APPROVAL_UNKNOWN_UNITS),
+    })), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     actions: v.tuple([v.literal("allow_once"), v.literal("deny")]) }),
   v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large"]),
+    unknownFields: v.optional(v.pipe(v.array(v.strictObject(unknownApprovalField)), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
+    moreUnknownFields: v.optional(v.literal(true)),
     excerpt: v.optional(filled(400)), actions: v.tuple([v.literal("deny"), v.literal("open_terminal")]) }),
 ]);
 export const ChatApprovalDecisionSchema = v.picklist(["allow_once", "deny"]);

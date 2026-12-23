@@ -65,3 +65,10 @@ test("hello and welcome require one numeric protocol version", () => {
   expect(safeParse(ServerMessageSchema, { ...welcome, chatProfiles: [] }).success).toBe(true);
   expect(safeParse(ServerMessageSchema, welcome).success).toBe(false);
 });
+test("CLI compatibility notices carry bounded plain text and can be cleared", () => {
+  const notice = { id: "claude:2.1.358:models", message: "Claude Code 2.1.358 did not send its model list." };
+  expect(safeParse(ServerMessageSchema, { type: "cli.compatibility", notices: [notice] }).success).toBe(true);
+  expect(safeParse(ServerMessageSchema, { type: "cli.compatibility", notices: [] }).success).toBe(true);
+  expect(safeParse(ServerMessageSchema, { type: "cli.compatibility", notices: [{ ...notice, message: "x".repeat(701) }] }).success)
+    .toBe(false);
+});

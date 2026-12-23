@@ -18,9 +18,10 @@ import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
 import { chatPermissionMode } from "./settings.ts";
-import { APPROVAL_BYTES, APPROVAL_ENDED, TOOL_DECLINED, approvalExcerpt, approvalReview, approvalRow, approvalSubagent,
+import { APPROVAL_BYTES, APPROVAL_ENDED, TOOL_DECLINED, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
   fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
+import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName } from "./compatibility.ts";
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
@@ -130,6 +131,8 @@ type Runtime = {
   cancelModelDiscovery?: () => void;
   catalog?: ChatCommandCatalog;
   commandUpdate?: ChatCommandCatalog;
+  compatibilityStart?: CompatibilityStart;
+  compatibilityBeforeInit?: (UnknownApprovalName | undefined)[];
   // The CLI has sent a command_lifecycle frame for one of this runtime's prompts.
   lifecycle?: boolean;
   lastUsed: number;
@@ -144,6 +147,7 @@ type Runtime = {
 export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected readonly profile = "conversation";
   private readonly catalogs: WorkspaceCommandCatalog;
+  private readonly compatibility = new ClaudeCompatibility();
   private reported?: ClaudeModelCatalog;
   private readonly roles: RoleNotices;
   // laneOpened: a lane's checked model list, until a list of its own is reported.
@@ -166,6 +170,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   protected available() {
     return this.port.available();
+  }
+
+  compatibilityNotices() {
+    return this.compatibility.notices();
   }
 
   protected hasSavedPrompt(binding: Binding, cwd: string) {
@@ -561,13 +569,21 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!runtime.handle) return;
     const current = () => room.runtime === runtime && !runtime.closing;
     const metadata = queryCatalogMetadata(runtime.handle);
+    let modelsSettled = false;
+    let commandsSettled = false;
     const cancel = runtime.cancelModelDiscovery = this.clock.after(CATALOG_DISCOVERY_MS, () => {
-      if (current()) runtime.models = null;
+      if (!current()) return;
+      if (!modelsSettled) {
+        runtime.models = null;
+        this.compatibility.catalog(runtime.compatibilityStart, "model", false);
+      }
+      if (!commandsSettled) this.compatibility.catalog(runtime.compatibilityStart, "command", !!runtime.catalog);
     });
     // A list that arrives after the deadline still wins over the "no list" the deadline set, and goes
     // out at once: no other event may follow to carry it.
     void metadata.models.then((models) => {
       if (!current() || (runtime.models !== undefined && (runtime.models !== null || !models))) return;
+      this.compatibility.catalog(runtime.compatibilityStart, "model", !!models);
       this.store.write(() => {
         runtime.models = models ?? null;
         if (models) {
@@ -577,9 +593,17 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         }
         room.revision++;
       });
-    }).finally(cancel);
+    }).finally(() => {
+      modelsSettled = true;
+      if (commandsSettled) cancel();
+    });
     void metadata.commands.then((commands) => {
-      if (current() && !runtime.commandUpdate) runtime.catalog = providerCatalog(commands, "live") ?? runtime.catalog;
+      if (!current()) return;
+      if (!runtime.commandUpdate) runtime.catalog = providerCatalog(commands, "live") ?? runtime.catalog;
+      this.compatibility.catalog(runtime.compatibilityStart, "command", !!runtime.catalog);
+    }).finally(() => {
+      commandsSettled = true;
+      if (modelsSettled) cancel();
     });
   }
 
@@ -1057,7 +1081,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             const update = providerCatalog(frame.commands, "live");
             if (update) {
               runtime.commandUpdate = update;
-              if (runtime.initialized) runtime.catalog = update;
+              if (runtime.initialized) {
+                runtime.catalog = update;
+                this.compatibility.catalog(runtime.compatibilityStart, "command", true);
+              }
             }
           }
           continue;
@@ -1073,6 +1100,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             return;
           }
           if (!runtime.initialized) {
+            runtime.compatibilityStart = this.compatibility.start(frame.claude_code_version);
+            for (const field of runtime.compatibilityBeforeInit ?? []) this.compatibility.unknownField(runtime.compatibilityStart, field);
+            runtime.compatibilityBeforeInit = undefined;
             runtime.catalog = runtime.commandUpdate ?? providerCatalog(frame.slash_commands, "live");
             this.discoverLiveCatalog(room, runtime);
           }
@@ -1157,36 +1187,38 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
     const identity = this.requestIdentity(turn, toolUseID, room);
     // Claude Code may send ExitPlanMode without plan text after writing the plan to its plans folder.
+    const planFilePath = input.planFilePath;
     const planFile = tool === PLAN_EXIT_TOOL && !hasInlinePlan(input) && !approvalSubagent(options.agentID)
-      ? readPlanFile(this.port.plansDir?.(), turn.planWrite, input.planFilePath) : undefined;
+      ? readPlanFile(this.port.plansDir?.(), turn.planWrite, planFilePath) : undefined;
     const review = approvalReview(tool, input, options, planFile);
+    this.noteUnknownApprovalFields(runtime, review.body);
     const reviewedHash = planFile && planFile !== "too_large" ? planHash(planFile.plan) : undefined;
     const planUnchanged = reviewedHash === undefined ? undefined : () => {
-      const now = readPlanFile(this.port.plansDir?.(), turn.planWrite, input.planFilePath);
+      const now = readPlanFile(this.port.plansDir?.(), turn.planWrite, planFilePath);
       return !!now && now !== "too_large" && planHash(now.plan) === reviewedHash;
     };
-    let body = review.body;
     const fits = (candidate: ApprovalBody) => {
       const request = { ...identity, ...candidate, state: "pending" as const };
       return jsonSize(request) <= APPROVAL_BYTES && jsonSize(publicRequests(room, undefined, request)) <= PENDING_REQUEST_BYTES;
     };
-    if (!fits(body)) body = fallback(body, "too_large", approvalExcerpt(input));
-    if (!fits(body)) body = fallback({ tool: body.tool }, "too_large");
-    if (!fits(body)) return this.denyCallback(room, turn.id, APPROVAL_TOO_LARGE);
+    const body = approvalForBudget(review.body, fits, approvalExcerpt(input, review.body.tool));
+    if (!body) return this.denyCallback(room, turn.id, APPROVAL_TOO_LARGE);
 
     const answer = Promise.withResolvers<PermissionResult>();
     // Plan approval authorizes only the reviewed plan: suggested permission updates are never applied,
     // and allowedPrompts is passed back only as asked (the SDK marks it deprecated and unused). The CLI runs only
-    // a call answered as asked, so the answer is never a rebuilt object: an inline plan is answered with
-    // the original input (its keys are on the strict list), and a plan read from its file with an empty
-    // input, which the CLI runs with its own plan file. That file is checked again at approval.
+    // a call answered as asked. A plan read from its file uses the CLI's empty reply and the file is
+    // checked again at approval. The reviewed input is captured before the caller can change it.
     const filePlan = body.reviewable && body.summary.kind === "plan" && !hasInlinePlan(input);
-    const approvedInput = filePlan ? {} : input;
+    const approvedInput = body.reviewable && !filePlan ? Object.fromEntries(Object.keys(input).map((key) => {
+      const shown = body.unknownFields?.find(({ source, name }) => source === "input" && name === key);
+      return [key, shown ? JSON.parse(shown.value) as unknown : input[key]];
+    })) : {};
     const ask: Ask = {
       ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve, unbind: () => {},
       fromSubagent: !!review.body.subagent,
       row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
-      input: body.reviewable ? Object.freeze({ ...approvedInput }) : undefined,
+      input: body.reviewable ? Object.freeze(structuredClone(approvedInput)) : undefined,
       file: body.reviewable ? review.file : undefined,
       planUnchanged: body.reviewable && filePlan ? planUnchanged : undefined,
     };
@@ -1202,6 +1234,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return this.denyCallback(room, turn.id, "Tool declined because this approval was already requested.");
     }
     return this.denyCallback(room, turn.id, "Tool declined because its approval could not be recorded.");
+  }
+
+  private noteUnknownApprovalFields(runtime: Runtime, body: ApprovalBody) {
+    const names: (UnknownApprovalName | undefined)[] = (body.unknownFields ?? []).map(({ source, name }) => ({ source, name }));
+    if (!body.reviewable && body.moreUnknownFields) names.push(undefined);
+    if (runtime.compatibilityStart) {
+      for (const name of names) this.compatibility.unknownField(runtime.compatibilityStart, name);
+    } else if (names.length) {
+      runtime.compatibilityBeforeInit = [...(runtime.compatibilityBeforeInit ?? []), ...names].slice(-8);
+    }
   }
 
   private notePlanWrite(turn: Turn, message: unknown) {

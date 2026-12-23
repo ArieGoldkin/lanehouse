@@ -125,6 +125,7 @@ class Peer {
   private welcomed = false;
   // The + menu's agents as this browser last got them (welcome or chat.profiles).
   private profiles = "";
+  private cliNotices = "[]";
   private closed = false;
   private inFlight = 0;
   private chat?: Extract<ClientMessage, { type: "chat.watch" }>;
@@ -304,6 +305,9 @@ class Peer {
     const chatProfiles = this.commands.chatProfiles();
     const key = JSON.stringify(chatProfiles);
     if (key !== this.profiles && this.send({ type: "chat.profiles", chatProfiles })) this.profiles = key;
+    const notices = this.commands.cliCompatibilityNotices(chatProfiles);
+    const findings = JSON.stringify(notices);
+    if (findings !== this.cliNotices && this.send({ type: "cli.compatibility", notices })) this.cliNotices = findings;
   }
 
   private command(frame: Extract<ClientMessage, { type: "command" | "command.status" }>) {
