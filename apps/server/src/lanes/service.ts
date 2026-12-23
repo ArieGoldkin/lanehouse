@@ -478,7 +478,9 @@ export class LaneService implements AgentVerbs {
     if (current?.resultPath) lines.push(`result: ${current.resultPath}`);
     const note = this.commitNote(current);
     if (note) lines.push(`commit: ${note}`);
-    lines.push(reply?.text && (reply.turnId === turnId || !!current) ? `reply:\n${reply.text}` : "reply: (none)");
+    if (reply?.text && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
+    else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
+    else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
     if (!this.commits.has(link.agentId)) this.heard(link.agentId, agentId, current);
     return { ok: true, text: lines.join("\n") };

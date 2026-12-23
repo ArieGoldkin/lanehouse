@@ -7204,6 +7204,8 @@ test("Enter just after Stop, or just after the stopped reply ends, keeps the tex
   key(input, "Enter");
   expect(send).not.toHaveBeenCalled();
   expect(input.value).toBe("Not yet");
+  await nextTick();
+  expect(host.querySelector(".composer-message[data-feedback=failed]")?.textContent).toContain("Your draft was kept");
   await until(() => { key(input, "Enter"); return send.mock.calls.length > 0; });
   expect(input.value).toBe("");
 });

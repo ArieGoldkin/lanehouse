@@ -68,20 +68,20 @@ test("a Codex chat cannot open while Codex is unavailable", async () => {
   expect(await open(CODEX_CHAT_PROFILE.id)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
 });
 
-test("a Claude chat refuses Full access; a Codex chat takes it", async () => {
-  const configure = async (profile: string) => {
-    const opened = await open(profile);
-    const target = { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
-    let view = service.chatView({ ...target, watchId: "w" })!;
-    for (let i = 0; i < 200 && view.state === "loading"; i++) {
-      await Bun.sleep(10);
-      view = service.chatView({ ...target, watchId: "w" })!;
-    }
-    return service.run({ ...command("chat.configure", { ...target, generation: view.generation, mode: "bypass" }),
-      serverLaunchId: launchId }, { canControl: () => true });
-  };
-  expect(await configure("conversation")).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
-  expect(await configure(CODEX_CHAT_PROFILE.id)).toMatchObject({ status: "applied" });
+test.each(["conversation", CODEX_CHAT_PROFILE.id])("a %s chat takes Full access only from the signed-in page", async (profile) => {
+  const opened = await open(profile);
+  const target = { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+  let view = service.chatView({ ...target, watchId: "w" })!;
+  for (let i = 0; i < 200 && view.state === "loading"; i++) {
+    await Bun.sleep(10);
+    view = service.chatView({ ...target, watchId: "w" })!;
+  }
+  const configure = (signedInPage: boolean) => service.run({
+    ...command("chat.configure", { ...target, generation: view.generation, mode: "bypass" }), serverLaunchId: launchId,
+  }, { canControl: () => true, signedInPage });
+  expect(await configure(false)).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  expect(await configure(true)).toMatchObject({ status: "applied" });
+  expect(store.get("session", target.sessionId)?.chatSettings?.mode).toBe("bypass");
 });
 
 // Claude's command list and its fresh session are not a Codex chat's.

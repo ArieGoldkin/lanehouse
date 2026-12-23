@@ -347,7 +347,10 @@ watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
   if (before && before === stoppedTurn) holdEnter();
 }, { flush: "sync" });
-function enter() { if (!enterHeld.value) submit(); }
+function enter() {
+  if (!enterHeld.value) submit();
+  else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
+}
 // The button that has the focus can go away or stop working when a reply ends: the box takes the focus.
 watch(composerMode, () => {
   const focused = conversation.value?.ownerDocument.activeElement;
