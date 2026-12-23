@@ -4,7 +4,7 @@ import type { LaneReport, LaneReportKind } from "./lane-state.ts";
 export { statusToken };
 const RESULT = /^\s*Result:\s*(\S.*?)\s*$/u;
 // Codex writes the path as a Markdown link: `[name](/path)`, or `[name](</path (x).md>)`.
-const LINK = /^\[[^\]]*\]\((?:<([^<>]+)>|([^()]+))\)$/u;
+const LINK = /^\[[^\]]*\]\((?:<([^<>]+)>|([^()"]+))(?:"[^"]*")?\)$/u;
 export const LINE_UNITS = 240;
 
 // A lane's report from its last reply: the last `STATUS: <WORD> …` line, and the last `Result: <path>` line.
@@ -19,11 +19,16 @@ export function parseReport(turnId: string, reply: string | undefined): LaneRepo
     const result = RESULT.exec(line);
     if (result) {
       const link = LINK.exec(result[1]!);
-      resultPath = (link?.[1] ?? link?.[2] ?? result[1]!).replace(/^`(.*)`$/u, "$1").slice(0, 1024);
+      resultPath = (link ? decoded((link[1] ?? link[2]!).trim()) : result[1]!.replace(/^`(.*)`$/u, "$1")).slice(0, 1024);
     }
   }
   return status ? { turnId, report: status.kind, line: status.line, resultPath }
     : { turnId, report: "NONE", line: null, resultPath };
+}
+
+// A link's path may be percent-encoded; one with a stray percent sign is not.
+function decoded(path: string) {
+  try { return decodeURIComponent(path); } catch { return path; }
 }
 
 // A fresh STATUS line is saved normalized: "STATUS: <WORD>", then one space and the description if any. The padding

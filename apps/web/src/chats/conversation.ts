@@ -26,8 +26,9 @@ const MAX_PENDING_SENDS = 32;
 const TRUNCATED_PROMPT_LENGTH = 6_000;
 const markdown = new MarkdownIt({ html: false, linkify: false, breaks: true }).disable("image");
 const WEB_LINK = /^(https?:\/\/|mailto:)/i;
-// A path on this Mac, with no scheme and no host. The page cannot open it, so it shows as the link's name.
-const FILE_LINK = /^(?!\/\/)[^:?#]+$/;
+// A path on this Mac, with no scheme and no host, and maybe a line. The page cannot open it, so it shows as the link's
+// name. It has a slash, so code such as `handlers[name](event)` stays as written.
+const FILE_LINK = /^(?!\/\/)[^:?#/]*\/[^:?#]*(?:(?::\d+){1,2}|#L\d+(?:-L?\d+)?)?$/;
 markdown.validateLink = (href) => WEB_LINK.test(href) || FILE_LINK.test(href);
 markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
   const token = tokens[index]!;
