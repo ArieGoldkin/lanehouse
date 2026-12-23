@@ -44,3 +44,14 @@ test("the cache key is the shown text, so collapsing and expanding a long reply 
   expect(cache.html("long", shownText(entry, false))).toBe(`<p>${"a".repeat(1400)}…</p>\n`);
   expect(renders).toBe(3);
 });
+
+test("a link to a file on this Mac shows its name, with the path in its tooltip; other schemes stay as written", () => {
+  expect(renderMessage("Result: [watering plan.md](</lanes/a b/watering.md>)").trim())
+    .toBe('<p>Result: <span title="/lanes/a b/watering.md">watering plan.md</span></p>');
+  expect(renderMessage("[a](./notes.md)").trim()).toBe('<p><span title="./notes.md">a</span></p>');
+  expect(renderMessage('[a](/x"onmouseover="b)')).not.toContain('"onmouseover="');
+  expect(renderMessage("[a](https://example.com)")).toContain('<a href="https://example.com" rel="noopener noreferrer" target="_blank">a</a>');
+  for (const href of ["javascript:alert(1)", "file:///lanes/x", "//example.com/x", "data:text/html,x"]) {
+    expect(renderMessage(`[a](${href})`)).toBe(`<p>[a](${href})</p>\n`);
+  }
+});

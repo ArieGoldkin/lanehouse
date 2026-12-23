@@ -3,6 +3,8 @@ import type { LaneReport, LaneReportKind } from "./lane-state.ts";
 
 export { statusToken };
 const RESULT = /^\s*Result:\s*(\S.*?)\s*$/u;
+// Codex writes the path as a Markdown link: `[name](/path)`, or `[name](</path (x).md>)`.
+const LINK = /^\[[^\]]*\]\((?:<([^<>]+)>|([^()]+))\)$/u;
 export const LINE_UNITS = 240;
 
 // A lane's report from its last reply: the last `STATUS: <WORD> …` line, and the last `Result: <path>` line.
@@ -15,7 +17,10 @@ export function parseReport(turnId: string, reply: string | undefined): LaneRepo
     const match = STATUS.exec(line);
     if (match) status = { kind: reportKind(match[1]!), line: statusLine(match[1]!, match[2]!) };
     const result = RESULT.exec(line);
-    if (result) resultPath = result[1]!.replace(/^`(.*)`$/u, "$1").slice(0, 1024);
+    if (result) {
+      const link = LINK.exec(result[1]!);
+      resultPath = (link?.[1] ?? link?.[2] ?? result[1]!).replace(/^`(.*)`$/u, "$1").slice(0, 1024);
+    }
   }
   return status ? { turnId, report: status.kind, line: status.line, resultPath }
     : { turnId, report: "NONE", line: null, resultPath };
