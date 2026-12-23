@@ -691,10 +691,11 @@ test("review uses the Changes inventory and two compare points", async () => {
 
 test("review classifies credential names without hiding source files by a generic word", () => {
   for (const name of ["prod.env.local", "aws-credentials.json", "api_key.txt", "deploy_key", "service-account.json", ".pgpass",
-    ".env.ts", ".ssh/key.ts", "id_rsa.ts", "cert.pem", "keys/deploy.json"]) {
+    ".env.ts", ".ssh/key.ts", "id_rsa.ts", "cert.pem", "keys/deploy.json",
+    "secrets.sh", "credentials.sh", "secrets.py", "password.txt", "clientSecret.json", "accessToken.txt", ".htpasswd", "auth.json", "terraform.tfvars"]) {
     expect([name, reviewSecretName(name)]).toEqual([name, true]);
   }
-  for (const name of ["tokens.css", "secret-paths.ts", "src/key.ts", "token.go", "keys/index.ts"]) {
+  for (const name of ["tokens.css", "secret-paths.ts", "src/key.ts", "token.go", "keys/index.ts", "PasswordField.vue", "monkey.txt", "authors.json"]) {
     expect([name, reviewSecretName(name)]).toEqual([name, false]);
   }
 });
