@@ -273,8 +273,8 @@ export class LaneService implements AgentVerbs {
         // A Codex lane starts in its parent's chat mode as it is now, at admission (not when the start began),
         // never Full access (that is a Codex chat's own pick only).
         const parentMode = codex ? this.chatMode(agentId) : undefined;
-        const chosen = { ...checked?.settings, ...(parentMode && { mode: parentMode }) };
-        const settings = Object.keys(chosen).length ? chosen : undefined;
+        const merged = { ...checked?.settings, ...(parentMode && { mode: parentMode }) };
+        const settings = Object.keys(merged).length ? merged : undefined;
         // A Claude lane opens on Lanehouse's default; checked flags replace it whole, "default" included.
         const replace = codex ? !!settings : !!checked;
         const session = replace && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
