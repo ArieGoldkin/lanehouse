@@ -128,3 +128,29 @@ test("a chat goes on while a git hangs, and closing the page stops that git and 
   });
   expect(await started()).toEqual([pid!]);
 });
+
+test("a review page accepts only an indexed row of its current worktree inventory", async () => {
+  await world.wire(async (peer) => {
+    const request = async (file?: { inventory: string; index: number; offset: number }, worktreeId = worktree.id) => {
+      const readId = crypto.randomUUID();
+      peer.send({ type: "worktree.review", readId, worktreeId, view: "branch", ...(file && { file }) });
+      return peer.take("worktree.review.result");
+    };
+    expect((await request(undefined, crypto.randomUUID())).state).toBe("unavailable");
+    const list = await request();
+    if (list.state !== "list") throw new Error("Expected review rows");
+    expect(list.list.map(({ path }) => path)).toEqual(["new.txt"]);
+    const file = { inventory: list.inventory, index: 0, offset: 0 };
+    expect(await request(file)).toMatchObject({ state: "patch", lines: ["@@ -0,0 +1,2 @@", "+a", "+b"] });
+    expect((await request({ ...file, index: 1 })).state).toBe("stale");
+    await writeFile(join(worktree.checkout!, "new.txt"), "a\n".repeat(2_000));
+    const large = await request();
+    if (large.state !== "list") throw new Error("Expected review rows");
+    const next = { ...file, inventory: large.inventory };
+    const boundary = await request(next);
+    expect(boundary).toMatchObject({ state: "patch", next: 2_000 });
+    expect(await request({ ...next, offset: 2_000 })).toMatchObject({ state: "patch", lines: ["+a"] });
+    await writeFile(join(worktree.checkout!, "another.txt"), "new row\n");
+    expect((await request(file)).state).toBe("stale");
+  });
+}, 90_000);

@@ -263,6 +263,7 @@ class Peer {
         if (!this.state.ready) return this.error("NOT_READY");
         return this.probeFolder(frame);
       case "worktree.changes":
+      case "worktree.review":
         if (!this.state.ready) return this.error("NOT_READY");
         return this.readChanges(frame);
       case "chat.peek.watch":
@@ -461,12 +462,22 @@ class Peer {
   }
 
   // The page waits for each answer before it asks again, so more than a few waiting is not our page.
-  private readChanges({ readId, worktreeId }: Extract<ClientMessage, { type: "worktree.changes" }>) {
+  private readChanges(frame: Extract<ClientMessage, { type: "worktree.changes" | "worktree.review" }>) {
     if (this.changesWaiting >= CHANGES_PER_PEER) return this.error("CAPACITY");
     this.changesWaiting++;
-    void this.takeGitTurn(() => this.commands.worktreeChanges(worktreeId, this.gone.signal)).catch(() => ({ state: "unavailable" as const })).then((result) => {
+    const { readId, worktreeId } = frame;
+    const unavailable = { state: "unavailable" as const };
+    void this.takeGitTurn(async (): Promise<ServerMessage> => {
+      if (frame.type === "worktree.review") {
+        const result = await this.commands.worktreeChanges(worktreeId, this.gone.signal, frame).catch(() => unavailable);
+        return { type: "worktree.review.result", readId, ...result };
+      }
+      const result = await this.commands.worktreeChanges(worktreeId, this.gone.signal).catch(() => unavailable);
+      return { type: "worktree.changes.result", readId, ...result };
+    }).then((result) => {
+      if (this.authorized() && this.state.ready) this.required(result);
+    }, () => undefined).finally(() => {
       this.changesWaiting--;
-      if (this.authorized() && this.state.ready) this.required({ type: "worktree.changes.result", readId, ...result });
     });
   }
 

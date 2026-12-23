@@ -16,7 +16,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 31: the activity frame also carries what else the server only has in memory about a chat, such as a lane's commit.
 // 32: worktree.changes, what a chat's folder changed.
 // 33: unknown approval fields and CLI compatibility notices.
-export const PROTOCOL_VERSION = 33;
+// 34: worktree.review, a paged read of one changed file.
+export const PROTOCOL_VERSION = 34;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -138,6 +139,17 @@ export const CommandSchema = v.variant("op", [
   ]) }),
 ]);
 
+export const CHANGED_FILES_LIMIT = 200;
+export const REVIEW_LINES_LIMIT = 2_000;
+const reviewMode = v.picklist(["branch", "uncommitted"]);
+const reviewHash = v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/u));
+const reviewPathKey = v.pipe(v.string(), v.regex(/^[0-9a-f]{24}$/u));
+const reviewFile = v.strictObject({ inventory: reviewHash,
+  index: v.pipe(CursorNumberSchema, v.maxValue(CHANGED_FILES_LIMIT - 1)),
+  offset: v.pipe(CursorNumberSchema, v.maxValue(REVIEW_LINES_LIMIT + 1)) });
+export type ReviewViewMode = v.InferOutput<typeof reviewMode>;
+export type ReviewSelection = v.InferOutput<typeof reviewFile>;
+
 export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("hello"), version: revision, cursor: v.optional(CursorSchema) }),
   v.strictObject({ type: v.literal("ping") }),
@@ -159,6 +171,7 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema }),
   // Read-only: what did the chats in this folder change? The page names the row, never a path.
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
+  v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
   CommandSchema,
 ]);
 
@@ -196,7 +209,6 @@ export const GitProbeResultSchema = v.variant("state", [
 ]);
 
 // The answer to worktree.changes. Names are cut and made visible by the server (visibleName), so a page shows them as they are.
-export const CHANGED_FILES_LIMIT = 200;
 export const CHANGED_PATH_UNITS = 240;
 const visibleText = (max: number) => v.pipe(v.string(), v.maxLength(max), v.regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u));
 export const ChangedFileSchema = v.strictObject({
@@ -225,6 +237,7 @@ export const WorktreeChangesSchema = v.variant("state", [
     // Every changed file, also the ones `list` leaves out. `uncounted`: new files whose lines are not in `added`.
     files: CursorNumberSchema, uncommitted: CursorNumberSchema, uncounted: v.optional(CursorNumberSchema),
     added: CursorNumberSchema, deleted: CursorNumberSchema,
+    pathKeys: v.optional(v.pipe(v.array(reviewPathKey), v.maxLength(CHANGED_FILES_LIMIT))),
     list: v.pipe(v.array(ChangedFileSchema), v.maxLength(CHANGED_FILES_LIMIT)) }),
   v.strictObject({ ...changesBase, state: v.literal("gone") }),
   v.strictObject({ ...changesBase, state: v.literal("unavailable"), detail: v.optional(visibleText(2400)) }),
@@ -235,6 +248,19 @@ const CliCompatibilityNoticeSchema = v.strictObject({
   message: visibleText(700),
 });
 export type CliCompatibilityNotice = v.InferOutput<typeof CliCompatibilityNoticeSchema>;
+
+const reviewBase = { type: v.literal("worktree.review.result"), readId: IdSchema };
+const WorktreeReviewSchema = v.variant("state", [
+  v.strictObject({ ...reviewBase, state: v.literal("list"), inventory: reviewHash,
+    more: v.optional(v.literal(true)), list: v.pipe(v.array(v.strictObject({ ...ChangedFileSchema.entries,
+      pathKey: reviewPathKey, protected: v.optional(v.literal(true)) })),
+      v.maxLength(CHANGED_FILES_LIMIT)) }),
+  v.strictObject({ ...reviewBase, state: v.literal("patch"), hash: reviewHash,
+    lines: v.pipe(v.array(v.pipe(v.string(), v.maxLength(12_010), v.regex(/^(?:\t|[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}])*$/u))),
+      v.maxLength(REVIEW_LINES_LIMIT)), next: v.optional(CursorNumberSchema), previousPath: v.optional(ChangedFileSchema.entries.path) }),
+  v.strictObject({ ...reviewBase, state: v.literal("binary"), previousPath: v.optional(ChangedFileSchema.entries.path) }),
+  v.strictObject({ ...reviewBase, state: v.picklist(["gone", "unavailable", "stale", "protected", "too_large"]) }),
+]);
 
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
@@ -263,6 +289,7 @@ export const ServerMessageSchema = v.variant("type", [
     reason: v.picklist(["gap", "slow", "holder_lost", "unavailable"]) }),
   GitProbeResultSchema,
   WorktreeChangesSchema,
+  WorktreeReviewSchema,
   ChatViewSchema,
   ChatPageSchema,
   ChatPeekViewSchema,
@@ -276,6 +303,8 @@ export type ClientMessage = v.InferOutput<typeof ClientMessageSchema>;
 export type ServerMessage = v.InferOutput<typeof ServerMessageSchema>;
 type ChangesResult = v.InferOutput<typeof WorktreeChangesSchema>;
 export type WorktreeChanges = ChangesResult extends infer Each ? Each extends ChangesResult ? Omit<Each, "type" | "readId"> : never : never;
+type ReviewFrame = v.InferOutput<typeof WorktreeReviewSchema>;
+export type ReviewResult = ReviewFrame extends infer Each ? Each extends ReviewFrame ? Omit<Each, "type" | "readId"> : never : never;
 export type ChangedFile = v.InferOutput<typeof ChangedFileSchema>;
 export type Command = v.InferOutput<typeof CommandSchema>;
 export type CommandAck = v.InferOutput<typeof CommandAckSchema>;

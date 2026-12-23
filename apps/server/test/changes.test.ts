@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { safeParse } from "valibot";
 import { CHANGED_FILES_LIMIT, WorktreeChangesSchema, type Worktree, type WorktreeChanges } from "../../../packages/contracts/src/index.ts";
 import { StateStore } from "../src/store.ts";
-import { commitLane, createWorktree, gitHooksForTests, laneEvidence, newFileLines, readChanges, removeWorktreeFolder, unsurePaths } from "../src/worktrees.ts";
+import { reviewSecretName } from "../src/agents/secret-paths.ts";
+import { commitLane, createWorktree, gitHooksForTests, laneEvidence, newFileLines, readChanges, readReview, removeWorktreeFolder, unsurePaths } from "../src/worktrees.ts";
 
 // What a lane changed, read with Lanehouse's guarded git. Every repository is a temporary one.
 let dir: string;
@@ -256,6 +257,7 @@ test("a read runs no filter, fsmonitor, external diff, textconv or hook of the r
   await rm(marker, { force: true });
   const before = await snapshot(repo, checkout);
   const changes = await read();
+  expect(await reviewPage("src/a.ts")).toMatchObject({ state: "patch", lines: expect.arrayContaining(["+changed"]) });
   const evidence = await laneEvidence(worktree, repo);
   expect(await ran()).toBe("");
   expect(await snapshot(repo, checkout)).toEqual(before);
@@ -661,3 +663,131 @@ test("a read that is called off stops its git and starts no other", async () => 
   expect(started).toHaveLength(1);
   expect(alive(started[0]!)).toBe(false);
 });
+
+async function reviewPage(path: string, view: "branch" | "uncommitted" = "branch", offset = 0) {
+  const result = await readReview(worktree, repo, view);
+  if (result.state !== "list") throw new Error("Expected review list: " + result.state);
+  const index = result.list.findIndex((file) => file.path === path);
+  expect(index).toBeGreaterThanOrEqual(0);
+  return readReview(worktree, repo, view, { inventory: result.inventory, index, offset });
+}
+
+test("review uses the Changes inventory and two compare points", async () => {
+  await writeFile(join(checkout, "README.md"), "committed\n");
+  commit(checkout, "record change");
+  await writeFile(join(checkout, "README.md"), "in index\n");
+  git(checkout, "add", "README.md");
+  await writeFile(join(checkout, "README.md"), "in folder\n");
+  await writeFile(join(checkout, "new.txt"), "added\nlast");
+  await mkdir(join(checkout, ".claude", "context"), { recursive: true });
+  await writeFile(join(checkout, ".claude", "context", "local"), "plugin state");
+  const inventory = await readReview(worktree, repo, "branch");
+  if (inventory.state !== "list") throw new Error("Expected a review list");
+  expect(inventory.list.map(({ pathKey: _key, ...row }) => row)).toEqual((await read()).list);
+  expect(await reviewPage("README.md")).toMatchObject({ state: "patch", lines: expect.arrayContaining(["-one", "+in folder"]) });
+  expect(await reviewPage("README.md", "uncommitted")).toMatchObject({ state: "patch", lines: expect.arrayContaining(["-committed", "+in folder"]) });
+  expect(await reviewPage("new.txt")).toMatchObject({ state: "patch", lines: ["@@ -0,0 +1,2 @@", "+added", "+last", "\\ No newline at end of file"] });
+}, 90_000);
+
+test("review classifies credential names without hiding source files by a generic word", () => {
+  for (const name of ["prod.env.local", "aws-credentials.json", "api_key.txt", "deploy_key", "service-account.json", ".pgpass",
+    ".env.ts", ".ssh/key.ts", "id_rsa.ts", "cert.pem", "keys/deploy.json",
+    "secrets.sh", "credentials.sh", "secrets.py", "password.txt", "clientSecret.json", "accessToken.txt", ".htpasswd", "auth.json", "terraform.tfvars"]) {
+    expect([name, reviewSecretName(name)]).toEqual([name, true]);
+  }
+  for (const name of ["tokens.css", "secret-paths.ts", "src/key.ts", "token.go", "keys/index.ts", "PasswordField.vue", "monkey.txt", "authors.json"]) {
+    expect([name, reviewSecretName(name)]).toEqual([name, false]);
+  }
+});
+
+test("Review overrides suppressed blank context and preserves tabs and backslashes", async () => {
+  await writeFile(join(checkout, "README.md"), "one\n\nold\nlast\n");
+  commit(checkout, "blank context");
+  git(repo, "config", "diff.suppressBlankEmpty", "true");
+  await writeFile(join(checkout, "README.md"), "one\n\n\tpath\\name\u202e\nlast\n");
+  expect(await reviewPage("README.md", "uncommitted")).toMatchObject({
+    state: "patch", lines: expect.arrayContaining([" ", "+\tpath\\name\\u{202E}"]),
+  });
+}, 90_000);
+
+test("a small patch remains readable in a large tracked file", async () => {
+  const body = "x".repeat(100) + "\n";
+  await writeFile(join(checkout, "large.txt"), body.repeat(2_100));
+  commit(checkout, "large tracked file");
+  await writeFile(join(checkout, "large.txt"), "first changed\n" + body.repeat(2_099));
+  expect(await reviewPage("large.txt", "uncommitted")).toMatchObject({
+    state: "patch", lines: expect.arrayContaining(["+first changed"]),
+  });
+}, 90_000);
+
+test("a review patch carries the old name of an ordinary rename", async () => {
+  await rename(join(checkout, "src", "a.ts"), join(checkout, "src", "new.ts"));
+  git(checkout, "add", "-A");
+  expect(await reviewPage("src/new.ts", "uncommitted")).toMatchObject({ state: "patch", previousPath: "src/a.ts" });
+});
+
+test("review refuses protected paths, including the old name of a move", async () => {
+  await writeFile(join(checkout, "credentials.txt"), "fixture only\n");
+  commit(checkout, "fixture");
+  await rename(join(checkout, "credentials.txt"), join(checkout, "ordinary.txt"));
+  git(checkout, "add", "-A");
+  await writeFile(join(checkout, ".env.local"), "SYNTHETIC=1\n");
+  for (const [path, view] of [["ordinary.txt", "uncommitted"], [".env.local", "branch"]] as const) {
+    expect(await reviewPage(path, view)).toEqual({ state: "protected" });
+  }
+  expect(JSON.stringify(await readReview(worktree, repo, "uncommitted"))).not.toContain("credentials.txt");
+}, 90_000);
+
+test("review keeps two clipped display names tied to their original paths", async () => {
+  const suffix = join("x".repeat(121), "y".repeat(121));
+  for (const name of ["first", "second"]) {
+    const folder = join(checkout, name, suffix);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "file.txt"), name + "\n");
+  }
+  const changes = await read();
+  expect(changes.list[0]!.path).toBe(changes.list[1]!.path);
+  const result = await readReview(worktree, repo, "branch");
+  if (result.state !== "list") throw new Error("Expected a review list");
+  expect(result.list.map(({ pathKey }) => pathKey)).toEqual(changes.pathKeys!);
+  expect(result.list[0]!.pathKey).not.toBe(result.list[1]!.pathKey);
+  expect(await readReview(worktree, repo, "branch", { inventory: result.inventory, index: 1, offset: 0 }))
+    .toMatchObject({ state: "patch", lines: ["@@ -0,0 +1,1 @@", "+second"] });
+}, 90_000);
+
+test("review refuses a symlink, a pipe and a tracked file beneath a linked parent", async () => {
+  const outside = join(dir, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "a.ts"), "outside\n");
+  await symlink(join(outside, "a.ts"), join(checkout, "file-link"));
+  expect(await reviewPage("file-link")).toEqual({ state: "unavailable" });
+  await rm(join(checkout, "src"), { recursive: true });
+  await symlink(outside, join(checkout, "src"));
+  expect(await reviewPage("src/a.ts")).toEqual({ state: "unavailable" });
+  await writeFile(join(checkout, "README.md"), "regular before inventory\n");
+  const list = await readReview(worktree, repo, "branch");
+  if (list.state !== "list") throw new Error("Expected a review list");
+  const index = list.list.findIndex(({ path }) => path === "README.md");
+  gitHooksForTests.around = async (args, when) => {
+    if (when !== "after" || !args.includes("--numstat")) return;
+    await rm(join(checkout, "README.md"));
+    expect(Bun.spawnSync(["mkfifo", join(checkout, "README.md")]).exitCode).toBe(0);
+  };
+  expect(await readReview(worktree, repo, "branch", { inventory: list.inventory, index, offset: 0 })).toEqual({ state: "unavailable" });
+}, 90_000);
+
+test("review bounds the patch and displays binary and long-line states", async () => {
+  await writeFile(join(checkout, "new.bin"), new Uint8Array([0, 1, 0]));
+  expect(await reviewPage("new.bin")).toEqual({ state: "binary" });
+  await writeFile(join(checkout, "large.txt"), "x\n".repeat(2_001));
+  expect(await reviewPage("large.txt")).toEqual({ state: "too_large" });
+  await writeFile(join(checkout, "README.md"), "x".repeat(205_000));
+  expect(await reviewPage("README.md")).toEqual({ state: "too_large" });
+  await writeFile(join(checkout, "README.md"), "x".repeat(1_201) + "\n" + Array.from({ length: 70 }, (_, i) => i + "\u202e".repeat(300)).join("\n"));
+  const first = await reviewPage("README.md");
+  if (first.state !== "patch" || first.next === undefined) throw new Error("Expected paged patch");
+  expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThan(64 * 1024);
+  expect(first.lines.join("")).not.toContain("\u202e");
+  expect(first.lines.some((line) => line.endsWith("…"))).toBe(true);
+  expect(await reviewPage("README.md", "branch", first.next)).toMatchObject({ state: "patch", hash: first.hash });
+}, 90_000);

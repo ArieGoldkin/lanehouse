@@ -35,3 +35,26 @@ test("a name with a raw control or direction character, and a list over the limi
   expect(server({ ...read, list: Array(CHANGED_FILES_LIMIT).fill(file) })).toBe(true);
   expect(server({ ...read, list: Array(CHANGED_FILES_LIMIT + 1).fill(file) })).toBe(false);
 });
+
+test("review requests name an indexed row of a fresh inventory, never a filesystem path", () => {
+  const id = "00000000-0000-4000-8000-000000000001";
+  const request = { type: "worktree.review", readId: id, worktreeId: id, view: "branch", file: { inventory: "a".repeat(64), index: 0, offset: 0 } };
+  expect(safeParse(ClientMessageSchema, request).success).toBe(true);
+  expect(safeParse(ClientMessageSchema, { ...request, file: { ...request.file, path: "README.md" } }).success).toBe(false);
+  expect(safeParse(ClientMessageSchema, { ...request, file: { ...request.file, index: 200 } }).success).toBe(false);
+});
+
+test("Review patch lines preserve tabs and backslashes but reject other raw controls", () => {
+  const page = { type: "worktree.review.result", readId: id, state: "patch", hash: "a".repeat(64) };
+  expect(server({ ...page, lines: ["+\tpath\\name"] })).toBe(true);
+  for (const char of ["\r", "\n", "\u0001", "\u202e"]) expect(server({ ...page, lines: ["+a" + char] })).toBe(false);
+});
+
+test("Review lists only expose the safe previous name and omit the unused shared flag", () => {
+  const list = { type: "worktree.review.result", readId: id, state: "list", inventory: "a".repeat(64),
+    list: [{ ...file, pathKey: "b".repeat(24), change: "renamed" }] };
+  expect(server({ ...list, shared: true })).toBe(false);
+  const page = { type: "worktree.review.result", readId: id, state: "patch", hash: "a".repeat(64), lines: [] };
+  expect(server({ ...page, previousPath: "old.ts" })).toBe(true);
+  expect(server({ ...page, previousPath: "old\u202e.ts" })).toBe(false);
+});

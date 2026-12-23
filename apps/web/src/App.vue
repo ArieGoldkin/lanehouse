@@ -782,6 +782,22 @@ function closePanel() {
   if (held) void nextTick(() => roomForChat(held)?.focusChanges());
 }
 
+function openReview(path?: string, index?: number, pathKey?: string) {
+  const room = roomForChat(panelChat.value?.id);
+  if (!room) return;
+  panel.value = false;
+  room.openReview(path, index, pathKey);
+}
+
+function backFromReview(id?: string, path?: string, index?: number) {
+  if (phone.value) {
+    void nextTick(() => roomForChat(id)?.focusChanges());
+    return;
+  }
+  panel.value = true;
+  void nextTick(() => workPanel.value?.focusReview(path, index));
+}
+
 function toggleRail() {
   if (autoFolded.value) { flyer.value = !flyer.value; return; }
   collapsed.value = !collapsed.value;
@@ -1288,6 +1304,7 @@ onUnmounted(() => {
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
               @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @new-lane="openNewLane(pane.project.id, $event)" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"
+              @review-back="(path, ordinal) => backFromReview(pane.chat?.id, path, ordinal)"
               @focus-other="moveToOtherPane" @toggle-split-expand="toggleSplitExpand(index)"
               @toggle-expand="expanded = !expanded" @stop-terminal="stopTerminal"
               @action="chooseChatAction" @remove-lane-worktree="askRemoveLaneWorktree"
@@ -1321,7 +1338,7 @@ onUnmounted(() => {
         </HomeView>
         <ChatsTower v-if="!form && phoneTower && project && !peek" :project="project" :chat="selected" :agent-id="agent?.id"
           @select-chat="selectSession" @select-agent="selectAgent" @close="tower = false" />
-        <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" />
+        <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" @review="openReview" />
       </section>
 
       <ChatsPeek v-if="peek" :key="peek.id" ref="peekPanel" :chat="peek" :available="live"
@@ -1336,7 +1353,7 @@ onUnmounted(() => {
       <div v-if="panelChat && !phone" class="side-surface">
         <PanelGrip class="side-grip" label="Resize changes" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
-        <WorkPanel ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" />
+        <WorkPanel ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" @review="openReview" />
       </div>
       <div v-else-if="showTower && focusedProject" class="side-surface">
         <PanelGrip class="side-grip" label="Resize sessions" :value="sideWidth" :min="192" :max="440" :initial="248" reverse

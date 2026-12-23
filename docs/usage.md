@@ -187,6 +187,16 @@ shows the side with the focus, or the other one when that has no Changes, and na
 chat's place until you close it. **Sessions** is beside it only for a
 chat with more than one agent, and always on a phone.
 
+Open a file or choose **Review changes** in Changes to read the diff beside the list of files. **Whole branch** uses
+the Changes comparison. **Not committed** shows staged, unstaged, and new files since the last commit. Use the arrow
+keys in the file list and the **+** beside a line to add a comment. **‹ Chat** returns to the conversation and its draft.
+On a phone, **‹ Files** returns to the list. If the lane's changes move on, **Read again** updates the review when you choose.
+
+Review keeps comments in the tab across chat switches and reloads. A comment on a changed line keeps its original
+quote. **Send to lane** adds the comments below any unsent message text within the 16,000-character message limit.
+Read the result in the message box and send it with the chat's normal Send action. Review marks binary and oversized
+files and hides previews for names that look like credentials.
+
 A lane needs you when it waits for an answer, reported anything but DONE, ended without a STATUS line, or stopped. So
 does any chat with a paused queue, which says **Queue paused**. A new lane is named by `--name "<name>"`; without it, by
 the first six words of its

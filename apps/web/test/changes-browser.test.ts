@@ -18,7 +18,7 @@ beforeAll(async () => {
     "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);", new URL("../build.ts", import.meta.url).href, web],
   { stdout: "ignore", stderr: "inherit" });
   expect(await build.exited).toBe(0);
-}, 60_000);
+}, 120_000);
 afterAll(() => rm(web, { recursive: true, force: true }));
 beforeEach(async () => {
   world = new LaneWorld();
@@ -76,7 +76,7 @@ async function open(width = 1440, height = 900): Promise<Page> {
 const openLane = (page: Page, title: string) => clickRow(sidebar(page).getByRole("link", { name: title, exact: true }),
   () => page.getByRole("heading", { name: new RegExp(`^${title}`, "u"), level: 2 }).first().isVisible());
 const panel = (page: Page) => page.getByRole("complementary", { name: "Changes", exact: true });
-const button = (page: Page) => page.locator(".room-header:visible").getByRole("button", { name: "Changes", exact: true });
+const button = (page: Page) => page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u });
 const message = (page: Page) => page.getByRole("textbox", { name: "Message" }).filter({ visible: true });
 const summary = (page: Page) => panel(page).locator("[data-changes-summary]");
 const until = (page: Page, text: string) => summary(page).filter({ hasText: text }).waitFor();
@@ -289,4 +289,134 @@ test("the lanes table has the numbers, and the narrow list leaves them out", asy
   await cell("Reader").filter({ hasText: "none" }).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForFunction(() => [...document.querySelectorAll("td.lane-changes")].every((node) => getComputedStyle(node).display === "none"));
+}, 90_000);
+
+const review = (page: Page) => page.getByRole("region", { name: "Review", exact: true });
+const openReview = async (page: Page) => {
+  await button(page).click();
+  await panel(page).getByRole("button", { name: /^Review changes/u }).click();
+  await review(page).getByRole("button", { name: "Whole branch", exact: true }).waitFor();
+};
+
+test("review comments survive a reload and move below the lane draft without sending", async () => {
+  const { label } = await twoLanes();
+  await writeFile(join(label.folder, "README.md"), "one\n2\nthree\n\tfour\\value\n");
+  const page = await open();
+  page.setDefaultTimeout(20_000);
+  await openLane(page, "Label");
+  await message(page).fill("x".repeat(16_000));
+  await openReview(page);
+  const files = review(page).getByRole("navigation", { name: "Files" });
+  await files.getByRole("button", { name: /README\.md/u }).press("Enter");
+  const line = review(page).getByRole("button", { name: "Comment on line 4", exact: true });
+  const code = review(page).locator(".review-line code").filter({ hasText: "four" });
+  expect(await code.textContent()).toBe("\tfour\\value");
+  expect(await code.evaluate((node) => getComputedStyle(node).tabSize)).toBe("4");
+  if (process.env.LANEHOUSE_REVIEW_SHOTS) {
+    await line.waitFor();
+    await review(page).getByText("Reading…", { exact: true }).first().waitFor({ state: "hidden" });
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    await page.screenshot({ path: join(process.env.LANEHOUSE_REVIEW_SHOTS, "build-review.png"), animations: "disabled" });
+  }
+  await line.focus();
+  await line.press("Enter");
+  await review(page).getByRole("textbox", { name: "Your comment" }).fill("Explain this line.");
+  await review(page).getByRole("button", { name: "Add comment", exact: true }).click();
+  await review(page).getByText(/16,000-character message limit/u).waitFor();
+  expect(await review(page).getByRole("button", { name: "Send to Label", exact: true }).isDisabled()).toBe(true);
+  if (process.env.LANEHOUSE_REVIEW_SHOTS) {
+    await page.screenshot({ path: join(process.env.LANEHOUSE_REVIEW_SHOTS, "build-review-comments.png"), animations: "disabled" });
+  }
+  await review(page).getByRole("button", { name: "‹ Chat", exact: true }).click();
+  expect((await message(page).inputValue()).length).toBe(16_000);
+  await message(page).fill("Keep this draft.");
+  let sends = 0;
+  page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+    if (typeof payload === "string" && JSON.parse(payload).op === "chat.send") sends++;
+  }));
+  await page.reload();
+  await openLane(page, "Label");
+  if (await panel(page).isVisible()) await panel(page).getByRole("button", { name: "Close changes" }).click();
+  await openReview(page);
+  await review(page).getByRole("navigation", { name: "Files" }).getByRole("button", { name: /README\.md/u }).press("Enter");
+  await review(page).getByText("four\\value", { exact: true }).waitFor();
+  await review(page).getByText("1 comment", { exact: true }).waitFor();
+  await message(page).filter({ visible: true }).waitFor({ state: "hidden" });
+  await writeFile(join(label.folder, "README.md"), "one\n2\nthree\n\tfour\\value\nagain\n");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await review(page).getByText("Changes moved on", { exact: true }).first().waitFor();
+  await review(page).getByText("four\\value", { exact: true }).waitFor();
+  await review(page).getByRole("button", { name: "Read again", exact: true }).click();
+  await review(page).getByText(/File changed/u).waitFor();
+  await review(page).getByRole("button", { name: "Send to Label", exact: true }).click();
+  expect(await message(page).inputValue()).toMatch(/^Keep this draft\.\n\n[\s\S]*README\.md[\s\S]*> \tfour\\value\nExplain this line\./u);
+  expect(sends).toBe(0);
+}, 90_000);
+
+test("twelve comments from the other view stay inside the diff scroll at 900 and 390 pixels", async () => {
+  await twoLanes();
+  const page = await open();
+  await openLane(page, "Label");
+  await page.setViewportSize({ width: 900, height: 900 });
+  await openReview(page);
+  await review(page).getByRole("navigation", { name: "Files" }).getByRole("button", { name: /README\.md/u }).press("Enter");
+  for (let i = 1; i <= 12; i++) {
+    await review(page).getByRole("button", { name: "Comment on line 4", exact: true }).press("Enter");
+    await review(page).getByRole("textbox", { name: "Your comment" }).fill("Review note " + i);
+    await review(page).getByRole("button", { name: "Add comment" }).press("Enter");
+  }
+  await review(page).getByRole("button", { name: "Not committed" }).press("Enter");
+  for (const width of [900, 390]) {
+    await page.setViewportSize({ width, height: width === 900 ? 900 : 844 });
+    const file = review(page).getByRole("navigation", { name: "Files" }).getByRole("button", { name: /file-that-matters\.ts/u });
+    if (await file.isVisible()) await file.press("Enter");
+    const diff = review(page).locator(".review-stack");
+    const send = review(page).getByRole("button", { name: "Send to Label", exact: true });
+    await diff.getByText(/Review note 12/u).waitFor({ state: "attached" });
+    expect((await diff.boundingBox())!.height).toBeGreaterThan(100);
+    const bar = (await send.boundingBox())!;
+    expect(bar.y + bar.height).toBeLessThanOrEqual(page.viewportSize()!.height);
+  }
+}, 90_000);
+
+test("split review keeps the other composer and shows a question from the covered lane", async () => {
+  const { label } = await twoLanes();
+  const page = await open(1500);
+  await openLane(page, "Label");
+  await chooseRowAction(page, "Reader", "Open beside");
+  const split = page.getByRole("group", { name: "Two chats side by side" });
+  const labelHeader = split.locator(".room-header").filter({ has: page.getByRole("heading", { name: /^Label/u }) });
+  await labelHeader.getByRole("button", { name: "Changes", exact: true }).click();
+  await panel(page).getByRole("button", { name: "Review changes", exact: true }).click();
+  await review(page).getByRole("button", { name: "Whole branch", exact: true }).waitFor();
+  await message(page).fill("The other lane's draft");
+  const query = await world.fake.liveQuery(label.before);
+  query.init();
+  const prompt = await query.nextPrompt();
+  if (!prompt) throw new Error("Expected the lane's initial prompt");
+  query.echo(prompt);
+  void query.ask([{ header: "Choice", question: "Which format?", options: [{ label: "List" }, { label: "Table" }] }]);
+  await review(page).getByRole("button", { name: /Question waiting/u }).click();
+  await page.getByRole("heading", { name: "Which format?", exact: true }).waitFor();
+  expect(await message(page).first().inputValue() === "The other lane's draft" ||
+    await message(page).last().inputValue() === "The other lane's draft").toBe(true);
+}, 90_000);
+
+test("review on a phone shows the list before the selected file and restores the chat", async () => {
+  await twoLanes();
+  const page = await open();
+  await openLane(page, "Label");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await openReview(page);
+  const files = review(page).getByRole("navigation", { name: "Files" });
+  const readme = files.getByRole("button", { name: /README\.md/u });
+  await readme.focus();
+  await readme.press("Enter");
+  await review(page).getByRole("heading", { name: /README\.md/u }).waitFor();
+  expect(await files.isVisible()).toBe(false);
+  expect(await sideways(page)).toBeLessThanOrEqual(0);
+  await review(page).getByRole("button", { name: "‹ Chat", exact: true }).click();
+  await message(page).waitFor();
+  expect(await button(page).evaluate((element) => document.activeElement === element)).toBe(true);
 }, 90_000);
