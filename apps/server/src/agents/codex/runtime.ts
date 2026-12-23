@@ -11,7 +11,7 @@ import { Timeline } from "../claude/timeline.ts";
 import { AppServer } from "./app-server.ts";
 import { CodexTimeline, commandText, toolEntryId } from "./timeline-map.ts";
 import { codexPermissions, codexResumeArgs, codexTrustArgs } from "./permissions.ts";
-import { codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
+import { CODEX_FULL_ACCESS, codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
 import { RoleNotices } from "../../roles/notices.ts";
 import { approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
@@ -37,6 +37,7 @@ export type CodexRuntime = CoreRuntime & {
   map: CodexTimeline;
   // The thread this process has loaded (started or resumed).
   threadId?: string;
+  fullAccess?: boolean;
   // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
   // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
   thread: { model?: string; effort?: string; left: boolean };
@@ -247,6 +248,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (room.state === "error" || !this.workspace(target) || !await this.verifyWorkspace(cwd)) {
       return this.finish(room, "failed", reject("UNAVAILABLE"));
     }
+    const old = room.runtime;
+    const fullAccess = turn.settings?.mode === "bypass";
+    // Resume the thread with current role instructions when the access changes.
+    if (old?.threadId && old.fullAccess !== fullAccess) await this.release(room, old, true);
+    if (!this.active(room, turn) || turn.interrupt) return;
     const runtime = await this.runtime(room, cwd);
     await this.thread(room, runtime, cwd, turn);
     if (!this.active(room, turn) || turn.interrupt) return;
@@ -312,9 +318,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // settings the core captured when it accepted the send, so a mode changed while the turn starts applies to the next one.
   private mode(room: Room, runtime: CodexRuntime, turn?: Turn) {
     const agent = this.store.get("agent", room.binding.agentId);
-    const saved = turn ? turn.settings?.mode : agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode;
-    // A lane whose saved mode is Full access anyway (an older store, a direct write) runs as Ask.
-    const mode = saved === "bypass" && this.isLane(room.binding.agentId) ? undefined : saved;
+    const mode = turn ? turn.settings?.mode : agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode;
     const { approvalPolicy, reviewer } = codexPermissions(mode);
     // A profile id in place of a sandbox, for the thread and for each turn; Full access is Codex's own
     // profile, outside isolation.
@@ -345,6 +349,17 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // A chat a lead started (it has a lane link), as lanes/service.ts tells lanes from other chats.
   private isLane(agentId: string) {
     return !!this.store.lanes.link(agentId);
+  }
+
+  canInheritFullAccess(agentId: string) {
+    const room = this.rooms.get(agentId);
+    return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
+      : !room?.runtime || (!room.runtime.closing && room.runtime.fullAccess === true);
+  }
+
+  completedWithFullAccess(agentId: string, turnId: string) {
+    const room = this.rooms.get(agentId);
+    return room?.binding.turnId === turnId && room.runtime?.fullAccess === true;
   }
 
   // A request from the app server: an approval becomes a card; anything else is declined.
@@ -451,7 +466,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       else settings.effort = target.effort;
     } else {
       // Full access is outside isolation and never a lane's, not even by the user's choice.
-      if (target.mode === "bypass" && this.isLane(space.agent.id)) return { receipt: reject("INVALID_COMMAND") };
+      if (room.turn && (target.mode === "bypass") !== (settings.mode === "bypass")) return { receipt: reject("SESSION_BUSY") };
       settings.mode = target.mode;
     }
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
@@ -538,7 +553,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const room = [...this.rooms.values()].find((entry) => entry.binding.nativeId === nativeId);
     const agent = room && this.store.get("agent", room.binding.agentId);
     const saved = agent ? this.store.get("session", agent.sessionId)?.chatSettings : undefined;
-    // A lane's terminal never runs Full access either; it runs as Ask, as its turns do (mode()).
+    // Terminal handoff keeps its own mode behavior for lanes.
     const mode = saved?.mode === "bypass" && agent && this.isLane(agent.id) ? undefined : saved?.mode;
     // The model and effort a turn would name now. What the terminal leaves is read when the thread resumes.
     const settings = { ...saved, ...(room?.runtime && this.naming(room.runtime, saved?.model, saved?.effort).named), mode };
@@ -607,9 +622,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // resume, so Codex always has the current one; it counts as told once Codex took it.
   private async thread(room: Room, runtime: CodexRuntime, cwd: string, turn?: Turn) {
     if (runtime.threadId) return;
-    const notice = this.roles.due(room.binding.agentId, true);
+    const { permissions } = this.mode(room, runtime, turn);
+    runtime.fullAccess = permissions === CODEX_FULL_ACCESS;
+    const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
     const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
-    const fields = { cwd, permissions: this.mode(room, runtime, turn).permissions, ...(notice && { developerInstructions: notice.text }) };
+    const fields = { cwd, permissions, ...(notice && { developerInstructions: notice.text }) };
     if (room.binding.delivered) {
       // After Return the terminal's codex may still be exiting and hold the thread: try again for a few seconds.
       for (let attempt = 1; ; attempt++) {

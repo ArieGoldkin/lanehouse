@@ -1217,7 +1217,70 @@ function writeStoredChatSettings(sessionId: string, settings: object) {
     [JSON.stringify(settings), sessionId]).changes).toBe(1);
 }
 
-test("the SDK receives default for both stored and reported bypass modes", async () => {
+test.each([["default", "bypass"], ["bypass", "default"]] as const)(
+  "Claude restarts its query across the access boundary from %s to %s",
+  async (from, to) => {
+    const { peer, send, target } = await create();
+    writeStoredChatSettings(target.sessionId, { mode: from });
+    await peer.command(send("First"));
+    const first = await nextQuery();
+    expect(first.options.permissionMode).toBe(from === "bypass" ? "bypassPermissions" : "default");
+    const prompt = (await first.nextPrompt())!;
+    first.init();
+    first.echo(prompt);
+    first.final("first", { type: "text", text: "Done" });
+    first.result();
+    await view(peer, (frame) => frame.turn?.outcome === "completed");
+    fake.save(first.options.sessionId!, root, []);
+    writeStoredChatSettings(target.sessionId, { mode: to });
+    await peer.command(send("Second"));
+    const second = await nextQuery(1);
+    expect(first.closed).toBe(true);
+    expect(second.options).toMatchObject({
+      permissionMode: to === "bypass" ? "bypassPermissions" : "default",
+      resume: first.options.sessionId,
+    });
+    expect(second.options.allowDangerouslySkipPermissions).toBe(to === "bypass" ? true : undefined);
+    expect((await second.nextPrompt())?.message.content).toBe("Second");
+  },
+);
+
+test("a refused Full access startup keeps the prompt out of the Claude process", async () => {
+  const { peer, send, target } = await create();
+  writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+  fake.onQuery = (query) => { query.setPermissionMode = async () => ({ mode: "default" }); };
+  const request = send("Keep this draft");
+  await peer.command(request);
+  const query = await nextQuery();
+  expect(query.options.permissionMode).toBe("bypassPermissions");
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(await query.nextPrompt()).toBeUndefined();
+  const failed = await view(peer, (frame) => frame.turn?.outcome === "failed");
+  expect(failed.entries.some(({ role, text }) => role === "notice" && text.includes("could not confirm Full access"))).toBe(true);
+});
+
+test("a rule or hook that still asks in Full access waits for the approval card", async () => {
+  const { peer, welcome, send, target } = await create();
+  writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+  await peer.command(send("Ask if the rules require it"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const input = { command: "printf hello" };
+  const approval = query.options.canUseTool!("Bash", input, {
+    signal: new AbortController().signal, toolUseID: "toolu_rule_ask", requestId: crypto.randomUUID(),
+  });
+  const pending = await view(peer, ({ approvals }) => !!approvals?.length);
+  const request = pending.approvals![0]!;
+  expect(request).toMatchObject({ tool: "Bash", actions: ["allow_once", "deny"] });
+  expect(await peer.command({ ...command("approval.decide", {
+    ...target, generation: pending.generation, requestId: request.id, revision: request.revision, decision: "deny",
+  }), serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  expect(await approval).toMatchObject({ behavior: "deny" });
+});
+
+test("a stored CLI mode alias runs Ask and an unexpected reported bypass closes that process", async () => {
   const { peer, send, target } = await create("Permission defaults");
   writeStoredChatSettings(target.sessionId, { mode: "bypassPermissions" });
 
@@ -1229,12 +1292,18 @@ test("the SDK receives default for both stored and reported bypass modes", async
   query.init();
   query.echo(first);
   query.emit({ type: "system", subtype: "status", status: null, permissionMode: "bypassPermissions" });
-  query.result();
-  await view(peer, (frame) => frame.turn?.outcome === "completed");
+  await view(peer, (frame) => frame.turn?.outcome === "failed");
+  expect(query.closed).toBe(true);
 
-  expect((await peer.command(send("Warm prompt"))).status).toBe("accepted");
-  expect((await query.nextPrompt())?.message.content).toBe("Warm prompt");
-  expect(query.modeChanges).toEqual(["default"]);
+  expect(query.modeChanges).toEqual([]);
+});
+
+test("a native bearer cannot open a Full access chat or switch an existing chat to it", async () => {
+  const { peer, welcome, ready, target } = await create();
+  expect(await peer.command(command("session.open", { projectRoot: root, profile: "conversation", mode: "bypass" })))
+    .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  expect(await peer.command({ ...command("chat.configure", { ...target, generation: ready.generation, mode: "bypass" }),
+    serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
 });
 
 test.each([

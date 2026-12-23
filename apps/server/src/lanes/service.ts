@@ -38,7 +38,7 @@ function sameFolder(folder: string, other: string | undefined) {
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
 type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
-  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice">;
+  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "codexCompletedWithFullAccess">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
 // `tasks` is the folder for a Codex lane message too long for its prompt.
@@ -194,7 +194,8 @@ export class LaneService implements AgentVerbs {
 
   // Start lane on a card. It is `lane start` by the lead the card belongs to, with the fields as the user left
   // them. The lead's draft goes once its lane runs; a failed start keeps it, and `detail` says why in one line.
-  async startCard({ leadSessionId, draftId, name, role, agent, worktree, task, model, effort }: CardStart): Promise<Receipt> {
+  async startCard({ leadSessionId, draftId, name, role, agent, worktree, task, model, effort, mode }: CardStart,
+    isActive?: () => boolean): Promise<Receipt> {
     const leadId = this.leadOf(leadSessionId);
     if (!leadId) return { status: "rejected", code: "FORBIDDEN", detail: "this chat is not the project's lead" };
     const draft = draftId ? this.commands.laneDrafts(leadId).find(({ id }) => id === draftId) : undefined;
@@ -209,7 +210,8 @@ export class LaneService implements AgentVerbs {
       const { reply, refused, sessionId } = await this.startLane(leadId, { role, agent, worktree, model, effort,
         // A tab or another control character goes; a name with nothing left is no name.
         ...(name && cleanChatTitle(name) && { name: cleanChatTitle(name) }),
-        ...(draft?.taskFile && task === draft.task ? { task: draft.taskFile } : { message: task }) });
+        ...(draft?.taskFile && task === draft.task ? { task: draft.taskFile } : { message: task }) },
+        { mode, draftMode: draft ? draft.mode ?? "default" : undefined, isActive });
       if (!reply.ok) return { status: "rejected", code: refused?.code ?? "UNAVAILABLE", detail: oneLine(refusedOpen(refused) ?? cardWords(reply.text)) };
       if (draftId) this.dropDraft(leadId, draftId);
       return { status: "applied", result: { sessionId } };
@@ -239,7 +241,9 @@ export class LaneService implements AgentVerbs {
 
   // `refused`: the receipt of a chat that did not open, for the card's own words. `sessionId`: the new lane's chat,
   // which the page opens.
-  private async startLane(agentId: string, args: StartArgs): Promise<{ reply: AgentReply; refused?: Receipt; sessionId?: string }> {
+  private async startLane(agentId: string, args: StartArgs,
+    page?: { mode?: ChatPermissionMode; draftMode?: ChatPermissionMode; isActive?: () => boolean },
+  ): Promise<{ reply: AgentReply; refused?: Receipt; sessionId?: string }> {
     const caller = this.scope(agentId);
     if (!caller.ok) return { reply: caller.reply };
     const { projectId, worktreeRoot } = caller.scope;
@@ -247,6 +251,8 @@ export class LaneService implements AgentVerbs {
     // Checked before anything opens, so a refusal leaves nothing behind. No flag: no settings, as before.
     const chosen = args.model !== undefined || args.effort !== undefined;
     const codex = args.agent === "codex";
+    const atRequest = this.chatMode(agentId);
+    let mode: ChatPermissionMode | undefined;
     const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
       : undefined;
     if (typeof checked === "string") return { reply: fail("USAGE", checked) };
@@ -263,22 +269,19 @@ export class LaneService implements AgentVerbs {
     } }, {
       admit: () => {
         const now = this.scope(agentId);
-        return now.ok && now.scope.projectId === projectId ? undefined : "FORBIDDEN";
+        if (!now.ok || now.scope.projectId !== projectId || page?.isActive?.() === false) return "FORBIDDEN";
+        const current = this.chatMode(agentId);
+        if (page?.mode === undefined && page?.draftMode === "bypass" && current !== "bypass") return "STALE_REQUEST";
+        const inherited = current === "bypass" ? (atRequest === "bypass" ? current : "default") : current;
+        mode = page?.mode ?? page?.draftMode ?? (codex || inherited === "bypass" ? inherited : undefined);
       },
       opened: (result) => {
         if (result.agentId) this.store.lanes.saveLink({ agentId: result.agentId, parentAgentId: agentId,
           projectId, provider: "claude", role: args.role, taskFile: args.task ?? null,
           startedAt: new Date().toISOString() });
-        // The chosen model and effort, as the chat menu saves them, before the first message reads them.
-        // A Codex lane starts in its parent's chat mode as it is now, at admission (not when the start began),
-        // never Full access (that is a Codex chat's own pick only).
-        const parentMode = codex ? this.chatMode(agentId) : undefined;
-        const merged = { ...checked?.settings, ...(parentMode && { mode: parentMode }) };
-        const settings = Object.keys(merged).length ? merged : undefined;
-        // A Claude lane opens on Lanehouse's default; checked flags replace it whole, "default" included.
-        const replace = codex ? !!settings : !!checked;
-        const session = replace && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
-        if (session) this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+        const session = (checked || mode) && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
+        if (session) this.store.put({ entity: "session", value: { ...session,
+          chatSettings: { ...(checked?.settings ?? session.chatSettings), ...(mode && { mode }) } } });
         if (checked?.models && result.agentId) this.commands.laneOpened(result.agentId, checked.models);
       },
     });
@@ -322,6 +325,7 @@ export class LaneService implements AgentVerbs {
     const checked = model !== undefined || effort !== undefined ? this.commands.laneSettings(agentId, { model, effort }, agent) : undefined;
     if (typeof checked === "string") return fail("USAGE", checked);
     const draft: SavedLaneDraft = { id: crypto.randomUUID(), ...(args.name !== undefined && { name: args.name }), role: args.role, agent,
+      mode: this.chatMode(agentId) ?? "default",
       // "default" (Claude Code's or Codex's own) is kept, so the card does not show the new-chat default.
       ...(model && { model }), ...(effort && { effort }),
       worktree: args.worktree ?? "new", task: args.task ? fileTask(args.task) : args.message!,
@@ -576,13 +580,12 @@ export class LaneService implements AgentVerbs {
     return this.store.lanes.links(projectId).filter((link) => !parent || link.parentAgentId === parent);
   }
 
-  // The parent's chat mode as its own view shows it, for a Codex lane it starts: a saved Auto on a model that does
-  // not take Auto (or while the model list is unknown) is Ask there, so it is Ask here too. No view, no mode. Full
-  // access (`bypass`) never passes to a lane.
+  // A pending selection cannot grant a caller more access than its current process or turn.
   private chatMode(agentId: string): ChatPermissionMode | undefined {
     const agent = this.store.get("agent", agentId);
-    const mode = agent && this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
-    return mode && mode !== "bypass" ? mode : undefined;
+    if (!agent) return;
+    const mode = this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
+    return mode === "bypass" && !this.commands.canInheritFullAccess(agentId) ? "default" : mode;
   }
 
   private lane(laneId: string): Lane | undefined {
@@ -693,7 +696,8 @@ export class LaneService implements AgentVerbs {
   }
 
   private queueCommit(laneId: string, turnId: string, line: string) {
-    const work = (this.commits.get(laneId) ?? Promise.resolve()).then(() => this.commitWork(laneId, turnId, line))
+    const fullAccess = this.commands.codexCompletedWithFullAccess(laneId, turnId);
+    const work = (this.commits.get(laneId) ?? Promise.resolve()).then(() => this.commitWork(laneId, turnId, line, fullAccess))
       .catch(() => undefined).finally(() => {
         if (this.commits.get(laneId) === work) this.commits.delete(laneId);
         this.settle();
@@ -702,7 +706,7 @@ export class LaneService implements AgentVerbs {
   }
 
   // Commits the Codex lane's worktree with Lanehouse's guarded git and keeps what happened for its report.
-  private async commitWork(laneId: string, turnId: string, line: string) {
+  private async commitWork(laneId: string, turnId: string, line: string, fullAccess: boolean) {
     const agent = this.store.get("agent", laneId);
     const worktree = this.store.get("worktree", agent?.worktreeId ?? "");
     const project = worktree && this.store.get("project", worktree.projectId);
@@ -712,7 +716,10 @@ export class LaneService implements AgentVerbs {
     // Checked first and again just before the branch moves.
     const busy = () => worktree && agent ? this.busyFolder(laneId, agent.sessionId, worktree.id, turnId) : undefined;
     const owned = first?.id === agent?.sessionId;
-    const now = owned ? busy() : undefined;
+    // A Full access lane handles its own commits in shared folders. In its own worktree,
+    // let the existing clean check succeed before checking whether a branch update is safe.
+    if (fullAccess && (!owned || worktree?.origin !== "lanehouse")) return;
+    const now = owned && !fullAccess ? busy() : undefined;
     const result = !worktree || !project ? { state: "refused" as const, reason: "Lanehouse could not find the lane's worktree." }
       : now ? { state: "refused" as const, reason: now }
       : await commitLane(worktree, project.root, line, { owned, beforeUpdate: busy });

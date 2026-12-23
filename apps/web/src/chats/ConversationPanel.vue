@@ -31,6 +31,7 @@ import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
 import { laneDescription, laneStage } from "./model.ts";
 import type { TurnActivityPhase } from "./working-activity.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
+import { rememberChatMode } from "./preferences.ts";
 
 const props = defineProps<{
   view?: ChatView; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
@@ -42,8 +43,8 @@ const props = defineProps<{
   projectLanes?: readonly Lane[];
   // A Codex chat, whose mode menu offers Codex's modes.
   codex?: boolean;
-  // A lane's chat, whose mode menu never offers Full access.
   lane?: boolean;
+  projectRoot?: string;
 }>();
 const emit = defineEmits<{ openTerminal: []; openCommandTerminal: []; openLane: [sessionId: string] }>();
 const view = toRef(props, "view");
@@ -683,10 +684,12 @@ async function configureChat(patch:{ model: string } | { mode: ChatPermissionMod
   const { sessionId, agentId, generation } = current;
   try {
     const receipt = await props.runtime.command({ op: "chat.configure", args: { sessionId, agentId, generation, ...patch } });
-    if (receipt.status !== "applied") settingsError.value = "Could not save the chat setting. Try again.";
+    if (receipt.status !== "applied") settingsError.value = receipt.code === "SESSION_BUSY" && "mode" in patch
+      ? "Wait for the chat to finish before changing access." : "Could not save the chat setting. Try again.";
     // The menu and Send stay locked until the view shows the saved choice, so the next pick and the
     // next send are made against it. The server sends that view before the receipt; the wait is bounded.
     else if (!(await viewShows(patch))) settingsError.value = "The chat setting was saved but has not shown yet. Check the selection before you send.";
+    else if ("mode" in patch && props.projectRoot && !props.lane) rememberChatMode(props.projectRoot, patch.mode);
   } catch {
     settingsError.value = "Could not confirm the chat setting. Check the selection and try again.";
   } finally {
@@ -1215,7 +1218,7 @@ const commandStatus = computed(() => {
         <button class="chats-ghost" type="button" @click="submit(true)">Send again</button>
       </div>
       <div class="composer-actions">
-        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :lane="lane" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns"
+        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns"
           :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
           @effort="configureChat({ effort: $event })" />
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">

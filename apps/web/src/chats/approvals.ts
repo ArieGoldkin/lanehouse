@@ -16,6 +16,7 @@ export function approvalSummary(request: ChatApprovalRequest) {
   switch (summary.kind) {
     case "command": return summary.command;
     case "url": return summary.url;
+    case "network": return `${summary.host} (port ${summary.port})`;
     case "plan": return summary.plan.excerpt || "Proposed plan";
     default: return summary.path;
   }

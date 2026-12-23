@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { cleanChatTitle, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
+import { cleanChatTitle, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
-import { readPreference, writePreference } from "./preferences.ts";
+import { chatModeChoices, FULL_ACCESS_DESCRIPTION, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
 const props = defineProps<{
   initialFolder: string;
@@ -21,7 +21,7 @@ const props = defineProps<{
   // read-only git probe for the Where row. Without it the row offers no worktree check.
   probe?: (root: string) => Promise<GitProbe | undefined>;
 }>();
-const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string]; dismiss: []; edit: [] }>();
+const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode]; dismiss: []; edit: [] }>();
 const agent = ref(props.initialProfile ?? "conversation");
 const dialog = ref<HTMLDialogElement>();
 const folderInput = ref<HTMLInputElement>();
@@ -29,6 +29,8 @@ const nameInput = ref<HTMLInputElement>();
 const folder = ref(props.initialFolder);
 const name = ref("");
 const pathError = ref("");
+const access = ref<ChatPermissionMode>();
+const chosenAccess = computed(() => access.value ?? projectChatMode(root.value, agent.value === "codex-chat"));
 let pressedBackdrop = false;
 const PROBE_DELAY_MS = 250;
 const root = computed(() => {
@@ -121,15 +123,15 @@ function submit() {
   }
   // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
   if (notRepo.value) {
-    emit("start", root.value, cleanChatTitle(name.value) || undefined, "local", agent.value);
+    emit("start", root.value, cleanChatTitle(name.value) || undefined, "local", agent.value, access.value);
     return;
   }
   rememberWhere(root.value, where.value);
-  emit("start", root.value, cleanChatTitle(name.value) || undefined, where.value, agent.value);
+  emit("start", root.value, cleanChatTitle(name.value) || undefined, where.value, agent.value, access.value);
 }
 
 function wrapTab(event: KeyboardEvent) {
-  const controls = dialog.value?.querySelectorAll<HTMLElement>("input, summary, button:not(:disabled)");
+  const controls = dialog.value?.querySelectorAll<HTMLElement>("input, select, summary, button:not(:disabled)");
   if (!controls?.length) return;
   const first = controls[0];
   const last = controls[controls.length - 1];
@@ -170,6 +172,15 @@ function wrapTab(event: KeyboardEvent) {
             :value="profile.id" :disabled="!!profile.unavailable"> {{ profile.id === "conversation" ? "Claude Code" : profile.label }}</label>
         </div>
       </fieldset>
+      <div class="field">
+        <label for="new-chat-mode">Mode</label>
+        <select id="new-chat-mode" :value="chosenAccess" :disabled="busy"
+          @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
+          <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
+            :disabled="agent === 'codex-chat' && id === 'acceptEdits'">{{ label }}</option>
+        </select>
+        <p v-if="chosenAccess === 'bypass'" class="muted">{{ FULL_ACCESS_DESCRIPTION }}</p>
+      </div>
       <fieldset class="field where" :disabled="busy">
         <legend>Where</legend>
         <p v-if="notRepo" class="where-local" data-where-not-repo>Local · not a git repository</p>

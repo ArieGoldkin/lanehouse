@@ -481,12 +481,13 @@ test("a send keeps the mode it was accepted in, though the mode changes while th
   hold = false;
   release();
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+  const originalProfile = launchedProfile();
   const next = view();
   store.write(() => chats.reserve({ ...target, generation: next.generation, text: "second", effort: "default" }, crypto.randomUUID())).dispatch?.();
   await until(() => store.conversations.get(target.agentId)?.commandId, () => true);
   const starts = () => fakeRecords<{ permissions: string }>(join(dir, "fake-state.json"), "start");
   await until(starts, (all) => all.length === 2);
-  expect(starts().map((start) => start.permissions)).toEqual([launchedProfile(), ":danger-full-access"]);
+  expect(starts().map((start) => start.permissions)).toEqual([originalProfile, ":danger-full-access"]);
 });
 
 test("an approval whose command lost its authorization while the workspace check ran is not applied", async () => {

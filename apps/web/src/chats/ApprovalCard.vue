@@ -84,7 +84,8 @@ defineExpose({ focus, containsFocus });
     :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
     <header class="approval-header">
       <Shield :size="16" aria-hidden="true" />
-      <h3 v-if="isPlan" :id="heading">Proposed plan</h3>
+      <h3 v-if="summary?.kind === 'network'" :id="heading">Allow network access</h3>
+      <h3 v-else-if="isPlan" :id="heading">Proposed plan</h3>
       <h3 v-else :id="heading">Approve <ApprovalText :text="request.tool" inline /></h3>
     </header>
     <div ref="body" class="approval-body" :class="{ 'approval-with-fields': hasUnknownFields }" tabindex="0"
@@ -103,6 +104,12 @@ defineExpose({ focus, containsFocus });
           <label>Prompt</label>
           <ApprovalText :text="summary.prompt" label="Prompt" />
           <p v-if="summary.offset !== undefined">Offset {{ summary.offset }}</p>
+        </template>
+        <template v-else-if="summary?.kind === 'network'">
+          <label>Host</label>
+          <ApprovalText :text="summary.host" label="Host" />
+          <label>Port</label>
+          <ApprovalText :text="String(summary.port)" label="Port" inline />
         </template>
         <template v-else-if="summary?.kind === 'plan'">
           <ConversationMarkdown v-if="planHtml !== undefined" :html="planHtml" />

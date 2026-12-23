@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { isIP } from "node:net";
 import {
   CHAT_APPROVAL_FILE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_APPROVAL_UNKNOWN_FIELDS, CHAT_APPROVAL_UNKNOWN_UNITS,
   ChatApprovalSummarySchema,
@@ -12,6 +13,7 @@ const AGENT_DESCRIPTION_UNITS = 80;
 export const TOOL_DECLINED = "The user declined this tool call.";
 export const APPROVAL_ENDED = "The tool approval ended before the user answered.";
 export const PLAN_EXIT_TOOL = "ExitPlanMode";
+const NETWORK_TOOL = "SandboxNetworkAccess";
 
 type BodyField = ChatApprovalPage["field"];
 type FileBody = Partial<Record<BodyField, string>>;
@@ -62,6 +64,7 @@ const toolFields = {
   Edit: ["file_path", "old_string", "new_string", "replace_all"],
   Write: ["file_path", "content"],
   WebFetch: ["url", "prompt", "offset"],
+  [NETWORK_TOOL]: ["host", "port"],
   [PLAN_EXIT_TOOL]: ["plan", "planFilePath", "allowedPrompts"],
 };
 
@@ -90,7 +93,7 @@ export function approvalReview(toolName: string, input: Record<string, unknown>,
   const details = tool !== toolName || !fields || unknown.blocked || facts === false || !safeOptional(reason, 512) ||
       (tool === PLAN_EXIT_TOOL && subagent !== undefined) ||
       // On a plan it only says that the user answers. Elsewhere it can stand for a warning that a card would hide.
-      (metadata.requiresUserInteraction === true && tool !== PLAN_EXIT_TOOL) ||
+      (metadata.requiresUserInteraction === true && tool !== PLAN_EXIT_TOOL && tool !== NETWORK_TOOL) ||
       !safeOptional(blockedPath, 1024, true) ? "unsupported_input" : review(toolName, input, planFile);
   const common = { tool, ...(typeof reason === "string" && reason && safeOptional(reason, 512) && { reason }),
     ...(typeof blockedPath === "string" && blockedPath && safeOptional(blockedPath, 1024, true) && { blockedPath }),
@@ -217,6 +220,12 @@ export function hasInlinePlan(input: Record<string, unknown>) {
 }
 
 function review(tool: string, input: Record<string, unknown>, planFile?: PlanFile): ReviewDetails | ReviewCause {
+  if (tool === NETWORK_TOOL) {
+    const { host, port } = input;
+    const parsed = v.safeParse(ChatApprovalSummarySchema, { kind: "network", host, port });
+    if (Object.keys(input).length !== 2 || !parsed.success || typeof host !== "string" || !networkHost(host)) return "unsupported_input";
+    return { summary: parsed.output };
+  }
   if (tool === PLAN_EXIT_TOOL) {
     const { planFilePath, allowedPrompts } = input;
     // Claude Code can send no plan text and keep the plan in its plan file; the runtime reads it safely.
@@ -265,6 +274,15 @@ function review(tool: string, input: Record<string, unknown>, planFile?: PlanFil
     file: { oldText, newText } };
 }
 
+function networkHost(host: string) {
+  if (!/^[0-9A-Za-z.:-]+$/u.test(host)) return false;
+  if (isIP(host)) return true;
+  const labels = host.split(".");
+  // Display ASCII names literally. Exclude IDN lookalikes and ambiguous numeric IPv4 spellings.
+  return /^[a-z]/iu.test(labels.at(-1)!) && labels.every((name) =>
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu.test(name) && !/^xn--|^0x[0-9a-f]+$/iu.test(name));
+}
+
 function safeOptional(value: unknown, max: number, singleLine = false) {
   return value === undefined || (typeof value === "string" && value.length <= max &&
     !unsafe.test(value) && !unsafeFieldCodePoint.test(value) && (!singleLine || !/[\t\n\r]/u.test(value)));
@@ -296,6 +314,10 @@ function approvalPreview(tool: string, input: Record<string, unknown>) {
   if (tool === "Bash") return input.command;
   if (tool === "Edit" || tool === "Write") return input.file_path;
   if (tool === "WebFetch") return input.url;
+  if (tool === NETWORK_TOOL && typeof input.host === "string" && networkHost(input.host) &&
+      typeof input.port === "number" && Number.isInteger(input.port) && input.port > 0 && input.port <= 65535) {
+    return isIP(input.host) === 6 ? `[${input.host}]:${input.port}` : `${input.host}:${input.port}`;
+  }
   if (tool === PLAN_EXIT_TOOL) return;
   return [input.command, input.file_path, input.url].find((value) => typeof value === "string");
 }

@@ -12,11 +12,27 @@ wins over a hook's "allow". Commit the file: a lane in a new worktree sees only 
 this repository's own `.claude/settings.json` are a prompt aid, not a security boundary: they match command text, so
 forms such as `rm -fR`, `git branch -fD` or `find -delete` slip past them.
 
-## Claude chats
+## Full access
 
-Every Claude chat and lane Lanehouse starts, in every mode (Ask permissions, Accept edits,
-Plan, Auto), runs with these settings in Claude Code's flag layer, which wins over your user, project and local
-settings. Claude chats have no Full access mode.
+New Claude and Codex chats you start default to **Full access** so they can use your tools as they would in your
+terminal. Lanehouse remembers the last chat mode you chose in that project in this browser. Open the model and mode
+menu and choose **Ask permissions**, or another sandboxed mode, to put limits on the chat. Existing chats keep their
+mode. Claude resumes the same conversation in a new process between turns when you change its access.
+
+Full access runs with your account's file access, logins and network, including access to Lanehouse's state folder.
+A bad instruction in a file or web page can tell the agent to use those logins. A Full access lane can do the same
+while it works without you watching. A lane you start from the page shows its mode before it starts. A lane started
+by an agent inherits that agent's access. A sandboxed agent cannot grant itself or another agent Full access.
+
+Claude's own rules, hooks, and managed settings still apply. A rule or hook that asks can still show an approval
+card. If Claude refuses Full access, Lanehouse keeps your message unsent so you can address the refusal or choose a
+sandboxed mode.
+
+## Sandboxed Claude chats
+
+Claude chats and lanes in a sandboxed mode (Ask permissions, Accept edits,
+Plan, Auto) run with these settings in Claude Code's flag layer, which wins over your user, project and local
+settings.
 
 - Bash runs in Claude Code's sandbox, and no command can ask to run outside it. It can neither read nor write Lanehouse's
   state folder or any other `~/.lanehouse*` entry (a lane still uses its own worktree, though not the other lanes'
@@ -27,8 +43,8 @@ settings. Claude chats have no Full access mode.
   there when the chat's agent last started; none, if `~/.config` could not be listed then). A link is refused at its
   target too. So a chat cannot read your `gh` or `glab` login in its usual place, the tool's default folder or, for
   `gh`, the macOS Keychain; a login you keep in another folder is not covered. `git push` over ssh does not work from a
-  chat: push from a terminal. Each Claude chat is told these limits when it starts, and to ask you for **Open terminal**
-  when it needs more. Ports on 127.0.0.1 stay open, so tests and dev servers can bind them; Unix sockets are
+  sandboxed chat. It can ask you to switch it to **Full access** when it needs more. Ports on 127.0.0.1 stay open,
+  so tests and dev servers can bind them. A sandbox network request names the host and port and can be allowed once or denied. Unix sockets are
   closed.
 - Read, Grep, Glob and the edit tools stay inside the chat's folder. Outside it they read only Claude Code's plan
   files, skills and plugin files, and, for a lane in a worktree, the main checkout's `.git`. A worktree's Bash may
@@ -124,12 +140,11 @@ reads only; Full access is Codex's own, outside isolation). They can read the di
 secret paths, Codex's sign-in and other chats' transcripts. They write only the chat's folder and the temp folders,
 never the folder's `.mcp.json`, and have no network, loopback included. A Codex chat has no `lanehouse` identity: its
 token file is denied and loopback is closed, so `lanehouse role` prints `none` and `lanehouse` commands do not work
-from it. A Codex lane cannot write its worktree's `.git`, so Lanehouse commits its work on `STATUS: DONE` (see
+from it in sandboxed modes. A sandboxed Codex lane cannot write its worktree's `.git`, so Lanehouse commits its work on `STATUS: DONE` (see
 [Codex lanes](usage.md#lanes)). That commit's `git add` runs the filters your git config defines, the repository's or your
 global one (Git LFS, for example), for the files the lane's `.gitattributes` names, as Lanehouse's other git calls do.
 What it leaves open: a chat can write `AGENTS.md` and plain files in its folder, which
 the next chat there loads; **Open terminal** runs Codex in the chat's mode with Codex's own sandbox flags, not these
-profiles. A lane never runs Full access, in its chat or its terminal, even when an older saved mode says so: it runs as
-Ask. Open terminal also
+profiles. A Full access lane can commit its own work. Open terminal also
 turns off Codex's update prompt for that run, where one stray Enter would upgrade Codex for the whole Mac; update Codex
 yourself when you want to.

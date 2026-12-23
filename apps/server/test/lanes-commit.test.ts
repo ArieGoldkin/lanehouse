@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -78,6 +79,31 @@ async function codexLane(lead: Chat) {
 
 const tip = (branch: string) => git(world.root, "rev-parse", `refs/heads/${branch}`);
 const hookRan = () => existsSync(join(world.dir, "hook.log"));
+
+test("a Full access Codex lane's own commit leaves no second commit or false failure on DONE", async () => {
+  const lead = await leadInGitProject();
+  await world.launch.stop();
+  {
+    using db = new Database(join(world.dir, "lanehouse.sqlite"));
+    db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings', json(?)) WHERE id = ?",
+      [JSON.stringify({ mode: "bypass" }), lead.sessionId]);
+  }
+  await world.start();
+  const { id, worktree, branch } = await codexLane(lead);
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
+  await writeFile(join(worktree, "changed.txt"), "A commit the lane made.\n");
+  await git(worktree, "add", "changed.txt");
+  await git(worktree, "commit", "-m", "Commit the lane's work");
+  const fullTip = await tip(branch);
+  expect(await lanehouse(lead, "lane", "send", id, "Report DONE")).toMatchObject({ code: EXIT.ok });
+  const report = await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
+  expect(report.out).toContain("STATUS: DONE");
+  expect(report.out).not.toMatch(/Lanehouse (committed|made no commit)/u);
+  expect(await tip(branch)).toBe(fullTip);
+  const threads = fakeRecords<{ developerInstructions?: string; permissions?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
+  expect(threads.at(-1)).toMatchObject({ permissions: ":danger-full-access",
+    developerInstructions: expect.stringContaining("You can commit your work. Push or merge only if the user asks.") });
+}, 30_000);
 
 test("a Codex lane ending DONE on a dirty tree gets exactly one commit, its STATUS line as message; the lead hears the sha", async () => {
   const lead = await leadInGitProject();

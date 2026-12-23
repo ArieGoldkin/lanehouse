@@ -1,5 +1,4 @@
 import type { GetSessionMessagesOptions, Options, Query, SDKUserMessage, SessionMessage, SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
-import type { ChatPermissionMode } from "../../../../../packages/contracts/src/index.ts";
 
 export type AuthStatus = {
   state: "signed_in" | "signed_out" | "unavailable"; label: string; hint?: string;
@@ -14,7 +13,7 @@ export type QueryHandle = AsyncIterable<unknown> & {
   initializationResult?: Query["initializationResult"];
   supportedModels?: Query["supportedModels"];
   setModel: Query["setModel"];
-  setPermissionMode(mode: Exclude<ChatPermissionMode, "bypass">): ReturnType<Query["setPermissionMode"]>;
+  setPermissionMode: Query["setPermissionMode"];
   applyFlagSettings: Query["applyFlagSettings"];
   accountInfo(): Promise<{ subscriptionType?: string }>;
   getContextUsage(options: Parameters<Query["getContextUsage"]>[0]):
@@ -31,6 +30,7 @@ export interface ClaudePort {
     exited(): void;
     // The chat's project root from Lanehouse's store: the only source of a lane's git common dir write grant.
     projectRoot?: string;
+    fullAccess?: true;
   }): QueryHandle;
   auth(cwd: string): Promise<AuthStatus>;
   // Why a chat in cwd must not start or take a message (a settings file sets

@@ -66,6 +66,7 @@ test("the user edits the lead's Codex card; a failed start keeps it; then it giv
   const task = card.getByRole("textbox", { name: "Task" });
   await task.waitFor();
   expect(await task.inputValue()).toBe("Fix the bell");
+  expect(await card.getByLabel("Mode", { exact: true }).inputValue()).toBe("default");
   expect(await card.getByRole("radio", { name: /^New, from main at [0-9a-f]{7}$/ }).isChecked()).toBe(true);
   await task.fill("Fix the bell, with a test");
 
@@ -78,11 +79,15 @@ test("the user edits the lead's Codex card; a failed start keeps it; then it giv
   expect(await lanes()).toEqual([]);
 
   world.codexReason = undefined;
+  await card.getByLabel("Mode", { exact: true }).selectOption("bypass");
   await card.getByRole("button", { name: "Start lane" }).click();
   await page.locator("[data-lane-row]").getByText("Fix the bell, with a test").waitFor();
   await card.waitFor({ state: "detached" });
   const [lane] = await lanes();
   expect(lane).toMatchObject({ parentAgentId: lead.agentId, role: "build", title: "Fix the bell, with a test" });
+  const settings = await world.wire(async (_peer, _launchId, rows) =>
+    rows.flatMap((row) => row.entity === "session" && row.value.id === lane!.sessionId ? [row.value.chatSettings] : []));
+  expect(settings[0]?.mode).toBe("bypass");
 }, 60_000);
 
 const newLane = (page: Page) => page.getByRole("dialog", { name: /^New lane in / });
@@ -124,6 +129,9 @@ test("New lane from the palette: a dialog closed by mistake keeps the text, Canc
   await fromPalette(page);
   await task.waitFor();
   expect(await task.evaluate((field) => field === document.activeElement)).toBe(true);
+  expect(await dialog.getByLabel("Mode", { exact: true }).inputValue()).toBe("bypass");
+  const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
+  if (shots) await page.screenshot({ path: join(shots, "lane-mode.png"), animations: "disabled" });
   expect(await dialog.getByRole("button", { name: "Start lane" }).isDisabled()).toBe(true);
   await page.keyboard.type("Say hello");
   await page.keyboard.press("Escape");
@@ -300,5 +308,5 @@ test("the worktree, model and effort the user picks reach the lane; on a phone t
     const worktree = rows.flatMap((row) => row.entity === "worktree" && row.value.id === session.worktreeId ? [row.value] : [])[0]!;
     return { settings: session.chatSettings, root: worktree.root };
   });
-  expect(started).toEqual({ settings: { model: "claude-sonnet-5-5", effort: "medium" }, root: roots[0]! });
+  expect(started).toEqual({ settings: { model: "claude-sonnet-5-5", effort: "medium", mode: "bypass" }, root: roots[0]! });
 }, 60_000);

@@ -537,7 +537,7 @@ test("a user, project or local settings file with sandbox.excludedCommands refus
 });
 
 // The installed port with the real SDK: the argv it builds for the CLI, captured where the process would start.
-async function installedArgv(options: Options, environment: NodeJS.ProcessEnv = {}) {
+async function installedArgv(options: Options, environment: NodeJS.ProcessEnv = {}, fullAccess?: true) {
   await writeFile(join(base, "claude"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
   const processes = new ClaudeProcesses(state);
   let args: string[] | undefined;
@@ -550,7 +550,7 @@ async function installedArgv(options: Options, environment: NodeJS.ProcessEnv = 
       environment: { HOME: home, PATH: base, ...environment }, managedDir: managed,
     });
     expect(() => port.query({
-      prompt: (async function* () {})(), options,
+      prompt: (async function* () {})(), options, fullAccess,
       owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() }, exited() {},
     })).toThrow("captured");
   } finally {
@@ -560,6 +560,19 @@ async function installedArgv(options: Options, environment: NodeJS.ProcessEnv = 
   const settings = argv[argv.indexOf("--settings") + 1]!;
   return { argv, settings: JSON.parse(settings) as Shape & Record<string, unknown> };
 }
+
+test("a Full access SDK launch preserves setting sources and leaves off Lanehouse isolation", async () => {
+  await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ sandbox: { excludedCommands: ["git"] } }));
+  const { argv, settings } = await installedArgv({
+    cwd: project, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true,
+    settingSources: ["user", "project", "local"], settings: { maxEffortLevel: "medium" },
+  }, {}, true);
+  expect(argv).toContain("--permission-mode=bypassPermissions");
+  expect(argv).toContain("--allow-dangerously-skip-permissions");
+  expect(argv).toContain("--setting-sources=user,project,local");
+  expect(argv.some((arg) => /^--(?:disallowedTools|strict-mcp-config|mcp-config)/u.test(arg))).toBe(false);
+  expect(Object.entries(settings)).toEqual([["maxEffortLevel", "medium"]]);
+});
 
 test("the installed port hands the CLI the isolation in --settings, with --disallowedTools mcp__* and no MCP config flags", async () => {
   await writeFile(join(managed, "managed-mcp.json"), JSON.stringify({ mcpServers: { stitch: { type: "stdio", command: "x" } } }));
@@ -734,10 +747,7 @@ test("lanehouse finds its server through LANEHOUSE_URL when the launch record ca
   }
 });
 
-// Full access is never a lane's mode, not even when the user picks it. A Claude chat has no
-// Full access at all: configure refuses `bypass` (runtime.ts), the menu offers it only to Codex chats
-// (ChatModelModeMenu.vue), a stored `bypass` reads as Ask (settings.ts), and the port refuses bypassPermissions.
-test("a Claude lane's chat cannot be switched to Full access, and its CLI never runs bypassPermissions", async () => {
+test("a sandboxed lead starts an isolated Claude lane, and native credentials cannot widen it", async () => {
   const world = new LaneWorld();
   await world.setUp("lanehouse-isolation-d7-");
   try {
@@ -760,7 +770,7 @@ test("a Claude lane's chat cannot be switched to Full access, and its CLI never 
         serverLaunchId: launchId });
       return { ack, mode: (await world.view(peer, lane)).settings?.mode };
     });
-    expect(configured.ack).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
+    expect(configured.ack).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
     expect(configured.mode).not.toBe("bypass");
     expect(query.options.permissionMode).not.toBe("bypassPermissions");
     expect(query.options.allowDangerouslySkipPermissions).toBeUndefined();

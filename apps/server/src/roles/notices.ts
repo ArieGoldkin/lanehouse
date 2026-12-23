@@ -1,7 +1,7 @@
 import { basename, join } from "node:path";
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { StateStore } from "../store.ts";
-import { CODEX_COMMITS_TEXT, CUT_CAUSE_TEXT, CUT_WAKE_TEXT, LANE_TEXT, LAST_WAKE_TEXT, LEAD_ENDED_TEXT, LEAD_TEXT, MAY_START_LANES_TEXT, NO_LANES_TEXT, REPORTS_TEXT, WAKE_TEXT } from "./texts.ts";
+import { CODEX_COMMITS_TEXT, CUT_CAUSE_TEXT, CUT_WAKE_TEXT, FULL_ACCESS_LANE_TEXT, FULL_ACCESS_NOTICE, LANE_TEXT, LAST_WAKE_TEXT, LEAD_ENDED_TEXT, LEAD_TEXT, MAY_START_LANES_TEXT, NO_LANES_TEXT, REPORTS_TEXT, SANDBOX_NOTICE, WAKE_TEXT } from "./texts.ts";
 
 // A chat's role is Lanehouse data. A chat starts with none; a lane is a chat a lead started (lanes/).
 export type Role = { kind: "none" } | { kind: "lead"; projectId: string; revision: number }
@@ -12,6 +12,7 @@ export type RoleKind = Role["kind"];
 export type Told = { role: RoleKind; projectId: string | null; revision: number };
 // `base` is the record `due` read (null: none), which a delivery checks before it saves `told`.
 export type Notice = { text: string; told: Told; base: Told | null };
+export const FULL_ACCESS_REVISION = 2 ** 52;
 
 // Which notice is due. `again` is after a compaction, whose summary may have dropped the last notice:
 // a lead hears its role again, and a chat that was told anything hears its current state.
@@ -22,7 +23,7 @@ export function dueNotice(current: Role, told: Told | undefined, again = false):
     const same = told?.role === "lead" && told.projectId === current.projectId && told.revision === current.revision;
     return again || !same ? "lead" : undefined;
   }
-  if (told?.role === "lead" || (again && told)) return "none";
+  if (told?.role === "lead" || (again && told?.projectId)) return "none";
 }
 
 // Prompts the CLI makes itself (task notifications, wakeups, polled events); only the user's prompt takes a notice.
@@ -54,8 +55,8 @@ export function renderLeadEnded(input: { root?: string; revision: number; newLea
 
 // `depth` 2 is a lane another lane started; `startsLanes` is a lane that may start its own. `codex` is a Codex lane.
 export function renderLane(input: { role: string; root: string; lead?: string; worktree: string; depth?: 1 | 2; startsLanes?: boolean;
-  codex?: boolean }, cli = "lanehouse") {
-  return fill(LANE_TEXT, { starter: input.depth === 2 ? "the lane" : "its lead", commits: input.codex ? CODEX_COMMITS_TEXT : "",
+  codex?: boolean; fullAccess?: boolean }, cli = "lanehouse") {
+  return fill(LANE_TEXT, { starter: input.depth === 2 ? "the lane" : "its lead", commits: input.fullAccess ? FULL_ACCESS_LANE_TEXT : input.codex ? CODEX_COMMITS_TEXT : "",
     lanes: input.startsLanes ? fill(MAY_START_LANES_TEXT, { lanehouse: cli, reports: REPORTS_TEXT }) : NO_LANES_TEXT,
     role: singleLine(input.role), project: projectName(input.root),
     lead: input.lead ? singleLine(input.lead) : "unknown", worktree: input.worktree });
@@ -95,15 +96,24 @@ export class RoleNotices {
   }
 
   // The notice due for this chat, or undefined. Pure read: nothing is recorded until `save`.
-  due(agentId: string, again = false): Notice | undefined {
+  due(agentId: string, again = false, fullAccess = false): Notice | undefined {
     const current = this.role(agentId);
-    const told = this.store.roleTold(agentId);
-    const kind = dueNotice(current, told, again);
+    const base = this.store.roleTold(agentId);
+    // The high bit records Full access in the role receipt. Existing revisions represent sandboxed access.
+    const wasFull = !!base && base.revision >= FULL_ACCESS_REVISION;
+    const told = wasFull && base ? { ...base, revision: base.revision - FULL_ACCESS_REVISION } : base;
+    const access = fullAccess === wasFull ? undefined : fullAccess ? FULL_ACCESS_NOTICE : SANDBOX_NOTICE;
+    const kind = dueNotice(current, told, again || (!!access && current.kind === "lane"));
+    const notice = (text: string, record: Told): Notice => ({
+      text: [text, access].filter(Boolean).join("\n\n"),
+      told: { ...record, revision: record.revision + (fullAccess ? FULL_ACCESS_REVISION : 0) },
+      base: base ?? null,
+    });
     if (kind === "lead" && current.kind === "lead") {
       const project = this.store.projectLeadState(current.projectId);
       if (!project) return;
-      return { text: renderLead({ root: project.root, revision: current.revision }, this.shim()),
-        told: { role: "lead", projectId: current.projectId, revision: current.revision }, base: told ?? null };
+      return notice(renderLead({ root: project.root, revision: current.revision }, this.shim()),
+        { role: "lead", projectId: current.projectId, revision: current.revision });
     }
     if (kind === "lane" && current.kind === "lane") {
       const project = this.store.get("project", current.projectId);
@@ -113,18 +123,19 @@ export class RoleNotices {
       const parent = current.parentAgentId ? this.store.get("agent", current.parentAgentId) : undefined;
       const lead = parent && this.store.get("session", parent.sessionId)?.title;
       const link = this.store.lanes.link(agentId)!;
-      return { text: renderLane({ role: current.role, root: project.root, lead, worktree: worktree.root,
+      return notice(renderLane({ role: current.role, root: project.root, lead, worktree: worktree.root,
         depth: this.store.lanes.depth(link), startsLanes: this.store.lanes.startsLanes(link, agent.profile),
-        codex: agent.profile === CODEX_LANE_PROFILE }, this.shim()),
-        told: { role: "lane", projectId: current.projectId, revision: 0 }, base: told ?? null };
+        codex: agent.profile === CODEX_LANE_PROFILE, fullAccess }, this.shim()),
+        { role: "lane", projectId: current.projectId, revision: 0 });
     }
     if (kind === "none") {
       const projectId = told?.projectId ?? null;
       const project = projectId ? this.store.projectLeadState(projectId) : undefined;
       const revision = project?.revision ?? told?.revision ?? 0;
-      return { text: renderLeadEnded({ root: project?.root, revision, newLead: project?.leadTitle }),
-        told: { role: "none", projectId, revision }, base: told ?? null };
+      return notice(renderLeadEnded({ root: project?.root, revision, newLead: project?.leadTitle }),
+        { role: "none", projectId, revision });
     }
+    if (access) return notice("", told ?? { role: "none", projectId: null, revision: 0 });
   }
 
   private shim() { return shimWord(this.store.directory); }

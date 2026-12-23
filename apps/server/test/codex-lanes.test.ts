@@ -162,11 +162,10 @@ test("a lead in Auto on a model that takes it starts the Codex lane in Auto", as
   expect(starts).toEqual([{ approvalPolicy: "on-request", approvalsReviewer: "auto_review", permissions: expect.stringMatching(LANEHOUSE_PROFILE) }]);
 });
 
-test("a lead in Full access starts the Codex lane without it: the Lanehouse profile, on-request", async () => {
+test("a lead in Full access starts the Codex lane in Full access", async () => {
   const { settings, starts } = await laneTurn("bypass", "opus");
-  expect(settings?.mode).not.toBe("bypass");
-  // Never Codex's own Full access profile (outside isolation), always this app server's Lanehouse profile.
-  expect(starts).toEqual([{ approvalPolicy: "on-request", approvalsReviewer: "user", permissions: expect.stringMatching(LANEHOUSE_PROFILE) }]);
+  expect(settings?.mode).toBe("bypass");
+  expect(starts).toEqual([{ approvalPolicy: "never", approvalsReviewer: "user", permissions: ":danger-full-access" }]);
 });
 
 // A lane's chat, by the id `lane start` printed.
@@ -177,7 +176,7 @@ async function laneChat(out: string): Promise<Chat> {
   return { agentId: agent.value.id, sessionId: (agent.value as { sessionId: string }).sessionId };
 }
 
-test("a Codex lane's chat cannot be switched to Full access, not even by the user; Ask still applies", async () => {
+test("native credentials cannot widen a Codex lane; Ask still applies", async () => {
   const lead = await leadChat();
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "go");
   await lanehouse(lead, "lane", "wait", /lane (\S+) started/u.exec(started.out)![1]!, "--timeout", "20");
@@ -186,12 +185,12 @@ test("a Codex lane's chat cannot be switched to Full access, not even by the use
     const view = await world.view(peer, lane);
     return peer.command({ ...command("chat.configure", { ...lane, generation: view.generation, mode }), serverLaunchId: launchId });
   });
-  expect(await configure("bypass")).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
+  expect(await configure("bypass")).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
   expect((await laneSettings(started.out))?.mode).not.toBe("bypass");
   expect(await configure("auto")).toMatchObject({ status: "applied" });
 });
 
-test("a Codex lane whose saved mode is somehow Full access still runs its turns in the Lanehouse profile", async () => {
+test("a Codex lane retains its saved Full access mode across a server restart", async () => {
   const lead = await leadChat();
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "one");
   const id = /lane (\S+) started/u.exec(started.out)![1]!;
@@ -210,10 +209,10 @@ test("a Codex lane whose saved mode is somehow Full access still runs its turns 
   for (let i = 0; i < 300 && starts().length < 2; i++) await Bun.sleep(10);
   expect(starts()).toEqual([
     { approvalPolicy: "on-request", approvalsReviewer: "user", permissions: expect.stringMatching(LANEHOUSE_PROFILE) },
-    { approvalPolicy: "on-request", approvalsReviewer: "user", permissions: expect.stringMatching(LANEHOUSE_PROFILE) },
+    { approvalPolicy: "never", approvalsReviewer: "user", permissions: ":danger-full-access" },
   ]);
   const threads = fakeRecords<{ permissions?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
-  expect(threads.map(({ permissions }) => permissions)).toEqual([expect.stringMatching(LANEHOUSE_PROFILE), expect.stringMatching(LANEHOUSE_PROFILE)]);
+  expect(threads.map(({ permissions }) => permissions)).toEqual([expect.stringMatching(LANEHOUSE_PROFILE), ":danger-full-access"]);
 }, 30_000);
 
 test("a Codex lane's chat shows its context use, as a Codex chat's does", async () => {

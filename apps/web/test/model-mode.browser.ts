@@ -78,6 +78,8 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await page.getByRole("button", { name: "Start chat", exact: true }).click();
 
     const picker = page.getByRole("button", { name: /^Model and mode:/ });
+    await picker.waitFor();
+    expect(await picker.getAttribute("aria-label")).toContain("Full access");
     const menu = page.getByRole("menu", { name: "Model and mode" });
     const keyboardSelect = async (label: string) => {
       const item = menu.getByRole("menuitemradio", { name: label, exact: true });
@@ -92,7 +94,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
       await menu.waitFor({ state: "hidden" });
       await picker.and(page.locator(":focus")).waitFor();
     };
-    const readyPicker = page.getByRole("button", { name: "Model and mode: Claude Code's setting · Ask permissions" })
+    const readyPicker = page.getByRole("button", { name: "Model and mode: Claude Code's setting · Full access" })
       .and(page.locator(":enabled"));
     await readyPicker.waitFor();
     const themeTrigger = page.getByRole("button", { name: /^Theme and palette:/ });
@@ -113,6 +115,10 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await page.emulateMedia({ colorScheme: "light" });
     await readyPicker.press("Enter");
     await menu.getByRole("menuitemradio", { name: "Opus 5.5", exact: true }).waitFor();
+    const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
+    if (shots) await page.screenshot({ path: join(shots, "chat-mode.png"), animations: "disabled" });
+    await menu.getByText("Ask permissions", { exact: true }).click();
+    await menu.getByRole("menuitemradio", { name: /^Ask permissions/, checked: true }).waitFor();
     await keyboardSelect("Fable 5.2");
     await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Ask permissions" }).waitFor();
 
@@ -123,6 +129,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     expect((await menu.getByRole("menuitemradio").allTextContents()).map((text) => text.trim())).toEqual([
       "Claude Code's setting", "Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5",
       "Ask permissionsYour Claude Code rules and hooks can allow a tool without asking.", "Accept edits", "Plan", "Auto",
+      "Full accessRuns as you: your logins, tools and network. Does not ask first.",
     ]);
     await menu.getByText("Applies from your next message, in this chat only.", { exact: true }).waitFor();
     for (const theme of themes) {
@@ -163,6 +170,16 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     expect(prompt.message.content).toBe("Use both of my choices.");
     query.init();
     query.echo(prompt);
+    await page.setViewportSize({ width: 1280, height });
+    const network = query.options.canUseTool!("SandboxNetworkAccess", { host: "packages.example.test", port: 8443 }, {
+      signal: new AbortController().signal, toolUseID: "toolu_network_preview", requestId: crypto.randomUUID(),
+    });
+    const networkCard = page.getByRole("region", { name: "Allow network access" });
+    await networkCard.getByText("packages.example.test", { exact: true }).waitFor();
+    await networkCard.getByText("8443", { exact: true }).waitFor();
+    if (shots) await page.screenshot({ path: join(shots, "network-approval.png"), animations: "disabled" });
+    await networkCard.getByRole("button", { name: "Allow once", exact: true }).click();
+    expect(await network).toMatchObject({ behavior: "allow" });
     await reviewPlans(page, query, output);
   } finally {
     await browser?.close();
@@ -262,6 +279,7 @@ test("standalone chat sets Claude's effort from a row under the chosen model", a
     await visible(page, "Live");
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
+    await page.getByLabel("Mode", { exact: true }).selectOption("default");
     await page.getByRole("button", { name: "Start chat", exact: true }).click();
 
     const picker = page.getByRole("button", { name: /^Model and mode:/ });
@@ -410,6 +428,7 @@ test("one visit to the model menu sets model, effort and mode; a click outside c
     await visible(page, "Live");
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
+    await page.getByLabel("Mode", { exact: true }).selectOption("default");
     await page.getByRole("button", { name: "Start chat", exact: true }).click();
 
     const picker = page.getByRole("button", { name: /^Model and mode:/ });

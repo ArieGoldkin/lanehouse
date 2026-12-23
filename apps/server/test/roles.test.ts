@@ -82,7 +82,7 @@ test("the lead-ended text says who leads now or that it was stopped in the app",
 
 test("a Claude chat hears what its sandbox keeps from it, and the way out", () => {
   const text = CLAUDE_LIMITS_TEXT.replace(/\s+/gu, " ");
-  for (const said of ["ssh keys", "code host logins", "you cannot push a branch", "exact commands to run", "press Open terminal in this chat"]) {
+  for (const said of ["ssh keys", "code host logins", "you cannot push a branch", "commands to run", "switch this chat to Full access"]) {
     expect(text).toContain(said);
   }
 });

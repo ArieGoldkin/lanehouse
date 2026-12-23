@@ -98,7 +98,7 @@ may be older than the report. A lane whose worktree folder is gone, a lane start
 and a
 repository Lanehouse refuses each get one `git:` line saying so.
 
-**Codex lanes** (`lane start --agent codex`) cannot write `.git`, so they cannot commit. Instead, when a Codex lane ends
+**Sandboxed Codex lanes** (`lane start --agent codex`) cannot write `.git`, so they cannot commit. When a Codex lane ends
 a turn with `STATUS: DONE` and its worktree has changes, Lanehouse commits them all to the lane's branch: every file
 not ignored by `.gitignore`, a tool's scratch folders such as `.claude/context/` included, with the STATUS line as the
 message (control characters escaped) and your git identity. It runs `git add -A`, then `git write-tree`,
@@ -203,6 +203,13 @@ the first six words of its
 message, or the task file's name.
 
 ## Chats
+
+**Access mode.** Claude and Codex chats you start default to **Full access**, like an agent you run in your terminal.
+The agent can use your logins and network, and a bad instruction in a file or web page can use that access, including
+access to Lanehouse's state folder. Choose **Ask permissions** or another sandboxed mode in the model and mode menu.
+This browser remembers your last chat mode per project. **New lane** opens in Full access. A lead's draft shows the
+access it inherited, and you can change the mode before starting it. Full access lanes can work unattended and can
+commit their own work. See [Full access](isolation.md#full-access) for details.
 
 **Model and effort.** Every new Claude chat, lead and lane starts on Opus 5.5 at medium effort, chosen by Lanehouse
 itself; your Claude Code settings are not read or changed for it. Where Claude's model list has no `opus` (another

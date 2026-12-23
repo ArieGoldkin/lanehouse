@@ -101,7 +101,7 @@ export class InstalledClaude implements ClaudePort {
     return home && isAbsolute(home) ? home : homedir();
   }
 
-  // Every query runs isolated (isolation.ts): the flag-layer settings, no MCP, and refusals for what would undo it.
+  // The isolated launch uses flag-layer settings, no MCP, and refusals for what would undo it.
   // A catalog or model probe (no tools) gets the same settings; only a chat that can run tools is refused for
   // sandbox.excludedCommands, as the runtime refuses it before it gets here.
   private isolate(options: Options, projectRoot?: string): Pick<Options, "settings" | "disallowedTools" | "strictMcpConfig" | "sandbox"> {
@@ -149,18 +149,22 @@ export class InstalledClaude implements ClaudePort {
     };
   }
 
-  query({ prompt, options, owner, exited, projectRoot }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
+  query({ prompt, options, owner, exited, projectRoot, fullAccess }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
     const sdk = this.requireSdk();
     const location = this.resolveExecutable();
     if (!location) throw new Error("Claude CLI unavailable");
     let spawned: ReturnType<ClaudeProcesses["spawn"]> | undefined;
     let closing: Promise<QueryClose> | undefined;
-    const isolated = this.isolate(options, projectRoot);
+    if (fullAccess && (options.permissionMode !== "bypassPermissions" || !options.allowDangerouslySkipPermissions ||
+        !options.cwd || !isAbsolute(options.cwd) || options.persistSession === false)) {
+      throw new Error("Invalid Full access launch");
+    }
+    const isolation = fullAccess ? undefined : this.isolate(options, projectRoot);
     const query = sdk.query({
       prompt,
       options: {
         ...options,
-        ...isolated,
+        ...isolation,
         pathToClaudeCodeExecutable: location.executable,
         // CTK_CONTRACT=off: Lanehouse gives its chats their contract, so a plugin that adds its own at the session's
         // start leaves it out when it reads this. A plain value: without such a plugin nothing reads it.
@@ -179,7 +183,12 @@ export class InstalledClaude implements ClaudePort {
       initializationResult: query.initializationResult && (() => query.initializationResult!()),
       supportedModels: query.supportedModels?.bind(query),
       setModel: (model) => query.setModel(model),
-      setPermissionMode: (mode) => query.setPermissionMode(mode),
+      setPermissionMode: (mode) => {
+        if ((mode === "bypassPermissions") !== !!fullAccess) {
+          return Promise.reject(new Error("Changing access requires a new Claude process"));
+        }
+        return query.setPermissionMode(mode);
+      },
       // A live change never carries an isolation key: the CLI would replace it whole (isolation.ts).
       applyFlagSettings: (settings) => {
         const owned = ISOLATION_KEYS.filter((key) => Object.hasOwn(settings, key));

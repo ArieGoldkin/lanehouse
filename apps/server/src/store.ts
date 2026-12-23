@@ -8,6 +8,7 @@ import {
 import { ConversationState } from "./agents/conversation-state.ts";
 import { KEPT_LANE_WORKTREE, LaneState } from "./lanes/lane-state.ts";
 import { readStoredChatSettings } from "./agents/claude/settings.ts";
+import { FULL_ACCESS_REVISION } from "./roles/notices.ts";
 import { migrate } from "./migrations.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 import { privateStateFile, privateUmask } from "./owner.ts";
@@ -260,7 +261,8 @@ export class StateStore {
     const previous = this.db.query<{ agentId: string | null; revision: number }, [string]>(
       "SELECT agent_id AS agentId, revision FROM project_leads WHERE project_id = ?").get(projectId);
     if (previous?.agentId && previous.agentId !== agentId) {
-      this.saveRoleTold(previous.agentId, { role: "lead", projectId, revision: previous.revision });
+      const access = (this.roleTold(previous.agentId)?.revision ?? 0) >= FULL_ACCESS_REVISION ? FULL_ACCESS_REVISION : 0;
+      this.saveRoleTold(previous.agentId, { role: "lead", projectId, revision: previous.revision + access });
     }
     // Make, replace and stop each bump the revision; a stop keeps the row with no agent so the count goes on.
     if (agentId === null) {

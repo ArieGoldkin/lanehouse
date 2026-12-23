@@ -43,6 +43,7 @@ type Attempt = {
 type LiveReceipt = { fingerprint: string; expiresAt: number; pending: Promise<Receipt>; receipt: Receipt };
 export type CommandContext = {
   canControl(target: TerminalTarget, subscriptionId: number): boolean; isActive?(): boolean;
+  signedInPage?: boolean;
   // For a lane start (lanes/service.ts): `admit` is checked in the transaction that admits the command, after any
   // await, and `opened` writes the lane's link in the transaction that opens its chat, so no stop leaves one
   // without the other.
@@ -215,6 +216,14 @@ export class CommandService {
     return this.chats(target.agentId)?.view(target);
   }
 
+  canInheritFullAccess(agentId: string) {
+    return this.chats(agentId)?.canInheritFullAccess(agentId) ?? false;
+  }
+
+  codexCompletedWithFullAccess(agentId: string, turnId: string) {
+    return this.codexChats?.completedWithFullAccess(agentId, turnId) ?? false;
+  }
+
   chatCommandCatalog(target: Parameters<ClaudeChats["commandCatalog"]>[0]) {
     return this.claudeChats(target.agentId)?.commandCatalog(target);
   }
@@ -320,6 +329,7 @@ export class CommandService {
     const issued = uuidTime(id);
     if (issued === undefined) return reject("INVALID_COMMAND");
     if (this.closed) return reject("UNAVAILABLE");
+    if (pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
     try {
       if (command.op === "worktree.remove") return await this.tracked(command, id, () => this.removeWorktree(command, id, issued));
       if (command.op === "question.answer" && (this.store.receipt(id) || this.chats(command.args.agentId)?.hasRecoveredQuestion(command.args))) {
@@ -380,6 +390,12 @@ export class CommandService {
     }
     const recoveredAnswer = command.op === "question.answer" && !this.store.receipt(id)
       ? await this.chats(command.args.agentId)?.checkRecoveredAnswer(command.args) : undefined;
+    if (command.op === "chat.configure" && "mode" in command.args && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
+      const expired = this.admission(id, issued);
+      if (expired) return reject(expired);
+      const refused = await this.claudeChats(command.args.agentId)?.closeForAccessChange(command.args);
+      if (refused) return reject(refused);
+    }
     if (this.closed) return this.undoWorktree(made, prepared, reject("UNAVAILABLE"));
     // Nothing new starts in a chat whose folder Remove worktree is deleting.
     if (command.op !== "session.close" && "sessionId" in command.args &&
@@ -400,12 +416,13 @@ export class CommandService {
       if (this.live.has(id)) return { receipt: reject("COMMAND_ID_CONFLICT") };
       if (issued > time + FUTURE_MS || issued + DAY_MS <= time) return { receipt: reject("COMMAND_ID_EXPIRED") };
       if (full) return { receipt: reject("CAPACITY") };
-      const refused = context.admit?.();
+      const refused = (pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
+        context.isActive?.() === false ? "FORBIDDEN" : context.admit?.();
       if (refused) return { receipt: reject(refused) };
       const attempt: Attempt = command.op === "question.answer"
         ? this.chats(command.args.agentId)?.reserveRecoveredAnswer(command.args, id, recoveredAnswer) ?? { receipt: reject("UNSUPPORTED_OPERATION") }
         : made && !("worktree" in made) ? { receipt: made }
-        : this.reserve(command, prepared, terminal, fresh);
+        : this.reserve(command, prepared, terminal, fresh, context.signedInPage);
       // A terminal session (Claude Code, a Codex lane) is opened when its spawn is accepted.
       const opened = attempt.receipt.status === "applied" ||
         (command.op === "session.open" && attempt.receipt.status === "accepted" && !!attempt.receipt.result?.sessionId);
@@ -641,11 +658,11 @@ export class CommandService {
   }
 
   private reserve(command: Durable, workspace: Workspace | ErrorCode | undefined, terminal?: ClaudeTerminal,
-    fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>): Attempt {
+    fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>, signedInPage?: boolean): Attempt {
     switch (command.op) {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
-        return this.openSession(command.args, workspace);
+        return this.openSession(command.args, workspace, signedInPage);
       case "session.close": return this.closeSession(command.args.sessionId);
       case "project.set_lead": return this.setProjectLead(command.args);
       case "terminal.open":
@@ -769,11 +786,13 @@ export class CommandService {
     return { target, intent: "stop", receipt: accepted(target) };
   }
 
-  private openSession({ title, profile }: Extract<Durable, { op: "session.open" }>["args"], workspace: Workspace | ErrorCode | undefined): Attempt {
+  private openSession({ title, profile, mode }: Extract<Durable, { op: "session.open" }>["args"],
+    workspace: Workspace | ErrorCode | undefined, signedInPage?: boolean): Attempt {
     if (typeof workspace === "string") return { receipt: reject(workspace) };
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
     if (profile === CONVERSATION_PROFILE.id || profile === CODEX_CHAT_PROFILE.id) {
-      return this.openConversation(workspace, cleanChatTitle(title ?? "") || CONVERSATION_PLACEHOLDER_TITLE, profile);
+      return this.openConversation(workspace, cleanChatTitle(title ?? "") || CONVERSATION_PLACEHOLDER_TITLE, profile,
+        mode ?? (signedInPage ? "bypass" : undefined));
     }
     if (profile !== undefined) return { receipt: reject("UNSUPPORTED_OPERATION") };
     if (this.store.sessionCount() >= CAPACITY) return { receipt: reject("CAPACITY") };
@@ -781,7 +800,7 @@ export class CommandService {
     return { receipt: applied({ sessionId: session.id }) };
   }
 
-  private openConversation(workspace: Workspace, name: string, profile: string = CONVERSATION_PROFILE.id): Attempt {
+  private openConversation(workspace: Workspace, name: string, profile: string, mode: ChatSettings["mode"]): Attempt {
     const codex = profile === CODEX_CHAT_PROFILE.id;
     if (!(codex ? this.codexChats : this.conversations)) return { receipt: reject("UNSUPPORTED_OPERATION") };
     if (codex ? this.options.codexChat?.unavailable() : !this.options.claude?.available()) return { receipt: reject("UNAVAILABLE") };
@@ -791,7 +810,9 @@ export class CommandService {
     const defaults = this.claudeChatDefaults();
     const usable = !codex && !!Object.keys(defaults).length &&
       !(defaults.model !== undefined && this.conversations?.modelUnlisted(workspace.worktreeRoot, defaults.model));
-    const session = createSession(this.store, workspace.projectRoot, workspace.worktreeRoot, name, usable ? defaults : undefined);
+    const settings = { ...(usable && defaults), ...(mode !== undefined && { mode }) };
+    const session = createSession(this.store, workspace.projectRoot, workspace.worktreeRoot, name,
+      Object.keys(settings).length ? settings : undefined);
     const agent: Agent = {
       id: crypto.randomUUID(), sessionId: session.id, worktreeId: session.worktreeId,
       role: "assistant", profile, mode: "protocol", capabilities: ["timeline", "native_resume"],
@@ -1091,7 +1112,11 @@ export class CommandService {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
       return this.chats(command.args.agentId)?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
-    if (command.op === "lane.start") return this.laneCards?.startCard(command.args) ?? reject("UNSUPPORTED_OPERATION");
+    if (command.op === "lane.start") {
+      const args = command.args;
+      const mode = args.mode ?? (context.signedInPage && !args.draftId ? "bypass" : undefined);
+      return this.laneCards?.startCard({ ...args, mode }, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
+    }
     if (command.op === "lane.draft_discard") return this.laneCards?.discardDraft(command.args) ?? reject("UNSUPPORTED_OPERATION");
     const terminal = command.op === "agent.send"
       ? this.agentTerminal(command.args.agentId, command.args.generation)
@@ -1136,6 +1161,11 @@ export class CommandService {
     const terminal = this.store.terminalForAgent(agentId);
     if (terminal?.holderEpoch === generation) return terminal;
   }
+}
+
+function pageAccessChoice(command: Command) {
+  if (command.op === "session.open" || command.op === "lane.start") return command.args.mode !== undefined;
+  return command.op === "chat.configure" && "mode" in command.args && command.args.mode === "bypass";
 }
 
 function isDurable(command: Command): command is Durable {

@@ -1,3 +1,6 @@
+import { ChatPermissionModeSchema, type ChatPermissionMode } from "@lanehouse/contracts";
+import { is } from "valibot";
+
 export function readPreference(name: string) {
   try { return window.localStorage.getItem("lanehouse.chats." + name); }
   catch { return null; }
@@ -16,4 +19,19 @@ export function removePreference(name: string) {
 export function storedWidth(name: string, fallback: number) {
   const saved = Number(readPreference(name));
   return saved > 0 ? saved : fallback;
+}
+
+export const FULL_ACCESS_DESCRIPTION = "Runs as you: your logins, tools and network. Does not ask first.";
+export const chatModeChoices = [
+  ["bypass", "Full access"], ["default", "Ask permissions"], ["acceptEdits", "Accept edits"], ["plan", "Plan"], ["auto", "Auto"],
+] as const satisfies readonly (readonly [ChatPermissionMode, string])[];
+
+export function projectChatMode(root: string, codex = false): ChatPermissionMode {
+  const mode = readPreference("mode." + root);
+  if (!is(ChatPermissionModeSchema, mode)) return "bypass";
+  return codex && mode === "acceptEdits" ? "default" : mode;
+}
+
+export function rememberChatMode(root: string, mode: ChatPermissionMode) {
+  writePreference("mode." + root, mode);
 }

@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
+import { ChatPermissionModeSchema, ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
 
 export const CHAT_APPROVAL_FILE_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_PAGE_UNITS = 8192;
@@ -102,6 +102,7 @@ export const ChatApprovalSummarySchema = v.variant("kind", [
     newText: approvalFilePart, replaceAll: v.optional(v.boolean()) }),
   v.strictObject({ kind: v.literal("file_write"), path: filled(1024), content: approvalFilePart }),
   v.strictObject({ kind: v.literal("url"), url: filled(4096), prompt: bounded(4096), offset: v.optional(CursorNumberSchema) }),
+  v.strictObject({ kind: v.literal("network"), host: filled(253), port: v.pipe(CursorNumberSchema, v.minValue(1), v.maxValue(65535)) }),
   v.strictObject({ kind: v.literal("plan"), plan: approvalFilePart }),
 ]);
 const approvalFields = {
@@ -197,6 +198,7 @@ export const ChatQueueSchema = v.strictObject({
 });
 // What a "Start a lane" card holds. `here` is the lead's own folder; a path is an existing worktree of the project.
 export const LaneCardFields = {
+  mode: v.optional(ChatPermissionModeSchema),
   // What the user sees the lane as. Absent: the first words of its task.
   name: v.optional(filled(80)),
   role: KeySchema, agent: v.picklist(["claude", "codex"]),

@@ -36,6 +36,22 @@ test("only an agent's own token is accepted: none, a wrong one and the launch to
   expect(await ok.json()).toEqual({ ok: true, text: "chat" });
 });
 
+test("a sandboxed lead cannot request Full access in the agent API, from the CLI, or in a draft", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "hi");
+  await world.setLead(lead, null);
+  const token = `Bearer ${await world.token(lead)}`;
+  for (const verb of ["start", "draft"]) {
+    expect((await post({ verb, role: "build", worktree: "here", message: "Go", mode: "bypass" }, token)).status).toBe(400);
+    const io = world.io(lead);
+    expect(await runAgentCli(["lane", verb, "--role", "build", "--here", "--message", "Go", "--mode", "bypass"], io)).toBe(EXIT.usage);
+  }
+  expect((await post({ verb: "configure", mode: "bypass" }, token)).status).toBe(400);
+  expect((await fetch(new URL("/api/ws-ticket", world.launch.url), {
+    method: "POST", headers: { origin: new URL(world.launch.url).origin, authorization: token },
+  })).status).toBe(401);
+});
+
 test("an oversize or malformed body is refused, and only POST is served", async () => {
   const chat = await world.openChat();
   await world.say(chat, "hi");
