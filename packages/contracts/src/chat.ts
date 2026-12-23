@@ -107,6 +107,14 @@ export const ChatApprovalSummarySchema = v.variant("kind", [
 const approvalFields = {
   ...chatRequestFields, state: v.literal("pending"), tool: filled(128),
   reason: v.optional(bounded(512)), blockedPath: v.optional(filled(1024)),
+  facts: v.optional(v.strictObject({
+    planFloorAskOnly: v.optional(v.literal(true)),
+    askOnlyFalseCause: v.optional(filled(512)),
+    protectedFile: v.optional(filled(1024)),
+    commandReason: v.optional(filled(512)),
+    askRuleSource: v.optional(filled(512)),
+    plugin: v.optional(filled(512)),
+  })),
   subagent: v.optional(v.pipe(filled(128), v.regex(/^[a-zA-Z0-9_-]+$/u))),
 };
 const unknownApprovalField = {

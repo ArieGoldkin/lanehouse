@@ -1210,15 +1210,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // a call answered as asked. A plan read from its file uses the CLI's empty reply and the file is
     // checked again at approval. The reviewed input is captured before the caller can change it.
     const filePlan = body.reviewable && body.summary.kind === "plan" && !hasInlinePlan(input);
-    const approvedInput = body.reviewable && !filePlan ? Object.fromEntries(Object.keys(input).map((key) => {
-      const shown = body.unknownFields?.find(({ source, name }) => source === "input" && name === key);
-      return [key, shown ? JSON.parse(shown.value) as unknown : input[key]];
-    })) : {};
     const ask: Ask = {
       ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve, unbind: () => {},
       fromSubagent: !!review.body.subagent,
       row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
-      input: body.reviewable ? Object.freeze(structuredClone(approvedInput)) : undefined,
+      input: body.reviewable ? Object.freeze(structuredClone(filePlan ? {} : input)) : undefined,
       file: body.reviewable ? review.file : undefined,
       planUnchanged: body.reviewable && filePlan ? planUnchanged : undefined,
     };

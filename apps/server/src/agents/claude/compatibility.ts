@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { CliCompatibilityNotice } from "../../../../../packages/contracts/src/index.ts";
 
 const APPROVAL_FINDINGS = 8;
@@ -12,7 +11,7 @@ export type CompatibilityStart = { version: Version };
 export type UnknownApprovalName = { source: "input" | "metadata"; name: string };
 
 export function compatibilityNotice(identity: string, message: string): CliCompatibilityNotice {
-  return { id: createHash("sha256").update(identity).digest("base64url"), message };
+  return { id: identity, message };
 }
 
 export class ClaudeCompatibility {

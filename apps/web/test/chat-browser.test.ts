@@ -2205,6 +2205,91 @@ test("CLI compatibility notice is quiet when healthy and returns for new finding
   });
 }, 60_000);
 
+const approvalReviewSizes = [
+  { width: 390, height: 844 }, { width: 390, height: 664 }, { width: 390, height: 500 },
+  { width: 844, height: 390 }, { width: 1440, height: 880 },
+];
+const longApprovalLine = "Review the sample content before approving.\n";
+
+test.each([
+  ["ExitPlanMode", { plan: "# Long plan\n\n" + (longApprovalLine + "\n").repeat(250) }, "Approve", "Keep planning"],
+  ["Write", { file_path: "/tmp/sample", content: longApprovalLine.repeat(250) }, "Allow once", "Deny"],
+  ["Bash", { command: "printf sample\n".repeat(180) }, "Allow once", "Deny"],
+] as const)("CLI compatibility keeps fields reachable next to long %s content", async (tool, input, allow, deny) => {
+  await withCliCompatibilityBrowser(async (page, project, fake) => {
+    await createConversation(page, project, "Long approval review");
+    await startCompatibilityTurn(page, fake, "2.1.358");
+    const request = fake.approve(tool, { ...input, futureOption: "review the entire value" });
+    const card = page.locator(".approval-card");
+    const extras = card.getByRole("region", { name: "New in Claude Code, not known to Lanehouse" });
+    const name = extras.getByText('"futureOption"', { exact: true });
+    const value = extras.getByText('"review the entire value"', { exact: true });
+    await value.waitFor({ state: "attached" });
+    const action = card.getByRole("button", { name: allow, exact: true });
+    await page.waitForFunction((label) => [...document.querySelectorAll<HTMLButtonElement>(".approval-actions button")]
+      .some((button) => button.textContent?.trim() === label && !button.disabled), allow);
+    const shots = fileURLToPath(new URL("../../../.develop/team/shots/", import.meta.url));
+    const clippedAt: string[] = [];
+    for (const size of approvalReviewSizes) {
+      await page.setViewportSize(size);
+      const { width, height } = size;
+      const label = width + "x" + height;
+      const box = await extras.boundingBox();
+      if (!box?.height || !await reachableApprovalDetail(name) || !await reachableApprovalDetail(value)) clippedAt.push(label);
+      if (tool === "ExitPlanMode" && (label === "390x664" || label === "1440x880") && !clippedAt.includes(label) &&
+          process.env.LANEHOUSE_CARD_SCREENSHOTS === "1") {
+        await mkdir(shots, { recursive: true });
+        await page.screenshot({ path: join(shots, "long-plan-" + label + ".png"), animations: "disabled" });
+      }
+      expect(await action.isEnabled()).toBe(true);
+    }
+    expect(clippedAt).toEqual([]);
+    await card.getByText(/Scroll to review it\./).waitFor();
+    await card.getByRole("button", { name: deny, exact: true }).click();
+    expect(await request.answer).toMatchObject({ behavior: "deny" });
+  });
+}, 60_000);
+
+async function reachableApprovalDetail(detail: Locator) {
+  return detail.evaluate((node) => {
+    node.scrollIntoView({ block: "nearest" });
+    const rect = node.getBoundingClientRect();
+    if (rect.height <= 0 || rect.bottom <= 0 || rect.top >= innerHeight) return false;
+    let bottom = Math.min(innerHeight, rect.bottom);
+    let top = Math.max(0, rect.top);
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      if (getComputedStyle(parent).overflowY === "visible") continue;
+      if (!parent.clientHeight) return false;
+      const bounds = parent.getBoundingClientRect();
+      const innerTop = bounds.top + parent.clientTop;
+      top = Math.max(top, innerTop);
+      bottom = Math.min(bottom, innerTop + parent.clientHeight);
+    }
+    return bottom > top;
+  });
+}
+
+test("CLI compatibility warns about scrolling five long fields while keeping the short command readable", async () => {
+  await withCliCompatibilityBrowser(async (page, project, fake) => {
+    await createConversation(page, project, "Several approval options");
+    await startCompatibilityTurn(page, fake, "2.1.358");
+    await page.setViewportSize({ width: 390, height: 500 });
+    const command = "printf sample";
+    const additions = Object.fromEntries([1, 2, 3, 4, 5].map((n) => ["future" + n, String(n).repeat(500)]));
+    const request = fake.approve("Bash", { command, ...additions });
+    const card = page.locator(".approval-card");
+    const summary = card.getByLabel("Command", { exact: true });
+    await summary.waitFor({ state: "attached" });
+    expect(await summary.textContent()).toBe(command);
+    expect(await reachableApprovalDetail(summary)).toBe(true);
+    await card.getByText("Scroll to review it.", { exact: true }).waitFor();
+    const last = card.getByText(JSON.stringify(additions.future5), { exact: true });
+    expect(await reachableApprovalDetail(last)).toBe(true);
+    await card.getByRole("button", { name: "Deny", exact: true }).click();
+    expect(await request.answer).toMatchObject({ behavior: "deny" });
+  });
+}, 60_000);
+
 test("/clear waits for a pending approval and keeps its row above the new session", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-approval-clear-browser-")));
   const project = await mkdtemp(join(dir, "project-"));

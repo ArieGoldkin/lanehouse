@@ -17,7 +17,7 @@ type BodyField = ChatApprovalPage["field"];
 type FileBody = Partial<Record<BodyField, string>>;
 type Review = Extract<ChatApprovalRequest, { reviewable: true }>;
 type Fallback = Extract<ChatApprovalRequest, { reviewable: false }>;
-type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent">;
+type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent" | "facts">;
 type UnknownField = NonNullable<Review["unknownFields"]>[number];
 type UnknownName = NonNullable<Fallback["unknownFields"]>[number];
 type FallbackContext = ApprovalContext & Pick<Fallback, "unknownFields" | "moreUnknownFields">;
@@ -51,6 +51,8 @@ const callbackMetadata = v.object({
   defaultToNo: optionalFlag, suppressAlwaysAllowRule: optionalFlag,
   // Whether an app may answer this ask by itself. Lanehouse never does: a person always decides.
   serverPolicyAskOnly: optionalFlag,
+  planFloorAskOnly: optionalFlag, askOnlyFalseCause: optionalText,
+  protectedFile: optionalText, commandReason: optionalText, askRuleSource: optionalText, plugin: optionalText,
   decisionReasonCode: optionalText, managedRulesOnly: optionalFlag, requiresUserInteraction: optionalFlag,
   suggestions: v.optional(v.array(v.unknown())),
   matchedAskRule: v.optional(v.strictObject({ source: v.string(), toolName: v.string(), ruleContent: optionalText })),
@@ -81,16 +83,18 @@ export function approvalReview(toolName: string, input: Record<string, unknown>,
   const checked = v.safeParse(callbackMetadata, metadata);
   const { decisionReason: reason, blockedPath, agentID } = metadata;
   const subagent = approvalSubagent(agentID);
+  const facts = checked.success ? approvalFacts(checked.output) : false;
   const fields = isReviewableApprovalTool(toolName) ? toolFields[toolName] : undefined;
   const unknown = unknownApprovalFields(metadata, fields ? input : {}, fields ?? [],
     toolName === PLAN_EXIT_TOOL && !hasInlinePlan(input));
-  const details = tool !== toolName || !fields || unknown.blocked || !checked.success || !safeOptional(reason, 512) ||
+  const details = tool !== toolName || !fields || unknown.blocked || facts === false || !safeOptional(reason, 512) ||
       (tool === PLAN_EXIT_TOOL && subagent !== undefined) ||
       // On a plan it only says that the user answers. Elsewhere it can stand for a warning that a card would hide.
       (metadata.requiresUserInteraction === true && tool !== PLAN_EXIT_TOOL) ||
       !safeOptional(blockedPath, 1024, true) ? "unsupported_input" : review(toolName, input, planFile);
   const common = { tool, ...(typeof reason === "string" && reason && safeOptional(reason, 512) && { reason }),
     ...(typeof blockedPath === "string" && blockedPath && safeOptional(blockedPath, 1024, true) && { blockedPath }),
+    ...(facts && { facts }),
     ...(subagent && { subagent }) };
   if (typeof details === "string") {
     return { body: fallback({ ...common, unknownFields: unknown.names,
@@ -101,11 +105,27 @@ export function approvalReview(toolName: string, input: Record<string, unknown>,
   return { body, file: details.file };
 }
 
+function approvalFacts(metadata: v.InferOutput<typeof callbackMetadata>): ApprovalContext["facts"] | false {
+  const { planFloorAskOnly, askOnlyFalseCause, protectedFile, commandReason, askRuleSource, plugin } = metadata;
+  if (!safeOptional(protectedFile, 1024, true) ||
+      ![askOnlyFalseCause, commandReason, askRuleSource, plugin].every((text) => safeOptional(text, 512))) return false;
+  const facts = {
+    ...(planFloorAskOnly && { planFloorAskOnly }),
+    ...(askOnlyFalseCause && { askOnlyFalseCause }),
+    ...(protectedFile && { protectedFile }),
+    ...(commandReason && { commandReason }),
+    ...(askRuleSource && { askRuleSource }),
+    ...(plugin && { plugin }),
+  };
+  if (Object.keys(facts).length) return facts;
+}
+
 export function fallback(
   common: FallbackContext, cause: ReviewCause, excerpt?: string,
 ): Extract<ApprovalBody, { reviewable: false }> {
-  const { tool, reason, blockedPath, subagent, unknownFields, moreUnknownFields } = common;
+  const { tool, reason, blockedPath, subagent, facts, unknownFields, moreUnknownFields } = common;
   return { tool, reason, blockedPath, ...(subagent && { subagent }), reviewable: false, cause,
+    ...(facts && { facts }),
     ...(unknownFields?.length && { unknownFields: unknownFields.map(({ source, name }) => ({ source, name })) }),
     ...(moreUnknownFields && { moreUnknownFields }),
     ...(excerpt && { excerpt }), actions: ["deny", "open_terminal"] };

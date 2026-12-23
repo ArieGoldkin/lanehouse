@@ -243,8 +243,11 @@ An approval card lists unfamiliar request details and tool options above its but
 choosing **Allow once** or **Approve**. The card offers **Deny** and **Open terminal** when Lanehouse cannot show every
 field safely or when a plan held in a file includes an unfamiliar tool option.
 
+Long approval details scroll above the decision buttons. When you see **Scroll to review it**, scroll the card
+to read the remaining tool input, permission details and unfamiliar fields.
+
 Lanehouse shows a dismissible notice when a chat start is missing version or catalog information, an approval contains
-an unfamiliar field, or a Codex compatibility check prevents a chat from starting. A different version or finding can
+an unfamiliar field, or an installed Codex version lacks chat support. A different version or finding can
 bring the notice back.
 
 ## The lanes views

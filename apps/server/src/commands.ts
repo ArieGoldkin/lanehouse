@@ -190,7 +190,9 @@ export class CommandService {
   cliCompatibilityNotices(profiles: readonly ChatProfile[]) {
     const notices = this.conversations?.compatibilityNotices() ?? [];
     const reason = profiles.find(({ id }) => id === CODEX_CHAT_PROFILE.id)?.unavailable;
-    if (reason && reason !== "Checking Codex…") notices.push(compatibilityNotice("codex:" + reason, reason));
+    if (reason && reason !== "Checking Codex…" && reason !== "Codex not found") {
+      notices.push(compatibilityNotice("codex:" + reason, reason));
+    }
     return notices;
   }
 

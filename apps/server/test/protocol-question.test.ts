@@ -8,6 +8,7 @@ import { CHAT_APPROVAL_FILE_BYTES, CONTROL_FRAME_BYTES } from "../../../packages
 import type { ChatQuestionReply, ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { approvalForBudget, approvalReview, approvalRow } from "../src/agents/claude/approvals.ts";
 import { CATALOG_DISCOVERY_MS } from "../src/agents/claude/command-catalog.ts";
+import { ClaudeCompatibility } from "../src/agents/claude/compatibility.ts";
 import { ConversationState } from "../src/agents/conversation-state.ts";
 import { CommandService } from "../src/commands.ts";
 import { startServer } from "../src/server.ts";
@@ -1379,6 +1380,54 @@ test("unknown approval fields fit the joint count and text limits exactly", () =
   const overCount = approvalReview("Bash", { ...bashInput, a: 1, b: 2, c: 3, last: 4 }, { d: 5, e: 6 });
   expect(overCount.body).toMatchObject({ reviewable: false, moreUnknownFields: true,
     unknownFields: expect.arrayContaining([{ source: "input", name: "last" }]) });
+});
+
+test("the six forwarded approval metadata fields are known and preserve Allow", async () => {
+  const chat = await running({ approvals: true });
+  const approvalFacts = {
+    planFloorAskOnly: true, askOnlyFalseCause: "prompt policy", protectedFile: "/tmp/settings",
+    commandReason: "The command writes settings.", askRuleSource: "local", plugin: "fixture",
+  };
+  const callback = approveTool(chat.query, "Bash", bashInput, approvalFacts);
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, facts: approvalFacts, actions: ["allow_once", "deny"] });
+  expect(request).not.toHaveProperty("unknownFields");
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedInput: bashInput });
+});
+
+test.each([
+  ["planFloorAskOnly", "yes"], ["askOnlyFalseCause", false], ["protectedFile", 1],
+  ["commandReason", false], ["askRuleSource", {}], ["plugin", ["fixture"]],
+] as const)("approval still rejects the wrong type for forwarded metadata %s", (key, value) => {
+  expect(approvalReview("Bash", bashInput, { [key]: value }).body).toMatchObject({ reviewable: false });
+});
+
+test("ordinary approvals with SDK labels omit the unknown field box", () => {
+  const { body } = approvalReview("Bash", bashInput, { planFloorAskOnly: false, askRuleSource: "project", plugin: "fixture" });
+  expect(body).toMatchObject({ reviewable: true, facts: { askRuleSource: "project", plugin: "fixture" } });
+  expect(body).not.toHaveProperty("unknownFields");
+});
+
+test("CLI compatibility uses a plain bounded notice key", () => {
+  const compatibility = new ClaudeCompatibility();
+  const started = compatibility.start("2.1.358");
+  const name = "x".repeat(512);
+  compatibility.unknownField(started, { source: "input", name });
+  expect(compatibility.notices()).toEqual([{
+    id: "claude:2.1.358:input:" + name,
+    message: "Claude Code 2.1.358 sent an unknown tool option named " + name + ".",
+  }]);
+});
+
+test("CLI compatibility reports an unsupported Codex and stays quiet while missing or checking", () => {
+  const notices = (unavailable?: string) => CommandService.prototype.cliCompatibilityNotices.call(
+    Object.create(CommandService.prototype) as CommandService, [{ id: "codex-chat", label: "Codex", unavailable }],
+  );
+  expect(notices("Codex not found")).toEqual([]);
+  expect(notices("Checking Codex…")).toEqual([]);
+  expect(notices()).toEqual([]);
+  expect(notices("Codex 0.177.4 not supported yet")).toMatchObject([{ message: "Codex 0.177.4 not supported yet" }]);
 });
 
 test("unknown approval options may share a name with another tool's known field", () => {
