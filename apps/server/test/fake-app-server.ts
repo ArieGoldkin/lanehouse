@@ -35,13 +35,13 @@ process.stdin.on("end", () => stuck ? setInterval(() => {}, 1000) : process.exit
 // Enough of Codex's thread and turn methods for the chat driver. A thread's items are kept in FAKE_STATE (a JSON
 // file) so a new process can list them. A prompt containing "hang" starts a turn that only Stop ends.
 // `model` and `effort` are the thread's, kept from the last turn that named one, as Codex keeps them.
-type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; turns: number; model?: string; effort?: string };
+type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model?: string; effort?: string };
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
 const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
-const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [], turns: 0 };
+const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
 let running: string | undefined;
 // A prompt with "stuck": this process answers no interrupt and stays when its stdin closes, so only a kill ends it.
@@ -103,7 +103,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return complete(running, `chosen ${answer}`, saved);
   }
   if (method !== "turn/start") return send({ id, error: { code: -32601, message: `unknown ${method}` } });
-  const turnId = `turn-${++saved.turns}`;
+  const turnId = crypto.randomUUID();
   record("start", { approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy,
     permissions: params.permissions });
   record("model", { model: params.model, effort: params.effort });

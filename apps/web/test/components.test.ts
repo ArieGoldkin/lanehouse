@@ -766,6 +766,7 @@ for (const [code, message] of commandErrors) {
       openSocket: () => { throw new Error("Unexpected socket"); },
     });
     runtime.state = { connection: "live", rows: [] };
+    runtime.probeGit = async () => undefined;
     runtime.command = async () => ({ type: "command.ack", status: "rejected", code, commandId: id, requestId: id });
     const host = mount(() => h(App, { runtime }));
     const dialog = await openNewChat(host);
@@ -825,6 +826,7 @@ function chats(hash = "#/", connection: ClientRuntime["state"]["connection"] = "
   browser.history.replaceState(null, "", "/pair/" + hash);
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch, openSocket: () => { throw new Error("Unexpected socket"); } });
   runtime.state = { connection, rows };
+  runtime.probeGit = async () => undefined;
   configure?.(runtime);
   return { host: mount(() => h(App, { runtime })), runtime };
 }

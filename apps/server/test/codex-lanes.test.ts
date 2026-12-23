@@ -196,14 +196,20 @@ test("a Codex lane retains its saved Full access mode across a server restart", 
   const id = /lane (\S+) started/u.exec(started.out)![1]!;
   await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   const lane = await laneChat(started.out);
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lane);
+    expect(await peer.command({ ...command("chat.configure", { ...lane, generation: shown.generation, mode: "bypass" }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
   await world.launch.stop();
-  {
-    using db = new Database(join(world.dir, "lanehouse.sqlite"));
-    expect(db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings', json(?)) WHERE id = ?",
-      [JSON.stringify({ mode: "bypass" }), lane.sessionId]).changes).toBe(1);
-  }
   await world.start();
-  expect((await lanehouse(lead, "lane", "send", id, "two")).code).toBe(EXIT.ok);
+  expect(await lanehouse(lead, "lane", "send", id, "two")).toMatchObject({ code: EXIT.error, err: expect.stringContaining("Full access") });
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lane);
+    expect(shown.settings?.mode).toBe("bypass");
+    expect(await peer.command({ ...command("chat.send", { ...lane, generation: shown.generation, effort: "default", text: "two" }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+  });
   await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   const starts = () => fakeRecords<Record<string, unknown>>(join(world.dir, "fake-codex-state.json"), "start");
   for (let i = 0; i < 300 && starts().length < 2; i++) await Bun.sleep(10);

@@ -950,7 +950,9 @@ function idleRoomFocus() {
 }
 function focusApproval() {
   if (!approvalCard.value) return false;
-  if (!props.readOnly && idleRoomFocus()) approvalCard.value.focus();
+  const focusDenyAfterSend = pendingApproval.value?.request.defaultToNo && props.paneFocused !== false &&
+    !props.draft.composing && !trigger.value && editor.value?.ownerDocument.activeElement === editor.value;
+  if (!props.readOnly && (idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
   return true;
 }
 defineExpose({ focusComposer, focusQuestion, focusApproval });

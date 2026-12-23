@@ -31,6 +31,7 @@ const folder = ref(props.initialFolder);
 const name = ref("");
 const pathError = ref("");
 const access = ref<ChatPermissionMode>();
+const checkingFolder = ref(false);
 let pressedBackdrop = false;
 const PROBE_DELAY_MS = 250;
 const root = computed(() => {
@@ -83,7 +84,8 @@ const baseLine = computed(() => {
   const found = probe.value;
   if (found?.state === "repo") return `from ${found.ref === "HEAD" ? "detached HEAD" : found.ref} @ ${found.commit}`;
 });
-const startLabel = computed(() => props.busy && where.value === "new_worktree" && !notRepo.value ? "Creating worktree…" : "Start chat");
+const startLabel = computed(() => checkingFolder.value ? "Checking folder…"
+  : props.busy && where.value === "new_worktree" && !notRepo.value ? "Creating worktree…" : "Start chat");
 
 onMounted(() => {
   dialog.value?.showModal();
@@ -117,7 +119,7 @@ function editFolder() {
 }
 
 async function submit() {
-  if (!props.canStart) return;
+  if (!props.canStart || checkingFolder.value) return;
   if (!root.value.startsWith("/")) {
     pathError.value = "Enter an absolute project folder path.";
     focusFolder();
@@ -126,7 +128,9 @@ async function submit() {
   const typed = root.value;
   const shown = chosenAccess.value;
   if (!canonical.value && !probe.value && !access.value && props.probe) {
-    const result = await props.probe(typed).catch(() => undefined);
+    clearTimeout(probeTimer);
+    checkingFolder.value = true;
+    const result = await props.probe(typed).catch(() => undefined).finally(() => { checkingFolder.value = false; });
     if (typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
     if (result) probed.value = { root: typed, result };
     if (chosenAccess.value !== shown) {
@@ -205,7 +209,7 @@ function wrapTab(event: KeyboardEvent) {
       <p v-if="pathError || problem" id="new-chat-error" role="alert">{{ pathError || problem?.message }}</p>
       <details v-if="problem?.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
       <div class="actions">
-        <button class="solid" type="submit" :disabled="!canStart"
+        <button class="solid" type="submit" :disabled="!canStart || checkingFolder"
           :aria-describedby="showTrustNotice ? 'new-chat-trust' : undefined">{{ startLabel }}</button>
         <button class="chats-ghost" type="button" @click="emit('dismiss')">Cancel</button>
       </div>
