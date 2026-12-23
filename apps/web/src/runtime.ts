@@ -3,7 +3,8 @@ import {
   CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, CommandSchema, PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
-  type ChatPeekView, type ChatProfile, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ServerMessage, type WorktreeChanges,
+  type ChatPeekView, type ChatProfile, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
+  type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { safeParse } from "valibot";
 import { Roster } from "./roster.ts";
@@ -99,6 +100,7 @@ export class ClientRuntime {
   private approvalRead?: ApprovalRead;
   private readonly gitProbes = new Map<string, (result?: GitProbe) => void>();
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
+  private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
   private peek?: PeekListener;
   private chatProfiles?: ChatProfile[];
   private cliNotices?: CliCompatibilityNotice[];
@@ -384,17 +386,26 @@ export class ClientRuntime {
 
   /** What a chat's folder changed (use-changes.ts). Resolves undefined when offline or after 15 s; the server gives up at 10 s. */
   readChanges(worktreeId: string): Promise<WorktreeChanges | undefined> {
+    return this.readWorktree(this.changeReads, { type: "worktree.changes", worktreeId });
+  }
+
+  readReview(worktreeId: string, view: ReviewViewMode, file?: ReviewSelection): Promise<ReviewResult | undefined> {
+    return this.readWorktree(this.reviewReads, { type: "worktree.review", worktreeId, view, ...(file && { file }) });
+  }
+
+  private readWorktree<T>(reads: Map<string, (result?: T) => void>, request:
+    { type: "worktree.changes"; worktreeId: string } | { type: "worktree.review"; worktreeId: string; view: ReviewViewMode; file?: ReviewSelection }) {
     if (this.state.connection !== "live") return Promise.resolve(undefined);
     const readId = crypto.randomUUID();
-    return new Promise((resolve) => {
-      const finish = (result?: WorktreeChanges) => {
+    return new Promise<T | undefined>((resolve) => {
+      const finish = (result?: T) => {
         cancel();
-        this.changeReads.delete(readId);
+        reads.delete(readId);
         resolve(result);
       };
       const cancel = this.schedule(() => finish(), 15_000);
-      this.changeReads.set(readId, finish);
-      this.send({ type: "worktree.changes", readId, worktreeId });
+      reads.set(readId, finish);
+      this.send({ ...request, readId });
     });
   }
 
@@ -673,6 +684,11 @@ export class ClientRuntime {
         this.changeReads.get(readId)?.(result);
         return;
       }
+      case "worktree.review.result": {
+        const { type: _type, readId, ...result } = frame;
+        this.reviewReads.get(readId)?.(result);
+        return;
+      }
       case "chat.profiles":
         this.chatProfiles = frame.chatProfiles;
         if (this.state.connection === "live") this.publish("live", this.state.rows);
@@ -771,7 +787,7 @@ export class ClientRuntime {
     this.roster.disconnected();
     this.terminal?.disconnected();
     for (const request of this.requests.values()) request.finish(uncertain());
-    for (const finish of [...this.gitProbes.values(), ...this.changeReads.values()]) finish();
+    for (const finish of [...this.gitProbes.values(), ...this.changeReads.values(), ...this.reviewReads.values()]) finish();
     socket?.close();
   }
 

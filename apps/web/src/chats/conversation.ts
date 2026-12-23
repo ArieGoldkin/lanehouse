@@ -21,6 +21,7 @@ const POLL_MS = 500;
 const PENDING_SENDS = "lanehouse.pending-chat-sends";
 const PENDING_ANSWERS = "lanehouse.pending-question-answers";
 const DRAFT_PREFIX = "lanehouse.chats.draft.";
+export const REVIEW_DRAFT_PREFIX = "lanehouse.review.draft.";
 const MAX_PENDING_SENDS = 32;
 // The server falls back to this length when even the newest row exceeds the view byte limit.
 const TRUNCATED_PROMPT_LENGTH = 6_000;
@@ -149,6 +150,7 @@ try {
     window.sessionStorage.removeItem(PENDING_SENDS);
     window.sessionStorage.removeItem(PENDING_ANSWERS);
     for (const id of storedDraftAgents()) storeDraftText(id, "");
+    for (const key of Object.keys(window.sessionStorage)) if (key.startsWith(REVIEW_DRAFT_PREFIX)) window.sessionStorage.removeItem(key);
   }
 } catch {
   // A fresh or blocked store has no recoverable sends.
@@ -168,7 +170,8 @@ export function storeDraftText(agentId: string, text: string) {
   try {
     if (text) window.sessionStorage.setItem(DRAFT_PREFIX + agentId, text);
     else window.sessionStorage.removeItem(DRAFT_PREFIX + agentId);
-  } catch { /* Drafts remain usable in the current tab. */ }
+    return true;
+  } catch { return false; } // Drafts remain usable in the current tab.
 }
 
 function pendingSendKey(draft: Draft) {

@@ -70,11 +70,16 @@ other hook, from the hooks folder or from config), and Lanehouse's commit for a 
 `commit-msg` or `post-commit` hook; its calls also pass `-c gc.auto=0 -c maintenance.auto=false`. If your project uses
 one to set up a checkout, such as installing
 dependencies or generating files, run it yourself in the new worktree. Filters such as Git LFS still run when Lanehouse
-makes, checks, commits or removes a worktree. The reads for `lane read` and **Changes** turn off, by name, every filter
+makes, checks, commits or removes a worktree. The reads for `lane read`, **Changes**, and **Review** turn off, by name, every filter
 the config holds when the read starts; one that comes into the config during a read can still run. They call no external
 diff or textconv, fetch nothing, and leave the index as it is. So for a file with a filter, such as
 Git LFS, they cannot tell whether it changed once it was touched: they say "not checked (filter)". One nobody touched is
-clean. In a lane's
+clean. Review checks each file against a fresh Changes list and bounds the patch before paging it to the browser.
+It hides previews for environment and credential names, including the old name of a move. The preview rejects
+symbolic links, linked parent folders and nonregular files. A changed patch between pages requires rereading that file.
+An outside file with a hard link inside the worktree still appears as a local regular file. Changes can count its lines
+and Review can show its text under the in-worktree name.
+In a lane's
 worktree, Lanehouse's git uses the git folder the main checkout registered for it and the main checkout's `.git`,
 never what the worktree's `.git` file or its git folder's `commondir` names, and compares submodules by commit only,
 so it never runs git inside one. A worktree holding a submodule or a nested repository is never removed without your

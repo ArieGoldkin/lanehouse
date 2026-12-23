@@ -6,6 +6,7 @@ import TerminalView, { shellStartFailureMessage } from "../TerminalView.vue";
 import type { TerminalFeed } from "../terminal-feed.ts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
 import ConversationPanel from "./ConversationPanel.vue";
+import ReviewView from "./ReviewView.vue";
 import LanesView from "./LanesView.vue";
 import ProjectView from "./ProjectView.vue";
 import LaneStartCard from "./LaneStartCard.vue";
@@ -13,7 +14,9 @@ import { draftCard } from "./lane-cards.ts";
 import { lanesStartedBy } from "./lane-rows.ts";
 import ChatActionMenu from "./ChatActionMenu.vue";
 import { FRESH_TERMINAL_REASON, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
-import { hasChanges, type Changes } from "./use-changes.ts";
+import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
+import { activeChatRequest } from "./approvals.ts";
+import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 import { observeDraft, type Draft } from "./conversation.ts";
 import { codexAsks, laneKind, statusLabels, stoppedConversation, terminalStatus, worktreeWord, type Chat, type ChatProject } from "./model.ts";
 import { chatRoute, listRoute, projectRoute, routeHref } from "../routes.ts";
@@ -39,10 +42,16 @@ const emit = defineEmits<{
   openAgent: [agent: Agent]; peek: [id: string, origin: HTMLElement]; selectTerminal: [id: string]; toggleTower: []; togglePanel: [pressed: boolean]; toggleExpand: [];
   handledTerminalRequest: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
+  reviewBack: [path?: string, index?: number];
 }>();
 const header = ref<HTMLElement>();
 const heading = ref<HTMLHeadingElement>();
 const changesButton = ref<HTMLButtonElement>();
+const changesLabel = computed(() => {
+  const chat = props.chat;
+  const kept = chat ? readReviewDraft(reviewDraftKey(chat.id, chat.worktreeId)).comments.length : 0;
+  return kept ? "Changes, " + kept + (kept === 1 ? " review comment" : " review comments") : "Changes";
+});
 const paneAttrs = computed(() => props.split ? { "data-chat-pane": props.paneIndex } : {});
 const terminalView = ref<InstanceType<typeof TerminalView>>();
 const conversationPanel = ref<InstanceType<typeof ConversationPanel>>();
@@ -91,7 +100,13 @@ const handedOff = computed(() => owner.value?.state === "terminal" || owner.valu
 const handoffTarget = computed(() => props.chat?.terminals.find(({ id, holderEpoch }) =>
   id === owner.value?.terminalId && holderEpoch === owner.value?.holderEpoch));
 const shell = computed(() => handedOff.value ? handoffTarget.value : props.terminal);
-const showBody = computed(() => props.visible && !props.phoneTower);
+const review = ref<{ path?: string; index?: number; pathKey?: string }>();
+const reviewView = ref<InstanceType<typeof ReviewView>>();
+const checkReview = useChangesOf(() => props.changes, () => review.value && props.visible && props.chat ? [props.chat] : [],
+  () => props.live, true);
+const reviewPrompt = computed(() => activeChatRequest(chatView.value)?.kind ??
+  (props.agent?.status.value === "waiting_approval" ? "approval" : props.agent?.status.value === "waiting_question" ? "question" : undefined));
+const showBody = computed(() => props.visible && !props.phoneTower && !review.value);
 const showChatBody = computed(() => showBody.value && (!leadRoom.value || leadPanel.value === "conversation"));
 const protocol = computed(() => props.agent?.mode === "protocol" && !props.chat?.closedAt);
 const showConversation = computed(() => protocol.value && !terminalMode.value &&
@@ -152,6 +167,7 @@ watch(() => props.draft?.awaiting?.turnId, () => {
   if (props.draft && chatView.value) observeDraft(props.runtime, props.draft, chatView.value);
 });
 watch(() => props.chat?.id, () => {
+  review.value = undefined;
   terminalMode.value = false;
   leadPanel.value = "conversation";
 });
@@ -173,7 +189,12 @@ watch(() => chatView.value?.freshIntentId, (intent) => {
   if (!intent && terminalProblem.value === FRESH_TERMINAL_REASON) terminalProblem.value = "";
 });
 watch([() => props.questionTarget, chatView, showBody, terminalMode, leadPanel], ([target, view, visible, plainShell, panel]) => {
-  if (!target || !visible || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
+  if (!target || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
+  if (review.value) {
+    review.value = undefined;
+    return;
+  }
+  if (!visible) return;
   if (leadRoom.value && panel === "lanes") {
     showLeadConversation();
     return;
@@ -313,11 +334,32 @@ function showLeadConversation() {
   readingConversation.value = true;
 }
 
-defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), showLeadConversation, chatView, signedOutChat });
+function openReview(path?: string, index?: number, pathKey?: string) {
+  review.value = { path, index, pathKey };
+  void nextTick(() => reviewView.value?.focusStart());
+}
+
+function reviewFocus(event: FocusEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) checkReview();
+}
+
+async function leaveReview(target: "back" | "draft" | "pending") {
+  const { path, index } = review.value ?? {};
+  review.value = undefined;
+  if (target === "back") return emit("reviewBack", path, index);
+  showLeadConversation();
+  terminalMode.value = false;
+  await nextTick();
+  const panel = conversationPanel.value;
+  if (target === "draft") panel?.focusComposer();
+  else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
+}
+
+defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat });
 </script>
 
 <template>
-  <header v-show="visible" ref="header" class="room-header" v-bind="paneAttrs" :data-chat-focus="split && paneFocused ? '' : undefined"
+  <header v-show="visible && !review" ref="header" class="room-header" v-bind="paneAttrs" :data-chat-focus="split && paneFocused ? '' : undefined"
     :style="{ '--project-hue': `var(--project-${hue ?? 1})` }">
     <a class="phone-back" :href="routeHref(backRoute)" :aria-label="backLabel" :title="backLabel"
       @click.prevent="emit('navigate', backRoute)">
@@ -377,7 +419,7 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
         <TerminalIcon :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Open shell</span>
       </button>
       <!-- A press leaves the cursor in the message box. -->
-      <button v-if="hasChanges(chat)" ref="changesButton" class="chats-ghost" type="button" aria-label="Changes" title="Show or hide what changed ( ] )"
+      <button v-if="hasChanges(chat)" ref="changesButton" class="chats-ghost" type="button" :aria-label="changesLabel" title="Show or hide what changed ( ] )"
         aria-keyshortcuts="]" :aria-expanded="!!panel" @mousedown.prevent @click="emit('togglePanel', $event.detail > 0)">
         <FileDiff :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Changes</span>
       </button>
@@ -414,6 +456,11 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
     <slot name="new-session"></slot>
   </ProjectView>
   <template v-else>
+    <ReviewView v-if="review" v-show="visible && !phoneTower" ref="reviewView" v-bind="paneAttrs" :runtime="runtime"
+      :worktree-id="chat.worktreeId" :chat-id="chat.id" :lane="chat.title"
+      :shared="!chat.worktreeRow?.checkout || !chat.worktreeRow.baseCommit" :path="review.path" :path-key="review.pathKey"
+      :refresh="changes?.answers.get(chat.worktreeId)" :live="live" :draft="draft" :draft-agent-id="agent?.id" :can-draft="showConversation && !readOnly"
+      :pending="reviewPrompt" @back="leaveReview('back')" @draft="leaveReview('draft')" @pending="leaveReview('pending')" @focusin="reviewFocus" />
     <div v-if="leadRoom" v-show="showBody" class="lead-room-switch" role="group" aria-label="Lead view" v-bind="paneAttrs">
       <button class="chats-ghost" type="button" :aria-pressed="leadPanel === 'conversation'"
         @click="showLeadConversation">Conversation</button>

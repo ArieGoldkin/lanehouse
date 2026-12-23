@@ -8038,9 +8038,9 @@ test.each([
   [{ ...someChanges, files: 0, uncommitted: 0, uncounted: undefined, list: [] }, "No changessince main (845dc49)"],
   [{ ...someChanges, base: undefined, uncounted: undefined, shared: true, files: 1, list: [someChanges.list[0]!] },
     "1 file changed +120 −7, not committed Lanehouse did not make this folder, so only what is not committed shows here."
-    + "Other chats use this folder too, so some changes may not be from this one.Not committed" + "src/<b>new</b>.ts" + "new" + "+90"],
+    + "Other chats use this folder too, so some changes may not be from this one.Review changesNot committed" + "src/<b>new</b>.ts" + "new" + "+90"],
   [{ ...someChanges, uncommitted: 0, uncounted: undefined, files: 1, list: [someChanges.list[2]!] },
-    "1 file changed +120 −7 since main (845dc49), all committed" + "Committed" + "README.md" + "+29 −6"],
+    "1 file changed +120 −7 since main (845dc49), all committed" + "Review changesCommitted" + "README.md" + "+29 −6"],
 ] as [WorktreeChanges, string][])("the panel says what it knows: %j", async (answer, words) => {
   const { asked, panel, text, button } = changesRoom(answer);
   button().click();
@@ -8063,6 +8063,14 @@ test("a file's row leaves out a count of zero, and one with no counts has its wo
   await settleChatDialog();
   expect(text("li")).toEqual(["newnew+2", "gonedeleted−3", "both+1 −1", "movedrenamed", "modechanged", "largenew"]);
   expect(text("[data-changes-summary]")[0]).toStartWith("+2 −0 since main");
+});
+
+test("kept review comments leave a way back when there are no changes", async () => {
+  window.sessionStorage.setItem("lanehouse.review.draft." + id + "." + id, JSON.stringify({ comments: [{}, {}] }));
+  const { host, panel } = changesRoom({ ...someChanges, files: 0, uncommitted: 0, uncounted: undefined, list: [] });
+  named(host, "Changes, 2 review comments").click();
+  await settleChatDialog();
+  expect(named(panel()!, "Review changes · 2 comments").textContent).toContain("2 comments");
 });
 
 test("two files with the same shown name leave no old row behind", async () => {

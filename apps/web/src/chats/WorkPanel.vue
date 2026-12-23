@@ -4,14 +4,22 @@ import { X } from "lucide-vue-next";
 import type { ChangedFile } from "@lanehouse/contracts";
 import type { Chat } from "./model.ts";
 import { useChangesOf, type Changes } from "./use-changes.ts";
+import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 
 // The work panel beside a lane's chat; on a phone it has the chat's place. It is there at once, and git
 // fills it in. File names come from the lane: they are plain text here, already made visible by the server.
 // `named`: in a split, which of the two chats this is about.
 const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?: boolean }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string] }>();
 const panel = ref<HTMLElement>();
-defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement) });
+const reviewButton = ref<HTMLButtonElement>();
+function focusReview(path?: string, index?: number) {
+  const file = path === undefined ? undefined :
+    [...panel.value?.querySelectorAll<HTMLButtonElement>("button.path") ?? []].find((button) => button.title === path &&
+      (index === undefined || button.dataset.index === String(index)));
+  (file ?? reviewButton.value)?.focus({ preventScroll: true });
+}
+defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement), focusReview });
 
 const read = useChangesOf(() => props.changes, () => [props.chat], () => props.live, true);
 function focusIn(event: FocusEvent) {
@@ -21,6 +29,7 @@ function focusIn(event: FocusEvent) {
 const reading = computed(() => props.changes.reading.value === props.chat.worktreeId);
 const answer = computed(() => props.changes.answers.get(props.chat.worktreeId));
 const data = computed(() => answer.value?.state === "read" ? answer.value : undefined);
+const kept = computed(() => readReviewDraft(reviewDraftKey(props.chat.id, props.chat.worktreeId)).comments.length);
 const plural = (count: number) => `${count} ${count === 1 ? "file" : "files"}`;
 const since = computed(() => {
   const base = data.value?.base;
@@ -87,12 +96,17 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
         <p v-if="!data.base" class="quiet">Lanehouse did not make this folder, so only what is not committed shows here.</p>
         <p v-if="data.shared" class="quiet">Other chats use this folder too, so some changes may not be from this one.</p>
         <p v-if="data.list.some(doubtful)" class="quiet">A filter from your git settings applies to some touched files. Lanehouse runs no filter to read, so it cannot say whether they changed.</p>
+      </template>
+      <button v-if="data?.list.length || kept" ref="reviewButton" class="chats-ghost again" type="button" :disabled="!live"
+        @click="emit('review')">Review changes{{ kept ? " · " + kept + (kept === 1 ? " comment" : " comments") : "" }}</button>
+      <template v-if="data">
         <section v-for="group in groups" :key="group.label" :aria-label="group.label">
           <h4>{{ group.label }}</h4>
           <ul>
             <li v-for="(file, i) in group.files" :key="i">
               <!-- A long name is cut at its start: its end says which file it is. -->
-              <span class="path" dir="rtl" :title="file.path"><bdi dir="ltr">{{ file.path }}</bdi></span>
+              <button type="button" class="path" dir="rtl" :title="file.path" :disabled="!live" :data-index="data.list.indexOf(file)"
+                @click="emit('review', file.path, data.list.indexOf(file), data.pathKeys?.[data.list.indexOf(file)])"><bdi dir="ltr">{{ file.path }}</bdi></button>
               <span v-if="word(file)" class="word">{{ word(file) }}</span>
               <span v-if="file.added || file.deleted" class="counts"><span v-if="file.added" class="added">+{{ file.added }}</span>{{ file.added && file.deleted ? " " : "" }}<span v-if="file.deleted" class="deleted">−{{ file.deleted }}</span></span>
             </li>
@@ -126,7 +140,8 @@ section { margin-block-start: var(--chats-space-12); }
 h4 { margin-block-end: 2px; color: var(--muted); font-size: var(--chats-text-meta); font-weight: 600; }
 ul { margin: 0; padding: 0; list-style: none; }
 li { display: flex; align-items: baseline; gap: var(--chats-space-8); min-width: 0; padding-block: 6px; }
-.path { flex: 1; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.path { flex: 1; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
+.path:hover { text-decoration: underline; }
 .word { flex: none; color: var(--muted); font-size: var(--chats-text-small); }
 .counts { flex: none; font: var(--chats-text-small) var(--mono); }
 .added { color: var(--green); }

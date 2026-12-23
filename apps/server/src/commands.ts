@@ -5,14 +5,14 @@ import { safeParse } from "valibot";
 import {
   CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, RootSchema, TERMINAL_FRAME_BYTES,
   type Agent, type ChatActivityFrame, type ChatProfile, type ChatSettings, type ChatView, type Command, type ErrorCode,
-  type Grid, type Receipt, type Session, type Status, type Terminal, type WorktreeChanges,
+  type Grid, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode, type Session, type Status, type Terminal, type WorktreeChanges,
 } from "../../../packages/contracts/src/index.ts";
 import { HolderFault, matchingDescriptor, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
 import type { StateStore } from "./store.ts";
 import { accountLoginShell, loginShell } from "./terminal-environment.ts";
 import { createSession, isWithinWorkspace } from "./workspace.ts";
 import {
-  checkWorktreeFolders, createWorktree, gitSafeArgs, keptWorktreeDetail, probeGit, readChanges, recoverWorktrees, removeWorktreeFolder, rollbackWorktree,
+  checkWorktreeFolders, createWorktree, gitSafeArgs, keptWorktreeDetail, probeGit, readChanges, readReview, recoverWorktrees, removeWorktreeFolder, rollbackWorktree,
   WorktreeError,
   type CreatedWorktree, type GitProbe,
 } from "./worktrees.ts";
@@ -605,14 +605,16 @@ export class CommandService {
   }
 
   /** Read-only, for the page's Changes. The page names a row; the folder comes from it. */
-  async worktreeChanges(worktreeId: string, signal: AbortSignal): Promise<WorktreeChanges> {
+  worktreeChanges(worktreeId: string, signal: AbortSignal): Promise<WorktreeChanges>;
+  worktreeChanges(worktreeId: string, signal: AbortSignal, review: { view: ReviewViewMode; file?: ReviewSelection }): Promise<ReviewResult>;
+  async worktreeChanges(worktreeId: string, signal: AbortSignal, review?: { view: ReviewViewMode; file?: ReviewSelection }) {
     const worktree = this.store.get("worktree", worktreeId);
     const workspace = worktree && this.workspaceFor(worktree.projectId, worktree.id);
     if (this.closed || !worktree || !workspace || worktree.state === "creating" || worktree.state === "removed" ||
         !this.workspaceAllowed(workspace) || this.removingFolder(workspace)) return { state: "unavailable" };
-    return readChanges(worktree, workspace.projectRoot, {
-      signal: AbortSignal.any([signal, this.gitAbort.signal]), shared: this.store.worktreeSessions(worktree.id).length > 1,
-    });
+    const stop = AbortSignal.any([signal, this.gitAbort.signal]);
+    return review ? readReview(worktree, workspace.projectRoot, review.view, review.file, stop) :
+      readChanges(worktree, workspace.projectRoot, { signal: stop, shared: this.store.worktreeSessions(worktree.id).length > 1 });
   }
 
   /** A stat when Peek opens a worktree chat; the roster carries any change. */

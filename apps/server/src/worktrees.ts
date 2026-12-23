@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { type FileHandle, mkdir, open, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { CHANGED_FILES_LIMIT, CHANGED_PATH_UNITS, LABEL_MAX_LENGTH, type ChangedFile, type ErrorCode, type Worktree, type WorktreeChanges } from "../../../packages/contracts/src/index.ts";
+import { CHANGED_FILES_LIMIT, CHANGED_PATH_UNITS, LABEL_MAX_LENGTH, REVIEW_LINES_LIMIT, type ChangedFile, type ErrorCode, type ReviewResult, type ReviewSelection, type ReviewViewMode, type Worktree, type WorktreeChanges } from "../../../packages/contracts/src/index.ts";
+import { reviewEnvName, reviewSecretName } from "./agents/secret-paths.ts";
 import type { StateStore } from "./store.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 
@@ -34,7 +35,7 @@ export class WorktreeError extends Error {
 }
 
 export type CreatedWorktree = { worktree: Worktree; created: boolean };
-type Git = { code: number; stdout: string; stderr: string };
+type Git = { code: number; stdout: string; stderr: string; tooLarge?: true };
 type ClaimFolder = (folder: string) => (() => void) | undefined;
 
 /** Branch slug from the chat name: lower-case words joined by dashes, at most 24 characters. */
@@ -603,14 +604,24 @@ const NEW_FILE_BYTES = 1024 * 1024;
 // Lines are counted on the server's one thread, at every read.
 const NEW_FILES_BYTES = 20 * 1024 * 1024;
 type Change = Omit<ChangedFile, "path">;
+const REVIEW_BYTES = 200_000;
+type ChangesOptions = { signal?: AbortSignal; limit?: number; shared?: boolean };
+type Review = { view: ReviewViewMode; file?: ReviewSelection };
+
+export async function readReview(worktree: Worktree, projectRoot: string, view: ReviewViewMode, file?: ReviewSelection, signal?: AbortSignal): Promise<ReviewResult> {
+  const result = await readChanges(worktree, projectRoot, { signal, review: { view, file } });
+  return result.state === "unavailable" ? { state: "unavailable" } : result;
+}
 
 /**
  * What a chat's folder changed, for the page. In a worktree Lanehouse made: everything since its branch
  * and its base last met, committed or not. In any other folder there is no such point, so only what is not committed, and
  * only under that folder. Never throws. `signal`: the page is gone. `limit`: for the whole read.
  */
+export function readChanges(worktree: Worktree, projectRoot: string, options: ChangesOptions & { review: Review }): Promise<ReviewResult>;
+export function readChanges(worktree: Worktree, projectRoot: string, options?: ChangesOptions): Promise<WorktreeChanges>;
 export async function readChanges(worktree: Worktree, projectRoot: string,
-  { signal, limit = GIT_MS, shared }: { signal?: AbortSignal; limit?: number; shared?: boolean } = {}): Promise<WorktreeChanges> {
+  { signal, limit = GIT_MS, shared, review }: ChangesOptions & { review?: Review } = {}): Promise<WorktreeChanges | ReviewResult> {
   const own = worktree.origin === "lanehouse" && worktree.checkout && worktree.baseCommit ? { checkout: worktree.checkout, baseCommit: worktree.baseCommit } : undefined;
   const folder = own?.checkout ?? worktree.root;
   const presence = folderPresence(folder);
@@ -620,10 +631,10 @@ export async function readChanges(worktree: Worktree, projectRoot: string,
   const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const reads = newReads({ stop });
   let named: string[] = [];
-  const run = async (args: string[], input?: string) => {
+  const run = async (args: string[], input?: string, outputLimit?: number) => {
     stop.throwIfAborted();
-    const result = await (own ? checkoutGit(reads, projectRoot, folder, [...NO_MAINTENANCE, ...args], GIT_MS, undefined, input)
-      : git(reads, folder, [...named, ...NO_MAINTENANCE, ...args], GIT_MS, undefined, repoOf(folder), undefined, input));
+    const result = await (own ? checkoutGit(reads, projectRoot, folder, [...NO_MAINTENANCE, ...args], GIT_MS, undefined, input, outputLimit)
+      : git(reads, folder, [...named, ...NO_MAINTENANCE, ...args], GIT_MS, undefined, repoOf(folder), undefined, input, outputLimit));
     stop.throwIfAborted();
     return result;
   };
@@ -646,7 +657,8 @@ export async function readChanges(worktree: Worktree, projectRoot: string,
       if (!repo) throw new WorktreeError("WORKTREE_FAILED", "Lanehouse could not find the git folder.");
       named = ["--git-dir", repo.gitDir, "--work-tree", top];
     }
-    const from = own ? await comparePoint(run, worktree.baseRef, own.baseCommit) : "HEAD";
+    const from = own && review?.view !== "uncommitted" ? await comparePoint(run, worktree.baseRef, own.baseCommit)
+      : review ? (await must(["rev-parse", "--verify", "HEAD^{commit}"])).trim() : "HEAD";
     const elsewhere = own && await headElsewhere(run, worktree.branch);
     const here = own ? [] : ["."];
     const counts = ["--raw", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=dirty"];
@@ -674,14 +686,111 @@ export async function readChanges(worktree: Worktree, projectRoot: string,
     }
     const sum = (key: "added" | "deleted") => sorted.reduce((total, [, change]) => total + (change[key] ?? 0), 0);
     const unknown = sorted.filter(([, { change }]) => change === "unchecked").length;
+    const list = fitList(first);
+    if (review) return await readReviewFile({ review, top, from, sorted, list, entries, listed, added, doubted, run });
+    const pathKeys = new Set(list.map(({ path }) => path)).size < list.length
+      ? first.slice(0, list.length).map(([path]) => reviewPathKey(path)) : undefined;
     return { state: "read", ...(own && { base: { ...(worktree.baseRef && worktree.baseRef !== "HEAD" && { ref: visibleName(worktree.baseRef) }), commit: from.slice(0, 7) } }),
       ...(shared && { shared: true as const }), ...(elsewhere && { elsewhere }), ...(unknown && { unchecked: unknown }), files: sorted.length - unknown, uncommitted: sorted.filter(([, { uncommitted }]) => uncommitted).length,
-      ...(uncounted && { uncounted }), added: sum("added"), deleted: sum("deleted"), list: fitList(first) };
+      ...(uncounted && { uncounted }), ...(pathKeys && { pathKeys }), added: sum("added"), deleted: sum("deleted"), list };
   } catch (error) {
     if (deadline.aborted) return { state: "unavailable", detail: "Git took too long." };
     const reason = error instanceof WorktreeError ? error.detail ?? error.code : "Git did not run.";
     return { state: "unavailable", detail: shownText(reason) };
   }
+}
+
+type ReviewRead = {
+  review: Review; top: string; from: string;
+  sorted: [string, Change][]; list: ChangedFile[]; entries: ReturnType<typeof diffEntries>;
+  listed: Listed; added: Set<string>; doubted: string[];
+  run: (args: string[], input?: string, outputLimit?: number) => Promise<Git>;
+};
+const reviewPathKey = (path: string) => digest(path).slice(0, 24);
+
+async function readReviewFile({ review, top, from, sorted, list, entries, listed, added, doubted, run }: ReviewRead): Promise<ReviewResult> {
+  const paths = sorted.slice(0, list.length).map(([path]) => path);
+  const oldNames = new Map(listed.map(({ path, from }) => [path, from]));
+  const rows = list.map((row, index) => {
+    const path = paths[index]!;
+    return { ...row, pathKey: reviewPathKey(path),
+      ...([path, entries.get(path)?.from, oldNames.get(path)].some((name) => name && reviewSecretName(name)) && { protected: true as const }) };
+  });
+  const inventory = digest(JSON.stringify([review.view, from, rows, paths.map((path) => [path, entries.get(path)?.from, oldNames.get(path)])]));
+  const file = review.file;
+  if (!file) return { state: "list", inventory, list: rows, ...(sorted.length > rows.length && { more: true }) };
+  const row = rows[file.index];
+  if (!row || inventory !== file.inventory) return { state: "stale" };
+  if (row.protected) return { state: "protected" };
+  const path = paths[file.index]!;
+  const entry = entries.get(path);
+  const previous = row.change === "renamed" ? entry?.from ?? oldNames.get(path) : undefined;
+  const metadata = previous ? { previousPath: changedPathName(previous) } : {};
+  const names = [...new Set([path, entry?.from].filter((name): name is string => name !== undefined))];
+  const untracked = added.has(path);
+  const safety = () => names.map((name) => reviewFileState(top, name, untracked));
+  const before = safety();
+  if (entry?.special || row.unchecked || row.change === "unchecked" || before.includes("unavailable")) return { state: "unavailable" };
+  if (row.binary) return { state: "binary", ...metadata };
+  if (before.includes("too_large")) return { state: "too_large" };
+  if (untracked) return reviewUntracked(top, path, file.offset);
+  const patch = await run(["-c", "diff.suppressBlankEmpty=false", "diff", "--patch", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+    "--ignore-submodules=dirty", ...(doubted.includes(path) ? ["--cached"] : []), from, "--",
+    ...names.map((name) => ":(top,literal)" + name)], undefined, REVIEW_BYTES);
+  if (safety().includes("unavailable") || (patch.code !== 0 && !patch.tooLarge)) return { state: "unavailable" };
+  if (patch.tooLarge) return { state: "too_large" };
+  const page = reviewPatch(patch.stdout, file.offset);
+  return page.state === "patch" || page.state === "binary" ? { ...page, ...metadata } : page;
+}
+
+// Missing paths are valid for deletions; existing components must be ordinary directories and a regular file.
+function reviewFileState(top: string, path: string, sizeLimit = false) {
+  let name = top;
+  const parts = path.split("/");
+  for (const [index, part] of parts.entries()) {
+    if (!part || part === "." || part === ".." || part.includes("\uFFFD")) return "unavailable";
+    name = join(name, part);
+    const stat = lstatSync(name, { throwIfNoEntry: false });
+    if (!stat) return "missing";
+    if (index < parts.length - 1 ? !stat.isDirectory() : !stat.isFile()) return "unavailable";
+    if (sizeLimit && stat.isFile() && stat.size > REVIEW_BYTES) return "too_large";
+  }
+  return "regular";
+}
+
+async function reviewUntracked(top: string, path: string, offset: number): Promise<ReviewResult> {
+  const bytes = await readNewFile(top, path, { bytes: REVIEW_BYTES }, REVIEW_BYTES);
+  if (!bytes || reviewFileState(top, path) !== "regular") return { state: "unavailable" };
+  if (bytes.subarray(0, 8000).includes(0)) return { state: "binary" };
+  const lines = patchLines(bytes.toString());
+  if (!lines.length) return reviewPatch("", offset);
+  if (lines.length > REVIEW_LINES_LIMIT) return { state: "too_large" };
+  const marker = bytes.at(-1) === 10 ? [] : ["\\ No newline at end of file"];
+  return reviewPatch(["@@ -0,0 +1," + lines.length + " @@", ...lines.map((line) => "+" + line), ...marker].join("\n"), offset);
+}
+
+function patchLines(text: string) {
+  return text ? text.replace(/\n$/u, "").split("\n") : [];
+}
+
+function reviewPatch(patch: string, offset: number): ReviewResult {
+  const raw = patchLines(patch);
+  if (raw.length > REVIEW_LINES_LIMIT + (raw.at(-1) === "\\ No newline at end of file" ? 2 : 1)) return { state: "too_large" };
+  if (patch.includes("\0") || raw.some((line) => line.startsWith("Binary files "))) return { state: "binary" };
+  if (offset > raw.length) return { state: "stale" };
+  const lines: string[] = [];
+  let used = 0;
+  for (const line of raw.slice(offset)) {
+    const chars = [...line];
+    const visible = chars.slice(0, 1_200).join("").replace(/(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, visibleName)
+      + (chars.length > 1_200 ? "…" : "");
+    const bytes = Buffer.byteLength(JSON.stringify(visible)) + 1;
+    if (lines.length >= REVIEW_LINES_LIMIT || used + bytes > CHANGES_LIST_BYTES) break;
+    used += bytes;
+    lines.push(visible);
+  }
+  const next = offset + lines.length;
+  return { state: "patch", hash: digest(patch), lines, ...(next < raw.length && { next }) };
 }
 
 // Puts what the index says of these files in place of what the folder says. Each of the two may see a move the other does
@@ -708,7 +817,7 @@ function mergeChanges(diff: ReturnType<typeof diffEntries>, status: Listed, unch
   const changes = new Map<string, Change>();
   const added = new Set<string>();
   const uncommitted = new Set(status.map(({ path }) => path));
-  for (const [path, { counted, unread: _unread, from: _from, ...change }] of diff) {
+  for (const [path, { counted, unread: _unread, from: _from, special: _special, ...change }] of diff) {
     // Only its times differ: git lists it, and counts nothing.
     if (counted || uncommitted.has(path)) changes.set(path, change);
   }
@@ -747,15 +856,17 @@ const KINDS: Record<string, ChangedFile["change"]> = { A: "new", C: "new", D: "d
 // rename; an id of zeros is a file git did not read, since its times differ from the index. Then "<added>\t<deleted>\t<path>", where a rename has an empty path and two more fields. A binary file has "-".
 function diffEntries(output: string) {
   const fields = output.split("\0");
-  const entries = new Map<string, Change & { counted?: true; unread?: boolean; from?: string }>();
+  const entries = new Map<string, Change & { counted?: true; unread?: boolean; from?: string; special?: true }>();
   let i = 0;
   while (fields[i]?.startsWith(":")) {
-    const [, , , id, kind] = fields[i]!.split(" ");
+    const [oldMode, newMode, , id, kind] = fields[i]!.slice(1).split(" ");
     const letter = kind![0]!;
     const path = fields[i + ("RC".includes(letter) ? 2 : 1)]!;
     const from = letter === "R" ? fields[i + 1] : undefined;
     // An unmerged file comes twice.
-    if (entries.get(path)?.change !== "conflict") entries.set(path, { change: KINDS[letter] ?? "changed", unread: /^0+$/u.test(id!), ...(from && { from }) });
+    const special = [oldMode, newMode].some((mode) => mode === "120000" || mode === "160000");
+    if (entries.get(path)?.change !== "conflict") entries.set(path, { change: KINDS[letter] ?? "changed", unread: /^0+$/u.test(id!),
+      ...(from && { from }), ...(special && { special: true }) });
     i += "RC".includes(letter) ? 3 : 2;
   }
   while (fields[i]) {
@@ -770,12 +881,16 @@ function diffEntries(output: string) {
 }
 
 // Names cut to their end, where the file's own name is, then made visible, so an escape is never split.
+function changedPathName(path: string) {
+  const characters = [...path];
+  return visibleName(characters.length > CHANGED_PATH_UNITS ? "…" + characters.slice(1 - CHANGED_PATH_UNITS).join("") : path);
+}
+
 function fitList(changes: readonly (readonly [string, Change])[]) {
   const list: ChangedFile[] = [];
   let bytes = 0;
   for (const [path, change] of changes) {
-    const characters = [...path];
-    const row = { path: visibleName(characters.length > CHANGED_PATH_UNITS ? `…${characters.slice(1 - CHANGED_PATH_UNITS).join("")}` : path), ...change };
+    const row = { path: changedPathName(path), ...change };
     bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
     if (bytes > CHANGES_LIST_BYTES) break;
     list.push(row);
@@ -790,25 +905,30 @@ function fitList(changes: readonly (readonly [string, Change])[]) {
  * Otherwise undefined.
  */
 export async function newFileLines(top: string, path: string, room = { bytes: NEW_FILES_BYTES }): Promise<number | "binary" | undefined> {
-  if (/(^|\/)\.env|\.env$/iu.test(path)) return;
+  if (reviewEnvName(path)) return;
+  const text = await readNewFile(top, path, room, NEW_FILE_BYTES);
+  if (!text) return;
+  if (text.subarray(0, 8000).includes(0)) return "binary";
+  let lines = text.length && text.at(-1) !== 10 ? 1 : 0;
+  for (let at = text.indexOf(10); at >= 0; at = text.indexOf(10, at + 1)) lines++;
+  return lines;
+}
+
+async function readNewFile(top: string, path: string, room: { bytes: number }, limit: number) {
   let file: FileHandle | undefined;
   try {
     const name = join(top, path);
+    if (!lstatSync(name, { throwIfNoEntry: false })?.isFile()) return;
     file = await open(name, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = await file.stat();
-    if (!opened.isFile() || opened.size > Math.min(NEW_FILE_BYTES, room.bytes)) return;
+    if (!opened.isFile() || opened.size > Math.min(limit, room.bytes)) return;
     const folder = await realpath(dirname(name));
     const there = lstatSync(join(folder, basename(name)));
     if (!isWithinWorkspace(await realpath(top), folder) || there.ino !== opened.ino || there.dev !== opened.dev) return;
     room.bytes -= opened.size;
     const bytes = Buffer.alloc(opened.size);
     const { bytesRead } = await file.read(bytes, 0, opened.size, 0);
-    const text = bytes.subarray(0, bytesRead);
-    // As git tells a binary file: a NUL near its start.
-    if (text.subarray(0, 8000).includes(0)) return "binary";
-    let lines = text.length && text.at(-1) !== 10 ? 1 : 0;
-    for (let at = text.indexOf(10); at >= 0; at = text.indexOf(10, at + 1)) lines++;
-    return lines;
+    return bytes.subarray(0, bytesRead);
   } catch {
     return;
   } finally {
@@ -989,9 +1109,9 @@ function laneGitDirs(common: string) {
 
 // A lane checkout's git command, run with its registered git dir and the project's common dir. A checkout whose
 // registered git dir is missing or changed fails (worktreeRepo).
-async function checkoutGit(reads: ConfigReads, projectRoot: string, checkout: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, input?: string) {
+async function checkoutGit(reads: ConfigReads, projectRoot: string, checkout: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, input?: string, outputLimit?: number) {
   const repo = worktreeRepo(projectRoot, checkout);
-  return git(reads, checkout, ["--git-dir", repo.gitDir, "--work-tree", checkout, ...args], timeout, abort, repo, undefined, input);
+  return git(reads, checkout, ["--git-dir", repo.gitDir, "--work-tree", checkout, ...args], timeout, abort, repo, undefined, input, outputLimit);
 }
 
 // The submodules in a checkout's index (mode 160000) and the nested repositories git status lists
@@ -1042,7 +1162,7 @@ function real(path: string) {
   }
 }
 
-async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, repo = repoOf(cwd), laneGitDir?: string, input?: string): Promise<Git> {
+async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, repo = repoOf(cwd), laneGitDir?: string, input?: string, outputLimit?: number): Promise<Git> {
   // Git reads a commondir file in any git dir, the main checkout's .git included, and a Claude lane may
   // write that .git. One there makes every git command in the main checkout read a config the lane chose (its filters
   // run on checkout and status). Lanehouse refuses, so you hear of it, and pins the common dir it worked out itself for
@@ -1074,7 +1194,7 @@ async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GI
     throw new WorktreeError("WORKTREE_FAILED", shortDetail(
       `Lanehouse found a symbolic link in the repository's git folder (${link}), so it ran no git command there.`));
   }
-  const result = await spawnGit(cwd, [...gitSafeArgs(), ...hooksOff, ...readOnly, ...args], env, timeout, only?.stop ?? abort, input, only && "SIGKILL");
+  const result = await spawnGit(cwd, [...gitSafeArgs(), ...hooksOff, ...readOnly, ...args], env, timeout, only?.stop ?? abort, input, only && "SIGKILL", outputLimit);
   await gitHooksForTests.around?.(args, "after");
   const linkAfter = repo && linkInRepo(repo);
   if (linkAfter) {
@@ -1168,19 +1288,46 @@ async function readConfig(cwd: string, repo: Repo | undefined, env: Record<strin
 }
 
 // Argv only, a stripped environment and a deadline, the same way as the git common dir probe.
-async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string, killSignal?: NodeJS.Signals): Promise<Git> {
+async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string, killSignal?: NodeJS.Signals, outputLimit?: number): Promise<Git> {
   const child = Bun.spawn(["git", ...argv], {
     cwd, stdin: input === undefined ? "ignore" : new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe",
     signal: abort ? AbortSignal.any([AbortSignal.timeout(timeout), abort]) : AbortSignal.timeout(timeout), env, killSignal,
   });
-  const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const overflow: Pick<Git, "tooLarge"> = {};
+  const stopOutput = () => { overflow.tooLarge = true; child.kill("SIGKILL"); };
+  const output = outputLimit === undefined
+    ? Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+    : Promise.all([limitedGitOutput(child.stdout, outputLimit, stopOutput, REVIEW_LINES_LIMIT + 1),
+      limitedGitOutput(child.stderr, 8_192, stopOutput)]);
   const code = await child.exited;
   // A hook that git started can outlive a killed git and keep its pipes open; stop reading soon after git exits.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const [stdout, stderr] = await Promise.race([
     output, new Promise<[string, string]>((resolve) => { timer = setTimeout(() => resolve(["", ""]), OUTPUT_AFTER_EXIT_MS); }),
   ]).finally(() => clearTimeout(timer));
-  return { code, stdout, stderr };
+  return { code, stdout, stderr, ...overflow };
+}
+
+async function limitedGitOutput(stream: ReadableStream<Uint8Array>, limit: number, stop: () => void, lineLimit = Infinity) {
+  const output = Buffer.alloc(limit);
+  let used = 0;
+  let lines = 0;
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return output.toString("utf8", 0, used);
+      for (const byte of value) if (byte === 10) lines++;
+      if (used + value.byteLength > limit || lines > lineLimit) {
+        stop();
+        return "";
+      }
+      output.set(value, used);
+      used += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
 }
 
 // The second confirm says where the changes are, by top-level file or folder in git's order: the first three,
