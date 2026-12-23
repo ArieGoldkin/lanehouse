@@ -133,7 +133,6 @@ type Runtime = {
   permissionMode?: string;
   fullAccess: boolean;
   fullAccessMode?: "bypassPermissions" | "auto";
-  lanehouseTurnId?: string;
   models?: ClaudeModelCatalog | null;
   cancelModelDiscovery?: () => void;
   catalog?: ChatCommandCatalog;
@@ -678,9 +677,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (room.runtime) return "UNAVAILABLE";
   }
 
-  canInheritFullAccess(agentId: string, turnId?: string) {
+  canInheritFullAccess(agentId: string) {
     const runtime = this.rooms.get(agentId)?.runtime;
-    if (turnId && runtime?.lanehouseTurnId !== turnId) return false;
     return !runtime || (!runtime.closing && runtime.fullAccess && !!runtime.fullAccessMode);
   }
 
@@ -908,7 +906,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         runtime = this.open(room, cwd, resume, turn.settings, turn.effort);
       } catch (error) {
         if (turn.settings?.mode !== "bypass") throw error;
-        return this.refuseTurn(room, turn, accessRefusal(error instanceof Error ? error.message : ""));
+        return this.refuseTurn(room, turn, ACCESS_REFUSED);
       }
       turn.submitted = false;
       if (runtime.fullAccess || room.checkAccess) {
@@ -965,7 +963,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return true;
     } catch {
       if (this.active(room, turn) && !turn.interrupt) {
-        this.refuseTurn(room, turn, review ? AUTO_REFUSED : runtime.fullAccess ? accessRefusal(runtime.startup.stderr) : ISOLATION_REFUSED);
+        this.refuseTurn(room, turn, review ? AUTO_REFUSED : runtime.fullAccess ? ACCESS_REFUSED : ISOLATION_REFUSED);
         void this.release(room, runtime, true);
       }
       return false;
@@ -975,7 +973,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   private push(room: Room, runtime: Runtime, turn: Turn, text: string) {
-    runtime.lanehouseTurnId = turn.id;
     room.timeline.approvalTurn = turn.approvals || runtime.fullAccess ? turn.id : undefined;
     if (runtime.initialized) {
       this.watchTurn(room, runtime);
@@ -1980,14 +1977,6 @@ function fullAccessReview(value: unknown): ChatView["accessReview"] {
     return source.source === "policySettings" && disabled(source.settings);
   })) return "policy";
   return disabled(effective) ? "settings" : undefined;
-}
-
-function accessRefusal(stderr: string) {
-  if (/disableBypassPermissionsMode|bypass.{0,35}disabled/iu.test(stderr))
-    return "Claude settings turned off running without checks. Retry to check Auto or choose another mode. Your draft was kept.";
-  if (/skipDangerousModePermissionPrompt|accept.{0,45}(?:disclaimer|bypass)/iu.test(stderr))
-    return "Claude needs its one-time Full access confirmation in a terminal. Accept it there and retry, or choose Ask permissions. Your draft was kept.";
-  return ACCESS_REFUSED;
 }
 
 function busy(runtime: Runtime) {

@@ -72,6 +72,7 @@ const copied = ref("");
 const interruptPending = ref(false);
 const interruptFeedback = ref("");
 const settingsPending = ref(false);
+const composerFeedback = ref("");
 const settingsError = ref("");
 const confirmRetry = ref(false);
 const cancelRetryButton = ref<HTMLButtonElement>();
@@ -815,6 +816,8 @@ function submit(retry = false) {
   if (!view.value || !allowed || props.draft.composing) return;
   confirmRetry.value = false;
   interruptFeedback.value = "";
+  settingsError.value = "";
+  composerFeedback.value = "";
   // A note about an earlier queued message must not hide what happens to this one.
   queueError.value = "";
   const treatment = retry ? undefined : commandTreatment(props.draft.text);
@@ -961,6 +964,7 @@ function clearComposerNotices() {
   commandRefusal.value = undefined;
   confirmRetry.value = false;
   freshFeedback.value = "";
+  composerFeedback.value = "";
 }
 
 function rememberComposerEdit(before: string, edit: DraftEdit) {
@@ -1229,6 +1233,8 @@ const commandStatus = computed(() => {
         <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
+        <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
+        <span v-else-if="composerFeedback" class="composer-message" role="status" data-feedback="failed">{{ composerFeedback }}</span>
         <!-- With no queue yet there is no strip to carry the queue error. -->
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
@@ -1251,7 +1257,8 @@ const commandStatus = computed(() => {
             :disabled="!canDictate || ['checking', 'installing', 'stopping'].includes(voice.status.value)" @click="voice.activate">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>
-          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer" />
+          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer"
+            @held-send="composerFeedback = 'The reply just ended. Your draft was kept. Press Send again.'" />
         </div>
       </div>
     </form>

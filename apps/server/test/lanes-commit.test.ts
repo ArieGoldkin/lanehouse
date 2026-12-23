@@ -5,6 +5,7 @@ import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
+import { CommandService } from "../src/commands.ts";
 import { gitHooksForTests } from "../src/worktrees.ts";
 import { fakeRecords } from "./fake-app-server-log.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -79,6 +80,36 @@ async function codexLane(lead: Chat) {
 
 const tip = (branch: string) => git(world.root, "rev-parse", `refs/heads/${branch}`);
 const hookRan = () => existsSync(join(world.dir, "hook.log"));
+
+test("a completed sandboxed Codex lane commits after restart even though its process is gone", async () => {
+  const lead = await leadInGitProject();
+  const { id, worktree, branch } = await codexLane(lead);
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
+  const base = await tip(branch);
+  const original = CommandService.prototype.chatLastReply;
+  CommandService.prototype.chatLastReply = async () => { throw new Error("Fixture defers the report until restart"); };
+  try {
+    await writeFile(join(worktree, "finished.txt"), "Finished work.\n");
+    expect((await lanehouse(lead, "lane", "send", id, "finish")).code).toBe(EXIT.ok);
+    await waitForUnreportedTurn(id);
+    await world.launch.stop();
+  } finally {
+    CommandService.prototype.chatLastReply = original;
+  }
+  await world.start();
+  const report = await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
+  expect(report.out).toContain("Lanehouse committed");
+  expect(await tip(branch)).not.toBe(base);
+}, 30_000);
+
+async function waitForUnreportedTurn(id: string) {
+  using db = new Database(join(world.dir, "lanehouse.sqlite"));
+  const row = await until(async () => db.query<{ outcome: string; reported: number }, [string]>(`
+    SELECT chats.outcome, chats.turn_id IS links.report_turn_id AS reported FROM protocol_chats chats
+    JOIN agent_links links ON chats.agent_id = links.agent_id WHERE chats.agent_id LIKE ?`).get(id + "%"),
+  (value) => value?.outcome === "completed" && value.reported === 0);
+  expect(row?.outcome).toBe("completed");
+}
 
 test("a Full access Codex lane's own commit leaves no second commit or false failure on DONE", async () => {
   const lead = await leadInGitProject();

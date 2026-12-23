@@ -3,7 +3,6 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
-import { REPORTS_WAITING_TEXT } from "../src/roles/texts.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command } from "./wire-client.ts";
 
@@ -342,19 +341,23 @@ test("an upgrade counts every saved report as heard, so no old report is sent", 
 // Reports held for a chat whose last turn failed or was stopped wait there visibly, until the user writes.
 test("reports held after the lead's turn failed are said to be waiting, once, also after a restart", async () => {
   const { lead, id } = await heldOverRestart();
-  const waiting = await until(() => notices(lead), (all) => all.includes(REPORTS_WAITING_TEXT));
-  expect(waiting.filter((text) => text === REPORTS_WAITING_TEXT)).toHaveLength(1);
-  // More changes, and another report held for the same failed turn: still one notice.
+  const noticeFor = (laneId: string) => `A lane report is waiting. Open the lane's chat or use lanehouse lane read ${laneId}.`;
+  const first = noticeFor(id);
+  const waiting = await until(() => notices(lead), (all) => all.includes(first));
+  expect(waiting.filter((text) => text === first)).toHaveLength(1);
+  // More changes, and another report held for the same failed turn: one notice for each lane.
   const other = await startLane(lead, "STATUS: DONE another");
   await settled(other.lane);
   await world.openChat("Any change");
   await Bun.sleep(200);
-  expect((await notices(lead)).filter((text) => text === REPORTS_WAITING_TEXT)).toHaveLength(1);
+  const both = await notices(lead);
+  expect(both.filter((text) => text === first)).toHaveLength(1);
+  expect(both.filter((text) => text === noticeFor(other.id))).toHaveLength(1);
   expect(await reportsAbout(lead, id)).toEqual([]);
   // A restart forgets the notice with the chat's memory; it is said again.
   await restart();
-  await until(() => notices(lead), (all) => all.includes(REPORTS_WAITING_TEXT));
-  expect((await notices(lead)).filter((text) => text === REPORTS_WAITING_TEXT)).toHaveLength(1);
+  await until(() => notices(lead), (all) => all.includes(first));
+  expect((await notices(lead)).filter((text) => text === first)).toHaveLength(1);
   await talk(lead, "hello");
   await until(() => reportsAbout(lead, id), (all) => all.length === 1);
 });

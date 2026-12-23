@@ -6,6 +6,7 @@ import type {
 import { CHAT_APPROVAL_PAGE_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
   LABEL_MAX_LENGTH, slashCommandTreatment } from "../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../lanes/report-prompt.ts";
+import { parseReport } from "../lanes/report.ts";
 import type { StateStore } from "../store.ts";
 import type { Binding, BindingStopReason, CurrentBinding, QueuedMessage, SavedQuestion } from "./conversation-state.ts";
 import type { ChatClock } from "./claude/port.ts";
@@ -1303,6 +1304,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       if (turn.preparingFresh) this.store.conversations.dropFreshReservation(room.binding.agentId, turn.id);
       else {
         this.store.conversations.finish(room.binding.agentId, turn.id, outcome);
+        if (outcome === "completed" || turn.submitted) {
+          const reply = outcome === "completed" ? room.timeline.lastReply() : undefined;
+          this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
+            reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined);
+        }
         if (room.usage) this.store.conversations.saveUsage(room.binding.agentId, turn.id, room.usage);
         const agent = this.store.get("agent", room.binding.agentId);
         const session = agent && this.store.get("session", agent.sessionId);

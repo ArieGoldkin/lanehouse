@@ -38,7 +38,6 @@ export type CodexRuntime = CoreRuntime & {
   // The thread this process has loaded (started or resumed).
   threadId?: string;
   fullAccess?: boolean;
-  lanehouseTurnId?: string;
   // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
   // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
   thread: { model?: string; effort?: string; left: boolean };
@@ -258,7 +257,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     await this.thread(room, runtime, cwd, turn);
     if (!this.active(room, turn) || turn.interrupt) return;
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
-    runtime.lanehouseTurnId = turn.id;
     runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
@@ -353,16 +351,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return !!this.store.lanes.link(agentId);
   }
 
-  canInheritFullAccess(agentId: string, turnId?: string) {
+  canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
-    if (turnId && room?.runtime?.lanehouseTurnId !== turnId) return false;
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
       : !room?.runtime || (!room.runtime.closing && room.runtime.fullAccess === true);
-  }
-
-  completedWithSandbox(agentId: string, turnId: string) {
-    const room = this.rooms.get(agentId);
-    return room?.runtime?.lanehouseTurnId === turnId && room.runtime.fullAccess === false;
   }
 
   // A request from the app server: an approval becomes a card; anything else is declined.

@@ -122,7 +122,8 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await keyboardSelect("Fable 5.2");
     await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Ask permissions" }).waitFor();
 
-    const output = fileURLToPath(new URL("../../../state/screenshots/model-mode/", import.meta.url));
+    const output = shots ? join(shots, "model-mode")
+      : fileURLToPath(new URL("../../../state/screenshots/model-mode/", import.meta.url));
     await mkdir(output, { recursive: true });
     await picker.press("Enter");
     await menu.waitFor();
@@ -338,7 +339,8 @@ test("standalone chat sets Claude's effort from a row under the chosen model", a
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "hidden" });
 
-    const output = fileURLToPath(new URL("../../../state/screenshots/effort/", import.meta.url));
+    const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
+    const output = shots ? join(shots, "effort") : fileURLToPath(new URL("../../../state/screenshots/effort/", import.meta.url));
     await mkdir(output, { recursive: true });
     await picker.press("Enter");
     await menu.waitFor();

@@ -96,7 +96,6 @@ export const CUT_CAUSE_TEXT = { failed: "the turn failed", restart: "a Lanehouse
 export const WORKING_AGAIN_TEXT = "It is working again now.";
 
 // Shown in a chat whose last turn failed or was stopped while lane reports wait for it. Not sent to the agent.
-export const REPORTS_WAITING_TEXT = "Lane reports are waiting for this chat. Send any message here to receive them.";
 
 // The last wake before the user writes in this chat.
 export const LAST_WAKE_TEXT = `This is the last automatic report from this lane until the user writes in this chat. \`{lanehouse} lane list\` shows its

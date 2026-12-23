@@ -6862,6 +6862,7 @@ test("the menu and Send stay locked from a chat setting's receipt until the view
   await settle();
   await pick(item("High", row()!), "click");
   expect(sendButton().disabled).toBe(true);
+  expect(document.querySelector(".composer-message[role=status]")?.textContent).toContain("Applying chat settings");
   await ack();
   expect(item("Plan").getAttribute("aria-disabled")).toBe("true");
   expect(sendButton().disabled).toBe(true);
@@ -7122,11 +7123,33 @@ test("a press within half a second of a change of meaning does nothing", async (
   fill(composer(host), "Next");
   await settledButton(host);
   // The reply ends just as Queue is clicked: the click must not send.
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
   await update({ turn: { id, outcome: "completed" } });
-  button.click();
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
   expect(send).toHaveBeenCalledTimes(1);
   expect(commands).toEqual([]);
   expect(composer(host).value).toBe("Next");
+});
+
+test("a fresh click on Send after a Full access turn ends sends the draft immediately", async () => {
+  const { host, runtime, update, commands } = queuedRoom();
+  const send = mock(() => ({ id: crypto.randomUUID(), receipt: new Promise<never>(() => {}) }));
+  runtime.sendChat = send;
+  await update({ ...running, settings: { mode: "bypass" } });
+  fill(composer(host), "Next");
+  await nextTick();
+  const button = roundButton(host);
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+  await update({ turn: { id, outcome: "completed" } });
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  expect(send).not.toHaveBeenCalled();
+  expect(commands).toEqual([]);
+  expect(composer(host).value).toBe("Next");
+  await nextTick();
+  expect(host.querySelector(".composer-message[data-feedback=failed]")?.textContent).toContain("Your draft was kept");
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 test.each(["", "Typed"])("a Stop aimed at a reply that just ended does not stop the next queued one (text: '%s')", async (text) => {

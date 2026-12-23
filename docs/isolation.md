@@ -29,6 +29,9 @@ You can still send work to the lane from the page. The local launch token repres
 start a Full access lane for a Full access lead by leaving the mode out. Full access lanes handle their own commits.
 The lane row says when work remains uncommitted at **DONE**.
 
+A sandboxed lane can still wake the project's Full access lead with a report. The report is text written by the
+sandboxed agent. The lead reads it in a conversation that can use your files, logins and network.
+
 Claude runs with its own settings. If those settings turn off bypass permissions, Lanehouse asks Claude to use
 Auto, where Claude reviews risky steps itself. The chat and its picker disclose that review. If Claude refuses the
 required mode, Lanehouse keeps the message unsent. An explicit ask rule can still show a card in bypass mode,

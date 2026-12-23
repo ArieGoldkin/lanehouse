@@ -217,12 +217,8 @@ export class CommandService {
     return this.chats(target.agentId)?.view(target);
   }
 
-  canInheritFullAccess(agentId: string, turnId?: string) {
-    return this.chats(agentId)?.canInheritFullAccess(agentId, turnId) ?? false;
-  }
-
-  codexCompletedWithSandbox(agentId: string, turnId: string) {
-    return this.codexChats?.completedWithSandbox(agentId, turnId) ?? false;
+  canInheritFullAccess(agentId: string) {
+    return this.chats(agentId)?.canInheritFullAccess(agentId) ?? false;
   }
 
   chatCommandCatalog(target: Parameters<ClaudeChats["commandCatalog"]>[0]) {

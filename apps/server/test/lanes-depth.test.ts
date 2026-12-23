@@ -80,6 +80,10 @@ test("a sandboxed child's report waits while its parent lane is Full access", as
   await set(parent.lane, "bypass");
   await world.say(child.lane, "Report", "STATUS: DONE");
   expect((await lanehouse(lead, "lane", "read", child.id)).out).toContain("STATUS: DONE");
+  for (let i = 0; i < 2; i++) {
+    const shown = await world.wire((peer) => world.view(peer, parent.lane));
+    expect(shown.entries.filter(({ role, text }) => role === "notice" && text?.includes(`lane read ${child.id}`))).toHaveLength(1);
+  }
   const since = world.fake.queries.length;
   const before = world.fake.queries.filter((query) => query.options.persistSession !== false).length;
   await set(child.lane, "bypass");

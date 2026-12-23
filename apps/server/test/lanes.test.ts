@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CommandService } from "../src/commands.ts";
-import { LaneState } from "../src/lanes/lane-state.ts";
+import { LaneState, REPORT_LINE_SQL } from "../src/lanes/lane-state.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -328,7 +328,7 @@ test("a lane ending STATUS: NEEDS_CONTEXT is reported with its word, not ended w
 async function savedReport(lane: Chat, ms = 2000) {
   using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
   const read = () => db.query<{ turnId: string | null; report: string | null; line: string | null }, [string]>(
-    "SELECT report_turn_id AS turnId, report, report_line AS line FROM agent_links WHERE agent_id = ?").get(lane.agentId);
+    `SELECT report_turn_id AS turnId, report, (${REPORT_LINE_SQL}) AS line FROM agent_links links WHERE agent_id = ?`).get(lane.agentId);
   for (const end = Date.now() + ms; Date.now() < end && !read()?.turnId;) await Bun.sleep(20);
   return read();
 }
@@ -367,7 +367,7 @@ test("a newer turn that ends while an older turn's report is being read still ge
     release.resolve();
     using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
     const latest = () => db.query<{ saved: number; report: string | null; line: string | null }, [string]>(`
-      SELECT chats.turn_id IS links.report_turn_id AS saved, links.report AS report, links.report_line AS line
+      SELECT chats.turn_id IS links.report_turn_id AS saved, links.report AS report, (${REPORT_LINE_SQL}) AS line
       FROM protocol_chats chats JOIN agent_links links USING (agent_id) WHERE agent_id = ?`).get(lane.agentId);
     for (const end = Date.now() + 2000; Date.now() < end && !latest()?.saved;) await Bun.sleep(20);
     expect(latest()).toEqual({ saved: 1, report: "BLOCKED", line: "STATUS: BLOCKED second" });
@@ -396,7 +396,7 @@ test("a lane whose report read fails says so in the log once, with its id, until
     for (const end = Date.now() + 3000; Date.now() < end && !done();) await Bun.sleep(20);
   };
   using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
-  const saved = () => db.query<{ line: string | null }, [string]>("SELECT report_line AS line FROM agent_links WHERE agent_id = ?")
+  const saved = () => db.query<{ line: string | null }, [string]>(`SELECT (${REPORT_LINE_SQL}) AS line FROM agent_links links WHERE agent_id = ?`)
     .get(lane.agentId)?.line;
   try {
     await world.reply(lane, "STATUS: DONE one", before);
@@ -751,7 +751,7 @@ test("eight stale report reads in a row still end with the latest turn's report"
     }
     using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
     const latest = () => db.query<{ saved: number; line: string | null }, [string]>(`
-      SELECT chats.turn_id IS links.report_turn_id AS saved, links.report_line AS line
+      SELECT chats.turn_id IS links.report_turn_id AS saved, (${REPORT_LINE_SQL}) AS line
       FROM protocol_chats chats JOIN agent_links links USING (agent_id) WHERE agent_id = ?`).get(lane.agentId);
     for (const end = Date.now() + 3000; Date.now() < end && !latest()?.saved;) await Bun.sleep(20);
     expect(latest()).toEqual({ saved: 1, line: "STATUS: BLOCKED turn 9" });

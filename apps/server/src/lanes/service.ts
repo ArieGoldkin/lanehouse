@@ -8,7 +8,7 @@ import {
 import { CODEX_CHAT_PROFILE, type CommandContext, type CommandService } from "../commands.ts";
 import { reportPromptId } from "./report-prompt.ts";
 import { projectName, renderWake } from "../roles/notices.ts";
-import { REPORTS_WAITING_TEXT, WORKING_AGAIN_TEXT } from "../roles/texts.ts";
+import { WORKING_AGAIN_TEXT } from "../roles/texts.ts";
 import type { StateStore } from "../store.ts";
 import { checkWorktreeRemoval, commitLane, laneEvidence, readChanges, WorktreeError } from "../worktrees.ts";
 import { jsonSize, type SavedLaneDraft, type UnexpectedEnd } from "../agents/chat-core.ts";
@@ -38,7 +38,7 @@ function sameFolder(folder: string, other: string | undefined) {
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
 type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
-  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "codexCompletedWithSandbox">;
+  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
 // `tasks` is the folder for a Codex lane message too long for its prompt.
@@ -63,8 +63,8 @@ export class LaneService implements AgentVerbs {
   // the message's command id and the report's turn). Set before the message is sent (`sending` until the chat
   // answers), so the wake's own turn answering or closing the lane clears it even before that answer comes.
   private readonly owed = new Map<string, { commandId: string; reportTurnId: string; sending: boolean }>();
-  // The chats told that reports wait for them, with the ended turn they were told after (chat, then turn).
-  private readonly toldWaiting = new Map<string, string>();
+  // One waiting notice per report and recipient.
+  private readonly toldWaiting = new Map<string, { recipients: Set<string>; turnId: string }>();
   private readonly wakes = new Map<string, Map<string, number>>();
   // The lanes whose saved STOPPED report ended a turn that failed or a restart cut (lane, then that turn and its
   // cause). In memory only, like the cause itself: a STOPPED report saved before this launch is never passed on.
@@ -145,7 +145,12 @@ export class LaneService implements AgentVerbs {
         this.reconcile(laneId).catch((error: unknown) => {
           // A read that fails after its lane closed is not a failure of an open lane: nothing is logged
           // or kept for it.
-          if (this.stillOpen(laneId) === false) return;
+          if (this.closed || this.stillOpen(laneId) === false) return;
+          const link = this.store.lanes.link(laneId);
+          const report = link?.finished?.report;
+          const to = link && report?.line ? this.hears(link) : undefined;
+          const agent = to ? this.store.get("agent", to) : undefined;
+          if (agent && report) this.tellWaiting({ agentId: agent.id, sessionId: agent.sessionId }, laneId, report.turnId);
           const text = message(error);
           if (this.reportErrors.get(laneId) === text) return;
           this.reportErrors.set(laneId, text);
@@ -159,7 +164,7 @@ export class LaneService implements AgentVerbs {
   // and so does its last commit. One key lookup per logged lane, so an ordinary write with nothing logged reads nothing more.
   private forgetClosed() {
     for (const laneId of this.dirtyAtDone) if (this.stillOpen(laneId) === false) this.dirtyAtDone.delete(laneId);
-    for (const kept of [this.reportErrors, this.committed]) {
+    for (const kept of [this.reportErrors, this.committed, this.toldWaiting]) {
       for (const laneId of kept.keys()) if (this.stillOpen(laneId) === false) kept.delete(laneId);
     }
   }
@@ -691,12 +696,15 @@ export class LaneService implements AgentVerbs {
               cause);
             continue;
           }
-          const reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
+          const finished = lane.link.finished?.turnId === binding.turnId ? lane.link.finished : undefined;
+          const staged = finished?.report;
+          const reply = this.recovering && staged ? undefined
+            : await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
           // Only the ended turn's own reply makes its report. When the history does not reach that turn (a restart
           // before the transcript was written, or its rows were evicted), the turn ends without status: never an
           // earlier turn's report, and never a lane stuck in working.
           const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full)
-            : { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
+            : staged ?? { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
           // A Codex lane cannot commit (its sandbox denies .git), so its DONE work is committed here, once: only
           // the call that saved the report commits. The commit is queued before the report's delivery runs (a
           // microtask), so the report waits for it.
@@ -704,9 +712,8 @@ export class LaneService implements AgentVerbs {
           if (saved && report.report === "DONE" && report.line) {
             const agent = this.store.get("agent", laneId);
             const codex = agent?.profile === CODEX_CHAT_PROFILE.id;
-            const mode = agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode;
-            if (codex || mode === "bypass") this.queueCommit(laneId, binding.turnId, report.line,
-              codex && this.commands.codexCompletedWithSandbox(laneId, binding.turnId));
+            if (codex || saved.access === "full") this.queueCommit(laneId, binding.turnId, report.line,
+              codex && saved.access === "sandboxed");
           }
         }
         exhausted = true;
@@ -800,30 +807,31 @@ export class LaneService implements AgentVerbs {
   }
 
   // Inside store.write, and only while the chat is still on that ended turn with the same kind of outcome.
-  private saveReport(laneId: string, turnId: string, ended: "completed" | "failed", report: LaneReport, cause?: UnexpectedEnd): boolean {
-    let saved = false;
+  private saveReport(laneId: string, turnId: string, ended: "completed" | "failed", report: LaneReport, cause?: UnexpectedEnd) {
+    let saved: { access: LaneLink["reportAccess"] } | undefined;
     this.store.write(() => {
       const now = this.store.conversations.get(laneId);
       const link = this.store.lanes.link(laneId);
       if (!link || link.reportTurnId === turnId || now?.turnId !== turnId) return;
       if (ended === "completed" ? now.outcome !== "completed" : now.outcome === "running" || now.outcome === "completed") return;
-      this.store.lanes.saveReport(laneId, report);
-      saved = true;
+      const access = link.finished?.turnId === turnId ? link.finished.access : undefined;
+      this.store.lanes.saveReport(laneId, report, access);
+      saved = { access };
     });
-    if (!saved) return false;
+    if (!saved) return;
     // A commit note nobody heard moves to the newer report, so the lead still hears of that commit.
     const note = this.commitNotes.get(laneId);
     if (note && !note.heard) note.turnId = turnId;
     // A STOPPED report whose turn failed, or that a restart cut, is passed on once, as a report is.
     if (cause) this.cuts.set(laneId, { turnId, cause });
     else this.cuts.delete(laneId);
-    if (this.recovering) return true;
+    if (this.recovering) return saved;
     // Only the newest turn's report is passed on, and a turn with no STATUS line has none, unless it failed or a
     // restart cut it.
     if (report.line || cause) this.unheard.add(laneId);
     else this.unheard.delete(laneId);
     this.settle();
-    return true;
+    return saved;
   }
 
   // The chat that hears this lane's reports: the agent that started it while that agent controls it, else the
@@ -842,6 +850,7 @@ export class LaneService implements AgentVerbs {
       if (this.store.lanes.link(laneId)?.reportTurnId !== link.reportTurnId) return;
       this.unheard.delete(laneId);
       this.owed.delete(laneId);
+      this.toldWaiting.delete(laneId);
       if (link.reportTurnId) this.saveHeard(laneId, link.reportTurnId);
       const note = this.commitNotes.get(laneId);
       if (note && note.turnId === link.reportTurnId) note.heard = true;
@@ -866,12 +875,13 @@ export class LaneService implements AgentVerbs {
       this.owed.delete(laneId);
       const failed = status === "rejected" || status === "outcome_unknown";
       const link = this.store.lanes.link(laneId);
-      if (!failed) this.saveHeard(laneId, reportTurnId);
+      if (!failed) {
+        this.saveHeard(laneId, reportTurnId);
+        this.toldWaiting.delete(laneId);
+      }
       else if (link?.reportTurnId === reportTurnId && link.heardTurnId !== reportTurnId) this.unheard.add(laneId);
     }
     for (const laneId of this.unheard) {
-      // The report of a Codex lane whose work is being committed waits for the commit's note.
-      if (this.commits.has(laneId)) continue;
       const link = this.store.lanes.link(laneId);
       const facts = this.store.lanes.facts(laneId);
       // A closed lane's report, or one heard already, is never sent.
@@ -887,18 +897,21 @@ export class LaneService implements AgentVerbs {
       if (facts.turnId !== link.reportTurnId && facts.outcome !== "running" && facts.outcome !== null) continue;
       const to = this.hears(link);
       const agent = to && this.store.get("agent", to);
-      const sent = to ? this.wakes.get(to)?.get(laneId) ?? 0 : 0;
-      if (!agent || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId)) continue;
-      // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
-      const { outcome, turnId } = this.store.conversations.get(to) ?? {};
-      if (outcome === "failed" || outcome === "cancelled") this.tellWaiting({ sessionId: agent.sessionId, agentId: to }, turnId);
-      if (outcome === "running" || outcome === "failed" || outcome === "cancelled") continue;
-      if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
-      // A stored report must carry the access of the turn that produced it. Keep it available to read or wait for.
+      if (!agent) continue;
+      const target = { sessionId: agent.sessionId, agentId: to };
       const reportTurnId = link.reportTurnId!;
-      const allowed = () => !this.store.lanes.link(to) || this.store.get("session", agent.sessionId)?.chatSettings?.mode !== "bypass" ||
-        (!!reportTurnId && this.chatMode(laneId) === "bypass" && this.commands.canInheritFullAccess(laneId, reportTurnId));
-      if (!allowed()) continue;
+      const sent = this.wakes.get(to)?.get(laneId) ?? 0;
+      const allowed = () => this.store.lanes.link(laneId)?.reportTurnId === reportTurnId && this.hears(link) === to && (!this.store.lanes.link(to) ||
+        this.store.get("session", agent.sessionId)?.chatSettings?.mode !== "bypass" || link.reportAccess === "full");
+      // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
+      if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
+      const { outcome } = this.store.conversations.get(to) ?? {};
+      // A Codex report also waits for the note from any commit in progress.
+      if (this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
+          outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed()) {
+        this.tellWaiting(target, laneId, reportTurnId);
+        continue;
+      }
       // Out of the set while it is sent, so the turn it starts does not send it again. A refused one goes back.
       this.unheard.delete(laneId);
       // The user may have given the lane more work since; the report says so.
@@ -915,13 +928,14 @@ export class LaneService implements AgentVerbs {
       const commandId = reportPromptId(text);
       const owed = { commandId, reportTurnId, sending: true };
       this.owed.set(laneId, owed);
-      void this.say({ sessionId: agent.sessionId, agentId: to }, text, commandId, allowed).catch(() => undefined).then((receipt) => {
+      void this.say(target, text, commandId, allowed).catch(() => undefined).then((receipt) => {
         // The turn may have answered or closed the lane already, which cleared what it owes.
         const still = this.owed.get(laneId) === owed;
         if (receipt?.status !== "accepted") {
           if (still) {
             this.owed.delete(laneId);
             this.unheard.add(laneId);
+            if (this.hears(link) === to) this.tellWaiting(target, laneId, reportTurnId);
           }
           return;
         }
@@ -933,11 +947,14 @@ export class LaneService implements AgentVerbs {
     }
   }
 
-  // A chat whose last turn failed or was stopped holds its reports until the user writes there. It is told so once
-  // per such turn, as a notice in the chat; a restart forgets the notice with the chat's memory, so it is told again.
-  private tellWaiting(chat: { sessionId: string; agentId: string }, turnId: string | null | undefined) {
-    if (!turnId || this.toldWaiting.get(chat.agentId) === turnId) return;
-    if (this.commands.chatNotice(chat, REPORTS_WAITING_TEXT)) this.toldWaiting.set(chat.agentId, turnId);
+  private tellWaiting(chat: { sessionId: string; agentId: string }, laneId: string, turnId: string) {
+    const told = this.toldWaiting.get(laneId);
+    const recipients = told?.turnId === turnId ? told.recipients : new Set<string>();
+    if (recipients.has(chat.agentId)) return;
+    if (this.commands.chatNotice(chat, `A lane report is waiting. Open the lane's chat or use lanehouse lane read ${short(laneId)}.`)) {
+      recipients.add(chat.agentId);
+      this.toldWaiting.set(laneId, { recipients, turnId });
+    }
   }
 
   // The user wrote in this chat, so its lanes may wake it again.

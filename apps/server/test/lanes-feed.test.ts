@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import type { Entity, Lane, ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
-import { CLOSED_LANES_CAP } from "../src/lanes/lane-state.ts";
+import { CLOSED_LANES_CAP, REPORT_LINE_SQL } from "../src/lanes/lane-state.ts";
 import { StateStore } from "../src/store.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command, WireClient } from "./wire-client.ts";
@@ -159,7 +159,7 @@ test("a fresh padded CHECK and an old clipped CHECKPOINT each show their own wor
   {
     using db = new Database(join(world.dir, "lanehouse.sqlite"));
     db.run("UPDATE agent_links SET report = 'CHECKPOINT', report_line = ? WHERE agent_id = ?", [clipped, legacy.lane.agentId]);
-    const saved = db.query<{ line: string }, [string]>("SELECT report_line AS line FROM agent_links WHERE agent_id = ?")
+    const saved = db.query<{ line: string }, [string]>(`SELECT (${REPORT_LINE_SQL}) AS line FROM agent_links links WHERE agent_id = ?`)
       .get(fresh.lane.agentId)!;
     // A fresh line is saved normalized, so it can never end at the width limit with its token.
     expect(saved.line).toBe("STATUS: CHECK");
