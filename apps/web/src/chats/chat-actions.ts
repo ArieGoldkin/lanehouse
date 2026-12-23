@@ -27,9 +27,9 @@ export function buildChatActionMenu(
   ];
   // A terminal Codex lane from an earlier Lanehouse: its room is its terminal, so it offers Close… alone. Close
   // stops Codex first, as `lane close` does, so neither its running terminal nor its turn blocks it.
-  if (chat.lane?.provider === "terminal") return [...reading, { id: "close", label: "Close…", disabledReason: unavailable }];
-  const protocol = chat.agents.find(({ mode, profile }) => mode === "protocol" && (profile === "conversation" || profile === "codex-chat"));
-  if (!protocol) return reading;
+  // The same for a plain terminal.
+  const protocol = conversationAgent(chat);
+  if (closesWithTerminal(chat) || !protocol) return [...reading, { id: "close", label: "Close…", disabledReason: unavailable }];
 
   const isLead = project.lead?.sessionId === chat.id;
   // A Codex chat has the same menu without Make project lead, as a Codex chat cannot lead yet.
@@ -44,6 +44,15 @@ export function buildChatActionMenu(
       disabledReason: freshSessionArmed ? FRESH_TERMINAL_REASON : unavailable },
     { id: "close", label: "Close…", disabledReason: unavailable ?? closeBlocked(chat) ?? (queued || chat.queuePaused ? CLOSE_QUEUE_REASON : undefined) },
   ];
+}
+
+function conversationAgent(chat: Chat) {
+  return chat.agents.find(({ mode, profile }) => mode === "protocol" && (profile === "conversation" || profile === "codex-chat"));
+}
+
+// The chat is its terminal: a plain shell, or a terminal Codex lane. Close stops that terminal first.
+export function closesWithTerminal(chat: Chat) {
+  return chat.lane?.provider === "terminal" || !conversationAgent(chat);
 }
 
 function closeBlocked(chat: Chat) {

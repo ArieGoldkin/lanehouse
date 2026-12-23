@@ -15,6 +15,14 @@ test.each([
   ["a word over 32 characters is no status", `STATUS: ${"A".repeat(33)}`, { report: "NONE", line: null, resultPath: null }],
   ["a word may not start with a digit", "STATUS: 2DONE", { report: "NONE", line: null, resultPath: null }],
   ["STATUS mid-line is no status", "I will write STATUS: DONE later", { report: "NONE", line: null, resultPath: null }],
+  ["a result written as a Markdown link", "Result: [watering plan.md](/lanes/a/watering.md)\nSTATUS: DONE",
+    { report: "DONE", line: "STATUS: DONE", resultPath: "/lanes/a/watering.md" }],
+  ["a result link with an escaped space and a title", 'Result: [a](/lanes/a%20b.md "The plan")\nSTATUS: DONE',
+    { report: "DONE", line: "STATUS: DONE", resultPath: "/lanes/a b.md" }],
+  ["a result link with a stray percent sign", "Result: [a](/lanes/100%.md)\nSTATUS: DONE",
+    { report: "DONE", line: "STATUS: DONE", resultPath: "/lanes/100%.md" }],
+  ["a result link in angle brackets", "Result: [a](</lanes/a b/(x).md>)\nSTATUS: DONE",
+    { report: "DONE", line: "STATUS: DONE", resultPath: "/lanes/a b/(x).md" }],
 ] as const)("parseReport: %s", (_name, reply, expected) => {
   expect(parseReport("t", reply)).toEqual({ turnId: "t", ...expected });
 });

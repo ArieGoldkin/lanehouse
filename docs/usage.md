@@ -159,7 +159,7 @@ row has the name, the icon of its agent (Claude, Codex, or a terminal) and the s
 places a mouse click on a row that moved by itself in
 the last half second does nothing. A row that moves because of something you did here, such as reading a reply, does not
 count. A row's **⋯** menu, also on a right click, has Open beside, Mark unread, Make project lead, Open
-terminal and Close….
+terminal and Close…. A plain terminal has Close… too: it stops the terminal, and what runs in it, first.
 
 The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
 elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.
@@ -172,7 +172,9 @@ count them all. Names are
 plain text: a control or direction character shows as a code such as `\u{202E}`. When the folder is on another branch
 than the lane's own, or on none, the panel
 says so. The lines of a new file are counted up to 1 MB, for at most 20 MB of new files, and never through a link that
-leads out of the folder; Lanehouse never opens a new env file (`.env*` or `*.env`). A folder Lanehouse did not make
+leads out of the folder; Lanehouse never opens a new env file (`.env*` or `*.env`). Untracked files a plugin's session hooks write
+under `.claude/context/` and `.claude/continuity/` are left out, here and in `lane read`,
+until they are committed: the commit Lanehouse makes for a Codex lane includes them. A folder Lanehouse did not make
 (`--here`, `--worktree <path>`)
 shows only what is not committed, and a folder more than one chat has used says so. The panel is no proof against a lane
 that hides its work, with `git replace` or

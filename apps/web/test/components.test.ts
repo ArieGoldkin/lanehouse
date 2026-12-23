@@ -609,6 +609,22 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   expect(host.querySelector(".new-chat-dialog")).toBeNull();
 });
 
+test("Terminal in the + menu asks for the folder when no project is open, then opens a shell there", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, result: { sessionId: id, terminalId: terminal.value.id } }));
+  const { host } = chats("#/", "live", [project, worktree, session], (runtime) => { runtime.command = command; });
+  (await newMenuItems(host)).find((item) => item.textContent?.trim() === "Terminal")!.click();
+  await settleChatDialog();
+  expect(host.querySelector(".new-chat-dialog")).toBeNull();
+  const form = host.querySelector<HTMLFormElement>("form.new-session")!;
+  expect(form.querySelector("h2")?.textContent).toBe("New shell chat");
+  fill(form.querySelector<HTMLInputElement>("#project-root")!, project.value.root);
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(command.mock.calls.map(([request]) => request.op)).toEqual(["session.open", "terminal.open"]);
+  expect(command.mock.calls[0]![0].args).toEqual({ projectRoot: project.value.root, title: undefined });
+});
+
 test("the + menu greys Codex with its reason when it cannot start a chat", async () => {
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat" },
@@ -4345,7 +4361,8 @@ test("the shared chat actions let a lead with open lanes be replaced", () => {
     { id: "close", label: "Close…", disabledReason: undefined },
   ]);
   expect(buildChatActionMenu(active, chats.get(id)!, available)[0]?.label).toBe("Stop being lead");
-  expect(buildChatActionMenu(active, { ...other, agents: [] }, available)).toEqual([]);
+  // A chat with no agent, a plain terminal, can only be closed.
+  expect(buildChatActionMenu(active, { ...other, agents: [] }, available).map(({ id }) => id)).toEqual(["close"]);
   expect(buildChatActionMenu(active, other, { ...available, freshSessionArmed: true })[1]?.disabledReason)
     .toBe("Cancel the fresh session to open Terminal");
 });
@@ -5949,6 +5966,57 @@ test("Close… is the last chat action; it waits for a running reply or a chat i
     .toBe("Resume or remove the queued messages first");
 });
 
+test("Close… on a plain terminal says it stops the terminal, stops it, then closes", async () => {
+  const running: Entity = { ...terminal, value: { ...terminal.value, sessionId: id, agentId: undefined, lifecycle: "running" } };
+  const { projects, chats: rows } = projectChats([project, worktree, session, running]);
+  expect(buildChatActionMenu(projects.get(id)!, rows.get(id)!, { available: true }))
+    .toEqual([{ id: "close", label: "Close…", disabledReason: undefined }]);
+  const ops: string[] = [];
+  const ended = { ...running, value: { ...running.value, lifecycle: "exited" } } as Entity;
+  const { host, runtime } = chats("#/", "live", [project, worktree, session, running], (runtime) => {
+    runtime.command = async (request) => {
+      ops.push(request.op);
+      return { type: "command.ack", status: "applied", commandId: id, requestId: id };
+    };
+  });
+  await askClose(host);
+  const dialog = closeConfirm()!;
+  expect(dialog.textContent).toContain("Its terminal stops, and anything still running in it.");
+  expect(dialog.textContent).not.toContain("agent");
+  expect(ops).toEqual([]);
+  named(dialog, "Close").click();
+  await settleChatDialog();
+  // Not closed while the shell still runs: the server would refuse it (SESSION_BUSY).
+  expect(ops).toEqual(["terminal.stop"]);
+  runtime.state = { connection: "live", rows: [project, worktree, session, ended] };
+  for (const listener of (runtime as unknown as { listeners: Set<(state: ClientRuntime["state"]) => void> }).listeners) listener(runtime.state);
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(ops).toEqual(["terminal.stop", "session.close"]);
+});
+
+test("Close… on a plain terminal that ended closes it with nothing to stop", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: id, requestId: id }));
+  const ended: Entity = { ...terminal, value: { ...terminal.value, sessionId: id, agentId: undefined, lifecycle: "exited" } };
+  const { host } = chats("#/", "live", [project, worktree, session, ended], (runtime) => { runtime.command = command; });
+  await askClose(host);
+  expect(closeConfirm()!.textContent).not.toContain("Its terminal stops");
+  named(closeConfirm()!, "Close").click();
+  await settleChatDialog();
+  expect(command.mock.calls.map(([request]) => request.op)).toEqual(["session.close"]);
+});
+
+test("Close… on a plain terminal that will not stop keeps it open", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "rejected", code: "UNAVAILABLE", commandId: id, requestId: id }));
+  const running: Entity = { ...terminal, value: { ...terminal.value, sessionId: id, agentId: undefined, lifecycle: "running" } };
+  const { host } = chats("#/", "live", [project, worktree, session, running], (runtime) => { runtime.command = command; });
+  await askClose(host);
+  named(closeConfirm()!, "Close").click();
+  await settleChatDialog();
+  expect(command.mock.calls.map(([request]) => request.op)).toEqual(["terminal.stop"]);
+  expect(host.textContent).toContain("Could not stop the terminal");
+});
+
 test("Close… in a row's menu closes a chat and keeps its worktree by default", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: id, requestId: id }));
   const removals: string[] = [];
@@ -6060,9 +6128,10 @@ test("a Codex lane's menu is Close… alone, not blocked by its running terminal
   expect(menu()).toEqual([{ id: "close", label: "Close…", disabledReason: undefined }]);
   expect(menu(undefined, false)).toEqual([{ id: "close", label: "Close…", disabledReason: "Wait for the connection." }]);
   expect(laneRowActions((chat) => menu(chat), rows.get(id)!)).toEqual(menu());
-  // A plain terminal chat that is not a lane keeps today's empty menu.
+  // A plain terminal that is not a lane can be closed the same way.
   const plain = projectChats([project, worktree, session, terminal]);
-  expect(buildChatActionMenu(plain.projects.get(id)!, plain.chats.get(id)!, { available: true })).toEqual([]);
+  expect(buildChatActionMenu(plain.projects.get(id)!, plain.chats.get(id)!, { available: true }))
+    .toEqual([{ id: "close", label: "Close…", disabledReason: undefined }]);
   // A Claude lane keeps its menu, and its row drops only Make project lead.
   const claudeLane = { entity: "lane", value: { id: conversation.value.id, sessionId: id, projectId: id, worktreeId: id,
     title: "Fix login", role: "build", provider: "claude", state: "working", startedAt: stamp } } as Entity;

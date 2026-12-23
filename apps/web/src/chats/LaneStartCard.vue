@@ -149,9 +149,9 @@ defineExpose({ focus: () => task.value?.focus() });
       </div>
     </div>
     <div class="lane-card-actions">
-      <button class="solid" type="submit" :disabled="!canStart">{{ card.starting ? "Starting…" : "Start lane" }}</button>
-      <button class="chats-ghost" type="button" :disabled="card.starting || (disabled && !!card.draftId)" @click="cancel">Cancel</button>
       <span class="lane-card-note">{{ card.draftId ? "The lead fills this in; you can edit it. " : "" }}The lane gets only this task.</span>
+      <button class="chats-ghost" type="button" :disabled="card.starting || (disabled && !!card.draftId)" @click="cancel">Cancel</button>
+      <button class="solid" type="submit" :disabled="!canStart">{{ card.starting ? "Starting…" : "Start lane" }}</button>
     </div>
     <p v-if="card.problem" ref="problem" class="lane-card-problem" role="alert">
       <CircleAlert :size="14" :stroke-width="1.75" aria-hidden="true" /><span>{{ card.problem }}</span>
@@ -207,7 +207,7 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-changed { margin: 0; color: var(--amber); font: var(--chats-text-small)/1.45 var(--sans); overflow-wrap: anywhere; }
 .lane-card-actions { display: flex; align-items: center; gap: var(--chats-space-8); flex-wrap: wrap; }
 .lane-card-actions .solid:disabled { opacity: .45; cursor: default; }
-.lane-card-note { margin-inline-start: auto; font: var(--chats-text-small)/1.45 var(--sans); color: var(--muted); }
+.lane-card-note { margin-inline-end: auto; font: var(--chats-text-small)/1.45 var(--sans); color: var(--muted); }
 .lane-card-problem { display: flex; align-items: center; gap: var(--chats-space-8); margin: 0; color: var(--red); line-height: 1.4; overflow-wrap: anywhere; }
 .lane-card-problem svg { flex: none; }
 @media (max-width: 700px) {

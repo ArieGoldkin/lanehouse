@@ -123,6 +123,25 @@ test("main merged into the lane, or moved on, is not the lane's change", async (
   expect((await read()).base!.commit).toBe(worktree.baseCommit!.slice(0, 7));
 });
 
+test("the untracked session files a plugin writes in a lane's folder are no change; tracked ones are", async () => {
+  await mkdir(join(checkout, ".claude", "context"), { recursive: true });
+  await mkdir(join(checkout, ".claude", "continuity", "ledgers"), { recursive: true });
+  await writeFile(join(checkout, ".claude", "context", "shared.json"), "{}\n");
+  await writeFile(join(checkout, ".claude", "continuity", "ledgers", "lane.md"), "1\n2\n");
+  await writeFile(join(checkout, ".claude", "settings.json"), "{}\n");
+  await writeFile(join(checkout, "herbs.txt"), "mint\n");
+  expect(files(await read())).toEqual({
+    ".claude/settings.json": { change: "new", added: 1, deleted: 0, uncommitted: true },
+    "herbs.txt": { change: "new", added: 1, deleted: 0, uncommitted: true },
+  });
+  const tree = async () => (await laneEvidence(worktree, repo)).find((line) => line.startsWith("tree:"));
+  expect(await tree()).toContain("2 changed or untracked files");
+  commit(checkout, "with the session files");
+  await writeFile(join(checkout, ".claude", "context", "shared.json"), "{ }\n");
+  expect(files(await read())[".claude/context/shared.json"]).toMatchObject({ uncommitted: true });
+  expect(await tree()).toContain("1 changed or untracked file");
+});
+
 test("a file touched but not changed is no change", async () => {
   await utimes(join(checkout, "README.md"), new Date(1e12), new Date(1e12));
   expect(await read()).toMatchObject({ files: 0, list: [] });

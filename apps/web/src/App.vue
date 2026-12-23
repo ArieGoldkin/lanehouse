@@ -28,7 +28,7 @@ import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
 import { canRemoveWorktree, countChats, laneKind, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
-import { buildChatActionMenu, type ChatActionId } from "./chats/chat-actions.ts";
+import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
 import { useChatNotifications } from "./chats/notifications.ts";
 import { useWorkingClock, workingActivities } from "./chats/working-activity.ts";
@@ -103,10 +103,12 @@ function newChat(origin?: HTMLElement, where?: ChatWhere, profile?: string) {
 }
 
 // A + menu choice. A chat agent starts its chat at once in the current project; New worktree… opens the
-// dialog with New worktree picked; Terminal opens a terminal in the project folder. With no project yet, the dialog.
+// dialog with New worktree picked; Terminal opens a terminal in the project folder. With no project yet, the dialog,
+// or for Terminal the palette's form for a shell.
 function chooseNew(choice: NewChatChoice) {
   if ("action" in choice && choice.action === "lane") return openNewLane(choice.projectId);
   const root = currentFolder.value;
+  if (!root && "action" in choice && choice.action === "terminal") return void showForm("shell");
   // With no project yet, the dialog opens with the agent the menu picked.
   const worktree = "action" in choice && choice.action === "worktree";
   if (!root || worktree) {
@@ -974,7 +976,7 @@ function closeChat() {
   const next = rowAfter(chat.id);
   expectMove(chat.id);
   void runAction(async () => {
-    if (!await stopCodexLane(chat)) return;
+    if (!await stopBeforeClose(chat)) return;
     const receipt = await props.runtime.command({ op: "session.close", args: { sessionId: chat.id } });
     if (receipt.status === "rejected" && receipt.code === "SESSION_BUSY") {
       problem.value = { code: receipt.code, message: "The chat is still busy: a reply, a request, queued messages or its terminal. Try Close again when it is idle." };
@@ -987,21 +989,23 @@ function closeChat() {
   });
 }
 
-// Close on a Codex lane stops Codex first, as `lane close` does, and waits for its terminal to exit: the server
-// refuses session.close and worktree.remove while a terminal runs in the chat (SESSION_BUSY).
-const CODEX_STOP_MS = 10_000;
+// Close on a Codex lane or a plain terminal stops it first, as `lane close` does, and waits for its terminal to exit:
+// the server refuses session.close and worktree.remove while a terminal runs in the chat (SESSION_BUSY).
+const TERMINAL_STOP_MS = 10_000;
 const CLOSED_ROW_MS = 5_000;
-async function stopCodexLane(chat: Chat) {
-  if (!chat.lane || laneKind(chat.lane) !== "Codex") return true;
-  const running = () => roster.value.chats.get(chat.id)?.terminals.filter(({ lifecycle }) => lifecycle !== "exited") ?? [];
+const runningTerminals = (chat: Chat) => roster.value.chats.get(chat.id)?.terminals.filter(({ lifecycle }) => lifecycle !== "exited") ?? [];
+async function stopBeforeClose(chat: Chat) {
+  const codex = !!chat.lane && laneKind(chat.lane) === "Codex";
+  if (!codex && !closesWithTerminal(chat)) return true;
+  const running = () => runningTerminals(chat);
   for (const { agentId, id: terminalId, holderEpoch } of running()) {
     const receipt = await props.runtime.command(agentId
       ? { op: "agent.stop", args: { agentId, generation: holderEpoch } }
       : { op: "terminal.stop", args: { terminalId, holderEpoch } });
-    if (!check(receipt, "Could not stop Codex")) return false;
+    if (!check(receipt, codex ? "Could not stop Codex" : "Could not stop the terminal")) return false;
   }
-  if (await until(() => !running().length, CODEX_STOP_MS)) return true;
-  problem.value = { message: "Codex did not stop in time. Try Close again." };
+  if (await until(() => !running().length, TERMINAL_STOP_MS)) return true;
+  problem.value = { message: `${codex ? "Codex" : "The terminal"} did not stop in time. Try Close again.` };
   return false;
 }
 
@@ -1028,7 +1032,7 @@ function confirmRemoveWorktree() {
   if (pending.chat) expectMove(pending.chat.id);
   removingWorktree.value = undefined;
   void runAction(async () => {
-    if (pending.chat && !await stopCodexLane(pending.chat)) return;
+    if (pending.chat && !await stopBeforeClose(pending.chat)) return;
     const receipt = await props.runtime.removeWorktree(worktree.id, force, pending.chat?.id);
     if (pending.chat && receipt.status === "rejected" && receipt.code === "NOT_FOUND") {
       problem.value = { code: receipt.code, message: "This chat was already closed. Its worktree was not removed." };
@@ -1363,7 +1367,9 @@ onUnmounted(() => {
           <template v-if="removingWorktree.dirty === undefined && removingWorktree.chat">
             <AlertDialogTitle>Close {{ removingWorktree.chat.title }}?</AlertDialogTitle>
             <AlertDialogDescription>
-              The chat leaves the list and its agent stops. Lanehouse cannot reopen it.
+              <template v-if="removingWorktree.chat.lane || !closesWithTerminal(removingWorktree.chat)">The chat leaves the list and its agent stops.</template>
+              <template v-else>{{ runningTerminals(removingWorktree.chat).length ? "Its terminal stops, and anything still running in it. " : "" }}It leaves the list.</template>
+              Lanehouse cannot reopen it.
             </AlertDialogDescription>
             <p v-if="removingWorktree.draft" class="close-confirm-lead" data-close-draft>Your unsent message will be discarded.</p>
             <p v-if="removingWorktree.leads" class="close-confirm-lead">{{ removingWorktree.leads }} will have no project lead.</p>

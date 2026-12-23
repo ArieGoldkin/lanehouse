@@ -296,6 +296,7 @@ function registeredFor(projectRoot: string, checkout: string) {
  * dirty. Lanehouse never writes to .gitignore or the shared info/exclude to hide them: worktrees share that file.
  */
 const TOOL_OWNED_PATHS = [".claude/context/", ".claude/continuity/"];
+const byTool = ({ code, path }: { code: string; path: string }) => code === "??" && TOOL_OWNED_PATHS.some((prefix) => path.startsWith(prefix));
 
 /** Read-only checks for explicit removal, also used before a lead stops a lane. */
 export async function checkWorktreeRemoval(worktree: Worktree, projectRoot: string, force = false, signal?: AbortSignal, reads = newReads()) {
@@ -325,7 +326,7 @@ export async function checkWorktreeRemoval(worktree: Worktree, projectRoot: stri
     if (status.code !== 0) throw new WorktreeError("WORKTREE_FAILED", shortDetail(status.stderr) || "git status failed");
     const entries = statusEntries(status.stdout).filter(({ code }) => code !== "!!");
     const repositories = await repositoriesInside(reads, projectRoot, checkout, status.stdout, GIT_MS, signal);
-    const paths = [...new Set([...entries.filter(({ code, path }) => !(code === "??" && TOOL_OWNED_PATHS.some((prefix) => path.startsWith(prefix))))
+    const paths = [...new Set([...entries.filter((entry) => !byTool(entry))
       .map(({ path }) => path), ...repositories])];
     if (paths.length) throw new WorktreeError("WORKTREE_DIRTY", dirtyDetail(paths));
     // Only untracked files under the tool-owned folders are left. They are deleted with the folder, including anything an
@@ -509,7 +510,7 @@ export async function laneEvidence(worktree: Worktree | undefined, projectRoot: 
     // Git's own reason, since a failed diff is not always a missing base (a timeout, for example).
     const diffLine = diff.code === 0 ? `diff: ${diff.stdout.trim() || "none"} ${since}`
       : `diff: Lanehouse could not compare with the base commit ${from.slice(0, 12)}: ${visibleName(shortDetail(diff.stderr) || "no reason given")}`;
-    const { listed, unchecked } = await settleFilters(run, reads, checkout, statusEntries(status.stdout));
+    const { listed, unchecked } = await settleFilters(run, reads, checkout, statusEntries(status.stdout).filter((entry) => !byTool(entry)));
     const paths = listed.map(({ path }) => path);
     const tree = [...(paths.length ? [`dirty, ${dirtyDetail(paths)}`] : unchecked.size ? [] : ["clean"]),
       ...(unchecked.size ? [`${unchecked.size} ${unchecked.size === 1 ? "file" : "files"} not checked (filter)`] : [])].join("; ");
@@ -651,7 +652,7 @@ export async function readChanges(worktree: Worktree, projectRoot: string,
     const counts = ["--raw", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=dirty"];
     const status = await must(["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty", "--find-renames", "--", ...here]);
     const entries = diffEntries(await must(["diff", ...counts, from, "--", ...here]));
-    const { listed, unchecked, settled } = await settleFilters(run, reads, top, statusEntries(status));
+    const { listed, unchecked, settled } = await settleFilters(run, reads, top, statusEntries(status).filter((entry) => !byTool(entry)));
     // That diff looked into the folder's files. Where that says nothing, for a file with a filter or a picture that was only
     // touched, the index tells.
     const doubted = [...settled, ...unsurePaths(entries, listed)];

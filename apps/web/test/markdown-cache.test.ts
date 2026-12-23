@@ -44,3 +44,18 @@ test("the cache key is the shown text, so collapsing and expanding a long reply 
   expect(cache.html("long", shownText(entry, false))).toBe(`<p>${"a".repeat(1400)}…</p>\n`);
   expect(renders).toBe(3);
 });
+
+test("a link to a file on this Mac shows its name, with the path in its tooltip; other schemes stay as written", () => {
+  expect(renderMessage("Result: [watering plan.md](</lanes/a b/watering.md>)").trim())
+    .toBe('<p>Result: <span title="/lanes/a b/watering.md">watering plan.md</span></p>');
+  expect(renderMessage("[a](./notes.md)").trim()).toBe('<p><span title="./notes.md">a</span></p>');
+  expect(renderMessage("[a](/src/a.ts:42) [b](/src/b.ts#L7)").trim())
+    .toBe('<p><span title="/src/a.ts:42">a</span> <span title="/src/b.ts#L7">b</span></p>');
+  // Code in a sentence is not a link.
+  expect(renderMessage("handlers[name](event)").trim()).toBe("<p>handlers[name](event)</p>");
+  expect(renderMessage('[a](/x"onmouseover="b)')).not.toContain('"onmouseover="');
+  expect(renderMessage("[a](https://example.com)")).toContain('<a href="https://example.com" rel="noopener noreferrer" target="_blank">a</a>');
+  for (const href of ["javascript:alert(1)", "file:///lanes/x", "//example.com/x", "data:text/html,x"]) {
+    expect(renderMessage(`[a](${href})`)).toBe(`<p>[a](${href})</p>\n`);
+  }
+});

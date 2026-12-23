@@ -25,9 +25,20 @@ const MAX_PENDING_SENDS = 32;
 // The server falls back to this length when even the newest row exceeds the view byte limit.
 const TRUNCATED_PROMPT_LENGTH = 6_000;
 const markdown = new MarkdownIt({ html: false, linkify: false, breaks: true }).disable("image");
-markdown.validateLink = (href) => /^(https?:\/\/|mailto:)/i.test(href);
+const WEB_LINK = /^(https?:\/\/|mailto:)/i;
+// A path on this Mac, with no scheme and no host, and maybe a line. The page cannot open it, so it shows as the link's
+// name. It has a slash, so code such as `handlers[name](event)` stays as written.
+const FILE_LINK = /^(?!\/\/)[^:?#/]*\/[^:?#]*(?:(?::\d+){1,2}|#L\d+(?:-L?\d+)?)?$/;
+markdown.validateLink = (href) => WEB_LINK.test(href) || FILE_LINK.test(href);
 markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
   const token = tokens[index]!;
+  const href = String(token.attrGet("href") ?? "");
+  if (!WEB_LINK.test(href)) {
+    // Links do not nest: the next close is this one's.
+    tokens.slice(index).find(({ type }) => type === "link_close")!.tag = token.tag = "span";
+    token.attrs = [["title", markdown.utils.lib.mdurl.decode(href)]];
+    return renderer.renderToken(tokens, index, options);
+  }
   token.attrSet("rel", "noopener noreferrer");
   token.attrSet("target", "_blank");
   return renderer.renderToken(tokens, index, options);
