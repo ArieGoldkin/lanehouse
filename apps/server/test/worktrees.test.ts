@@ -665,12 +665,12 @@ test("maintenance forgets removed rows once their chats are gone", async () => {
 
 test("the git probe reports the base, a detached HEAD and a folder that is not a repository", async () => {
   const head = git(repo, "rev-parse", "HEAD");
-  expect(await service.probeFolder(repo)).toEqual({ state: "repo", ref: "main", commit: head.slice(0, 7) });
+  expect(await service.probeFolder(repo)).toEqual({ state: "repo", root: repo, ref: "main", commit: head.slice(0, 7) });
   git(repo, "switch", "-q", "--detach");
-  expect(await service.probeFolder(repo)).toEqual({ state: "repo", ref: "HEAD", commit: head.slice(0, 7) });
+  expect(await service.probeFolder(repo)).toEqual({ state: "repo", root: repo, ref: "HEAD", commit: head.slice(0, 7) });
   const plain = join(dir, "plain");
   await mkdir(plain);
-  expect(await service.probeFolder(plain)).toEqual({ state: "not_repo" });
+  expect(await service.probeFolder(plain)).toEqual({ state: "not_repo", root: plain });
   expect(await service.probeFolder(join(dir, "nowhere"))).toEqual({ state: "unavailable" });
   expect(await service.probeFolder("relative/path")).toEqual({ state: "unavailable" });
   expect(git(repo, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);

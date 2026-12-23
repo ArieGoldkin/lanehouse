@@ -894,6 +894,11 @@ export class LaneService implements AgentVerbs {
       if (outcome === "failed" || outcome === "cancelled") this.tellWaiting({ sessionId: agent.sessionId, agentId: to }, turnId);
       if (outcome === "running" || outcome === "failed" || outcome === "cancelled") continue;
       if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
+      // A stored report must carry the access of the turn that produced it. Keep it available to read or wait for.
+      const reportTurnId = link.reportTurnId!;
+      const allowed = () => !this.store.lanes.link(to) || this.store.get("session", agent.sessionId)?.chatSettings?.mode !== "bypass" ||
+        (!!reportTurnId && this.chatMode(laneId) === "bypass" && this.commands.canInheritFullAccess(laneId, reportTurnId));
+      if (!allowed()) continue;
       // Out of the set while it is sent, so the turn it starts does not send it again. A refused one goes back.
       this.unheard.delete(laneId);
       // The user may have given the lane more work since; the report says so.
@@ -908,14 +913,9 @@ export class LaneService implements AgentVerbs {
       const note = this.commitNote(link);
       const text = renderWake(wake, this.store.directory) + (note ? `\n${note}` : "") + again;
       const commandId = reportPromptId(text);
-      const reportTurnId = link.reportTurnId!;
-      const parentLane = this.lane(to);
-      const atRequest = this.chatMode(laneId);
-      if (parentLane && !this.canPrompt(laneId, parentLane, atRequest)) continue;
       const owed = { commandId, reportTurnId, sending: true };
       this.owed.set(laneId, owed);
-      void this.say({ sessionId: agent.sessionId, agentId: to }, text, commandId,
-        parentLane && (() => this.canPrompt(laneId, parentLane, atRequest))).catch(() => undefined).then((receipt) => {
+      void this.say({ sessionId: agent.sessionId, agentId: to }, text, commandId, allowed).catch(() => undefined).then((receipt) => {
         // The turn may have answered or closed the lane already, which cleared what it owes.
         const still = this.owed.get(laneId) === owed;
         if (receipt?.status !== "accepted") {

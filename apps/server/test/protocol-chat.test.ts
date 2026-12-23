@@ -7837,7 +7837,7 @@ test("git.probe answers over the socket with the folder's git state and respects
   // The CI image has no git binary, and without one the probe's answer is "unavailable". The git states
   // themselves are covered in worktrees.test.ts; this test is about the socket path and the allow-list.
   const state = Bun.which("git") ? "not_repo" : "unavailable";
-  expect(await reader.take("git.probe.result")).toEqual({ type: "git.probe.result", probeId, state });
+  expect(await reader.take("git.probe.result")).toEqual({ type: "git.probe.result", probeId, state, root });
   allow = false;
   const denied = crypto.randomUUID();
   reader.send({ type: "git.probe", probeId: denied, projectRoot: root });

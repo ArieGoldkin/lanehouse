@@ -353,8 +353,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return !!this.store.lanes.link(agentId);
   }
 
-  canInheritFullAccess(agentId: string) {
+  canInheritFullAccess(agentId: string, turnId?: string) {
     const room = this.rooms.get(agentId);
+    if (turnId && room?.runtime?.lanehouseTurnId !== turnId) return false;
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
       : !room?.runtime || (!room.runtime.closing && room.runtime.fullAccess === true);
   }

@@ -133,6 +133,7 @@ type Runtime = {
   permissionMode?: string;
   fullAccess: boolean;
   fullAccessMode?: "bypassPermissions" | "auto";
+  lanehouseTurnId?: string;
   models?: ClaudeModelCatalog | null;
   cancelModelDiscovery?: () => void;
   catalog?: ChatCommandCatalog;
@@ -677,8 +678,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (room.runtime) return "UNAVAILABLE";
   }
 
-  canInheritFullAccess(agentId: string) {
+  canInheritFullAccess(agentId: string, turnId?: string) {
     const runtime = this.rooms.get(agentId)?.runtime;
+    if (turnId && runtime?.lanehouseTurnId !== turnId) return false;
     return !runtime || (!runtime.closing && runtime.fullAccess && !!runtime.fullAccessMode);
   }
 
@@ -973,6 +975,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   private push(room: Room, runtime: Runtime, turn: Turn, text: string) {
+    runtime.lanehouseTurnId = turn.id;
     room.timeline.approvalTurn = turn.approvals || runtime.fullAccess ? turn.id : undefined;
     if (runtime.initialized) {
       this.watchTurn(room, runtime);

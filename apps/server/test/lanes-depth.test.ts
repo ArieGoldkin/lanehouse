@@ -5,6 +5,7 @@ import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
+import { command } from "./wire-client.ts";
 
 // A lane the lead started starts lanes of its own, one level deep.
 let world: LaneWorld;
@@ -64,6 +65,29 @@ test("acceptance: a lane starts a lane; the feed names its parent; that child ge
     expect(await lanehouse(child.lane, ...args)).toEqual({ code: EXIT.notLead, out: "", err: DEPTH });
   }
   expect(await lanes()).toHaveLength(2);
+});
+
+test("a sandboxed child's report waits while its parent lane is Full access", async () => {
+  const lead = await leadChat();
+  const parent = await startLane(lead);
+  const child = await startLane(parent.lane);
+  const set = (chat: Chat, mode: "bypass" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation: view.generation, mode }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  for (const { lane } of [parent, child]) world.fake.save(world.queries.get(lane.agentId)!.options.sessionId!, world.root, []);
+  await set(parent.lane, "bypass");
+  await world.say(child.lane, "Report", "STATUS: DONE");
+  expect((await lanehouse(lead, "lane", "read", child.id)).out).toContain("STATUS: DONE");
+  const since = world.fake.queries.length;
+  const before = world.fake.queries.filter((query) => query.options.persistSession !== false).length;
+  await set(child.lane, "bypass");
+  expect(world.fake.queries.filter((query) => query.options.persistSession !== false)).toHaveLength(before);
+  await set(parent.lane, "default");
+  const query = await world.fake.liveQuery(since);
+  expect((await query.nextPrompt())?.message.content).toContain("STATUS: DONE");
+  expect(query.options.allowDangerouslySkipPermissions).toBeUndefined();
 });
 
 test("a lane controls only the lanes it started; the lead controls them all", async () => {
