@@ -626,7 +626,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   configure(target: Configure): SendAttempt {
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
-    const room = this.room(space.agent);
+    const room: Room | undefined = this.room(space.agent);
     const session = this.store.get("session", target.sessionId);
     if (this.closed || !session || !room || room.generation !== target.generation) {
       return { receipt: reject("NOT_FOUND") };
