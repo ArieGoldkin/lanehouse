@@ -294,14 +294,28 @@ test("Open terminal follows the same rule, and a model the terminal left is undo
   expect(await turn()).toEqual({ model: "sol", effort: "medium" });
 });
 
-async function running(text: string) {
+async function running(text: string, mode?: "bypass") {
   const { target, driver } = await chat();
   const chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
   const { generation } = await until(view, (shown) => shown.state === "ready");
+  if (mode) expect(store.write(() => chats.configure({ ...target, generation, mode })).receipt.status).toBe("applied");
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
   return { target, chats, view };
 }
+
+test("narrowing a Full access Codex chat ends its process group before the new mode is saved", async () => {
+  const { target, chats, view } = await running("start group child", "bypass");
+  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+  const { server, child } = fakeRecords<{ server: number; child: number }>(join(dir, "fake-state.json"), "group")[0]!;
+  const change = { ...target, generation: view().generation, mode: "default" } as const;
+  expect(await chats.closeForAccessChange(change)).toBeUndefined();
+  expect(() => process.kill(server, 0)).toThrow();
+  const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+  expect(await until(() => gone(child), Boolean)).toBe(true);
+  expect(store.write(() => chats.configure(change)).receipt.status).toBe("applied");
+  expect(view().settings?.mode).toBe("default");
+});
 
 test.each([["allow_once", "succeeded", "Made x"], ["deny", "failed", "Not allowed"]] as const)(
   "a command approval is a card; %s gives Codex its decision", async (decision, rowStatus, reply) => {

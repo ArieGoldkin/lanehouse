@@ -186,13 +186,13 @@ function folderWasDisclosed(root: string) {
   });
 }
 
-async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode) {
+async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember = false) {
   if (creatingChat.value) throw new Error("A new chat is already opening.");
   creatingChat.value = true;
   try {
     const receipt = await openConversation(props.runtime, root, name ?? (profile === "codex-chat" ? "Codex chat" : undefined),
       where, profile, mode ?? projectChatMode(root, profile === "codex-chat"));
-    if (receipt.status === "applied" && mode) rememberChatMode(root, mode);
+    if (receipt.status === "applied" && mode && remember && receipt.result?.projectRoot) rememberChatMode(receipt.result.projectRoot, mode);
     if ((receipt.status === "accepted" || receipt.status === "applied") && receipt.result?.sessionId) {
       disclosedFolders.set(root, receipt.result.sessionId);
     }
@@ -201,10 +201,10 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
   finally { creatingChat.value = false; }
 }
 
-function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode) {
+function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean) {
   if (!chatDialog.value || !canCreateChat.value) return;
   void runAction(async () => {
-    const receipt = await requestConversation(root, name, where, profile, mode);
+    const receipt = await requestConversation(root, name, where, profile, mode, remember);
     if (receipt.status === "rejected" && where === "new_worktree" && receipt.code === "UNSUPPORTED_OPERATION") {
       problem.value = { code: receipt.code, message: "New worktree is not available here. The folder may not be a git repository. Choose Local to chat here." };
       return;

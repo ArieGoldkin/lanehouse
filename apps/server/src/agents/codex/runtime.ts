@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import * as v from "valibot";
-import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, ErrorCode, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import type { Binding, CurrentBinding } from "../conversation-state.ts";
@@ -38,6 +38,7 @@ export type CodexRuntime = CoreRuntime & {
   // The thread this process has loaded (started or resumed).
   threadId?: string;
   fullAccess?: boolean;
+  lanehouseTurnId?: string;
   // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
   // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
   thread: { model?: string; effort?: string; left: boolean };
@@ -257,6 +258,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     await this.thread(room, runtime, cwd, turn);
     if (!this.active(room, turn) || turn.interrupt) return;
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
+    runtime.lanehouseTurnId = turn.id;
     runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
@@ -357,9 +359,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       : !room?.runtime || (!room.runtime.closing && room.runtime.fullAccess === true);
   }
 
-  completedWithFullAccess(agentId: string, turnId: string) {
+  completedWithSandbox(agentId: string, turnId: string) {
     const room = this.rooms.get(agentId);
-    return room?.binding.turnId === turnId && room.runtime?.fullAccess === true;
+    return room?.runtime?.lanehouseTurnId === turnId && room.runtime.fullAccess === false;
   }
 
   // A request from the app server: an approval becomes a card; anything else is declined.
@@ -465,12 +467,23 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       else if (!model(settings.model)?.effortLevels?.includes(target.effort)) return { receipt: reject("INVALID_COMMAND") };
       else settings.effort = target.effort;
     } else {
-      // Full access is outside isolation and never a lane's, not even by the user's choice.
-      if (room.turn && (target.mode === "bypass") !== (settings.mode === "bypass")) return { receipt: reject("SESSION_BUSY") };
+      if ((room.turn || room.runtime) && (target.mode === "bypass") !== (settings.mode === "bypass")) {
+        return { receipt: reject("SESSION_BUSY") };
+      }
       settings.mode = target.mode;
     }
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
     return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+  }
+
+  async closeForAccessChange(target: Configure): Promise<ErrorCode | undefined> {
+    if (!("mode" in target) || !this.workspace(target)) return;
+    const room = this.rooms.get(target.agentId);
+    const before = this.store.get("session", target.sessionId)?.chatSettings?.mode;
+    if (!room || room.generation !== target.generation || (before === "bypass") === (target.mode === "bypass")) return;
+    if (room.turn) return "SESSION_BUSY";
+    if (room.runtime) await this.release(room, room.runtime, true);
+    if (room.runtime) return "UNAVAILABLE";
   }
 
   // The model and effort a new Codex lane starts with, checked against Codex's list once it has been read. Before

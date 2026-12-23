@@ -171,14 +171,16 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     query.init();
     query.echo(prompt);
     await page.setViewportSize({ width: 1280, height });
-    const network = query.options.canUseTool!("SandboxNetworkAccess", { host: "packages.example.test", port: 8443 }, {
+    const network = query.options.canUseTool!("SandboxNetworkAccess", { host: "packages.example.test" }, {
       signal: new AbortController().signal, toolUseID: "toolu_network_preview", requestId: crypto.randomUUID(),
+      defaultToNo: true,
     });
     const networkCard = page.getByRole("region", { name: "Allow network access" });
     await networkCard.getByText("packages.example.test", { exact: true }).waitFor();
-    await networkCard.getByText("8443", { exact: true }).waitFor();
+    await networkCard.getByRole("button", { name: "Deny", exact: true }).and(page.locator(":focus")).waitFor();
     if (shots) await page.screenshot({ path: join(shots, "network-approval.png"), animations: "disabled" });
-    await networkCard.getByRole("button", { name: "Allow once", exact: true }).click();
+    await networkCard.getByText("Any port on this host, until this chat's Claude restarts.").waitFor();
+    await networkCard.getByRole("button", { name: "Allow for this chat", exact: true }).click();
     expect(await network).toMatchObject({ behavior: "allow" });
     await reviewPlans(page, query, output);
   } finally {

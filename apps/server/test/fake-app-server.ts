@@ -39,7 +39,7 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; turns
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [], turns: 0 };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -110,6 +110,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (typeof params.model === "string") saved.model = params.model;
   if (typeof params.effort === "string") saved.effort = params.effort;
   const text = String((params.input as { text?: string }[])[0]?.text ?? "");
+  if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });

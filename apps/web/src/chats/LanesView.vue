@@ -28,7 +28,7 @@ const rows = computed(() => arrangeChats(props.project.lanes).rows.map((chat) =>
   const activity = props.activity?.get(chat.id);
   const phrase = lanePhrase(chat, activity && props.readActivityNow && workingLabel(activity, props.readActivityNow(), "row"));
   const actions = laneRowActions(props.actions, chat);
-  const related = [started(chat), laneFromText(chat)].filter(Boolean).join(" · ");
+  const related = [started(chat), laneFromText(chat), chat.dirtyAtDone && "Files left uncommitted"].filter(Boolean).join(" · ");
   // A touch screen has no tooltip, so there, and in a narrow room, these stand in the row.
   const facts = [lane.role, lane.id.slice(0, 8), agentSettings(chat, props.profiles), chat.branch, `started ${since(lane.startedAt)}`].filter(Boolean);
   return { chat, lane, phrase, actions, related, facts,

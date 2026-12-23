@@ -1218,7 +1218,7 @@ const commandStatus = computed(() => {
         <button class="chats-ghost" type="button" @click="submit(true)">Send again</button>
       </div>
       <div class="composer-actions">
-        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns"
+        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
           :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
           @effort="configureChat({ effort: $event })" />
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">

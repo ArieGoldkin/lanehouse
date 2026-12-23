@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PROTOCOL_VERSION } from "../../../packages/contracts/src/wire.ts";
 import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { writeLaunchState } from "../src/state.ts";
 import { LaneWorld } from "./lane-fixture.ts";
+import { command } from "./wire-client.ts";
 
 let world: LaneWorld;
 
@@ -34,6 +37,49 @@ test("only an agent's own token is accepted: none, a wrong one and the launch to
   const ok = await post({ verb: "role" }, `Bearer ${await world.token(chat)}`);
   expect(ok.status).toBe(200);
   expect(await ok.json()).toEqual({ ok: true, text: "chat" });
+});
+
+test("a sandboxed lead cannot prompt a Full access lane, and the user still can", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "hi");
+  await world.setLead(lead, null);
+  const io = world.io(lead);
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--agent", "codex", "--here", "--message", "First"], io)).toBe(EXIT.ok);
+  const id = /lane (\S+) started/u.exec(io.stdout.join("\n"))![1]!;
+  await runAgentCli(["lane", "wait", id, "--timeout", "10"], world.io(lead));
+  const lane = await world.wire(async (_peer, _launchId, rows) => {
+    const agent = rows.find((row) => row.entity === "agent" && row.value.id.startsWith(id));
+    if (agent?.entity !== "agent") throw new Error("Missing lane");
+    return { agentId: agent.value.id, sessionId: agent.value.sessionId };
+  });
+  using db = new Database(join(world.dir, "lanehouse.sqlite"));
+  db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings.mode', 'bypass') WHERE id = ?", [lane.sessionId]);
+  const refused = world.io(lead);
+  expect(await runAgentCli(["lane", "send", id, "Agent message"], refused)).toBe(EXIT.error);
+  expect(refused.stderr.join(" ")).toContain("Full access");
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lane);
+    expect(await peer.command({ ...command("chat.send", { ...lane, generation: shown.generation, effort: "default", text: "User message" }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+  });
+});
+
+test("switching a page chat to Full access revokes its old sandboxed bearer and uses a different file", async () => {
+  const chat = await world.openChat();
+  const first = await world.say(chat, "sandboxed");
+  world.fake.save(first.options.sessionId!, world.root, []);
+  const oldFile = first.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
+  const oldToken = await readFile(oldFile, "utf8");
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation: shown.generation, mode: "bypass" }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  expect((await post({ verb: "role" }, `Bearer ${oldToken}`)).status).toBe(401);
+  const second = await world.say(chat, "Full access");
+  const newFile = second.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
+  expect(newFile).not.toBe(oldFile);
+  expect((await post({ verb: "role" }, `Bearer ${await readFile(newFile, "utf8")}`)).status).toBe(200);
 });
 
 test("a sandboxed lead cannot request Full access in the agent API, from the CLI, or in a draft", async () => {

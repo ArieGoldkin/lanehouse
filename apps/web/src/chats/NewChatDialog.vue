@@ -21,7 +21,8 @@ const props = defineProps<{
   // read-only git probe for the Where row. Without it the row offers no worktree check.
   probe?: (root: string) => Promise<GitProbe | undefined>;
 }>();
-const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode]; dismiss: []; edit: [] }>();
+const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean];
+  dismiss: []; edit: [] }>();
 const agent = ref(props.initialProfile ?? "conversation");
 const dialog = ref<HTMLDialogElement>();
 const folderInput = ref<HTMLInputElement>();
@@ -30,7 +31,6 @@ const folder = ref(props.initialFolder);
 const name = ref("");
 const pathError = ref("");
 const access = ref<ChatPermissionMode>();
-const chosenAccess = computed(() => access.value ?? projectChatMode(root.value, agent.value === "codex-chat"));
 let pressedBackdrop = false;
 const PROBE_DELAY_MS = 250;
 const root = computed(() => {
@@ -76,6 +76,8 @@ function probeFolder(path: string) {
 watch(root, probeFolder, { immediate: true });
 onBeforeUnmount(() => clearTimeout(probeTimer));
 const probe = computed(() => probed.value?.root === root.value ? probed.value.result : undefined);
+const canonical = computed(() => probe.value?.root ?? props.folders.find((choice) => choice.root === root.value)?.root);
+const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
 const notRepo = computed(() => probe.value?.state === "not_repo");
 const baseLine = computed(() => {
   const found = probe.value;
@@ -114,20 +116,28 @@ function editFolder() {
   emit("edit");
 }
 
-function submit() {
+async function submit() {
   if (!props.canStart) return;
   if (!root.value.startsWith("/")) {
     pathError.value = "Enter an absolute project folder path.";
     focusFolder();
     return;
   }
-  // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
-  if (notRepo.value) {
-    emit("start", root.value, cleanChatTitle(name.value) || undefined, "local", agent.value, access.value);
-    return;
+  const typed = root.value;
+  const shown = chosenAccess.value;
+  if (!canonical.value && !probe.value && !access.value && props.probe) {
+    const result = await props.probe(typed).catch(() => undefined);
+    if (typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
+    if (result) probed.value = { root: typed, result };
+    if (chosenAccess.value !== shown) {
+      dialog.value.querySelector<HTMLElement>("#new-chat-mode")?.focus();
+      return;
+    }
   }
-  rememberWhere(root.value, where.value);
-  emit("start", root.value, cleanChatTitle(name.value) || undefined, where.value, agent.value, access.value);
+  // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
+  if (!notRepo.value) rememberWhere(typed, where.value);
+  emit("start", canonical.value ?? typed, cleanChatTitle(name.value) || undefined, notRepo.value ? "local" : where.value,
+    agent.value, chosenAccess.value, !!access.value);
 }
 
 function wrapTab(event: KeyboardEvent) {

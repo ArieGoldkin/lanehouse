@@ -95,11 +95,16 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
   await git(worktree, "add", "changed.txt");
   await git(worktree, "commit", "-m", "Commit the lane's work");
   const fullTip = await tip(branch);
+  await writeFile(join(worktree, "another-chat.txt"), "Do not stage this work.\n");
   expect(await lanehouse(lead, "lane", "send", id, "Report DONE")).toMatchObject({ code: EXIT.ok });
   const report = await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   expect(report.out).toContain("STATUS: DONE");
   expect(report.out).not.toMatch(/Lanehouse (committed|made no commit)/u);
+  expect(report.out).toContain("Files left uncommitted.");
+  expect(await git(worktree, "status", "--porcelain")).toContain("?? another-chat.txt");
   expect(await tip(branch)).toBe(fullTip);
+  const dirty = await world.wire(async (peer) => (await peer.take("chat.activity")).dirty);
+  expect(dirty?.some((agentId) => agentId.startsWith(id))).toBe(true);
   const threads = fakeRecords<{ developerInstructions?: string; permissions?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
   expect(threads.at(-1)).toMatchObject({ permissions: ":danger-full-access",
     developerInstructions: expect.stringContaining("You can commit your work. Push or merge only if the user asks.") });

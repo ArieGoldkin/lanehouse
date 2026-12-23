@@ -106,6 +106,61 @@ const run = (op: "lane.start" | "lane.draft_discard", args: Record<string, unkno
 const lanes = () => world.wire(async (_peer, _launchId, rows) => rows.flatMap((row) => row.entity === "lane" ? [row.value] : []));
 const card = (lead: Chat, { id, ...fields }: LaneDraft) => ({ leadSessionId: lead.sessionId, draftId: id, ...fields, mode: undefined });
 
+test("the launch client inherits Full access from a Full access lead, but an older draft cannot after narrowing", async () => {
+  const lead = await world.openChat("Lead");
+  const set = (mode: "bypass" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect(await set("bypass")).toMatchObject({ status: "applied" });
+  const query = await world.say(lead, "Ready");
+  world.fake.save(query.options.sessionId!, world.root, []);
+  await world.setLead(lead, null);
+  expect((await lanehouse(lead, "lane", "draft", "--role", "build", "--agent", "codex", "--here", "--message", "On draft")).code).toBe(EXIT.ok);
+  const [draft] = await drafts(lead);
+  expect(draft?.mode).toBe("bypass");
+  const { result } = await run("lane.start", { leadSessionId: lead.sessionId, role: "build", agent: "codex", worktree: "here", task: "Native" });
+  expect(result?.sessionId).toBeDefined();
+  await world.wire(async (_peer, _launchId, rows) => {
+    expect(rows.find((row) => row.entity === "session" && row.value.id === result!.sessionId)).toMatchObject({
+      value: { chatSettings: { mode: "bypass" } },
+    });
+  });
+  expect(await set("default")).toMatchObject({ status: "applied" });
+  expect(await run("lane.start", card(lead, draft!))).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
+  expect(await drafts(lead)).toEqual([draft!]);
+});
+
+test("a start already preparing a worktree cannot inherit newly revoked Full access", async () => {
+  await gitRepo();
+  const lead = await world.openChat("Lead");
+  const set = (mode: "bypass" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect(await set("bypass")).toMatchObject({ status: "applied" });
+  await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  gitHooksForTests.around = async (args, when) => {
+    if (when === "before" && args.includes("worktree") && args.includes("add")) {
+      held.resolve();
+      await release.promise;
+    }
+  };
+  const starting = lanehouse(lead, "lane", "start", "--role", "build", "--agent", "codex", "--message", "Start");
+  try {
+    await held.promise;
+    expect(await set("default")).toMatchObject({ status: "applied" });
+  } finally {
+    release.resolve();
+    delete gitHooksForTests.around;
+  }
+  expect((await starting).code).toBe(EXIT.error);
+  expect(await lanes()).toEqual([]);
+});
+
 test("Start lane starts a Codex lane from the lead's draft with the edited task, and the draft goes", async () => {
   await gitRepo();
   const lead = await leadChat();

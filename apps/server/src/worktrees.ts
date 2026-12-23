@@ -1174,7 +1174,7 @@ async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GI
   const { only } = reads;
   // A read fetches nothing: in a partial clone git would run the remote's command and write what it got.
   const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", GIT_TERMINAL_PROMPT: "0", ...(repo && { GIT_COMMON_DIR: repo.common }),
-    ...(only && { GIT_NO_LAZY_FETCH: "1" }) };
+    ...(only && { GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" }) };
   const key = repo?.common ?? resolve(cwd);
   let read = reads.get(key);
   if (!read) {

@@ -45,7 +45,8 @@ const planHtml = computed(() => props.fileComplete && props.fileText.plan !== un
 const parts = computed(() => approvalParts(props.request));
 const units = computed(() => parts.value.reduce((total, { part }) => total + part.units, 0));
 const fieldLabel = { content: "File content", oldText: "Current text", newText: "Replacement text", plan: "Plan" };
-const labels = computed(() => ({ allow_once: isPlan.value ? "Approve" : "Allow once",
+const labels = computed(() => ({ allow_once: isPlan.value ? "Approve"
+  : summary.value?.kind === "network" ? "Allow for this chat" : "Allow once",
   deny: isPlan.value ? "Keep planning" : "Deny", open_terminal: "Open terminal" }));
 
 watch([body, content, () => props.request, () => props.fileText, () => props.fileComplete], ([body, content], _, cleanup) => {
@@ -70,11 +71,15 @@ function act(action: keyof typeof labels.value) {
 }
 
 function handleEnter(event: KeyboardEvent) {
+  if (event.target instanceof Element && event.target.closest("[data-network-deny]")) return;
   if (isPlan.value && event.target instanceof Element && event.target.closest("button, textarea, a[href]")) return;
   event.preventDefault();
 }
 
-function focus() { card.value?.focus({ preventScroll: true }); }
+function focus() {
+  const deny = props.request.defaultToNo && card.value?.querySelector<HTMLElement>("[data-network-deny]");
+  (deny || card.value)?.focus({ preventScroll: true });
+}
 function containsFocus() { return card.value?.contains(card.value.ownerDocument.activeElement); }
 defineExpose({ focus, containsFocus });
 </script>
@@ -108,8 +113,10 @@ defineExpose({ focus, containsFocus });
         <template v-else-if="summary?.kind === 'network'">
           <label>Host</label>
           <ApprovalText :text="summary.host" label="Host" />
-          <label>Port</label>
-          <ApprovalText :text="String(summary.port)" label="Port" inline />
+          <template v-if="summary.port !== undefined">
+            <label>Port</label>
+            <ApprovalText :text="String(summary.port)" label="Port" inline />
+          </template>
         </template>
         <template v-else-if="summary?.kind === 'plan'">
           <ConversationMarkdown v-if="planHtml !== undefined" :html="planHtml" />
@@ -171,6 +178,7 @@ defineExpose({ focus, containsFocus });
       <p v-if="error" class="approval-error" role="status">{{ error }}</p>
       <div class="approval-actions">
         <button v-for="action in request.actions" :key="action" type="button"
+          :data-network-deny="summary?.kind === 'network' && action === 'deny' ? '' : undefined"
           :class="action === 'allow_once' ? 'solid' : 'chats-ghost'"
           :disabled="disabled || sending || (action === 'allow_once' && !fileComplete)" @click="act(action)">
           {{ labels[action] }}
@@ -179,7 +187,8 @@ defineExpose({ focus, containsFocus });
           {{ isPlan ? 'Retry plan read' : 'Retry file read' }}
         </button>
       </div>
-      <p>Stop and Open terminal cancel this approval.</p>
+      <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>
+      <p v-else>Stop and Open terminal cancel this approval.</p>
     </footer>
   </section>
 </template>

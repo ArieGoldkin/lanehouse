@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
-import type { ChatModel, ChatPermissionMode, ChatSettings, ChatView, EffortLevel } from "@lanehouse/contracts";
+import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortLabels, shownEffort, shownModel, unlistedModelName } from "./effort.ts";
 import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
 import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
@@ -13,6 +13,7 @@ import DropdownMenu from "./ui/DropdownMenu.vue";
 // that was not sent, and the effort row is the confirmed model's.
 const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
   pending?: boolean; codex?: boolean;
+  accessReview?: ChatView["accessReview"];
   // On Default, the model or effort Codex still runs because its own default is not known.
   stillRuns?: ChatView["stillRuns"] }>();
 const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"] }>();
@@ -20,11 +21,13 @@ const open = ref(false);
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
   ["default", "Ask", "Edits this worktree; asks you before anything else."],
+  ["acceptEdits", "Accept edits", "Edits this worktree; asks you before anything else."],
+  ["plan", "Plan", "Reads this worktree."],
   ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
   ["bypass", "Full access", FULL_ACCESS_DESCRIPTION],
 ] as const satisfies readonly [ChatPermissionMode, string, string][];
 // Claude Code checks its own rules and hooks before it asks, so "Ask" does not promise a card for every tool.
-const hint = (id: ChatPermissionMode) => id === "bypass" ? FULL_ACCESS_DESCRIPTION
+const hint = (id: ChatPermissionMode) => id === "bypass" ? props.accessReview ? FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview] : FULL_ACCESS_DESCRIPTION
   : props.codex ? codexModes.find(([mode]) => mode === id)?.[2]
   : id === "default" ? "Your Claude Code rules and hooks can allow a tool without asking." : undefined;
 const model = computed(() => props.settings?.model ?? "default");

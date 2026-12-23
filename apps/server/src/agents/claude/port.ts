@@ -14,6 +14,7 @@ export type QueryHandle = AsyncIterable<unknown> & {
   supportedModels?: Query["supportedModels"];
   setModel: Query["setModel"];
   setPermissionMode: Query["setPermissionMode"];
+  getSettings?(): Promise<unknown>;
   applyFlagSettings: Query["applyFlagSettings"];
   accountInfo(): Promise<{ subscriptionType?: string }>;
   getContextUsage(options: Parameters<Query["getContextUsage"]>[0]):

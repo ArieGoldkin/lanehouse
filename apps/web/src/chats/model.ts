@@ -31,6 +31,7 @@ export type Chat = Session & {
   lanesStarted?: number;
   // The last commit Lanehouse made for this lane, short, while the server that made it runs.
   commit?: string;
+  dirtyAtDone?: true;
   // Messages wait in its paused queue.
   queuePaused?: true;
 };
@@ -58,7 +59,7 @@ export function stoppedConversation(agent?: Agent) {
   return agent?.mode === "protocol" && agent.status.value === "unknown" && agent.status.reason === "failed";
 }
 
-export function projectChats(rows: readonly Entity[], { commits = [], paused = [] }: ChatMarks = {}) {
+export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [] }: ChatMarks = {}) {
   const commitOf = new Map(commits.map(({ agentId, commit }) => [agentId, commit]));
   const projects = new Map<string, ChatProject>();
   const worktrees = new Map<string, Worktree>();
@@ -105,6 +106,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       status,
       stopped: stoppedConversation(protocol),
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
+      ...(protocol && dirty.includes(protocol.id) && { dirtyAtDone: true as const }),
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
       ...(lanes.has(session.id) && { lane: { ...lanes.get(session.id)!,
         ...(protocol?.profile === "codex-chat" && { codexChat: true as const }) } }),

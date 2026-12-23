@@ -1005,14 +1005,15 @@ async function approvalPending(peer: WireClient, count = 1) {
   return { frame, request: frame.approvals![0]! };
 }
 
-test("sandbox network requests can be allowed once for the reviewed destination", async () => {
+test("sandbox network requests can be allowed for a host without a port", async () => {
   const chat = await running({ approvals: true });
-  const input = { host: "example.test", port: 8443 };
+  const input = { host: "example.test" };
   const result = chat.query.options.canUseTool!("SandboxNetworkAccess", input, {
-    signal: new AbortController().signal, toolUseID: "toolu_network",
+    signal: new AbortController().signal, toolUseID: "toolu_network", defaultToNo: true,
+    suggestions: [{ type: "addRules", destination: "session", behavior: "allow", rules: [{ toolName: "WebFetch", ruleContent: "domain:example.test" }] }],
   } as never);
   const { frame, request } = await approvalPending(chat.peer);
-  expect(request).toMatchObject({ reviewable: true, actions: ["allow_once", "deny"], summary: { kind: "network", ...input } });
+  expect(request).toMatchObject({ reviewable: true, defaultToNo: true, actions: ["allow_once", "deny"], summary: { kind: "network", ...input } });
   expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
   expect(await result).toEqual({ behavior: "allow", toolUseID: "toolu_network", updatedInput: input });
 });

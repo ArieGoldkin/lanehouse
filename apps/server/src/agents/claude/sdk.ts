@@ -155,12 +155,13 @@ export class InstalledClaude implements ClaudePort {
     if (!location) throw new Error("Claude CLI unavailable");
     let spawned: ReturnType<ClaudeProcesses["spawn"]> | undefined;
     let closing: Promise<QueryClose> | undefined;
-    if (fullAccess && (options.permissionMode !== "bypassPermissions" || !options.allowDangerouslySkipPermissions ||
+    if (fullAccess && (!options.allowDangerouslySkipPermissions ||
         !options.cwd || !isAbsolute(options.cwd) || options.persistSession === false)) {
       throw new Error("Invalid Full access launch");
     }
     const isolation = fullAccess ? undefined : this.isolate(options, projectRoot);
-    const query = sdk.query({
+    // The installed SDK implements getSettings but this version omits it from Query's declaration.
+    const query: SdkQuery & Pick<QueryHandle, "getSettings"> = sdk.query({
       prompt,
       options: {
         ...options,
@@ -182,9 +183,10 @@ export class InstalledClaude implements ClaudePort {
       [Symbol.asyncIterator]: () => query[Symbol.asyncIterator](),
       initializationResult: query.initializationResult && (() => query.initializationResult!()),
       supportedModels: query.supportedModels?.bind(query),
+      getSettings: query.getSettings?.bind(query),
       setModel: (model) => query.setModel(model),
       setPermissionMode: (mode) => {
-        if ((mode === "bypassPermissions") !== !!fullAccess) {
+        if (!fullAccess && mode === "bypassPermissions") {
           return Promise.reject(new Error("Changing access requires a new Claude process"));
         }
         return query.setPermissionMode(mode);

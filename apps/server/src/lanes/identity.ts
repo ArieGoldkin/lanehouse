@@ -34,15 +34,28 @@ export class AgentIdentities {
     this.binDirectory = join(stateDir, "bin");
   }
 
-  tokenFile(agentId: string) {
+  tokenFile(agentId: string, fullAccess = false) {
     if (!ID.test(agentId)) throw new Error("Invalid agent id");
-    return join(this.directory, `${agentId}.token`);
+    return join(this.directory, `${agentId}${fullAccess ? ".full" : ""}.token`);
+  }
+
+  private currentFile(agentId: string) {
+    const agent = this.store.get("agent", agentId);
+    return this.tokenFile(agentId, !!agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode === "bypass");
+  }
+
+  revoke(agentId: string) {
+    this.store.lanes.dropIdentity(agentId);
+    for (const fullAccess of [false, true]) {
+      try { rmSync(this.tokenFile(agentId, fullAccess), { force: true }); }
+      catch { /* The digest is gone, so a stale file grants nothing. */ }
+    }
   }
 
   // The token file for this agent, written on its first process start. A later process start in the same launch
   // reuses it only while its digest matches and the file and folder are still private (0600 in 0700).
   ensureToken(agentId: string): string {
-    const path = this.tokenFile(agentId);
+    const path = this.currentFile(agentId);
     const saved = this.store.lanes.identityDigest(agentId);
     const current = saved && this.private(path) && this.readToken(path);
     if (current && tokenDigest(current) === saved) return path;
@@ -58,19 +71,13 @@ export class AgentIdentities {
         this.writeToken(agentId);
       } catch (error) {
         console.warn(`Lanehouse could not renew chat ${agentId}'s identity: ${error instanceof Error ? error.message : String(error)}`);
-        // The row first: without it the old token is refused, even if the file cannot be removed.
-        this.store.lanes.dropIdentity(agentId);
-        try {
-          rmSync(this.tokenFile(agentId), { force: true });
-        } catch {
-          // A stale file holds a token the server no longer accepts.
-        }
+        this.revoke(agentId);
       }
     }
   }
 
   private writeToken(agentId: string): string {
-    const path = this.tokenFile(agentId);
+    const path = this.currentFile(agentId);
     const token = randomBytes(32).toString("base64url");
     privateUmask(() => {
       mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -102,11 +109,10 @@ export class AgentIdentities {
     return { [TOKEN_FILE_ENV]: this.ensureToken(agentId), [BIN_ENV]: this.binDirectory };
   }
 
-  // Drops the identity of every agent whose session has closed: the file first, then the row.
+  // Drops the identity of every agent whose session has closed.
   sweep() {
     for (const agentId of this.store.lanes.closedIdentities()) {
-      rmSync(this.tokenFile(agentId), { force: true });
-      this.store.lanes.dropIdentity(agentId);
+      this.revoke(agentId);
     }
   }
 

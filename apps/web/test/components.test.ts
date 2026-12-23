@@ -5667,6 +5667,35 @@ test("New worktree… with no project open keeps New worktree for the folder typ
     args: { projectRoot: "/tmp/garden", workspace: { kind: "new_worktree" } } });
 });
 
+test("chat mode follows the resolved project folder and saves an explicit choice there", async () => {
+  const canonical = "/tmp/Studio";
+  const alias = "/tmp/link-to-studio";
+  const command = mock<ClientRuntime["command"]>(async () => ({
+    ...openedChat, result: { ...openedChat.result, projectRoot: canonical },
+  }));
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (root) => ({ state: "not_repo", ...(root !== "/tmp/missing" && { root: canonical }) });
+  });
+  let dialog = await openNewChat(host);
+  const enter = async (root: string) => {
+    fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, root);
+    await new Promise((resolve) => setTimeout(resolve, 270));
+    await nextTick();
+    return dialog.querySelector<HTMLSelectElement>("#new-chat-mode")!;
+  };
+  const mode = await enter(alias);
+  mode.value = "default";
+  mode.dispatchEvent(new window.Event("change", { bubbles: true }));
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(browser.localStorage.getItem(preferences + "mode." + canonical)).toBe("default");
+  expect(browser.localStorage.getItem(preferences + "mode." + alias)).toBeNull();
+  dialog = await openNewChat(host);
+  for (const root of [canonical, canonical + "/", "/tmp/studio", alias]) expect((await enter(root)).value).toBe("default");
+  expect((await enter("/tmp/missing")).value).toBe("bypass");
+});
+
 test.each(["new_worktree", "local"] as const)("a folder's saved Where applies until the user picks one; then %s stays", async (pick) => {
   browser.localStorage.setItem(preferences + "where", JSON.stringify({ "/tmp/saved": "new_worktree" }));
   const start = mock(() => {});
@@ -5689,7 +5718,7 @@ test.each(["new_worktree", "local"] as const)("a folder's saved Where applies un
   await folder("/tmp/saved");
   expect(whereChoice(dialog, pick).checked).toBe(true);
   submitNewChat(dialog);
-  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation"]]);
+  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation", "bypass", false]]);
 });
 
 test.each([
@@ -7768,7 +7797,7 @@ test("a row Codex's own review allowed says so", () => {
   expect(host.querySelector("[data-approval-state]")?.textContent).toBe("Allowed · reviewed automatically");
 });
 
-test("a Codex chat's mode menu offers Ask, Auto and Full access, each with its line", async () => {
+test("a Codex chat's mode menu offers its saved mode choices", async () => {
   setSystemTime(new Date(Date.now()));
   mount(() => h(ChatModelModeMenu, { codex: true, models: menuModels, settings: {}, disabled: false }));
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
@@ -7779,10 +7808,22 @@ test("a Codex chat's mode menu offers Ask, Auto and Full access, each with its l
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim());
   expect(modes).toEqual(["AskEdits this worktree; asks you before anything else.",
+    "Accept editsEdits this worktree; asks you before anything else.", "PlanReads this worktree.",
     "AutoEdits this worktree; Codex's own review answers its asks.",
     "Full accessRuns as you: your logins, tools and network. Does not ask first."]);
   setSystemTime();
 });
+
+for (const codex of [false, true]) {
+  for (const [mode, label] of [["default", codex ? "Ask" : "Ask permissions"], ["acceptEdits", "Accept edits"],
+    ["plan", "Plan"], ["auto", "Auto"], ["bypass", "Full access"]] as const) {
+    test(`${codex ? "Codex" : "Claude"} shows the saved ${label} mode`, () => {
+      const host = mount(() => h(ChatModelModeMenu, { codex, models: menuModels,
+        selectedModel: { id: "default", label: "Default", supportsAutoMode: true }, settings: { mode }, disabled: false }));
+      expect(host.querySelector(".model-mode-trigger")?.getAttribute("aria-label")).toEndWith(` · ${label}`);
+    });
+  }
+}
 
 test("the menu says which model and effort still apply when Codex's default is not known", async () => {
   setSystemTime(new Date(Date.now()));
@@ -7810,6 +7851,20 @@ test("a Codex chat in Full access shows it is outside isolation on the menu's tr
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
   expect(trigger.textContent).toContain("Full access");
   expect(trigger.getAttribute("aria-label")).toContain("Full access");
+});
+
+test("the Full access menu names Claude's managed Auto review", async () => {
+  setSystemTime(new Date(Date.now()));
+  const host = mount(() => h(ChatModelModeMenu, {
+    models: menuModels, settings: { mode: "bypass" }, accessReview: "policy", disabled: false,
+  }));
+  const trigger = host.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
+  trigger.focus();
+  pressKey(trigger, "Enter");
+  await settle();
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain(
+    "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your organization turned off running without checks.");
+  setSystemTime();
 });
 
 test("a Claude chat's mode menu shows Full access and offers sandboxed modes", async () => {

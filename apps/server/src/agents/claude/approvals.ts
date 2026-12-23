@@ -24,7 +24,7 @@ type UnknownField = NonNullable<Review["unknownFields"]>[number];
 type UnknownName = NonNullable<Fallback["unknownFields"]>[number];
 type FallbackContext = ApprovalContext & Pick<Fallback, "unknownFields" | "moreUnknownFields">;
 export type ApprovalBody = ApprovalContext & (
-  Pick<Review, "reviewable" | "summary" | "actions" | "unknownFields"> |
+  Pick<Review, "reviewable" | "summary" | "actions" | "unknownFields" | "defaultToNo"> |
   Pick<Fallback, "reviewable" | "cause" | "excerpt" | "actions" | "unknownFields" | "moreUnknownFields">
 );
 type ReviewDetails = { summary: ChatApprovalSummary; file?: FileBody };
@@ -104,6 +104,7 @@ export function approvalReview(toolName: string, input: Record<string, unknown>,
       ...(unknown.more && { moreUnknownFields: true }) }, details, approvalExcerpt(input, tool)) };
   }
   const body: ApprovalBody = { ...common, reviewable: true, summary: details.summary, actions: ["allow_once", "deny"],
+    ...(tool === NETWORK_TOOL && metadata.defaultToNo === true && { defaultToNo: true }),
     ...(unknown.fields.length && { unknownFields: unknown.fields }) };
   return { body, file: details.file };
 }
@@ -223,7 +224,8 @@ function review(tool: string, input: Record<string, unknown>, planFile?: PlanFil
   if (tool === NETWORK_TOOL) {
     const { host, port } = input;
     const parsed = v.safeParse(ChatApprovalSummarySchema, { kind: "network", host, port });
-    if (Object.keys(input).length !== 2 || !parsed.success || typeof host !== "string" || !networkHost(host)) return "unsupported_input";
+    if (Object.keys(input).some((key) => key !== "host" && key !== "port") || !parsed.success ||
+        typeof host !== "string" || !networkHost(host)) return "unsupported_input";
     return { summary: parsed.output };
   }
   if (tool === PLAN_EXIT_TOOL) {
@@ -314,9 +316,10 @@ function approvalPreview(tool: string, input: Record<string, unknown>) {
   if (tool === "Bash") return input.command;
   if (tool === "Edit" || tool === "Write") return input.file_path;
   if (tool === "WebFetch") return input.url;
-  if (tool === NETWORK_TOOL && typeof input.host === "string" && networkHost(input.host) &&
-      typeof input.port === "number" && Number.isInteger(input.port) && input.port > 0 && input.port <= 65535) {
-    return isIP(input.host) === 6 ? `[${input.host}]:${input.port}` : `${input.host}:${input.port}`;
+  if (tool === NETWORK_TOOL && typeof input.host === "string" && networkHost(input.host)) {
+    const { host, port } = input;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return host;
+    return isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
   }
   if (tool === PLAN_EXIT_TOOL) return;
   return [input.command, input.file_path, input.url].find((value) => typeof value === "string");

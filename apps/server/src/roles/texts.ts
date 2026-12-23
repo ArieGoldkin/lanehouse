@@ -13,7 +13,8 @@ Lanehouse may tell you your role in a "Lanehouse role" notice. With none, you ar
 export const CLAUDE_LIMITS_TEXT = `
 Your commands run in a sandbox. They cannot use the user's ssh keys, code host logins, keychain or password manager,
 reach MCP servers or another terminal app, or write outside this chat's folder and its repository. So you cannot push a
-branch, or open, comment on or merge a pull or merge request here. Finish what you can, then give the user the commands
+branch, or open, comment on or merge a pull or merge request here. Do not try it or look for a way around it.
+Finish what you can, then give the user the commands
 to run or ask them to switch this chat to Full access.`;
 
 export const FULL_ACCESS_NOTICE = "Access changed to Full access. Your tools can use the user's files, logins and network.";

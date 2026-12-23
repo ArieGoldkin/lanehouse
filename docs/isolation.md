@@ -17,16 +17,23 @@ forms such as `rm -fR`, `git branch -fD` or `find -delete` slip past them.
 New Claude and Codex chats you start default to **Full access** so they can use your tools as they would in your
 terminal. Lanehouse remembers the last chat mode you chose in that project in this browser. Open the model and mode
 menu and choose **Ask permissions**, or another sandboxed mode, to put limits on the chat. Existing chats keep their
-mode. Claude resumes the same conversation in a new process between turns when you change its access.
+mode. Claude and Codex resume the same conversation in a new process between turns when you change its access.
+The old chat token is revoked at the switch. The next Full access process gets its token at a separate path,
+outside the token file the previous sandboxed process could read.
 
 Full access runs with your account's file access, logins and network, including access to Lanehouse's state folder.
 A bad instruction in a file or web page can tell the agent to use those logins. A Full access lane can do the same
 while it works without you watching. A lane you start from the page shows its mode before it starts. A lane started
-by an agent inherits that agent's access. A sandboxed agent cannot grant itself or another agent Full access.
+by an agent inherits that agent's access. A sandboxed agent cannot start or send work to a Full access lane.
+You can still send work to the lane from the page. The local launch token represents you. A client using it can
+start a Full access lane for a Full access lead by leaving the mode out. Full access lanes handle their own commits.
+The lane row says when work remains uncommitted at **DONE**.
 
-Claude's own rules, hooks, and managed settings still apply. A rule or hook that asks can still show an approval
-card. If Claude refuses Full access, Lanehouse keeps your message unsent so you can address the refusal or choose a
-sandboxed mode.
+Claude runs with its own settings. If those settings turn off bypass permissions, Lanehouse asks Claude to use
+Auto, where Claude reviews risky steps itself. The chat and its picker disclose that review. If Claude refuses the
+required mode, Lanehouse keeps the message unsent. An explicit ask rule can still show a card in bypass mode,
+and tool hooks still apply. Ordinary allowed calls skip the approval callback.
+[Claude Agent SDK permissions](https://code.claude.com/docs/en/agent-sdk/permissions)
 
 ## Sandboxed Claude chats
 
@@ -44,8 +51,9 @@ settings.
   target too. So a chat cannot read your `gh` or `glab` login in its usual place, the tool's default folder or, for
   `gh`, the macOS Keychain; a login you keep in another folder is not covered. `git push` over ssh does not work from a
   sandboxed chat. It can ask you to switch it to **Full access** when it needs more. Ports on 127.0.0.1 stay open,
-  so tests and dev servers can bind them. A sandbox network request names the host and port and can be allowed once or denied. Unix sockets are
-  closed.
+  so tests and dev servers can bind them. A sandbox network request shows the host and the port when Claude supplies it.
+  **Allow for this chat** covers any port on that host until the running Claude process restarts. You can also deny the request.
+  Unix sockets are closed.
 - Read, Grep, Glob and the edit tools stay inside the chat's folder. Outside it they read only Claude Code's plan
   files, skills and plugin files, and, for a lane in a worktree, the main checkout's `.git`. A worktree's Bash may
   write that `.git` (to commit) only when its `.git` file leads to the repository of the project Lanehouse recorded;
@@ -135,7 +143,7 @@ before you run git in its folder from a normal shell.
 
 ## Codex chats
 
-In Ask and Auto, a Codex chat's commands run in a Lanehouse permission profile (Plan
+In Ask, Accept edits and Auto, a Codex chat's commands run in a Lanehouse permission profile (Plan
 reads only; Full access is Codex's own, outside isolation). They can read the disk except the same state folders and
 secret paths, Codex's sign-in and other chats' transcripts. They write only the chat's folder and the temp folders,
 never the folder's `.mcp.json`, and have no network, loopback included. A Codex chat has no `lanehouse` identity: its

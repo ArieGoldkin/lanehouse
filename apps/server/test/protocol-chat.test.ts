@@ -1217,31 +1217,93 @@ function writeStoredChatSettings(sessionId: string, settings: object) {
     [JSON.stringify(settings), sessionId]).changes).toBe(1);
 }
 
-test.each([["default", "bypass"], ["bypass", "default"]] as const)(
+function reportedFullAccess(disabledBy?: "policySettings" | "userSettings") {
+  const settings = disabledBy ? { permissions: { disableBypassPermissionsMode: "disable" } } : {};
+  return { effective: settings, sources: disabledBy ? [{ source: disabledBy, settings }] : [] };
+}
+
+test.each(["policySettings", "userSettings", undefined] as const)(
+  "Full access follows Claude's reported permission policy from %s",
+  async (source) => {
+    const { peer, send, target } = await create();
+    writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+    let reads = 0;
+    fake.onQuery = (query) => Object.assign(query, { getSettings: async () => { reads++; return reportedFullAccess(source); } });
+    await peer.command(send("Run with my settings"));
+    const query = await nextQuery();
+    expect((await query.nextPrompt())?.message.content).toBe("Run with my settings");
+    expect(reads).toBe(1);
+    expect(query.modeChanges).toEqual([source ? "auto" : "bypassPermissions"]);
+    if (source) {
+      const shown = await view(peer, (frame) => frame.entries.some(({ role }) => role === "notice"));
+      expect(shown.settings?.mode).toBe("bypass");
+      expect(shown).toMatchObject({ accessReview: source === "policySettings" ? "policy" : "settings" });
+      expect(shown.entries.find(({ role }) => role === "notice")?.text).toContain("Claude reviews risky steps itself");
+    }
+  },
+);
+
+test("Full access with managed no-bypass sends no prompt when Auto is refused", async () => {
+  const { peer, send, target } = await create();
+  writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+  fake.onQuery = (query) => Object.assign(query, {
+    getSettings: async () => reportedFullAccess("policySettings"),
+    setPermissionMode: async (mode: string) => { expect(mode).toBe("auto"); return { mode: "default" }; },
+  });
+  const request = send("Keep this draft");
+  await peer.command(request);
+  const query = await nextQuery();
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(await query.nextPrompt()).toBeUndefined();
+  const failed = await view(peer, (frame) => frame.turn?.outcome === "failed");
+  expect(failed.entries.some(({ text }) => text.includes("Auto"))).toBe(true);
+});
+
+test("when policy requires Auto, a model without Auto cannot get a Full access prompt", async () => {
+  offerAutoPickerModels();
+  const { peer, send, target } = await create();
+  await view(peer, (frame) => !!frame.availableModels?.some(({ id }) => id === "claude-haiku-5-5"));
+  writeStoredChatSettings(target.sessionId, { mode: "bypass", model: "claude-haiku-5-5" });
+  fake.onQuery = (query) => { query.getSettings = async () => reportedFullAccess("policySettings"); };
+  const request = send("Keep this draft");
+  await peer.command(request);
+  const query = await nextQuery();
+  expect(await query.nextPrompt()).toBeUndefined();
+  expect(query.modeChanges).toEqual([]);
+  const failed = await view(peer, (frame) => frame.turn?.outcome === "failed");
+  expect(failed.entries.some(({ text }) => text?.includes("Choose another model or mode in the picker"))).toBe(true);
+});
+
+test.each([["auto", "bypass"], ["bypass", "auto"]] as const)(
   "Claude restarts its query across the access boundary from %s to %s",
   async (from, to) => {
+    offerAutoPickerModels();
     const { peer, send, target } = await create();
-    writeStoredChatSettings(target.sessionId, { mode: from });
+    await view(peer, (frame) => !!frame.availableModels?.some(({ id, supportsAutoMode }) => id === "opus" && supportsAutoMode));
+    fake.onQuery = (query) => { query.getSettings = async () => reportedFullAccess("policySettings"); };
+    writeStoredChatSettings(target.sessionId, { mode: from, model: "opus" });
     await peer.command(send("First"));
     const first = await nextQuery();
-    expect(first.options.permissionMode).toBe(from === "bypass" ? "bypassPermissions" : "default");
+    expect(first.options.permissionMode).toBe(from === "bypass" ? "default" : "auto");
     const prompt = (await first.nextPrompt())!;
+    expect(first.modeChanges).toEqual(from === "bypass" ? ["auto"] : []);
     first.init();
     first.echo(prompt);
     first.final("first", { type: "text", text: "Done" });
     first.result();
     await view(peer, (frame) => frame.turn?.outcome === "completed");
     fake.save(first.options.sessionId!, root, []);
-    writeStoredChatSettings(target.sessionId, { mode: to });
+    writeStoredChatSettings(target.sessionId, { mode: to, model: "opus" });
     await peer.command(send("Second"));
     const second = await nextQuery(1);
     expect(first.closed).toBe(true);
     expect(second.options).toMatchObject({
-      permissionMode: to === "bypass" ? "bypassPermissions" : "default",
+      permissionMode: to === "bypass" ? "default" : "auto",
       resume: first.options.sessionId,
     });
     expect(second.options.allowDangerouslySkipPermissions).toBe(to === "bypass" ? true : undefined);
     expect((await second.nextPrompt())?.message.content).toBe("Second");
+    expect(second.modeChanges).toEqual(["auto"]);
   },
 );
 
@@ -1252,16 +1314,17 @@ test("a refused Full access startup keeps the prompt out of the Claude process",
   const request = send("Keep this draft");
   await peer.command(request);
   const query = await nextQuery();
-  expect(query.options.permissionMode).toBe("bypassPermissions");
+  expect(query.options.permissionMode).toBe("default");
   expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
   expect(await query.nextPrompt()).toBeUndefined();
   const failed = await view(peer, (frame) => frame.turn?.outcome === "failed");
   expect(failed.entries.some(({ role, text }) => role === "notice" && text.includes("could not confirm Full access"))).toBe(true);
 });
 
-test("a rule or hook that still asks in Full access waits for the approval card", async () => {
+test.each([undefined, "policySettings"] as const)("a rule or hook still asks in Full access with policy %s", async (policy) => {
   const { peer, welcome, send, target } = await create();
   writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+  fake.onQuery = (query) => { query.getSettings = async () => reportedFullAccess(policy); };
   await peer.command(send("Ask if the rules require it"));
   const query = await nextQuery();
   const prompt = (await query.nextPrompt())!;
@@ -1278,6 +1341,77 @@ test("a rule or hook that still asks in Full access waits for the approval card"
     ...target, generation: pending.generation, requestId: request.id, revision: request.revision, decision: "deny",
   }), serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
   expect(await approval).toMatchObject({ behavior: "deny" });
+});
+
+test("Full access rereads policy after a restart and completes a turn which enters Plan", async () => {
+  const { peer, send, target } = await create();
+  writeStoredChatSettings(target.sessionId, { mode: "bypass" });
+  let policy: "policySettings" | undefined = "policySettings";
+  let reads = 0;
+  fake.onQuery = (query) => { query.getSettings = async () => { reads++; return reportedFullAccess(policy); }; };
+  const first = await peer.command(send("Make a plan"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.final("full-plan", { type: "text", text: "Plan written" });
+  query.emit({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+  query.result();
+  const done = await view(peer, (frame) => frame.turn?.id === first.result?.turnId && frame.turn?.outcome === "completed");
+  expect(done.entries.some(({ text }) => text?.includes("Your draft was kept"))).toBe(false);
+  fake.save(query.options.sessionId!, root, []);
+  expect(reads).toBe(1);
+  expect(query.modeChanges).toEqual(["auto"]);
+  await launch.stop();
+  policy = undefined;
+  await start();
+  const reopened = await connect();
+  const ready = await watch(reopened.peer, target);
+  await reopened.peer.command({ ...command("chat.send", { ...target, generation: ready.generation, effort: "default", text: "Continue" }),
+    serverLaunchId: reopened.welcome.serverLaunchId });
+  const next = await nextQuery(1);
+  expect((await next.nextPrompt())?.message.content).toBe("Continue");
+  expect(reads).toBe(2);
+  expect(next.modeChanges).toEqual(["bypassPermissions"]);
+});
+
+test("a signed-in page cannot switch Full access while approval, queued work or Claude background work is active", async () => {
+  const { peer, send, target } = await create();
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  const welcome = await page.open();
+  await page.snapshot();
+  const ready = await watch(page, target);
+  const setMode = (mode: "bypass" | "default") => page.command({ ...command("chat.configure",
+    { ...target, generation: ready.generation, mode }), serverLaunchId: welcome.serverLaunchId });
+  expect(await setMode("bypass")).toMatchObject({ status: "applied" });
+  await peer.command(send("Working"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const approval = query.options.canUseTool!("Bash", { command: "printf hello" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_page_switch", requestId: crypto.randomUUID(),
+  });
+  const waiting = await view(page, ({ approvals }) => !!approvals?.length);
+  const ask = waiting.approvals![0]!;
+  expect(await setMode("default")).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  const queued = await page.command({ ...command("chat.queue", { ...target, generation: ready.generation, text: "Queued", effort: "default" }),
+    serverLaunchId: welcome.serverLaunchId });
+  expect(queued.status).toBe("applied");
+  await page.command({ ...command("approval.decide", { ...target, generation: ready.generation,
+    requestId: ask.id, revision: ask.revision, decision: "deny" }), serverLaunchId: welcome.serverLaunchId });
+  await approval;
+  expect(await setMode("default")).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  query.result();
+  const next = (await query.nextPrompt())!;
+  expect(next.message.content).toBe("Queued");
+  query.echo(next);
+  query.emit({ type: "system", subtype: "task_started", task_id: "shell-work", description: "Watch tests", is_backgrounded: true });
+  query.result();
+  await view(page, (frame) => frame.turn?.outcome === "completed");
+  expect(await setMode("default")).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  expect(query.closed).toBe(false);
 });
 
 test("a stored CLI mode alias runs Ask and an unexpected reported bypass closes that process", async () => {

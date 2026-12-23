@@ -76,6 +76,7 @@ export interface CommandOptions {
   // A terminal agent's Lanehouse identity (lanes/identity.ts): the env values that point at its token file, and the
   // folder of the `lanehouse` command, put first on its PATH. Given only to a terminal that is a lane.
   agentIdentity?(agentId: string): { env: Record<string, string>; pathPrefix?: string };
+  revokeAgentIdentity?(agentId: string): void;
   // Where New worktree chats get their folders. Without it, new_worktree is unsupported.
   worktreesRoot?: string;
   // Tests shorten the shutdown grace for git worktree commands.
@@ -176,7 +177,7 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone">;
 
   // The chat agents the + menu lists: Claude when it is available, and Codex when this server runs Codex chats,
   // greyed with its reason when it cannot start one.
@@ -220,8 +221,8 @@ export class CommandService {
     return this.chats(agentId)?.canInheritFullAccess(agentId) ?? false;
   }
 
-  codexCompletedWithFullAccess(agentId: string, turnId: string) {
-    return this.codexChats?.completedWithFullAccess(agentId, turnId) ?? false;
+  codexCompletedWithSandbox(agentId: string, turnId: string) {
+    return this.codexChats?.completedWithSandbox(agentId, turnId) ?? false;
   }
 
   chatCommandCatalog(target: Parameters<ClaudeChats["commandCatalog"]>[0]) {
@@ -262,10 +263,11 @@ export class CommandService {
 
   chatActivity(): ChatActivityFrame {
     const commits = this.laneCards?.lastCommits() ?? [];
+    const dirty = [...this.laneCards?.dirtyAtDone ?? []];
     const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
     return {
       type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
-      ...(commits.length && { commits }), ...(paused.length && { paused }),
+      ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
     };
   }
 
@@ -393,7 +395,7 @@ export class CommandService {
     if (command.op === "chat.configure" && "mode" in command.args && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
       const expired = this.admission(id, issued);
       if (expired) return reject(expired);
-      const refused = await this.claudeChats(command.args.agentId)?.closeForAccessChange(command.args);
+      const refused = await this.chats(command.args.agentId)?.closeForAccessChange(command.args);
       if (refused) return reject(refused);
     }
     if (this.closed) return this.undoWorktree(made, prepared, reject("UNAVAILABLE"));
@@ -614,11 +616,12 @@ export class CommandService {
   }
 
   /** Read-only answer for the New chat dialog. Uses the same folder checks as session.open; no git state changes. */
-  async probeFolder(projectRoot: string, signal = this.gitAbort.signal): Promise<GitProbe> {
+  async probeFolder(projectRoot: string, signal = this.gitAbort.signal): Promise<GitProbe & { root?: string }> {
     if (this.closed || !safeParse(RootSchema, projectRoot).success) return { state: "unavailable" };
     const workspace = await prepareWorkspace({ projectRoot }).catch(() => undefined);
     if (!workspace || typeof workspace === "string" || !this.workspaceAllowed(workspace)) return { state: "unavailable" };
-    return probeGit(workspace.projectRoot, signal).catch(() => ({ state: "unavailable" as const }));
+    const result = await probeGit(workspace.projectRoot, signal).catch(() => ({ state: "unavailable" as const }));
+    return { ...result, root: workspace.projectRoot };
   }
 
   /** Read-only, for the page's Changes. The page names a row; the folder comes from it. */
@@ -684,7 +687,12 @@ export class CommandService {
           { receipt: reject("UNSUPPORTED_OPERATION") };
       case "chat.configure":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
-        return this.chats(command.args.agentId)?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
+        const previous = this.store.get("session", command.args.sessionId)?.chatSettings?.mode;
+        const configured = this.chats(command.args.agentId)?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
+        if (configured.receipt.status === "applied" && "mode" in command.args && (previous === "bypass") !== (command.args.mode === "bypass")) {
+          this.options.revokeAgentIdentity?.(command.args.agentId);
+        }
+        return configured;
     }
   }
 
@@ -820,7 +828,7 @@ export class CommandService {
     };
     this.store.put({ entity: "agent", value: agent });
     this.store.conversations.create(agent.id);
-    return { receipt: applied({ sessionId: session.id, agentId: agent.id }) };
+    return { receipt: applied({ sessionId: session.id, agentId: agent.id, projectRoot: workspace.projectRoot }) };
   }
 
   private closeSession(sessionId: string): Attempt {

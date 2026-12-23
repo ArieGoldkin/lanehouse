@@ -198,6 +198,7 @@ export const ReceiptSchema = v.strictObject({
   result: v.optional(v.strictObject({
     sessionId: v.optional(IdSchema), terminalId: v.optional(IdSchema), agentId: v.optional(IdSchema),
     turnId: v.optional(IdSchema), entryId: v.optional(IdSchema), worktreeId: v.optional(IdSchema),
+    projectRoot: v.optional(RootSchema),
   })),
 });
 export const CommandAckSchema = v.strictObject({
@@ -207,8 +208,8 @@ export const CommandAckSchema = v.strictObject({
 // The answer to git.probe. `ref` is the branch, or "HEAD" when detached; `commit` is the short SHA.
 export const GitProbeResultSchema = v.variant("state", [
   v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("repo"),
-    ref: LabelSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{7,64}$/)) }),
-  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.picklist(["not_repo", "unavailable"]) }),
+    ref: LabelSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{7,64}$/)), root: v.optional(RootSchema) }),
+  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.picklist(["not_repo", "unavailable"]), root: v.optional(RootSchema) }),
 ]);
 
 // The answer to worktree.changes. Names are cut and made visible by the server (visibleName), so a page shows them as they are.
