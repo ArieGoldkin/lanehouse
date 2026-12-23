@@ -36,6 +36,7 @@ const props = defineProps<{
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
   activities?: ReadonlyMap<string, ChatActivity>; readActivityNow?: () => number;
+  pushLabel?: (chat: Chat) => string | undefined;
 }>();
 const emit = defineEmits<{
   navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; newLane: [origin: HTMLElement]; openTerminal: []; stopTerminal: [terminal: Terminal];
@@ -43,6 +44,7 @@ const emit = defineEmits<{
   handledTerminalRequest: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
   reviewBack: [path?: string, index?: number];
+  push: [chat: Chat, origin: HTMLElement];
 }>();
 const header = ref<HTMLElement>();
 const heading = ref<HTMLHeadingElement>();
@@ -468,7 +470,7 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
     </div>
     <LanesView v-if="leadRoom && leadPanel === 'lanes'" v-show="showBody" :project="project" :profiles="profiles" :actions="actions" :live="live" :changes="changes"
       :activity="activities" :read-activity-now="readActivityNow" v-bind="paneAttrs" @open-chat="emit('openChat', $event)" @answer="emit('answer', $event)" @action="(id, action) => emit('action', id, action)"
-      @remove-worktree="emit('removeLaneWorktree', $event)" />
+      :push-label="pushLabel" @push="(chat, origin) => emit('push', chat, origin)" @remove-worktree="emit('removeLaneWorktree', $event)" />
     <div v-if="showChatBody && protocol && (confirmHandoff || waitingForResume || terminalProblem || owner?.state === 'opening' || owner?.state === 'uncertain')"
       class="conversation-handoff" v-bind="paneAttrs">
       <template v-if="confirmHandoff">

@@ -4,7 +4,8 @@ import { Bell, BellOff, ChevronLeft, TriangleAlert } from "lucide-vue-next";
 import { AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogOverlay, AlertDialogRoot, AlertDialogTitle } from "reka-ui";
 import { BROWSER_SIGNED_OUT_PATH } from "@lanehouse/contracts";
-import type { Agent, ChatPeekView, ChatPermissionMode, ChatProfile, ChatView, CommandAck, ErrorCode, HolderStartupReason, Lane, Terminal, Worktree } from "@lanehouse/contracts";
+import type { Agent, ChatPeekView, ChatPermissionMode, ChatProfile, ChatView, CommandAck, ErrorCode, HolderStartupReason, Lane, PushForm, PushOutcome, PushResponse,
+  Terminal, Worktree } from "@lanehouse/contracts";
 import { type ClientRuntime, type ConnectionState } from "./runtime.ts";
 import { chatRoute, listRoute, projectRoute, routeHref, sessionsRoute } from "./routes.ts";
 import { TerminalFeed } from "./terminal-feed.ts";
@@ -24,10 +25,11 @@ import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
 import type { NewChatChoice } from "./chats/NewChatMenu.vue";
 import PanelGrip from "./chats/PanelGrip.vue";
 import WorkPanel from "./chats/WorkPanel.vue";
+import PushDialog from "./chats/PushDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
-import { canRemoveWorktree, countChats, laneKind, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
+import { canRemoveWorktree, countChats, laneDone, laneKind, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
 import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
@@ -319,6 +321,93 @@ const foldQuery = window.matchMedia("(max-width: 1119px)");
 const phone = ref(phoneQuery.matches);
 const narrow = ref(foldQuery.matches);
 const { roster, selected, project, route, pending, navigate } = useChatsNavigation(state);
+type PushPreview = Extract<PushResponse, { state: "preview" }>;
+const pushHints = reactive(new Map<string, PushPreview | string>());
+const pushActive = shallowRef<{ chatId: string; preview?: PushPreview; refusal?: string; origin: HTMLElement }>();
+let pushLoading = false;
+let activePushPreview: string | undefined;
+const pushTarget = (chat: Chat) => ({ projectId: chat.projectId, worktreeId: chat.worktreeId, laneId: chat.lane!.id });
+const pushEligible = (chat: Chat) => chat.lane && laneDone(chat.lane) && chat.worktreeRow?.origin === "lanehouse";
+const pushCandidates = computed(() => live.value ? [...roster.value.chats.values()].filter(pushEligible) : []);
+watch(() => JSON.stringify(pushCandidates.value.map(({ id, latestReply, commit }) => [id, latestReply?.turnId, commit])),
+  async (_ids, _old, onCleanup) => {
+    let current = true;
+    onCleanup(() => { current = false; });
+    for (const [id] of pushHints) if (!pushCandidates.value.some((chat) => chat.id === id)) pushHints.delete(id);
+    for (const chat of pushCandidates.value) {
+      if (!current) break;
+      const result = await props.runtime.worktreePush({ action: "preview", ...pushTarget(chat) });
+      if (!current) break;
+      if (result?.state === "preview" && result.commits) pushHints.set(chat.id, result);
+      else if (result?.state === "refused" && result.detail && !result.hidden) pushHints.set(chat.id, result.detail);
+      else pushHints.delete(chat.id);
+    }
+  }, { immediate: true });
+
+function pushLabel(chat: Chat) {
+  const hint = pushHints.get(chat.id);
+  if (!live.value || !pushEligible(chat) || !hint) return undefined;
+  if (typeof hint === "string") return "Push branch…";
+  if (hint.update !== undefined) return `Push ${hint.update} new ${hint.update === 1 ? "commit" : "commits"}`;
+  if (hint.previous?.request) return `Request ${hint.previous.request}`;
+  return hint.host === "github" ? "Open pull request" : "Open merge request";
+}
+
+async function openPush(chat: Chat, origin: HTMLElement) {
+  if (pushLoading || !live.value || !pushEligible(chat)) return;
+  pushLoading = true;
+  try {
+    const answer = await props.runtime.worktreePush({ action: "preview", details: true, ...pushTarget(chat) });
+    if (answer?.state === "preview") pushActive.value = { chatId: chat.id, origin, preview: answer };
+    else if (answer?.state === "refused") pushActive.value = { chatId: chat.id, origin, refusal: answer.detail ?? "The branch could not be checked." };
+  } finally { pushLoading = false; }
+}
+
+function closePush(restore = true) {
+  const origin = pushActive.value?.origin;
+  pushActive.value = undefined;
+  if (restore) void nextTick(() => origin?.focus({ preventScroll: true }));
+}
+
+function reviewPush(terminal = false) {
+  const id = pushActive.value?.chatId;
+  closePush(false);
+  if (!id) return;
+  if (terminal) return openPeekTerminal(id);
+  openChat(id, false);
+  panel.value = false;
+  void nextTick(() => roomForChat(id)?.openReview());
+}
+
+async function runPush(action: "confirm" | "check", form: PushForm, waiting: () => void): Promise<PushOutcome | undefined> {
+  const open = pushActive.value;
+  const chat = open && roster.value.chats.get(open.chatId);
+  if (!open?.preview || !chat || !pushEligible(chat)) return { state: "refused", detail: "The lane is no longer ready to push." };
+  const ids = pushTarget(chat);
+  const { commit, target, address, branch } = open.preview;
+  let { previewId } = open.preview;
+  if (action === "check") {
+    const fresh = await props.runtime.worktreePush({ action: "preview", ...ids, target });
+    if (fresh?.state !== "preview" || fresh.commit !== commit || fresh.address !== address || fresh.branch !== branch) {
+      return { state: "refused", detail: "Open the window again to review the current branch." };
+    }
+    if (fresh.loginVersion !== open.preview.loginVersion) {
+      return { state: "refused", detail: "The Git login settings changed. Open the push window again." };
+    }
+    previewId = fresh.previewId;
+    open.preview.previewId = previewId;
+  }
+  activePushPreview = previewId;
+  try {
+    const result = await props.runtime.worktreePush({ action, ...ids, previewId, commit, target, form }, waiting);
+    if (result?.state === "pushed") pushHints.set(chat.id, { ...open.preview, previous: result, update: undefined });
+    if (result?.state === "preview") {
+      pushActive.value = { ...open, preview: result };
+      return { state: "refused", detail: result.notice };
+    }
+    if (result && result.state !== "waiting") return result;
+  } finally { activePushPreview = undefined; }
+}
 const phoneBackId = ref<string>();
 const phoneBackChat = computed(() => phone.value && phoneBackId.value ? roster.value.chats.get(phoneBackId.value) : undefined);
 const noProfiles: readonly ChatProfile[] = [];
@@ -1304,6 +1393,7 @@ onUnmounted(() => {
               :split-back="split && narrowSplit && !splitExpanded ? roomPanes[index === 0 ? 1 : 0]?.chat?.title : undefined"
               :split-expand="split && (!narrowSplit || splitExpanded) ? (splitExpanded ? 'restore' : 'expand') : undefined"
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
+              :push-label="pushLabel" @push="openPush"
               @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @new-lane="openNewLane(pane.project.id, $event)" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"
               @review-back="(path, ordinal) => backFromReview(pane.chat?.id, path, ordinal)"
@@ -1327,7 +1417,7 @@ onUnmounted(() => {
           </template>
         </div>
         <HomeView v-else-if="onHome" :guard="homeGuard" :chats="[...roster.chats.values()]" :available="live" :activity="activity" :read-activity-now="readActivityNow"
-          @open="openChat" @answer="answer" @list="navigate(listRoute)">
+          :push-label="pushLabel" @push="openPush" @open="openChat" @answer="answer" @list="navigate(listRoute)">
           <template #empty>
             <div class="room-empty home-empty">
               <p>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
@@ -1340,7 +1430,8 @@ onUnmounted(() => {
         </HomeView>
         <ChatsTower v-if="!form && phoneTower && project && !peek" :project="project" :chat="selected" :agent-id="agent?.id"
           @select-chat="selectSession" @select-agent="selectAgent" @close="tower = false" />
-        <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" @review="openReview" />
+        <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live"
+          :push-label="pushLabel(panelChat)" @push="openPush" @close="closePanel" @review="openReview" />
       </section>
 
       <ChatsPeek v-if="peek" :key="peek.id" ref="peekPanel" :chat="peek" :available="live"
@@ -1355,7 +1446,8 @@ onUnmounted(() => {
       <div v-if="panelChat && !phone" class="side-surface">
         <PanelGrip class="side-grip" label="Resize changes" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
-        <WorkPanel ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live" @close="closePanel" @review="openReview" />
+        <WorkPanel ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live"
+          :push-label="pushLabel(panelChat)" @push="openPush" @close="closePanel" @review="openReview" />
       </div>
       <div v-else-if="showTower && focusedProject" class="side-surface">
         <PanelGrip class="side-grip" label="Resize sessions" :value="sideWidth" :min="192" :max="440" :initial="248" reverse
@@ -1366,6 +1458,8 @@ onUnmounted(() => {
 
       <NewLaneDialog v-if="newLane && newLaneProject" :project="newLaneProject" :card="newLane.card" :runtime="props.runtime"
         :profiles="state.chatProfiles ?? []" :lead-models="viewForChat(newLaneProject.leadChat?.id)?.availableModels" :live="live" @dismiss="closeNewLane()" @starting="openStartedLane(newLane.card, $event)" />
+      <PushDialog v-if="pushActive" :preview="pushActive.preview" :refusal="pushActive.refusal" :live="live" :run="runPush"
+        :cancel="() => activePushPreview && props.runtime.cancelWorktreePush(activePushPreview)" @dismiss="closePush()" @review="reviewPush()" @terminal="reviewPush(true)" />
       <ChatsPalette v-if="showPalette" :entries="entries" @dismiss="closePalette()" @choose="chooseEntry" />
       <AlertDialogRoot v-if="replacingLead" open @update:open="(open) => { if (!open) replacingLead = undefined; }">
         <AlertDialogOverlay class="lead-confirm-backdrop" />

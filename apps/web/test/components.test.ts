@@ -76,6 +76,31 @@ const { default: ConversationPanel } = await import("../src/chats/ConversationPa
 const { default: NewChatDialog } = await import("../src/chats/NewChatDialog.vue");
 const { default: ToolRow } = await import("../src/chats/ToolRow.vue");
 
+test("the push dialog shows the reviewed commit and leaves opening the request to the browser", async () => {
+  const { default: PushDialog } = await import("../src/chats/PushDialog.vue");
+  const form = mock(async () => ({ state: "pushed" as const, url: "https://github.com/example/repo/compare/main...lane?expand=1" }));
+  const host = mount(() => h(PushDialog, { live: true, run: form, cancel: () => {}, preview: {
+    state: "preview", previewId: crypto.randomUUID(), host: "github", address: "ssh://git@github.com/example/repo.git",
+    branch: "lane", target: "main", commit: "a".repeat(40), title: "Reviewed commit", description: "Line one.\n\nLine two.",
+    commits: 1, files: 12, fileList: Array.from({ length: 10 }, (_, i) => ({ path: `file-${i + 1}.ts`, added: 3, deleted: 4 })),
+    added: 3, deleted: 4, credentials: ["test/.env"], incomplete: false, hook: true,
+  } }));
+  await nextTick();
+  expect(host.textContent).toContain("test/.env");
+  expect(host.textContent).toContain("ssh://git@github.com/example/repo.git");
+  expect(host.textContent).toContain("Pushing can start the project's checks");
+  expect(host.textContent).toContain("file-10.ts");
+  expect(host.textContent).toContain("and 2 more");
+  expect(host.querySelector('[title="' + "a".repeat(40) + '"]')?.textContent).toContain("aaaaaaaa");
+  expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(form).not.toHaveBeenCalled();
+  expect(named(host, "Push").getAttribute("type")).toBe("button");
+  named(host, "Push").click();
+  await settleChatDialog();
+  expect(form).toHaveBeenCalledTimes(1);
+  expect(host.querySelector("a")?.textContent?.trim()).toBe("Open pull request on GitHub");
+});
+
 const id = crypto.randomUUID();
 const stamp = "2026-12-03T12:00:00.000Z";
 const session: Entity = {

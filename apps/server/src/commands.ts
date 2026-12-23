@@ -3,9 +3,10 @@ import { realpath, stat } from "node:fs/promises";
 import { relative } from "node:path";
 import { safeParse } from "valibot";
 import {
-  CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, RootSchema, TERMINAL_FRAME_BYTES,
+  CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
   type Agent, type ChatActivityFrame, type ChatProfile, type ChatSettings, type ChatView, type Command, type ErrorCode,
-  type Grid, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode, type Session, type Status, type Terminal, type WorktreeChanges,
+  type Grid, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
+  type Session, type Status, type Terminal, type Worktree, type WorktreeChanges,
 } from "../../../packages/contracts/src/index.ts";
 import { HolderFault, matchingDescriptor, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
 import type { StateStore } from "./store.ts";
@@ -20,6 +21,8 @@ import { ClaudeChats } from "./agents/claude/runtime.ts";
 import { compatibilityNotice } from "./agents/claude/compatibility.ts";
 import { CodexChats, type CodexOptions } from "./agents/codex/runtime.ts";
 import type { LaneService } from "./lanes/service.ts";
+import { laneState } from "./lanes/report.ts";
+import { countPushCommits, pushDestinationKey, readPushPreview, runPush, type PushPreview, type PushResult } from "./push.ts";
 import { chatClock, type ChatClock, type ClaudePort } from "./agents/claude/port.ts";
 
 const DAY_MS = 86_400_000;
@@ -29,6 +32,10 @@ const CAPACITY = 32;
 const TERMINAL_CHECK_MS = 3_000;
 // How long shutdown waits for a running git worktree command before it aborts it.
 const WORKTREE_GRACE_MS = 5_000;
+const PUSH_PREVIEWS = 128;
+const PUSH_PREVIEW_MS = 300_000;
+type PushPreviewSlot = { session: string; worktreeId: string; laneId: string; expires: number; value: PushPreview };
+type PushRun = { previews: Set<string>; session: string; signature: string; checkOnly: boolean; controller: AbortController; result: Promise<PushResult> };
 type Durable = Extract<Command, { op: "session.open" | "session.close" | "terminal.open" | "agent.start" | "terminal.stop" | "agent.stop"
   | "chat.send" | "chat.configure" | "chat.fresh_context" | "chat.open_terminal" | "chat.return" | "project.set_lead" }>;
 type Removal = Extract<Command, { op: "worktree.remove" }>;
@@ -79,6 +86,7 @@ export interface CommandOptions {
   revokeAgentIdentity?(agentId: string): void;
   // Where New worktree chats get their folders. Without it, new_worktree is unsupported.
   worktreesRoot?: string;
+  pushEnvironment?: Record<string, string>;
   // Tests shorten the shutdown grace for git worktree commands.
   worktreeGraceMs?: number;
   // What a new Claude chat and lane start on, and what a lane flag left out takes: Lanehouse's default
@@ -110,6 +118,9 @@ export class CommandService {
   private readonly worktreeWork = new Map<string, { signature: string; done: Promise<Receipt> }>();
   // Aborts running git worktree commands once the shutdown grace has passed.
   private readonly gitAbort = new AbortController();
+  private readonly pushPreviews = new Map<string, PushPreviewSlot>();
+  private readonly pushes = new Map<string, PushRun>();
+  private readonly pushed = new Map<string, { commit: string; target: string; session: string; outcome: PushOutcome }>();
   // Chats whose worktree folder a Remove worktree run is deleting right now.
   private readonly removingSessions = new Set<string>();
   // Worktree folders being removed or rolled back; no chat opens on or under them meanwhile.
@@ -139,6 +150,8 @@ export class CommandService {
     this.unholder();
     this.unobserve?.();
     this.live.clear();
+    for (const run of this.pushes.values()) run.controller.abort();
+    await Promise.allSettled([...this.pushes.values()].map(({ result }) => result));
     await this.settleWorktreeWork();
     // Side by side, so their time limits do not add up.
     await Promise.all([this.codexChats?.close(), this.conversations?.close()]);
@@ -631,6 +644,107 @@ export class CommandService {
     const stop = AbortSignal.any([signal, this.gitAbort.signal]);
     return review ? readReview(worktree, workspace.projectRoot, review.view, review.file, stop) :
       readChanges(worktree, workspace.projectRoot, { signal: stop, shared: this.store.worktreeSessions(worktree.id).length > 1 });
+  }
+
+  async worktreePush(frame: PushRequest, session: string, gone: AbortSignal, waiting: () => void): Promise<PushResponse> {
+    const { laneId, worktreeId, projectId } = frame;
+    const worktree = this.store.get("worktree", worktreeId);
+    const workspace = this.workspaceFor(projectId, worktreeId);
+    const agent = this.store.get("agent", laneId);
+    const facts = this.store.lanes.facts(laneId);
+    const refused = { state: "refused", detail: "Only a finished lane on its own worktree can be pushed." } as const;
+    if (this.closed || gone.aborted || !agent || agent.worktreeId !== worktreeId || !facts || laneState(facts) !== "reported" ||
+        facts.report.kind !== "DONE" || worktree?.origin !== "lanehouse" || worktree.state !== "ready" ||
+        !workspace || !this.workspaceAllowed(workspace) || this.removingFolder(workspace)) return refused;
+    const { projectRoot } = workspace;
+    const stateDirectory = this.store.directory;
+    const environment = this.options.pushEnvironment;
+    if (frame.action === "preview") {
+      const value = await readPushPreview(worktree, projectRoot, stateDirectory, frame.target, gone, environment);
+      const reply = frame.details ? await this.chatLastReply({ sessionId: agent.sessionId, agentId: agent.id }) : undefined;
+      const description = reply && reply.turnId === facts.turnId
+        ? reply.full.split(/\r?\n/u).filter((line) => !statusToken(line)).join("\n").replaceAll("\0", "�").trim().slice(0, 16_000) : "";
+      return this.showPushPreview({ session, worktreeId, laneId, value }, { worktree, projectRoot, gone, description });
+    }
+    const slot = this.pushPreviews.get(frame.previewId);
+    if (!slot || slot.session !== session || slot.worktreeId !== worktreeId || slot.laneId !== laneId ||
+        slot.expires < performance.now() || slot.value.commit !== frame.commit || slot.value.target !== frame.target) {
+      return { state: "refused", detail: "Open the window again to confirm the current commit and destination." };
+    }
+    const expected = slot.value;
+    const key = this.pushKey(expected);
+    const updateOnly = this.pushed.has(key) && !expected.recreate;
+    const checkOnly = frame.action === "check";
+    const { review, ...outcome } = await this.sharePush(key, session, frame.previewId, expected, checkOnly, waiting, (signal) => runPush({
+      worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly,
+      form: frame.form ?? { title: expected.title, description: "" },
+    }));
+    if (!review) return outcome;
+    this.pushPreviews.delete(frame.previewId);
+    return this.showPushPreview({ session, worktreeId, laneId, value: review },
+      { worktree, projectRoot, gone, description: frame.form?.description ?? "", notice: outcome.detail });
+  }
+
+  private async showPushPreview(slot: Omit<PushPreviewSlot, "expires">, context: {
+    worktree: Worktree; projectRoot: string; gone: AbortSignal; description: string; notice?: string;
+  }): Promise<PushResponse> {
+    const previewId = crypto.randomUUID();
+    if (this.pushPreviews.size >= PUSH_PREVIEWS) this.pushPreviews.delete(this.pushPreviews.keys().next().value!);
+    this.pushPreviews.set(previewId, { ...slot, expires: performance.now() + PUSH_PREVIEW_MS });
+    const { session, value } = slot;
+    const { baseCommit: _baseCommit, ...visible } = value;
+    const prior = this.pushed.get(this.pushKey(value));
+    const previous = !context.notice && !prior?.outcome.stale && prior?.target === value.target && prior.commit === value.commit &&
+      (prior.session === session || prior.outcome.request) ? prior.outcome : undefined;
+    const update = !value.recreate && prior?.target === value.target && prior.commit !== value.commit
+      ? await countPushCommits(context.worktree, context.projectRoot, prior.commit, value.commit, context.gone) : undefined;
+    const preview = { state: "preview" as const, previewId, ...visible, description: context.description, notice: context.notice, previous, update };
+    if (Buffer.byteLength(JSON.stringify(preview)) > CONTROL_FRAME_BYTES - 256) {
+      return { state: "refused", detail: "The full push details are too large to show. No settings were truncated." };
+    }
+    return preview;
+  }
+
+  private pushKey(value: PushPreview) {
+    return JSON.stringify([pushDestinationKey(value.address), value.branch]);
+  }
+
+  private async sharePush(key: string, session: string, previewId: string, expected: PushPreview, checkOnly: boolean, waiting: () => void,
+    start: (signal: AbortSignal) => Promise<PushResult>): Promise<PushResult> {
+    const signature = JSON.stringify([expected.address, expected.commit, expected.target, expected.baseCommit, expected.loginVersion, expected.recreate]);
+    let run = this.pushes.get(key);
+    if (run && (run.signature !== signature || (run.checkOnly && !checkOnly))) {
+      return { state: "refused", detail: "Another operation for this branch is still running." };
+    }
+    if (!run) {
+      if (this.pushes.size >= 4) return { state: "refused", detail: "Wait for a running push to finish." };
+      const controller = new AbortController();
+      const result = start(controller.signal).then((outcome) => {
+        if (outcome.state === "pushed") {
+          if (this.pushed.size >= PUSH_PREVIEWS) this.pushed.delete(this.pushed.keys().next().value!);
+          this.pushed.set(key, { commit: expected.commit, target: expected.target, session, outcome });
+        } else if (outcome.stale) {
+          const prior = this.pushed.get(key);
+          if (prior) prior.outcome = { ...prior.outcome, stale: true };
+        }
+        return outcome;
+      }, (): PushOutcome => ({ state: "unknown" })).finally(() => this.pushes.delete(key));
+      run = { session, previews: new Set(), signature, checkOnly, controller, result };
+      this.pushes.set(key, run);
+    }
+    if (run.session === session && run.previews.size < PUSH_PREVIEWS) run.previews.add(previewId);
+    const timer = setTimeout(waiting, 3500);
+    try {
+      const outcome = await run.result;
+      if (run.session !== session && outcome.state === "pushed" && expected.host === "github" && !outcome.request) {
+        return { state: "unknown", detail: "Another window finished. Check the remote branch for your result." };
+      }
+      return outcome;
+    } finally { clearTimeout(timer); }
+  }
+
+  cancelWorktreePush(session: string, previewId: string) {
+    for (const run of this.pushes.values()) if (run.session === session && run.previews.has(previewId)) run.controller.abort();
   }
 
   /** A stat when Peek opens a worktree chat; the roster carries any change. */

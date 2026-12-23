@@ -144,6 +144,28 @@ run commands that config defines. That covers your own git in a terminal, and th
 themselves, which Lanehouse does not control. Lanehouse protects only its own git calls. Look over a lane's changes
 before you run git in its folder from a normal shell.
 
+### Pushing a lane
+
+The signed-in browser shows the effective origin, recorded lane branch and exact commit before a push. Local preview uses Git
+to resolve your personal URL rewrites. Confirm runs a bounded read of the host's refs and uses the same address for a
+single, non-forced branch update. A changed commit, branch or address requires another confirmation. The host's target
+must be available locally and contain the base used in the preview. When the host reports a different history that is
+available locally, Lanehouse recounts the changes and asks for a new confirmation. Otherwise it asks you to fetch.
+The target and the host's default branch are protected.
+
+Lanehouse refuses repository-local URL rewrites, transport overrides and options that can
+widen a push. It names the setting and its file. Git LFS configuration or committed attributes that require its hook
+also cause a refusal. The remote operations run in a private bare Git
+directory with the original object store available as an alternate, so config changes in the checkout cannot
+affect the send. Git uses the reviewed login settings from your personal config and the project's main Git config.
+The window shows project-specific commands and their sources. A change before confirmation requires another review.
+Lanehouse refuses login settings from lane-writable config or executable paths and refuses values that appear to contain a secret.
+It puts the approved command settings in the temporary 0600 Git config. Relative paths and shell snippets that cannot run
+the same way from the private directory are refused. An agent in Full access can change the project's Git config.
+Lanehouse copies the checkout's personal transport settings and checks that HTTP settings come from trusted config. Pushes use SSH or HTTPS,
+with hooks and HTTPS redirects disabled. An interrupted operation can be checked
+against the refs on the host after reconnecting or restarting Lanehouse.
+
 ## Codex chats
 
 In Ask, Accept edits and Auto, a Codex chat's commands run in a Lanehouse permission profile (Plan

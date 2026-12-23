@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { type FileHandle, mkdir, open, realpath } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { CHANGED_FILES_LIMIT, CHANGED_PATH_UNITS, LABEL_MAX_LENGTH, REVIEW_LINES_LIMIT, type ChangedFile, type ErrorCode, type ReviewResult, type ReviewSelection, type ReviewViewMode, type Worktree, type WorktreeChanges } from "../../../packages/contracts/src/index.ts";
 import { reviewEnvName, reviewSecretName } from "./agents/secret-paths.ts";
+import { detachedGroupStopper } from "./process-group.ts";
 import type { StateStore } from "./store.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 
@@ -35,7 +36,7 @@ export class WorktreeError extends Error {
 }
 
 export type CreatedWorktree = { worktree: Worktree; created: boolean };
-type Git = { code: number; stdout: string; stderr: string; tooLarge?: true };
+type Git = { code: number; stdout: string; stderr: string; tooLarge?: true; timedOut?: true };
 type ClaimFolder = (folder: string) => (() => void) | undefined;
 
 /** Branch slug from the chat name: lower-case words joined by dashes, at most 24 characters. */
@@ -1114,6 +1115,42 @@ async function checkoutGit(reads: ConfigReads, projectRoot: string, checkout: st
   return git(reads, checkout, ["--git-dir", repo.gitDir, "--work-tree", checkout, ...args], timeout, abort, repo, undefined, input, outputLimit);
 }
 
+export function gitForPush(projectRoot: string, checkout: string, source: NodeJS.ProcessEnv, signal?: AbortSignal) {
+  const repo = worktreeRepo(projectRoot, checkout);
+  const check = () => {
+    if (existsSync(join(repo.common, "commondir")) || linkInRepo(repo) || objectsLink(repo.common)) {
+      throw new WorktreeError("WORKTREE_FAILED", "The registered worktree or object directory has an unsafe structure.");
+    }
+  };
+  check();
+  const env = {
+    PATH: (source.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter) || "/usr/bin:/bin",
+    HOME: source.HOME ?? "", GIT_TERMINAL_PROMPT: "0", SSH_ASKPASS_REQUIRE: "never",
+    GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C",
+    ...(source.XDG_CONFIG_HOME && { XDG_CONFIG_HOME: source.XDG_CONFIG_HOME }),
+  };
+  const localEnv = { ...env, GIT_COMMON_DIR: repo.common, GIT_ALLOW_PROTOCOL: "" };
+  const args = [...gitSafeArgs(), ...NO_MAINTENANCE, "-c", "core.commitGraph=false"];
+  return {
+    hooksPath: join(repo.common, "hooks", "pre-push"),
+    projectConfig: join(repo.common, "config"),
+    projectRoot: real(projectRoot), checkout, home: source.HOME ?? "",
+    local: (argv: string[], keepPrefix = false) => spawnGit(checkout, [...args, "--git-dir", repo.gitDir, "--work-tree", checkout, ...argv],
+      localEnv, GIT_MS, signal, undefined, "SIGKILL", 256 * 1024, keepPrefix ? { detached: false, keepPrefix } : undefined),
+    configs: () => checkWorktreeConfigs(repo, localEnv, undefined, { stop: signal }),
+    remote: (directory: string, argv: string[], timeout: number, allowNetwork = true) => {
+      check();
+      return spawnGit(directory, [...args, "--git-dir", directory, ...argv], {
+        ...env, GIT_ALLOW_PROTOCOL: allowNetwork ? "ssh:https" : "",
+        ...(allowNetwork && { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(repo.common, "objects")),
+        ...(allowNetwork && source.SSH_AUTH_SOCK && { SSH_AUTH_SOCK: source.SSH_AUTH_SOCK }),
+        ...(allowNetwork && source.GH_CONFIG_DIR !== undefined && { GH_CONFIG_DIR: source.GH_CONFIG_DIR }),
+      }, timeout, signal, undefined, "SIGKILL", 2 * 1024 * 1024, { detached: allowNetwork, keepPrefix: true });
+    },
+  };
+}
+
 // The submodules in a checkout's index (mode 160000) and the nested repositories git status lists
 // (a folder entry holding a .git), by path.
 async function repositoriesInside(reads: ConfigReads, projectRoot: string, checkout: string, status: string, timeout = GIT_MS, abort?: AbortSignal) {
@@ -1288,27 +1325,40 @@ async function readConfig(cwd: string, repo: Repo | undefined, env: Record<strin
 }
 
 // Argv only, a stripped environment and a deadline, the same way as the git common dir probe.
-async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string, killSignal?: NodeJS.Signals, outputLimit?: number): Promise<Git> {
+async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string,
+  killSignal?: NodeJS.Signals, outputLimit?: number, options?: { detached: boolean; keepPrefix: boolean }): Promise<Git> {
+  const deadline = AbortSignal.timeout(timeout);
+  const signal = abort ? AbortSignal.any([deadline, abort]) : deadline;
+  if (options?.detached) signal.throwIfAborted();
   const child = Bun.spawn(["git", ...argv], {
     cwd, stdin: input === undefined ? "ignore" : new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe",
-    signal: abort ? AbortSignal.any([AbortSignal.timeout(timeout), abort]) : AbortSignal.timeout(timeout), env, killSignal,
+    signal: options?.detached ? undefined : signal, detached: options?.detached, env, killSignal,
   });
+  const stopGroup = options?.detached ? detachedGroupStopper(child.pid, () => child.kill("SIGKILL")) : undefined;
+  if (stopGroup) {
+    signal.addEventListener("abort", stopGroup, { once: true });
+    if (signal.aborted) stopGroup();
+  }
   const overflow: Pick<Git, "tooLarge"> = {};
-  const stopOutput = () => { overflow.tooLarge = true; child.kill("SIGKILL"); };
+  const stopOutput = () => { overflow.tooLarge = true; if (stopGroup) stopGroup(); else child.kill("SIGKILL"); };
   const output = outputLimit === undefined
     ? Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
-    : Promise.all([limitedGitOutput(child.stdout, outputLimit, stopOutput, REVIEW_LINES_LIMIT + 1),
+    : Promise.all([limitedGitOutput(child.stdout, outputLimit, stopOutput, options?.keepPrefix ? Infinity : REVIEW_LINES_LIMIT + 1, options?.keepPrefix),
       limitedGitOutput(child.stderr, 8_192, stopOutput)]);
   const code = await child.exited;
+  if (stopGroup) {
+    signal.removeEventListener("abort", stopGroup);
+    stopGroup.disarm();
+  }
   // A hook that git started can outlive a killed git and keep its pipes open; stop reading soon after git exits.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const [stdout, stderr] = await Promise.race([
     output, new Promise<[string, string]>((resolve) => { timer = setTimeout(() => resolve(["", ""]), OUTPUT_AFTER_EXIT_MS); }),
   ]).finally(() => clearTimeout(timer));
-  return { code, stdout, stderr, ...overflow };
+  return { code, stdout, stderr, ...overflow, ...(options && deadline.aborted && { timedOut: true as const }) };
 }
 
-async function limitedGitOutput(stream: ReadableStream<Uint8Array>, limit: number, stop: () => void, lineLimit = Infinity) {
+async function limitedGitOutput(stream: ReadableStream<Uint8Array>, limit: number, stop: () => void, lineLimit = Infinity, keepPrefix = false) {
   const output = Buffer.alloc(limit);
   let used = 0;
   let lines = 0;
@@ -1320,7 +1370,9 @@ async function limitedGitOutput(stream: ReadableStream<Uint8Array>, limit: numbe
       for (const byte of value) if (byte === 10) lines++;
       if (used + value.byteLength > limit || lines > lineLimit) {
         stop();
-        return "";
+        if (!keepPrefix) return "";
+        output.set(value.subarray(0, limit - used), used);
+        return output.toString("utf8");
       }
       output.set(value, used);
       used += value.byteLength;

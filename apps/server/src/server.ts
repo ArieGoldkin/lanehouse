@@ -20,6 +20,7 @@ import { AGENT_API_PATH, AGENT_BODY_BYTES, agentApi } from "./lanes/api.ts";
 import { LaneService } from "./lanes/service.ts";
 import { ClaudeProcesses } from "./agents/claude/process.ts";
 import { codexChatOptions } from "./agents/codex/options.ts";
+import { cleanupPushDirectories } from "./push.ts";
 
 export const DEFAULT_PORT = 47200;
 const PORT_COUNT = 20;
@@ -83,6 +84,7 @@ export async function startServer({
     removeStaleLaunchState(stateDir);
     // Discovery trusts a record only while this lock is held, so take it only once the stale record is gone.
     releaseLaunch = takeLaunchLock(stateDir);
+    await cleanupPushDirectories(stateDir);
     await prepareWeb?.();
     removeStalePairingRedirects(stateDir);
     store = new StateStore(stateDir, storeLimits);
@@ -110,6 +112,7 @@ export async function startServer({
       claudeTerminal: commands?.claudeTerminal ?? (() => installed.terminalLaunch(terminalCwd, terminalEnvironment)),
       chatRecoveryBlocked: () => processes.blocked,
       worktreesRoot: commands?.worktreesRoot ?? join(stateDir, "worktrees"),
+      pushEnvironment: commands?.pushEnvironment ?? terminalEnvironment,
     });
     const hub = new ConnectionHub(store, projection, service, auth.launchId,
       (session) => auth.hasSession(session), browserSessionNow);

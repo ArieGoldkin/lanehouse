@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import {
   ChangeSchema, ChatPermissionModeSchema, SentEffortSchema, cleanChatTitle, CursorNumberSchema, EntitySchema, ExitSchema, GridSchema,
-  IdSchema, KeySchema, LABEL_MAX_LENGTH, LabelSchema, RootSchema,
+  GitCommitSchema, IdSchema, KeySchema, LABEL_MAX_LENGTH, LabelSchema, RootSchema,
 } from "./domain.ts";
 import {
   CHAT_APPROVAL_REASON_UNITS, ChatActivityFrameSchema, ChatApprovalDecisionSchema, ChatApprovalDetailFields,
@@ -18,7 +18,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 33: unknown approval fields and CLI compatibility notices.
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
-export const PROTOCOL_VERSION = 36;
+// 37: browser-only worktree push and request links.
+export const PROTOCOL_VERSION = 37;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -153,6 +154,17 @@ const reviewFile = v.strictObject({ inventory: reviewHash,
 export type ReviewViewMode = v.InferOutput<typeof reviewMode>;
 export type ReviewSelection = v.InferOutput<typeof reviewFile>;
 
+const pushText = (limit: number) => v.pipe(v.string(), v.maxLength(limit), v.regex(/^[^\0]*$/u));
+const pushBase = { type: v.literal("worktree.push"), requestId: IdSchema,
+  projectId: IdSchema, worktreeId: IdSchema, laneId: IdSchema };
+const pushExpected = { previewId: IdSchema, commit: GitCommitSchema, target: pushText(255) };
+const pushForm = v.strictObject({ title: pushText(256), description: pushText(16_000), draft: v.optional(v.boolean()) });
+const pushRequest = v.variant("action", [
+  v.strictObject({ ...pushBase, action: v.literal("preview"), target: v.optional(pushText(255)), details: v.optional(v.literal(true)) }),
+  v.strictObject({ ...pushBase, ...pushExpected, action: v.literal("confirm"), form: pushForm }),
+  v.strictObject({ ...pushBase, ...pushExpected, action: v.literal("check"), form: v.optional(pushForm) }),
+]);
+
 export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("hello"), version: revision, cursor: v.optional(CursorSchema) }),
   v.strictObject({ type: v.literal("ping") }),
@@ -175,6 +187,8 @@ export const ClientMessageSchema = v.variant("type", [
   // Read-only: what did the chats in this folder change? The page names the row, never a path.
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
   v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
+  pushRequest,
+  v.strictObject({ type: v.literal("worktree.push.cancel"), previewId: IdSchema }),
   CommandSchema,
 ]);
 
@@ -266,6 +280,30 @@ const WorktreeReviewSchema = v.variant("state", [
   v.strictObject({ ...reviewBase, state: v.picklist(["gone", "unavailable", "stale", "protected", "too_large"]) }),
 ]);
 
+const pushOutcome = v.strictObject({
+  state: v.picklist(["refused", "no_access", "moved", "timed_out", "unknown", "pushed", "not_pushed"]),
+  detail: v.optional(pushText(512)), url: v.optional(pushText(6000)), request: v.optional(CursorNumberSchema),
+  copy: v.optional(v.boolean()), opened: v.optional(v.boolean()), hidden: v.optional(v.literal(true)), stale: v.optional(v.literal(true)),
+});
+const pushResponse = v.union([
+  v.strictObject({ state: v.literal("preview"), previewId: IdSchema, host: v.picklist(["github", "gitlab"]), address: pushText(2048),
+    branch: pushText(255), target: pushText(255), commit: GitCommitSchema, title: pushText(256), description: pushText(16_000),
+    commits: CursorNumberSchema, files: CursorNumberSchema, added: CursorNumberSchema, deleted: CursorNumberSchema,
+    fileList: v.pipe(v.array(v.strictObject({ path: pushText(512), added: CursorNumberSchema, deleted: CursorNumberSchema })), v.maxLength(10)),
+    login: v.optional(v.array(v.strictObject({ key: pushText(65536), value: pushText(65536), source: pushText(65536) }))),
+    loginPrimary: v.optional(CursorNumberSchema), loginMore: v.optional(CursorNumberSchema),
+    loginVersion: v.optional(pushText(64)),
+    credentials: v.pipe(v.array(pushText(512)), v.maxLength(32)), incomplete: v.boolean(), hook: v.boolean(),
+    update: v.optional(CursorNumberSchema), previous: v.optional(pushOutcome), notice: v.optional(pushText(512)), recreate: v.optional(v.literal(true)) }),
+  v.strictObject({ state: v.literal("waiting") }),
+  pushOutcome,
+]);
+const pushResultFrame = v.strictObject({ type: v.literal("worktree.push.result"), requestId: IdSchema, result: pushResponse });
+export type PushRequest = v.InferOutput<typeof pushRequest>;
+export type PushForm = v.InferOutput<typeof pushForm>;
+export type PushOutcome = v.InferOutput<typeof pushOutcome>;
+export type PushResponse = v.InferOutput<typeof pushResponse>;
+
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
     chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
@@ -294,6 +332,7 @@ export const ServerMessageSchema = v.variant("type", [
   GitProbeResultSchema,
   WorktreeChangesSchema,
   WorktreeReviewSchema,
+  pushResultFrame,
   ChatViewSchema,
   ChatPageSchema,
   ChatPeekViewSchema,

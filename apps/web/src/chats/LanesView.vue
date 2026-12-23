@@ -18,9 +18,11 @@ import { workingLabel } from "./working-activity.ts";
 const props = defineProps<{
   project: ChatProject; profiles?: readonly ChatProfile[]; actions: ActionsForChat; live?: boolean; changes?: Changes;
   activity?: ReadonlyMap<string, ChatActivity>; readActivityNow?: () => number;
+  pushLabel?: (chat: Chat) => string | undefined;
 }>();
 const emit = defineEmits<{
   openChat: [id: string]; answer: [chat: Chat]; action: [id: string, action: ChatActionId]; removeWorktree: [laneId: string];
+  push: [chat: Chat, origin: HTMLElement];
 }>();
 
 const rows = computed(() => arrangeChats(props.project.lanes).rows.map((chat) => {
@@ -132,6 +134,8 @@ function since(stamp: string) {
             <div>
               <button class="lane-action" type="button" :disabled="row.action === 'answer' && !live"
                 :aria-label="`${ACTION_LABELS[row.action]} ${row.chat.title}`" @click="act(row)">{{ ACTION_LABELS[row.action] }}</button>
+              <button v-if="pushLabel?.(row.chat)" class="lane-action" type="button" aria-haspopup="dialog"
+                @click="emit('push', row.chat, $event.currentTarget as HTMLElement)">{{ pushLabel(row.chat) }}</button>
               <ChatActionMenu :title="row.chat.title" :actions="row.actions" @choose="emit('action', row.chat.id, $event)" />
             </div>
           </td>
@@ -237,6 +241,7 @@ td.lane-changes { font: var(--chats-text-small) var(--mono); }
   .lane-name, .lane-waits, .lane-agent { grid-column: 1; }
   [data-lane-row] td.lane-changes { display: none; }
   .lane-actions { grid-area: 1 / 2 / span 3; align-self: center; }
+  .lane-actions > div:has([aria-haspopup="dialog"]) { max-width: 10rem; flex-wrap: wrap; }
   [data-lane-row].lane-child { margin-inline-start: 28px; }
   .lane-agent { font-size: var(--chats-text-small); overflow-wrap: anywhere; white-space: normal; }
   .lane-facts { display: inline; }

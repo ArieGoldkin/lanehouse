@@ -1,11 +1,13 @@
 import { safeParse } from "valibot";
 import {
   CHAT_PEEK_VIEW_BYTES, ClientMessageSchema, CommandCorrelationSchema, CONTROL_FRAME_BYTES, PROTOCOL_VERSION,
-  type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView, type Receipt, type ServerMessage,
+  type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView,
+  type PushRequest, type PushResponse, type Receipt, type ServerMessage,
 } from "../../../packages/contracts/src/index.ts";
 import { commandPages, FAILED_COMMANDS, LOADING_COMMANDS } from "./agents/claude/command-catalog.ts";
 import type { CommandService } from "./commands.ts";
 import type { HolderProjection } from "./holder.ts";
+import { PushRefusal } from "./push.ts";
 import { StateDelivery } from "./state-feed.ts";
 import type { StateStore } from "./store.ts";
 import { TerminalDelivery, TerminalLeases } from "./terminal-stream.ts";
@@ -266,6 +268,14 @@ class Peer {
       case "worktree.review":
         if (!this.state.ready) return this.error("NOT_READY");
         return this.readChanges(frame);
+      case "worktree.push":
+        if (!this.state.ready) return this.error("NOT_READY");
+        if (!this.session) return this.error("FORBIDDEN");
+        return this.worktreePush(frame, this.session);
+      case "worktree.push.cancel":
+        if (!this.state.ready) return this.error("NOT_READY");
+        if (!this.session) return this.error("FORBIDDEN");
+        return this.commands.cancelWorktreePush(this.session, frame.previewId);
       case "chat.peek.watch":
         if (!this.state.ready) return this.error("NOT_READY");
         this.commands.checkWorktreeFolderOf(frame.sessionId);
@@ -489,6 +499,19 @@ class Peer {
     });
     this.gitTurn = turn.catch(() => undefined);
     return turn;
+  }
+
+  private worktreePush(frame: PushRequest, session: string) {
+    if (this.changesWaiting >= CHANGES_PER_PEER) return this.error("CAPACITY");
+    this.changesWaiting++;
+    const send = (result: PushResponse) => {
+      if (this.authorized() && this.state.ready) this.required({ type: "worktree.push.result", requestId: frame.requestId, result });
+    };
+    const run = () => this.commands.worktreePush(frame, session, this.gone.signal, () => send({ state: "waiting" }));
+    void (frame.action === "preview" ? this.takeGitTurn(run) : run()).then(send, (error: unknown) => {
+      send({ state: "refused", detail: error instanceof PushRefusal ? error.message.slice(0, 512) : "The lane could not be checked.",
+        ...(error instanceof PushRefusal && error.hidden ? { hidden: true } : {}) });
+    }).finally(() => { this.changesWaiting--; });
   }
 
   private readApprovalPage(frame: Extract<ClientMessage, { type: "chat.approval.detail" }>) {

@@ -298,6 +298,23 @@ where you are, and the page says so if the start fails. A draft you start in the
 A new worktree's folder is named after its branch: branch `lanehouse/fix-login-3fa1c2` lives in folder
 `fix-login-3fa1c2`. Folders made by earlier builds keep their names.
 
+### Push a finished lane
+
+Home, **Lanes** and **Changes** offer a pull or merge request action for a finished lane on a supported origin and a branch
+Lanehouse made. The window shows the exact destination, commit, branch and changes against the local target. The target on
+the host may have moved. **Review changes** opens the lane's diff. Look at any credential-like filenames before sending.
+The push and the request can each start the project's checks with the lane's code. Lanehouse skips local pre-push hooks.
+If the target history changed, fetch it when asked and review the updated comparison before confirming again.
+When the project uses a different Git login command, the **Login** row shows the command and where it is configured.
+Review that row before pushing. A Full access agent can change the project's Git config, and a changed login needs a
+new review. If the host removed a branch you had pushed, the window offers a fresh confirmation to create it again.
+
+For `github.com`, click **Push**, then **Open pull request on GitHub**. The host's page is prefilled and uses the account
+signed in to this browser. For `gitlab.com` and supported GitLab hosts, **Push and open** can create a draft in the same
+push. **Copy** keeps the full description, including paragraph breaks. If a request can be identified by its head commit,
+Lanehouse shows its number. If the push is interrupted, use **Check remote branch** before trying again. See
+[how Lanehouse runs Git for a push](isolation.md#pushing-a-lane).
+
 ## Replies
 
 While a reply streams in, its new words fade in over 420 ms and nothing on the page moves. Code blocks, a chat you open,
