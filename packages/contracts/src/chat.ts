@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
+import { ChatPermissionModeSchema, ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
 
 export const CHAT_APPROVAL_FILE_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_PAGE_UNITS = 8192;
@@ -102,11 +102,13 @@ export const ChatApprovalSummarySchema = v.variant("kind", [
     newText: approvalFilePart, replaceAll: v.optional(v.boolean()) }),
   v.strictObject({ kind: v.literal("file_write"), path: filled(1024), content: approvalFilePart }),
   v.strictObject({ kind: v.literal("url"), url: filled(4096), prompt: bounded(4096), offset: v.optional(CursorNumberSchema) }),
+  v.strictObject({ kind: v.literal("network"), host: filled(253), port: v.optional(v.pipe(CursorNumberSchema, v.minValue(1), v.maxValue(65535))) }),
   v.strictObject({ kind: v.literal("plan"), plan: approvalFilePart }),
 ]);
 const approvalFields = {
   ...chatRequestFields, state: v.literal("pending"), tool: filled(128),
   reason: v.optional(bounded(512)), blockedPath: v.optional(filled(1024)),
+  defaultToNo: v.optional(v.literal(true)),
   facts: v.optional(v.strictObject({
     planFloorAskOnly: v.optional(v.literal(true)),
     askOnlyFalseCause: v.optional(filled(512)),
@@ -197,6 +199,7 @@ export const ChatQueueSchema = v.strictObject({
 });
 // What a "Start a lane" card holds. `here` is the lead's own folder; a path is an existing worktree of the project.
 export const LaneCardFields = {
+  mode: v.optional(ChatPermissionModeSchema),
   // What the user sees the lane as. Absent: the first words of its task.
   name: v.optional(filled(80)),
   role: KeySchema, agent: v.picklist(["claude", "codex"]),
@@ -208,7 +211,13 @@ export const LaneCardFields = {
 export const LaneDraftSchema = v.strictObject({ id: IdSchema, ...LaneCardFields });
 export type LaneDraft = v.InferOutput<typeof LaneDraftSchema>;
 export type ChatQueue = v.InferOutput<typeof ChatQueueSchema>;
+export const FULL_ACCESS_REVIEW_DESCRIPTION = {
+  policy: "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your organization turned off running without checks.",
+  settings: "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your settings turned off running without checks.",
+} as const;
+
 export const ChatViewSchema = v.strictObject({
+  accessReview: v.optional(v.picklist(["policy", "settings"])),
   type: v.literal("chat.view"),
   ...ChatWatchFields,
   generation: IdSchema,
@@ -291,6 +300,7 @@ export const ChatActivityFrameSchema = v.strictObject({
   active: v.array(ChatActivitySchema),
   // 31: the last commit Lanehouse made for each open lane, short. In server memory, so a restart forgets it.
   commits: v.optional(v.array(v.strictObject({ agentId: IdSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{4,64}$/)) }))),
+  dirty: v.optional(v.array(IdSchema)),
   // 31: the chats whose queue is paused with messages in it.
   paused: v.optional(v.array(IdSchema)),
 });

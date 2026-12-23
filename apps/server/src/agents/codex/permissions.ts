@@ -2,7 +2,7 @@ import type { ChatPermissionMode, ChatSettings } from "../../../../../packages/c
 
 // Codex's sandbox and approvals for a chat mode, one table for a Codex chat's or lane's turns (app-server
 // fields) and its terminal (launch flags). Auto is Codex's automatic review in a workspace-write sandbox; Plan is read-only;
-// Full access (`bypass`, Codex chats only) has no sandbox and no asks; Ask, Accept edits and no mode are
+// Full access (`bypass`) has no sandbox and no asks; Ask, Accept edits and no mode are
 // workspace-write with on-request approvals.
 export function codexPermissions(mode: ChatPermissionMode | undefined) {
   if (mode === "bypass") return { sandbox: "danger-full-access", approvalPolicy: "never", reviewer: "user" } as const;

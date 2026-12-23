@@ -492,7 +492,7 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
     </div>
     <ConversationPanel v-if="protocol && agent && draft" v-show="showChatBody && showConversation" ref="conversationPanel" :key="agent.id"
       v-bind="paneAttrs" :view="chatView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="readOnly || terminalMode || !showChatBody"
-      :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply"
+      :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
       :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
       :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)"
       @open-terminal="requestTerminal"

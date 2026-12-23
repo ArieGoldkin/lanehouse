@@ -8,9 +8,9 @@ import {
 import { CODEX_CHAT_PROFILE, type CommandContext, type CommandService } from "../commands.ts";
 import { reportPromptId } from "./report-prompt.ts";
 import { projectName, renderWake } from "../roles/notices.ts";
-import { REPORTS_WAITING_TEXT, WORKING_AGAIN_TEXT } from "../roles/texts.ts";
+import { WORKING_AGAIN_TEXT } from "../roles/texts.ts";
 import type { StateStore } from "../store.ts";
-import { checkWorktreeRemoval, commitLane, laneEvidence, WorktreeError } from "../worktrees.ts";
+import { checkWorktreeRemoval, commitLane, laneEvidence, readChanges, WorktreeError } from "../worktrees.ts";
 import { jsonSize, type SavedLaneDraft, type UnexpectedEnd } from "../agents/chat-core.ts";
 import type { AgentReply, AgentVerbs, StartArgs } from "./api.ts";
 import type { LaneLink, LaneReport } from "./lane-state.ts";
@@ -38,11 +38,12 @@ function sameFolder(folder: string, other: string | undefined) {
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
 type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
-  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice">;
+  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
 // `tasks` is the folder for a Codex lane message too long for its prompt.
 const context = { canControl: () => false };
+const FULL_ACCESS_SEND_REFUSED = "A sandboxed chat cannot send messages to a Full access lane. The user can send from the page.";
 const fail = (code: Extract<AgentReply, { ok: false }>["code"], text: string): AgentReply => ({ ok: false, code, text });
 
 // The lane verbs, one function each. The agent CLI reaches them through the agent API; the browser reaches the
@@ -62,8 +63,8 @@ export class LaneService implements AgentVerbs {
   // the message's command id and the report's turn). Set before the message is sent (`sending` until the chat
   // answers), so the wake's own turn answering or closing the lane clears it even before that answer comes.
   private readonly owed = new Map<string, { commandId: string; reportTurnId: string; sending: boolean }>();
-  // The chats told that reports wait for them, with the ended turn they were told after (chat, then turn).
-  private readonly toldWaiting = new Map<string, string>();
+  // One waiting notice per report and recipient.
+  private readonly toldWaiting = new Map<string, { recipients: Set<string>; turnId: string }>();
   private readonly wakes = new Map<string, Map<string, number>>();
   // The lanes whose saved STOPPED report ended a turn that failed or a restart cut (lane, then that turn and its
   // cause). In memory only, like the cause itself: a STOPPED report saved before this launch is never passed on.
@@ -81,6 +82,7 @@ export class LaneService implements AgentVerbs {
   private readonly commitNotes = new Map<string, { turnId: string; text: string; heard?: true }>();
   // The last commit Lanehouse made for each open lane, short, for the lanes table. In memory, as the notes are.
   private readonly committed = new Map<string, string>();
+  readonly dirtyAtDone = new Set<string>();
   // The drafts whose lane is starting now.
   private readonly starting = new Set<string>();
 
@@ -143,7 +145,12 @@ export class LaneService implements AgentVerbs {
         this.reconcile(laneId).catch((error: unknown) => {
           // A read that fails after its lane closed is not a failure of an open lane: nothing is logged
           // or kept for it.
-          if (this.stillOpen(laneId) === false) return;
+          if (this.closed || this.stillOpen(laneId) === false) return;
+          const link = this.store.lanes.link(laneId);
+          const report = link?.finished?.report;
+          const to = link && report?.line ? this.hears(link) : undefined;
+          const agent = to ? this.store.get("agent", to) : undefined;
+          if (agent && report) this.tellWaiting({ agentId: agent.id, sessionId: agent.sessionId }, laneId, report.turnId);
           const text = message(error);
           if (this.reportErrors.get(laneId) === text) return;
           this.reportErrors.set(laneId, text);
@@ -156,7 +163,8 @@ export class LaneService implements AgentVerbs {
   // A lane that closes or is deleted while its read fails is never read again, so its logged failure goes with it,
   // and so does its last commit. One key lookup per logged lane, so an ordinary write with nothing logged reads nothing more.
   private forgetClosed() {
-    for (const kept of [this.reportErrors, this.committed]) {
+    for (const laneId of this.dirtyAtDone) if (this.stillOpen(laneId) === false) this.dirtyAtDone.delete(laneId);
+    for (const kept of [this.reportErrors, this.committed, this.toldWaiting]) {
       for (const laneId of kept.keys()) if (this.stillOpen(laneId) === false) kept.delete(laneId);
     }
   }
@@ -188,13 +196,14 @@ export class LaneService implements AgentVerbs {
     return { ok: true, text: "chat" };
   }
 
-  async start(agentId: string, args: StartArgs): Promise<AgentReply> {
-    return (await this.startLane(agentId, args)).reply;
+  async start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply> {
+    return (await this.startLane(agentId, args, undefined, isCurrent)).reply;
   }
 
   // Start lane on a card. It is `lane start` by the lead the card belongs to, with the fields as the user left
   // them. The lead's draft goes once its lane runs; a failed start keeps it, and `detail` says why in one line.
-  async startCard({ leadSessionId, draftId, name, role, agent, worktree, task, model, effort }: CardStart): Promise<Receipt> {
+  async startCard({ leadSessionId, draftId, name, role, agent, worktree, task, model, effort, mode }: CardStart,
+    isActive?: () => boolean): Promise<Receipt> {
     const leadId = this.leadOf(leadSessionId);
     if (!leadId) return { status: "rejected", code: "FORBIDDEN", detail: "this chat is not the project's lead" };
     const draft = draftId ? this.commands.laneDrafts(leadId).find(({ id }) => id === draftId) : undefined;
@@ -209,7 +218,8 @@ export class LaneService implements AgentVerbs {
       const { reply, refused, sessionId } = await this.startLane(leadId, { role, agent, worktree, model, effort,
         // A tab or another control character goes; a name with nothing left is no name.
         ...(name && cleanChatTitle(name) && { name: cleanChatTitle(name) }),
-        ...(draft?.taskFile && task === draft.task ? { task: draft.taskFile } : { message: task }) });
+        ...(draft?.taskFile && task === draft.task ? { task: draft.taskFile } : { message: task }) },
+        { mode, draftMode: draft ? draft.mode ?? "default" : undefined, isActive });
       if (!reply.ok) return { status: "rejected", code: refused?.code ?? "UNAVAILABLE", detail: oneLine(refusedOpen(refused) ?? cardWords(reply.text)) };
       if (draftId) this.dropDraft(leadId, draftId);
       return { status: "applied", result: { sessionId } };
@@ -239,7 +249,10 @@ export class LaneService implements AgentVerbs {
 
   // `refused`: the receipt of a chat that did not open, for the card's own words. `sessionId`: the new lane's chat,
   // which the page opens.
-  private async startLane(agentId: string, args: StartArgs): Promise<{ reply: AgentReply; refused?: Receipt; sessionId?: string }> {
+  private async startLane(agentId: string, args: StartArgs,
+    page?: { mode?: ChatPermissionMode; draftMode?: ChatPermissionMode; isActive?: () => boolean },
+    isCurrent?: () => boolean,
+  ): Promise<{ reply: AgentReply; refused?: Receipt; sessionId?: string }> {
     const caller = this.scope(agentId);
     if (!caller.ok) return { reply: caller.reply };
     const { projectId, worktreeRoot } = caller.scope;
@@ -247,6 +260,8 @@ export class LaneService implements AgentVerbs {
     // Checked before anything opens, so a refusal leaves nothing behind. No flag: no settings, as before.
     const chosen = args.model !== undefined || args.effort !== undefined;
     const codex = args.agent === "codex";
+    const atRequest = this.chatMode(agentId);
+    let mode: ChatPermissionMode | undefined;
     const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
       : undefined;
     if (typeof checked === "string") return { reply: fail("USAGE", checked) };
@@ -263,22 +278,19 @@ export class LaneService implements AgentVerbs {
     } }, {
       admit: () => {
         const now = this.scope(agentId);
-        return now.ok && now.scope.projectId === projectId ? undefined : "FORBIDDEN";
+        if (!now.ok || now.scope.projectId !== projectId || page?.isActive?.() === false || isCurrent?.() === false) return "FORBIDDEN";
+        const current = this.chatMode(agentId);
+        if (page?.mode === undefined && page?.draftMode === "bypass" && current !== "bypass") return "STALE_REQUEST";
+        const inherited = current === "bypass" ? (atRequest === "bypass" ? current : "default") : current;
+        mode = page?.mode ?? page?.draftMode ?? (codex || inherited === "bypass" ? inherited : undefined);
       },
       opened: (result) => {
         if (result.agentId) this.store.lanes.saveLink({ agentId: result.agentId, parentAgentId: agentId,
           projectId, provider: "claude", role: args.role, taskFile: args.task ?? null,
           startedAt: new Date().toISOString() });
-        // The chosen model and effort, as the chat menu saves them, before the first message reads them.
-        // A Codex lane starts in its parent's chat mode as it is now, at admission (not when the start began),
-        // never Full access (that is a Codex chat's own pick only).
-        const parentMode = codex ? this.chatMode(agentId) : undefined;
-        const merged = { ...checked?.settings, ...(parentMode && { mode: parentMode }) };
-        const settings = Object.keys(merged).length ? merged : undefined;
-        // A Claude lane opens on Lanehouse's default; checked flags replace it whole, "default" included.
-        const replace = codex ? !!settings : !!checked;
-        const session = replace && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
-        if (session) this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+        const session = (checked || mode) && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
+        if (session) this.store.put({ entity: "session", value: { ...session,
+          chatSettings: { ...(checked?.settings ?? session.chatSettings), ...(mode && { mode }) } } });
         if (checked?.models && result.agentId) this.commands.laneOpened(result.agentId, checked.models);
       },
     });
@@ -294,7 +306,7 @@ export class LaneService implements AgentVerbs {
       return { reply: failed("Could not open the lane chat", opened), refused: opened };
     }
     const lane = this.lane(laneId)!;
-    const sent = await this.send_(lane, first);
+    const sent = await this.send_(lane, first, page ? page.isActive : () => isCurrent?.() !== false && this.canPrompt(agentId, lane, atRequest));
     const where = `worktree: ${lane.worktreeRoot}`;
     if (sent.status !== "accepted" && sent.status !== "applied") {
       // No lane may stay in `starting` with no turn: a lane whose first message is refused is closed again.
@@ -322,6 +334,7 @@ export class LaneService implements AgentVerbs {
     const checked = model !== undefined || effort !== undefined ? this.commands.laneSettings(agentId, { model, effort }, agent) : undefined;
     if (typeof checked === "string") return fail("USAGE", checked);
     const draft: SavedLaneDraft = { id: crypto.randomUUID(), ...(args.name !== undefined && { name: args.name }), role: args.role, agent,
+      mode: this.chatMode(agentId) ?? "default",
       // "default" (Claude Code's or Codex's own) is kept, so the card does not show the new-chat default.
       ...(model && { model }), ...(effort && { effort }),
       worktree: args.worktree ?? "new", task: args.task ? fileTask(args.task) : args.message!,
@@ -352,10 +365,12 @@ export class LaneService implements AgentVerbs {
     return { ok: true, text: lines.length ? lines.join("\n") : "no open lanes" };
   }
 
-  async send(agentId: string, laneRef: string, text: string): Promise<AgentReply> {
+  async send(agentId: string, laneRef: string, text: string, isCurrent?: () => boolean): Promise<AgentReply> {
+    const atRequest = this.chatMode(agentId);
     const found = this.find(agentId, laneRef);
     if (!found.ok) return found.reply;
     const { lane } = found;
+    if (!this.canPrompt(agentId, lane, atRequest)) return this.refuseFullAccessSend(agentId);
     await this.reconcile(lane.link.agentId);
     const stale = this.recheck(agentId, lane);
     if (stale) return stale;
@@ -367,12 +382,21 @@ export class LaneService implements AgentVerbs {
       return fail("BUSY", `lane ${short(lane.link.agentId)} is ${state}: run lanehouse lane wait first`);
     }
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
-    const sent = await this.send_(lane, text);
+    let accessRefused = false;
+    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) &&
+      !(accessRefused ||= !this.canPrompt(agentId, lane, atRequest)));
+    if (sent.code === "FORBIDDEN" && accessRefused) return this.refuseFullAccessSend(agentId);
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
     if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
     // The caller answered the lane, so its held report is not sent to it.
     this.heard(lane.link.agentId, agentId, this.store.lanes.link(lane.link.agentId));
     return { ok: true, text: `sent to lane ${short(lane.link.agentId)}` };
+  }
+
+  private refuseFullAccessSend(agentId: string) {
+    const caller = this.store.get("agent", agentId);
+    if (caller) this.commands.chatNotice({ agentId, sessionId: caller.sessionId }, FULL_ACCESS_SEND_REFUSED);
+    return fail("FAILED", FULL_ACCESS_SEND_REFUSED);
   }
 
   // `signal` aborts when the waiting command is gone: nobody hears this wait any more.
@@ -454,7 +478,9 @@ export class LaneService implements AgentVerbs {
     if (current?.resultPath) lines.push(`result: ${current.resultPath}`);
     const note = this.commitNote(current);
     if (note) lines.push(`commit: ${note}`);
-    lines.push(reply?.text && (reply.turnId === turnId || !!current) ? `reply:\n${reply.text}` : "reply: (none)");
+    if (reply?.text && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
+    else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
+    else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
     if (!this.commits.has(link.agentId)) this.heard(link.agentId, agentId, current);
     return { ok: true, text: lines.join("\n") };
@@ -576,13 +602,17 @@ export class LaneService implements AgentVerbs {
     return this.store.lanes.links(projectId).filter((link) => !parent || link.parentAgentId === parent);
   }
 
-  // The parent's chat mode as its own view shows it, for a Codex lane it starts: a saved Auto on a model that does
-  // not take Auto (or while the model list is unknown) is Ask there, so it is Ask here too. No view, no mode. Full
-  // access (`bypass`) never passes to a lane.
+  // A pending selection cannot grant a caller more access than its current process or turn.
   private chatMode(agentId: string): ChatPermissionMode | undefined {
     const agent = this.store.get("agent", agentId);
-    const mode = agent && this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
-    return mode && mode !== "bypass" ? mode : undefined;
+    if (!agent) return;
+    const mode = this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
+    return mode === "bypass" && !this.commands.canInheritFullAccess(agentId) ? "default" : mode;
+  }
+
+  private canPrompt(caller: string, lane: Lane, atRequest: ChatPermissionMode | undefined) {
+    return this.store.get("session", lane.sessionId)?.chatSettings?.mode !== "bypass" ||
+      (atRequest === "bypass" && this.chatMode(caller) === "bypass");
   }
 
   private lane(laneId: string): Lane | undefined {
@@ -668,18 +698,24 @@ export class LaneService implements AgentVerbs {
               cause);
             continue;
           }
-          const reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
+          const finished = lane.link.finished?.turnId === binding.turnId ? lane.link.finished : undefined;
+          const staged = finished?.report;
+          const reply = this.recovering && staged ? undefined
+            : await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
           // Only the ended turn's own reply makes its report. When the history does not reach that turn (a restart
           // before the transcript was written, or its rows were evicted), the turn ends without status: never an
           // earlier turn's report, and never a lane stuck in working.
           const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full)
-            : { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
+            : staged ?? { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
           // A Codex lane cannot commit (its sandbox denies .git), so its DONE work is committed here, once: only
           // the call that saved the report commits. The commit is queued before the report's delivery runs (a
           // microtask), so the report waits for it.
           const saved = this.saveReport(laneId, binding.turnId, "completed", report);
-          if (saved && report.report === "DONE" && report.line && this.store.get("agent", laneId)?.profile === CODEX_CHAT_PROFILE.id) {
-            this.queueCommit(laneId, binding.turnId, report.line);
+          if (saved && report.report === "DONE" && report.line) {
+            const agent = this.store.get("agent", laneId);
+            const codex = agent?.profile === CODEX_CHAT_PROFILE.id;
+            if (codex || saved.access === "full") this.queueCommit(laneId, binding.turnId, report.line,
+              codex && saved.access === "sandboxed");
           }
         }
         exhausted = true;
@@ -692,8 +728,8 @@ export class LaneService implements AgentVerbs {
     return work;
   }
 
-  private queueCommit(laneId: string, turnId: string, line: string) {
-    const work = (this.commits.get(laneId) ?? Promise.resolve()).then(() => this.commitWork(laneId, turnId, line))
+  private queueCommit(laneId: string, turnId: string, line: string, mayCommit: boolean) {
+    const work = (this.commits.get(laneId) ?? Promise.resolve()).then(() => this.commitWork(laneId, turnId, line, mayCommit))
       .catch(() => undefined).finally(() => {
         if (this.commits.get(laneId) === work) this.commits.delete(laneId);
         this.settle();
@@ -702,7 +738,7 @@ export class LaneService implements AgentVerbs {
   }
 
   // Commits the Codex lane's worktree with Lanehouse's guarded git and keeps what happened for its report.
-  private async commitWork(laneId: string, turnId: string, line: string) {
+  private async commitWork(laneId: string, turnId: string, line: string, mayCommit: boolean) {
     const agent = this.store.get("agent", laneId);
     const worktree = this.store.get("worktree", agent?.worktreeId ?? "");
     const project = worktree && this.store.get("project", worktree.projectId);
@@ -712,13 +748,19 @@ export class LaneService implements AgentVerbs {
     // Checked first and again just before the branch moves.
     const busy = () => worktree && agent ? this.busyFolder(laneId, agent.sessionId, worktree.id, turnId) : undefined;
     const owned = first?.id === agent?.sessionId;
-    const now = owned ? busy() : undefined;
-    const result = !worktree || !project ? { state: "refused" as const, reason: "Lanehouse could not find the lane's worktree." }
+    const now = owned && mayCommit ? busy() : undefined;
+    const changes = !mayCommit && worktree && project ? await readChanges(worktree, project.root) : undefined;
+    const dirty = changes?.state === "read" && changes.uncommitted > 0;
+    if (dirty) this.dirtyAtDone.add(laneId);
+    else this.dirtyAtDone.delete(laneId);
+    const result = !mayCommit ? { state: "observed" as const }
+      : !worktree || !project ? { state: "refused" as const, reason: "Lanehouse could not find the lane's worktree." }
       : now ? { state: "refused" as const, reason: now }
       : await commitLane(worktree, project.root, line, { owned, beforeUpdate: busy });
     const text = result.state === "committed" ? `Lanehouse committed ${result.commit} on ${result.branch}: ${filesNote(result)}.`
       : result.state === "refused" ? `Lanehouse made no commit: ${result.reason}`
-      : result.state === "unsure" ? `Lanehouse may have committed on ${worktree!.branch}; check that branch: ${result.reason}` : undefined;
+      : result.state === "unsure" ? `Lanehouse may have committed on ${worktree!.branch}; check that branch: ${result.reason}`
+      : dirty ? "Files left uncommitted." : undefined;
     if (result.state === "committed") this.committed.set(laneId, result.commit);
     // The lane's own chat says it too.
     if (text && agent) this.commands.chatCommitNotice({ sessionId: agent.sessionId, agentId: laneId }, text);
@@ -767,30 +809,31 @@ export class LaneService implements AgentVerbs {
   }
 
   // Inside store.write, and only while the chat is still on that ended turn with the same kind of outcome.
-  private saveReport(laneId: string, turnId: string, ended: "completed" | "failed", report: LaneReport, cause?: UnexpectedEnd): boolean {
-    let saved = false;
+  private saveReport(laneId: string, turnId: string, ended: "completed" | "failed", report: LaneReport, cause?: UnexpectedEnd) {
+    let saved: { access: LaneLink["reportAccess"] } | undefined;
     this.store.write(() => {
       const now = this.store.conversations.get(laneId);
       const link = this.store.lanes.link(laneId);
       if (!link || link.reportTurnId === turnId || now?.turnId !== turnId) return;
       if (ended === "completed" ? now.outcome !== "completed" : now.outcome === "running" || now.outcome === "completed") return;
-      this.store.lanes.saveReport(laneId, report);
-      saved = true;
+      const access = link.finished?.turnId === turnId ? link.finished.access : undefined;
+      this.store.lanes.saveReport(laneId, report, access);
+      saved = { access };
     });
-    if (!saved) return false;
+    if (!saved) return;
     // A commit note nobody heard moves to the newer report, so the lead still hears of that commit.
     const note = this.commitNotes.get(laneId);
     if (note && !note.heard) note.turnId = turnId;
     // A STOPPED report whose turn failed, or that a restart cut, is passed on once, as a report is.
     if (cause) this.cuts.set(laneId, { turnId, cause });
     else this.cuts.delete(laneId);
-    if (this.recovering) return true;
+    if (this.recovering) return saved;
     // Only the newest turn's report is passed on, and a turn with no STATUS line has none, unless it failed or a
     // restart cut it.
     if (report.line || cause) this.unheard.add(laneId);
     else this.unheard.delete(laneId);
     this.settle();
-    return true;
+    return saved;
   }
 
   // The chat that hears this lane's reports: the agent that started it while that agent controls it, else the
@@ -809,6 +852,7 @@ export class LaneService implements AgentVerbs {
       if (this.store.lanes.link(laneId)?.reportTurnId !== link.reportTurnId) return;
       this.unheard.delete(laneId);
       this.owed.delete(laneId);
+      this.toldWaiting.delete(laneId);
       if (link.reportTurnId) this.saveHeard(laneId, link.reportTurnId);
       const note = this.commitNotes.get(laneId);
       if (note && note.turnId === link.reportTurnId) note.heard = true;
@@ -833,12 +877,13 @@ export class LaneService implements AgentVerbs {
       this.owed.delete(laneId);
       const failed = status === "rejected" || status === "outcome_unknown";
       const link = this.store.lanes.link(laneId);
-      if (!failed) this.saveHeard(laneId, reportTurnId);
+      if (!failed) {
+        this.saveHeard(laneId, reportTurnId);
+        this.toldWaiting.delete(laneId);
+      }
       else if (link?.reportTurnId === reportTurnId && link.heardTurnId !== reportTurnId) this.unheard.add(laneId);
     }
     for (const laneId of this.unheard) {
-      // The report of a Codex lane whose work is being committed waits for the commit's note.
-      if (this.commits.has(laneId)) continue;
       const link = this.store.lanes.link(laneId);
       const facts = this.store.lanes.facts(laneId);
       // A closed lane's report, or one heard already, is never sent.
@@ -854,13 +899,21 @@ export class LaneService implements AgentVerbs {
       if (facts.turnId !== link.reportTurnId && facts.outcome !== "running" && facts.outcome !== null) continue;
       const to = this.hears(link);
       const agent = to && this.store.get("agent", to);
-      const sent = to ? this.wakes.get(to)?.get(laneId) ?? 0 : 0;
-      if (!agent || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId)) continue;
+      if (!agent) continue;
+      const target = { sessionId: agent.sessionId, agentId: to };
+      const reportTurnId = link.reportTurnId!;
+      const sent = this.wakes.get(to)?.get(laneId) ?? 0;
+      const allowed = () => this.store.lanes.link(laneId)?.reportTurnId === reportTurnId && this.hears(link) === to && (!this.store.lanes.link(to) ||
+        this.store.get("session", agent.sessionId)?.chatSettings?.mode !== "bypass" || link.reportAccess === "full");
       // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
-      const { outcome, turnId } = this.store.conversations.get(to) ?? {};
-      if (outcome === "failed" || outcome === "cancelled") this.tellWaiting({ sessionId: agent.sessionId, agentId: to }, turnId);
-      if (outcome === "running" || outcome === "failed" || outcome === "cancelled") continue;
       if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
+      const { outcome } = this.store.conversations.get(to) ?? {};
+      // A Codex report also waits for the note from any commit in progress.
+      if (this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
+          outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed()) {
+        this.tellWaiting(target, laneId, reportTurnId);
+        continue;
+      }
       // Out of the set while it is sent, so the turn it starts does not send it again. A refused one goes back.
       this.unheard.delete(laneId);
       // The user may have given the lane more work since; the report says so.
@@ -875,16 +928,16 @@ export class LaneService implements AgentVerbs {
       const note = this.commitNote(link);
       const text = renderWake(wake, this.store.directory) + (note ? `\n${note}` : "") + again;
       const commandId = reportPromptId(text);
-      const reportTurnId = link.reportTurnId!;
       const owed = { commandId, reportTurnId, sending: true };
       this.owed.set(laneId, owed);
-      void this.say({ sessionId: agent.sessionId, agentId: to }, text, commandId).catch(() => undefined).then((receipt) => {
+      void this.say(target, text, commandId, allowed).catch(() => undefined).then((receipt) => {
         // The turn may have answered or closed the lane already, which cleared what it owes.
         const still = this.owed.get(laneId) === owed;
         if (receipt?.status !== "accepted") {
           if (still) {
             this.owed.delete(laneId);
             this.unheard.add(laneId);
+            if (this.hears(link) === to) this.tellWaiting(target, laneId, reportTurnId);
           }
           return;
         }
@@ -896,11 +949,14 @@ export class LaneService implements AgentVerbs {
     }
   }
 
-  // A chat whose last turn failed or was stopped holds its reports until the user writes there. It is told so once
-  // per such turn, as a notice in the chat; a restart forgets the notice with the chat's memory, so it is told again.
-  private tellWaiting(chat: { sessionId: string; agentId: string }, turnId: string | null | undefined) {
-    if (!turnId || this.toldWaiting.get(chat.agentId) === turnId) return;
-    if (this.commands.chatNotice(chat, REPORTS_WAITING_TEXT)) this.toldWaiting.set(chat.agentId, turnId);
+  private tellWaiting(chat: { sessionId: string; agentId: string }, laneId: string, turnId: string) {
+    const told = this.toldWaiting.get(laneId);
+    const recipients = told?.turnId === turnId ? told.recipients : new Set<string>();
+    if (recipients.has(chat.agentId)) return;
+    if (this.commands.chatNotice(chat, `A lane report is waiting. Open the lane's chat or use lanehouse lane read ${short(laneId)}.`)) {
+      recipients.add(chat.agentId);
+      this.toldWaiting.set(laneId, { recipients, turnId });
+    }
   }
 
   // The user wrote in this chat, so its lanes may wake it again.
@@ -908,18 +964,20 @@ export class LaneService implements AgentVerbs {
     this.wakes.delete(agentId);
   }
 
-  private send_(lane: Lane, text: string): Promise<Receipt> {
-    return this.say({ sessionId: lane.sessionId, agentId: lane.link.agentId }, text);
+  private send_(lane: Lane, text: string, allowed?: () => boolean): Promise<Receipt> {
+    return this.say({ sessionId: lane.sessionId, agentId: lane.link.agentId }, text, undefined, allowed);
   }
 
   // `approvals`: a tool that needs approval asks the user in the app, as in a turn the user starts. Without it the
   // chat denies the tool at once.
-  private async say(target: { sessionId: string; agentId: string }, text: string, commandId?: string): Promise<Receipt> {
+  private async say(target: { sessionId: string; agentId: string }, text: string, commandId?: string, allowed?: () => boolean): Promise<Receipt> {
+    if (allowed?.() === false) return { status: "rejected", code: "FORBIDDEN" };
     const view = this.commands.chatView({ ...target, watchId: target.agentId });
     if (!view || (view.state === "error" && !view.canRetry)) return { status: "rejected", code: "UNAVAILABLE" };
     // The effort the chat shows (its saved setting, else the default), as a click on Send would carry.
     const effort = this.store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
-    return this.run({ op: "chat.send", args: { ...target, generation: view.generation, text, approvals: true, effort } }, undefined, commandId);
+    return this.run({ op: "chat.send", args: { ...target, generation: view.generation, text, approvals: true, effort } },
+      { admit: () => allowed?.() === false ? "FORBIDDEN" : undefined }, commandId);
   }
 
   // Checked against the wire schema, like a browser's command, so a contract change fails here and not silently.

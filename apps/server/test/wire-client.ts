@@ -18,10 +18,10 @@ export class WireClient {
   private streamId?: string;
   readonly closed = Promise.withResolvers<CloseEvent>();
 
-  constructor({ url, token }: LaunchEndpoint, private readonly autoAckChanges = false, private readonly frameTimeout = 2500) {
+  constructor({ url, token }: LaunchEndpoint, private readonly autoAckChanges = false, private readonly frameTimeout = 2500, ticket?: string) {
     const origin = new URL(url);
-    this.socket = new BunWebSocket("ws://" + origin.host + "/ws", {
-      headers: { authorization: "Bearer " + token },
+    this.socket = new BunWebSocket("ws://" + origin.host + "/ws" + (ticket ? `?ticket=${ticket}` : ""), {
+      headers: ticket ? { origin: origin.origin } : { authorization: "Bearer " + token },
       protocols: [SUBPROTOCOL],
     });
     this.socket.binaryType = "arraybuffer";
@@ -42,6 +42,21 @@ export class WireClient {
       this.closed.resolve(event);
       this.changed.resolve();
     };
+  }
+
+  static async page(launch: LaunchEndpoint) {
+    const origin = new URL(launch.url).origin;
+    const post = (path: string, headers: Record<string, string>) => fetch(new URL(path, origin), {
+      method: "POST", headers: { origin, ...headers },
+    });
+    const { code } = await (await post("/api/launch/code", { authorization: `Bearer ${launch.token}` })).json();
+    const paired = await post("/lanehouse/session", { authorization: `Bearer ${code}` });
+    const { token } = await (await post("/lanehouse/session", {
+      cookie: paired.headers.get("set-cookie")!.split(";")[0]!,
+      "x-lanehouse-page-proof": paired.headers.get("x-lanehouse-page-proof")!,
+    })).json();
+    const { ticket } = await (await post("/api/ws-ticket", { authorization: `Bearer ${token}` })).json();
+    return new WireClient(launch, true, 4000, ticket);
   }
 
   async upgraded() {

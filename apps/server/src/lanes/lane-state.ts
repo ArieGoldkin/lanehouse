@@ -8,6 +8,9 @@ export const CLOSED_LANES_CAP = 16;
 // (canRemoveWorktree). Used by the feed and by the session prune, so the two keep the same lanes.
 export const KEPT_LANE_WORKTREE = `json_extract(worktrees.body, '$.origin') = 'lanehouse'
   AND json_extract(worktrees.body, '$.state') IN ('ready', 'missing')`;
+// Old report lines start with STATUS. New rows can hold both the current report and the next finished turn.
+export const REPORT_LINE_SQL = `CASE WHEN json_valid(links.report_line)
+  THEN json_extract(links.report_line, '$.line') ELSE links.report_line END`;
 
 // The lanes module's own rows: agent identities (and, later in this module, the agent tree). The store owns the
 // database; this class only holds the SQL.
@@ -54,19 +57,20 @@ export class LaneState {
   }
 
   link(agentId: string): LaneLink | undefined {
-    return this.db.query<LaneLink, [string]>(`${LINK_COLUMNS} WHERE agent_id = ?`).get(agentId) ?? undefined;
+    const row = this.db.query<LaneLink, [string]>(`${LINK_COLUMNS} WHERE agent_id = ?`).get(agentId);
+    return row ? readLink(row) : undefined;
   }
 
   // The project's lanes, oldest first.
   links(projectId: string): LaneLink[] {
     return this.db.query<LaneLink, [string]>(`${LINK_COLUMNS} WHERE project_id = ? ORDER BY started_at, agent_id`)
-      .all(projectId);
+      .all(projectId).map(readLink);
   }
 
   // Every lane whose session is still open (for the startup reconcile).
   openLinks(): LaneLink[] {
     return this.db.query<LaneLink, []>(`${LINK_COLUMNS} WHERE agent_id IN (
-      SELECT agents.id FROM agents JOIN sessions ON sessions.id = agents.session_id WHERE sessions.closed_at IS NULL)`).all();
+      SELECT agents.id FROM agents JOIN sessions ON sessions.id = agents.session_id WHERE sessions.closed_at IS NULL)`).all().map(readLink);
   }
 
   saveLink(link: Pick<LaneLink, "agentId" | "parentAgentId" | "projectId" | "provider" | "role" | "taskFile" | "startedAt">) {
@@ -130,7 +134,7 @@ export class LaneState {
     return this.db.query<{ agentId: string }, []>(`SELECT links.agent_id AS agentId FROM agent_links links
       CROSS JOIN agents CROSS JOIN sessions
       WHERE agents.id = links.agent_id AND sessions.id = agents.session_id AND sessions.closed_at IS NULL
-        AND links.report_line IS NOT NULL AND links.report_turn_id IS NOT links.heard_turn_id`).all().map((row) => row.agentId);
+        AND (${REPORT_LINE_SQL}) IS NOT NULL AND links.report_turn_id IS NOT links.heard_turn_id`).all().map((row) => row.agentId);
   }
 
   // The hearing chat heard the report of this turn. Written inside store.write.
@@ -148,21 +152,43 @@ export class LaneState {
     this.db.run("UPDATE agent_links SET unsent_typing = ? WHERE agent_id = ?", [value ? 1 : 0, agentId]);
   }
 
+  // Runs in the transaction that ends the turn. Keep the previous report intact until reconciliation replaces it.
+  finishTurn(agentId: string, turnId: string, access: LaneAccess, report?: LaneReport) {
+    const prior = this.link(agentId);
+    if (!prior) return;
+    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, finished: { turnId, access, report } });
+    this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
+  }
+
   // Runs inside store.write, so the browser feed carries the change.
-  saveReport(agentId: string, report: LaneReport) {
+  saveReport(agentId: string, report: LaneReport, access?: LaneAccess) {
+    const line = access ? JSON.stringify({ line: report.line, access }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
-      WHERE agent_id = ?`, [report.turnId, report.report, report.line, report.resultPath, agentId]);
+      WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
   }
 }
 
 export type LaneReportKind = "DONE" | "CHECKPOINT" | "BLOCKED" | "NONE" | "STOPPED";
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null };
+type LaneAccess = "full" | "sandboxed";
+type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport };
 export type LaneLink = {
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
   taskFile: string | null; startedAt: string;
   reportTurnId: string | null; report: LaneReportKind | null; reportLine: string | null; resultPath: string | null;
   heardTurnId: string | null;
+  reportAccess?: LaneAccess;
+  finished?: FinishedTurn;
 };
+function readLink(row: LaneLink): LaneLink {
+  if (!row.reportLine?.startsWith("{")) return row;
+  try {
+    const { line, access, finished } = JSON.parse(row.reportLine) as { line: string | null; access?: LaneAccess; finished?: FinishedTurn };
+    return { ...row, reportLine: line, reportAccess: access, finished };
+  } catch {
+    return { ...row, reportLine: null };
+  }
+}
 const LINK_COLUMNS = `SELECT agent_id AS agentId, parent_agent_id AS parentAgentId, project_id AS projectId, provider,
   role, task_file AS taskFile, started_at AS startedAt, report_turn_id AS reportTurnId, report,
   report_line AS reportLine, result_path AS resultPath, heard_turn_id AS heardTurnId FROM agent_links`;
@@ -213,7 +239,7 @@ const ROW_SELECT = `SELECT links.agent_id AS id, agents.session_id AS sessionId,
       WHERE starters.id = links.parent_agent_id AND started.closed_at IS NULL)
     THEN links.parent_agent_id END AS parentAgentId,
   json_extract(sessions.body, '$.title') AS title, links.role AS role, links.provider AS provider,
-  links.started_at AS startedAt, links.report_line AS reportLine, links.result_path AS resultPath,
+  links.started_at AS startedAt, (${REPORT_LINE_SQL}) AS reportLine, links.result_path AS resultPath,
   sessions.closed_at AS closedAt, json_extract(agents.body, '$.status.value') AS status,
   ${TURN_COLUMNS}, links.report_turn_id AS reportTurnId, links.report AS report`;
 // Lanes first, then key lookups; CROSS JOIN keeps that order.

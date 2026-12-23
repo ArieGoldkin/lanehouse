@@ -31,6 +31,7 @@ import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
 import { laneDescription, laneStage } from "./model.ts";
 import type { TurnActivityPhase } from "./working-activity.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
+import { rememberChatMode } from "./preferences.ts";
 
 const props = defineProps<{
   view?: ChatView; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
@@ -42,8 +43,8 @@ const props = defineProps<{
   projectLanes?: readonly Lane[];
   // A Codex chat, whose mode menu offers Codex's modes.
   codex?: boolean;
-  // A lane's chat, whose mode menu never offers Full access.
   lane?: boolean;
+  projectRoot?: string;
 }>();
 const emit = defineEmits<{ openTerminal: []; openCommandTerminal: []; openLane: [sessionId: string] }>();
 const view = toRef(props, "view");
@@ -71,6 +72,7 @@ const copied = ref("");
 const interruptPending = ref(false);
 const interruptFeedback = ref("");
 const settingsPending = ref(false);
+const composerFeedback = ref("");
 const settingsError = ref("");
 const confirmRetry = ref(false);
 const cancelRetryButton = ref<HTMLButtonElement>();
@@ -345,7 +347,10 @@ watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
   if (before && before === stoppedTurn) holdEnter();
 }, { flush: "sync" });
-function enter() { if (!enterHeld.value) submit(); }
+function enter() {
+  if (!enterHeld.value) submit();
+  else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
+}
 // The button that has the focus can go away or stop working when a reply ends: the box takes the focus.
 watch(composerMode, () => {
   const focused = conversation.value?.ownerDocument.activeElement;
@@ -683,10 +688,12 @@ async function configureChat(patch:{ model: string } | { mode: ChatPermissionMod
   const { sessionId, agentId, generation } = current;
   try {
     const receipt = await props.runtime.command({ op: "chat.configure", args: { sessionId, agentId, generation, ...patch } });
-    if (receipt.status !== "applied") settingsError.value = "Could not save the chat setting. Try again.";
+    if (receipt.status !== "applied") settingsError.value = receipt.code === "SESSION_BUSY" && "mode" in patch
+      ? "Wait for the chat to finish before changing access." : "Could not save the chat setting. Try again.";
     // The menu and Send stay locked until the view shows the saved choice, so the next pick and the
     // next send are made against it. The server sends that view before the receipt; the wait is bounded.
     else if (!(await viewShows(patch))) settingsError.value = "The chat setting was saved but has not shown yet. Check the selection before you send.";
+    else if ("mode" in patch && props.projectRoot && !props.lane) rememberChatMode(props.projectRoot, patch.mode);
   } catch {
     settingsError.value = "Could not confirm the chat setting. Check the selection and try again.";
   } finally {
@@ -812,6 +819,8 @@ function submit(retry = false) {
   if (!view.value || !allowed || props.draft.composing) return;
   confirmRetry.value = false;
   interruptFeedback.value = "";
+  settingsError.value = "";
+  composerFeedback.value = "";
   // A note about an earlier queued message must not hide what happens to this one.
   queueError.value = "";
   const treatment = retry ? undefined : commandTreatment(props.draft.text);
@@ -947,7 +956,9 @@ function idleRoomFocus() {
 }
 function focusApproval() {
   if (!approvalCard.value) return false;
-  if (!props.readOnly && idleRoomFocus()) approvalCard.value.focus();
+  const focusDenyAfterSend = pendingApproval.value?.request.defaultToNo && props.paneFocused !== false &&
+    !props.draft.composing && !trigger.value && editor.value?.ownerDocument.activeElement === editor.value;
+  if (!props.readOnly && (idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
   return true;
 }
 defineExpose({ focusComposer, focusQuestion, focusApproval });
@@ -956,6 +967,7 @@ function clearComposerNotices() {
   commandRefusal.value = undefined;
   confirmRetry.value = false;
   freshFeedback.value = "";
+  composerFeedback.value = "";
 }
 
 function rememberComposerEdit(before: string, edit: DraftEdit) {
@@ -1215,7 +1227,7 @@ const commandStatus = computed(() => {
         <button class="chats-ghost" type="button" @click="submit(true)">Send again</button>
       </div>
       <div class="composer-actions">
-        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :lane="lane" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns"
+        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
           :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
           @effort="configureChat({ effort: $event })" />
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
@@ -1224,6 +1236,8 @@ const commandStatus = computed(() => {
         <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
+        <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
+        <span v-else-if="composerFeedback" class="composer-message" role="status" data-feedback="failed">{{ composerFeedback }}</span>
         <!-- With no queue yet there is no strip to carry the queue error. -->
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
@@ -1246,7 +1260,8 @@ const commandStatus = computed(() => {
             :disabled="!canDictate || ['checking', 'installing', 'stopping'].includes(voice.status.value)" @click="voice.activate">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>
-          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer" />
+          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer"
+            @held-send="composerFeedback = 'The reply just ended. Your draft was kept. Press Send again.'" />
         </div>
       </div>
     </form>

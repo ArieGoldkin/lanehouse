@@ -23,7 +23,7 @@ import { ArrowUp, ArrowUpFromLine, Square } from "lucide-vue-next";
 
 // The composer's one button. It keeps its place, and what it does follows the chat. `turn`: the running reply it stops.
 const props = defineProps<{ mode: ComposerMode; turn?: string; disabled: boolean }>();
-const emit = defineEmits<{ press: [] }>();
+const emit = defineEmits<{ press: []; heldSend: [] }>();
 const NAMES: Record<ComposerMode, string> = {
   empty: "Send, nothing written yet", send: "Send", stop: "Stop", queue: "Queue message", stopping: "Stopping", force: "Stop chat",
 };
@@ -37,12 +37,28 @@ watch([() => props.mode, () => props.turn], ([mode, turn], [before, previous]) =
   if (before !== "empty" || mode !== "send" || turn !== previous) hold();
 }, { flush: "sync" });
 
-function press() { if (!held.value) emit("press"); }
+let start: { mode: ComposerMode; turn?: string; keyboard: boolean } | undefined;
+function startPress(event: Event) {
+  start = { mode: props.mode, turn: props.turn, keyboard: event.type === "keydown" };
+}
+function cancelPress() { start = undefined; }
+function press(event: MouseEvent) {
+  const started = start?.keyboard === (event.detail === 0) ? start : undefined;
+  cancelPress();
+  const changed = started && (started.mode !== props.mode || started.turn !== props.turn);
+  if (changed || (held.value && props.mode !== "send")) {
+    if (props.mode === "send") emit("heldSend");
+    return;
+  }
+  emit("press");
+}
 </script>
 
 <template>
   <button class="composer-button" type="button" :data-mode="mode" :aria-label="name" :title="name"
-    :disabled="disabled" :aria-disabled="held || undefined" @click="press">
+    :disabled="disabled" :aria-disabled="held && mode !== 'send' || undefined"
+    @pointerdown="startPress" @pointercancel="cancelPress" @keydown.space="startPress" @keydown.enter="startPress"
+    @blur="cancelPress" @click="press">
     <span class="composer-icons" aria-hidden="true">
       <ArrowUp :size="18" :stroke-width="1.75" :data-shown="icon === 'send' || undefined" />
       <Square :size="12" :stroke-width="1.75" fill="currentColor" :data-shown="icon === 'stop' || undefined" />

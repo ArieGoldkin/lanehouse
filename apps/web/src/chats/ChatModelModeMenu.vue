@@ -3,34 +3,32 @@ import { computed, nextTick, ref } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
-import type { ChatModel, ChatPermissionMode, ChatSettings, ChatView, EffortLevel } from "@lanehouse/contracts";
+import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortLabels, shownEffort, shownModel, unlistedModelName } from "./effort.ts";
 import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
+import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
 
 // pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
 // that was not sent, and the effort row is the confirmed model's.
 const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
-  pending?: boolean; codex?: boolean; lane?: boolean;
+  pending?: boolean; codex?: boolean;
+  accessReview?: ChatView["accessReview"];
   // On Default, the model or effort Codex still runs because its own default is not known.
   stillRuns?: ChatView["stillRuns"] }>();
 const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"] }>();
 const open = ref(false);
-const modes = [
-  ["default", "Ask permissions"],
-  ["acceptEdits", "Accept edits"],
-  ["plan", "Plan"],
-  ["auto", "Auto"],
-] as const satisfies readonly [ChatPermissionMode, string][];
-// A Codex chat offers its own modes, each with a line on what it allows. Full access is the one mode
-// outside Lanehouse's isolation, and says so wherever the mode shows (the menu and its trigger).
+const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
   ["default", "Ask", "Edits this worktree; asks you before anything else."],
+  ["acceptEdits", "Accept edits", "Edits this worktree; asks you before anything else."],
+  ["plan", "Plan", "Reads this worktree."],
   ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
-  ["bypass", "Full access (outside isolation)", "No sandbox and no asks, network included; Lanehouse's isolation is off."],
+  ["bypass", "Full access", FULL_ACCESS_DESCRIPTION],
 ] as const satisfies readonly [ChatPermissionMode, string, string][];
 // Claude Code checks its own rules and hooks before it asks, so "Ask" does not promise a card for every tool.
-const hint = (id: ChatPermissionMode) => props.codex ? codexModes.find(([mode]) => mode === id)?.[2]
+const hint = (id: ChatPermissionMode) => id === "bypass" ? props.accessReview ? FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview] : FULL_ACCESS_DESCRIPTION
+  : props.codex ? codexModes.find(([mode]) => mode === id)?.[2]
   : id === "default" ? "Your Claude Code rules and hooks can allow a tool without asking." : undefined;
 const model = computed(() => props.settings?.model ?? "default");
 const selected = computed(() => shownModel(props.settings, props.selectedModel, props.models));
@@ -44,15 +42,12 @@ const stillRunsNote = computed(() => {
   return [still && `Codex still runs ${still}: its default model is not known yet.`,
     level && `Effort is still ${effortLabels[level as EffortLevel] ?? level}: the model's default is not known yet.`].filter(Boolean).join(" ");
 });
-// A lane never runs in Full access; a saved one runs as Ask (codex/runtime.ts), so it shows as Ask.
 const mode = computed(() => props.settings?.mode === "auto" && !props.codex && !selected.value?.supportsAutoMode
-  || props.settings?.mode === "bypass" && props.lane ? "default" : props.settings?.mode ?? "default");
+  ? "default" : props.settings?.mode ?? "default");
 const shownModes = computed((): readonly (readonly [ChatPermissionMode, string, ...string[]])[] => props.codex ? codexModes : modes);
 const modeLabel = computed(() => shownModes.value.find(([id]) => id === mode.value)?.[1] ?? "Ask");
 // Codex's own review (Auto) does not depend on the model.
-// Full access is never offered on a lane.
-const availableModes = computed(() => shownModes.value.filter(([id]) => (id !== "auto" || props.codex || selected.value?.supportsAutoMode)
-  && (id !== "bypass" || !props.lane)));
+const availableModes = computed(() => shownModes.value.filter(([id]) => id !== "auto" || props.codex || selected.value?.supportsAutoMode));
 // The shortlist holds the newest models; a chat on an older one still lists it, so its effort row can be changed.
 const modelChoices = computed(() => {
   const listed = props.models?.filter(({ id }) => id !== "default") ?? [];

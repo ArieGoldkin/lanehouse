@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,8 +60,8 @@ export class LaneWorld {
     });
   }
 
-  async wire<T>(work: (peer: WireClient, launchId: string, rows: Entity[]) => Promise<T>) {
-    const peer = new WireClient(this.launch, true, 4000);
+  async wire<T>(work: (peer: WireClient, launchId: string, rows: Entity[]) => Promise<T>, page = false) {
+    const peer = page ? await WireClient.page(this.launch) : new WireClient(this.launch, true, 4000);
     try {
       const welcome = await peer.open();
       const { rows } = await peer.snapshot();
@@ -104,14 +105,15 @@ export class LaneWorld {
 
   // Sends `text` from the browser and plays a complete turn on the fake port that replies `reply`.
   async say(chat: Chat, text: string, reply = "ok") {
-    await this.wire(async (peer, launchId) => {
+    return this.wire(async (peer, launchId) => {
       const ready = await this.view(peer, chat);
       const before = this.fake.queries.length;
       const ack = await peer.command({ ...command("chat.send", { ...chat, generation: ready.generation, text, effort: "default" }), serverLaunchId: launchId });
       expect(ack.status).toBe("accepted");
-      await this.reply(chat, reply, before);
+      const query = await this.reply(chat, reply, before);
       await peer.find((frame): frame is View => !(frame instanceof Uint8Array) && frame.type === "chat.view"
         && frame.turn?.id === ack.result?.turnId && frame.turn?.outcome === "completed");
+      return query;
     });
   }
 
@@ -139,7 +141,10 @@ export class LaneWorld {
   }
 
   // The agent's env as its process got it: the token file Lanehouse gave it.
-  tokenFile(chat: Chat) { return join(this.dir, "agents", `${chat.agentId}.token`); }
+  tokenFile(chat: Chat) {
+    const full = join(this.dir, "agents", `${chat.agentId}.full.token`);
+    return existsSync(full) ? full : join(this.dir, "agents", `${chat.agentId}.token`);
+  }
 
   io(chat: Chat | undefined): CliIo & { stdout: string[]; stderr: string[] } {
     const stdout: string[] = [];

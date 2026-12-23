@@ -4,7 +4,7 @@ import { Bell, BellOff, ChevronLeft, TriangleAlert } from "lucide-vue-next";
 import { AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogOverlay, AlertDialogRoot, AlertDialogTitle } from "reka-ui";
 import { BROWSER_SIGNED_OUT_PATH } from "@lanehouse/contracts";
-import type { Agent, ChatPeekView, ChatProfile, ChatView, CommandAck, ErrorCode, HolderStartupReason, Lane, Terminal, Worktree } from "@lanehouse/contracts";
+import type { Agent, ChatPeekView, ChatPermissionMode, ChatProfile, ChatView, CommandAck, ErrorCode, HolderStartupReason, Lane, Terminal, Worktree } from "@lanehouse/contracts";
 import { type ClientRuntime, type ConnectionState } from "./runtime.ts";
 import { chatRoute, listRoute, projectRoute, routeHref, sessionsRoute } from "./routes.ts";
 import { TerminalFeed } from "./terminal-feed.ts";
@@ -39,7 +39,7 @@ import { paletteEntries, type PaletteEntry } from "./chats/palette.ts";
 import { createChanges, hasChanges } from "./chats/use-changes.ts";
 import { panelShortcut, shortcutAvailable } from "./chats/keyboard.ts";
 import { rowGuard } from "./chats/row-moves.ts";
-import { readPreference, removePreference, storedWidth, writePreference } from "./chats/preferences.ts";
+import { projectChatMode, readPreference, rememberChatMode, removePreference, storedWidth, writePreference } from "./chats/preferences.ts";
 import { defaultSplitRatio, firstChatMinimum, readSplit, secondChatMinimum, splitDividerWidth, splitMinimum,
   type RoomSlot, type SavedSplit } from "./chats/split-layout.ts";
 import { readPaletteChoice, readThemeChoice, writePaletteChoice, writeThemeChoice,
@@ -186,11 +186,13 @@ function folderWasDisclosed(root: string) {
   });
 }
 
-async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string) {
+async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember = false) {
   if (creatingChat.value) throw new Error("A new chat is already opening.");
   creatingChat.value = true;
   try {
-    const receipt = await openConversation(props.runtime, root, name ?? (profile === "codex-chat" ? "Codex chat" : undefined), where, profile);
+    const receipt = await openConversation(props.runtime, root, name ?? (profile === "codex-chat" ? "Codex chat" : undefined),
+      where, profile, mode ?? projectChatMode(root, profile === "codex-chat"));
+    if (receipt.status === "applied" && mode && remember && receipt.result?.projectRoot) rememberChatMode(receipt.result.projectRoot, mode);
     if ((receipt.status === "accepted" || receipt.status === "applied") && receipt.result?.sessionId) {
       disclosedFolders.set(root, receipt.result.sessionId);
     }
@@ -199,10 +201,10 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
   finally { creatingChat.value = false; }
 }
 
-function createChat(root: string, name?: string, where?: ChatWhere, profile?: string) {
+function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean) {
   if (!chatDialog.value || !canCreateChat.value) return;
   void runAction(async () => {
-    const receipt = await requestConversation(root, name, where, profile);
+    const receipt = await requestConversation(root, name, where, profile, mode, remember);
     if (receipt.status === "rejected" && where === "new_worktree" && receipt.code === "UNSUPPORTED_OPERATION") {
       problem.value = { code: receipt.code, message: "New worktree is not available here. The folder may not be a git repository. Choose Local to chat here." };
       return;

@@ -2521,10 +2521,14 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     const card = page.locator(".approval-card");
     const allow = card.getByRole("button", { name: "Allow once" });
     const deny = card.getByRole("button", { name: "Deny", exact: true });
-    async function askFor(text: string) {
+    async function askFor(text: string, afterStop = false) {
       await composer.fill(text);
-      await page.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
-      await composer.press("Enter");
+      const send = page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled"));
+      await send.waitFor();
+      // Send can take a fresh click as soon as Stop finishes. The composer still holds rapid Enter presses.
+      if (afterStop) await send.click();
+      else await composer.press("Enter");
+      await page.getByText(text, { exact: true }).waitFor();
     }
     const opening = fake.nextQuery();
     await askFor("Ask to run a sample command.");
@@ -2716,7 +2720,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     await card.waitFor({ state: "hidden" });
 
     const reopening = fake.nextQuery();
-    await askFor("Ask for a tool I can open in a terminal.");
+    await askFor("Ask for a tool I can open in a terminal.", true);
     const reopened = await reopening;
     reopened.init();
     reopened.echo((await reopened.nextPrompt())!);

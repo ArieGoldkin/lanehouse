@@ -418,16 +418,27 @@ const agents: ChatProfile[] = [{ id: "conversation", label: "Claude chat" }, { i
 
 test.each([["New Claude Code chat", { profile: "conversation", title: "Claude chat" }], ["New Codex chat", { profile: "codex-chat", title: "Codex chat" }]] as const)(
   "the palette's %s starts at once in the current project, as + does", async (label, sent) => {
-    const plain = chat("Plain", "ready");
-    const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: plain.id, requestId: plain.id, result: { sessionId: plain.id } }));
-    const host = await open("#/project/" + projectId, [plain], (runtime) => {
-      runtime.command = command;
-      runtime.state = { ...runtime.state, chatProfiles: agents };
-    });
-    await choose(host, label);
-    expect(command.mock.calls.map(([request]) => request as unknown)).toEqual([{ op: "session.open", args: { projectRoot: root, ...sent } }]);
-    expect(host.querySelector(".new-chat-dialog")).toBeNull();
-    expect(roomTitle(host)).toBe("Plain");
+    for (const mode of ["bypass", "plan"] as const) {
+      if (mode !== "bypass") browser.localStorage.setItem(`lanehouse.chats.mode.${root}`, mode);
+      const plain = chat("Plain", "ready");
+      const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: plain.id, requestId: plain.id, result: { sessionId: plain.id } }));
+      const host = await open("#/project/" + projectId, [plain], (runtime) => {
+        runtime.command = command;
+        runtime.state = { ...runtime.state, chatProfiles: agents };
+      });
+      await choose(host, label);
+      expect(host.querySelector(".new-chat-dialog")).toBeNull();
+      expect(roomTitle(host)).toBe("Plain");
+      const create = button(host.querySelector(".brand")!, "New chat")!;
+      create.focus();
+      create.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await settle();
+      const index = sent.profile === "conversation" ? 0 : 1;
+      document.querySelectorAll<HTMLElement>(".new-chat-menu .item")[index]!.click();
+      await settle();
+      const openChat = { op: "session.open", args: { projectRoot: root, ...sent, mode } } as const;
+      expect(command.mock.calls.map(([request]) => request)).toEqual([openChat, openChat]);
+    }
   });
 
 test("with no project yet the palette opens New chat with that agent picked", async () => {

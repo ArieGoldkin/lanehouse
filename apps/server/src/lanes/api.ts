@@ -58,9 +58,9 @@ export type StartArgs = Omit<v.InferOutput<typeof StartSchema>, "verb">;
 export type AgentVerbs = {
   role(agentId: string): AgentReply | Promise<AgentReply>;
   list(agentId: string): Promise<AgentReply>;
-  start(agentId: string, args: StartArgs): Promise<AgentReply>;
+  start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply>;
   draft(agentId: string, args: StartArgs): AgentReply;
-  send(agentId: string, lane: string, text: string): Promise<AgentReply>;
+  send(agentId: string, lane: string, text: string, isCurrent?: () => boolean): Promise<AgentReply>;
   // `signal` aborts when the caller's connection is gone.
   wait(agentId: string, lane: string, timeoutS?: number, signal?: AbortSignal): Promise<AgentReply>;
   read(agentId: string, lane: string): Promise<AgentReply>;
@@ -98,23 +98,25 @@ export async function agentApi(request: Request, identities: AgentIdentities, ve
   } catch {
     return json(400, { error: "Invalid request" });
   }
+  const isCurrent = () => identities.agentFor(token) === agentId;
+  if (!isCurrent()) return json(401, { error: "Unknown agent" });
   if (parsed.verb === "wait" || (parsed.verb === "close" && parsed.removeWorktree)) holdOpen?.();
-  return json(200, await dispatch(parsed, agentId, verbs, request.signal));
+  return json(200, await dispatch(parsed, agentId, verbs, request.signal, isCurrent));
 }
 
-function dispatch(request: AgentRequest, agentId: string, verbs: AgentVerbs, signal: AbortSignal): AgentReply | Promise<AgentReply> {
+function dispatch(request: AgentRequest, agentId: string, verbs: AgentVerbs, signal: AbortSignal, isCurrent: () => boolean): AgentReply | Promise<AgentReply> {
   switch (request.verb) {
     case "role": return verbs.role(agentId);
     case "list": return verbs.list(agentId);
     case "start": {
       const { verb: _verb, ...args } = request;
-      return verbs.start(agentId, args);
+      return verbs.start(agentId, args, isCurrent);
     }
     case "draft": {
       const { verb: _verb, ...args } = request;
       return verbs.draft(agentId, args);
     }
-    case "send": return verbs.send(agentId, request.lane, request.text);
+    case "send": return verbs.send(agentId, request.lane, request.text, isCurrent);
     case "wait": return verbs.wait(agentId, request.lane, request.timeout, signal);
     case "read": return verbs.read(agentId, request.lane);
     case "close": return verbs.close(agentId, request.lane, request.removeWorktree);

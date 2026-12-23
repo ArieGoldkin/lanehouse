@@ -516,7 +516,7 @@ test.each([
   fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, name);
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", title } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", mode: "bypass", title } }]]);
 });
 
 test("New chat puts a rejected name on the Name field and clears it on edit", async () => {
@@ -568,7 +568,7 @@ test("the + menu’s New worktree… opens the dialog, which starts only a typed
   expectTrustNotice(named(dialog, "Start chat"));
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", title: "Claude chat" } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", mode: "bypass", title: "Claude chat" } }]]);
   expect(window.location.hash).toBe("#/chat/" + id);
   expect(host.querySelector(".new-chat-dialog, .room-terminal")).toBeNull();
 
@@ -605,7 +605,7 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New worktree…", "Terminal"]);
   items[1]!.click();
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", title: "Codex chat" } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
   expect(host.querySelector(".new-chat-dialog")).toBeNull();
 });
 
@@ -687,7 +687,7 @@ test("Projects + lists recent folders and accepts an optional name", async () =>
   expect(command).not.toHaveBeenCalled();
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", title: "Flower beds" } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", mode: "bypass", title: "Flower beds" } }]]);
 });
 
 test("the empty-project New chat button opens the same dialog", async () => {
@@ -715,7 +715,7 @@ test("New chat preserves whitespace in an exact known folder path", async () => 
   expect(dialog.querySelector<HTMLInputElement>("#new-chat-folder")?.value).toBe(root);
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: root, profile: "conversation", title: "Claude chat" } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: root, profile: "conversation", mode: "bypass", title: "Claude chat" } }]]);
 });
 
 test.each([["New shell chat", "Open shell"], ["New Claude terminal", "Open Claude terminal"]] as const)(
@@ -766,6 +766,7 @@ for (const [code, message] of commandErrors) {
       openSocket: () => { throw new Error("Unexpected socket"); },
     });
     runtime.state = { connection: "live", rows: [] };
+    runtime.probeGit = async () => undefined;
     runtime.command = async () => ({ type: "command.ack", status: "rejected", code, commandId: id, requestId: id });
     const host = mount(() => h(App, { runtime }));
     const dialog = await openNewChat(host);
@@ -825,6 +826,7 @@ function chats(hash = "#/", connection: ClientRuntime["state"]["connection"] = "
   browser.history.replaceState(null, "", "/pair/" + hash);
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch, openSocket: () => { throw new Error("Unexpected socket"); } });
   runtime.state = { connection, rows };
+  runtime.probeGit = async () => undefined;
   configure?.(runtime);
   return { host: mount(() => h(App, { runtime })), runtime };
 }
@@ -5641,7 +5643,7 @@ test("New chat starts in Local and sends New worktree only when chosen, remember
   await nextTick();
   expect(dialog.querySelector("[type=submit]")!.textContent).toBe("Creating worktree…");
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: {
-    projectRoot: project.value.root, profile: "conversation", title: "Fix login", workspace: { kind: "new_worktree" },
+    projectRoot: project.value.root, profile: "conversation", mode: "bypass", title: "Fix login", workspace: { kind: "new_worktree" },
   } }]]);
   release();
   await settleChatDialog();
@@ -5667,6 +5669,35 @@ test("New worktree… with no project open keeps New worktree for the folder typ
     args: { projectRoot: "/tmp/garden", workspace: { kind: "new_worktree" } } });
 });
 
+test("chat mode follows the resolved project folder and saves an explicit choice there", async () => {
+  const canonical = "/tmp/Studio";
+  const alias = "/tmp/link-to-studio";
+  const command = mock<ClientRuntime["command"]>(async () => ({
+    ...openedChat, result: { ...openedChat.result, projectRoot: canonical },
+  }));
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (root) => ({ state: "not_repo", ...(root !== "/tmp/missing" && { root: canonical }) });
+  });
+  let dialog = await openNewChat(host);
+  const enter = async (root: string) => {
+    fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, root);
+    await new Promise((resolve) => setTimeout(resolve, 270));
+    await nextTick();
+    return dialog.querySelector<HTMLSelectElement>("#new-chat-mode")!;
+  };
+  const mode = await enter(alias);
+  mode.value = "default";
+  mode.dispatchEvent(new window.Event("change", { bubbles: true }));
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(browser.localStorage.getItem(preferences + "mode." + canonical)).toBe("default");
+  expect(browser.localStorage.getItem(preferences + "mode." + alias)).toBeNull();
+  dialog = await openNewChat(host);
+  for (const root of [canonical, canonical + "/", "/tmp/studio", alias]) expect((await enter(root)).value).toBe("default");
+  expect((await enter("/tmp/missing")).value).toBe("bypass");
+});
+
 test.each(["new_worktree", "local"] as const)("a folder's saved Where applies until the user picks one; then %s stays", async (pick) => {
   browser.localStorage.setItem(preferences + "where", JSON.stringify({ "/tmp/saved": "new_worktree" }));
   const start = mock(() => {});
@@ -5689,7 +5720,7 @@ test.each(["new_worktree", "local"] as const)("a folder's saved Where applies un
   await folder("/tmp/saved");
   expect(whereChoice(dialog, pick).checked).toBe(true);
   submitNewChat(dialog);
-  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation"]]);
+  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation", "bypass", false]]);
 });
 
 test.each([
@@ -6831,6 +6862,7 @@ test("the menu and Send stay locked from a chat setting's receipt until the view
   await settle();
   await pick(item("High", row()!), "click");
   expect(sendButton().disabled).toBe(true);
+  expect(document.querySelector(".composer-message[role=status]")?.textContent).toContain("Applying chat settings");
   await ack();
   expect(item("Plan").getAttribute("aria-disabled")).toBe("true");
   expect(sendButton().disabled).toBe(true);
@@ -7091,11 +7123,33 @@ test("a press within half a second of a change of meaning does nothing", async (
   fill(composer(host), "Next");
   await settledButton(host);
   // The reply ends just as Queue is clicked: the click must not send.
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
   await update({ turn: { id, outcome: "completed" } });
-  button.click();
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
   expect(send).toHaveBeenCalledTimes(1);
   expect(commands).toEqual([]);
   expect(composer(host).value).toBe("Next");
+});
+
+test("a fresh click on Send after a Full access turn ends sends the draft immediately", async () => {
+  const { host, runtime, update, commands } = queuedRoom();
+  const send = mock(() => ({ id: crypto.randomUUID(), receipt: new Promise<never>(() => {}) }));
+  runtime.sendChat = send;
+  await update({ ...running, settings: { mode: "bypass" } });
+  fill(composer(host), "Next");
+  await nextTick();
+  const button = roundButton(host);
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+  await update({ turn: { id, outcome: "completed" } });
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  expect(send).not.toHaveBeenCalled();
+  expect(commands).toEqual([]);
+  expect(composer(host).value).toBe("Next");
+  await nextTick();
+  expect(host.querySelector(".composer-message[data-feedback=failed]")?.textContent).toContain("Your draft was kept");
+  button.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 test.each(["", "Typed"])("a Stop aimed at a reply that just ended does not stop the next queued one (text: '%s')", async (text) => {
@@ -7150,6 +7204,8 @@ test("Enter just after Stop, or just after the stopped reply ends, keeps the tex
   key(input, "Enter");
   expect(send).not.toHaveBeenCalled();
   expect(input.value).toBe("Not yet");
+  await nextTick();
+  expect(host.querySelector(".composer-message[data-feedback=failed]")?.textContent).toContain("Your draft was kept");
   await until(() => { key(input, "Enter"); return send.mock.calls.length > 0; });
   expect(input.value).toBe("");
 });
@@ -7768,7 +7824,7 @@ test("a row Codex's own review allowed says so", () => {
   expect(host.querySelector("[data-approval-state]")?.textContent).toBe("Allowed · reviewed automatically");
 });
 
-test("a Codex chat's mode menu offers Ask, Auto and Full access, each with its line", async () => {
+test("a Codex chat's mode menu offers its saved mode choices", async () => {
   setSystemTime(new Date(Date.now()));
   mount(() => h(ChatModelModeMenu, { codex: true, models: menuModels, settings: {}, disabled: false }));
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
@@ -7779,26 +7835,22 @@ test("a Codex chat's mode menu offers Ask, Auto and Full access, each with its l
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim());
   expect(modes).toEqual(["AskEdits this worktree; asks you before anything else.",
+    "Accept editsEdits this worktree; asks you before anything else.", "PlanReads this worktree.",
     "AutoEdits this worktree; Codex's own review answers its asks.",
-    "Full access (outside isolation)No sandbox and no asks, network included; Lanehouse's isolation is off."]);
+    "Full accessRuns as you: your logins, tools and network. Does not ask first."]);
   setSystemTime();
 });
 
-test("a Codex lane's mode menu never offers Full access, and a saved Full access shows as Ask, as it runs", async () => {
-  setSystemTime(new Date(Date.now()));
-  mount(() => h(ChatModelModeMenu, { codex: true, lane: true, models: menuModels, settings: { mode: "bypass" }, disabled: false }));
-  const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
-  expect(trigger.textContent).toContain("Ask");
-  expect(trigger.textContent).not.toContain("Full access");
-  trigger.focus();
-  pressKey(trigger, "Enter");
-  await settle();
-  const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
-    .map((item) => item.textContent?.trim());
-  expect(modes).toEqual(["AskEdits this worktree; asks you before anything else.",
-    "AutoEdits this worktree; Codex's own review answers its asks."]);
-  setSystemTime();
-});
+for (const codex of [false, true]) {
+  for (const [mode, label] of [["default", codex ? "Ask" : "Ask permissions"], ["acceptEdits", "Accept edits"],
+    ["plan", "Plan"], ["auto", "Auto"], ["bypass", "Full access"]] as const) {
+    test(`${codex ? "Codex" : "Claude"} shows the saved ${label} mode`, () => {
+      const host = mount(() => h(ChatModelModeMenu, { codex, models: menuModels,
+        selectedModel: { id: "default", label: "Default", supportsAutoMode: true }, settings: { mode }, disabled: false }));
+      expect(host.querySelector(".model-mode-trigger")?.getAttribute("aria-label")).toEndWith(` · ${label}`);
+    });
+  }
+}
 
 test("the menu says which model and effort still apply when Codex's default is not known", async () => {
   setSystemTime(new Date(Date.now()));
@@ -7824,23 +7876,37 @@ test("the meter does not promise a new model while the old one still applies", a
 test("a Codex chat in Full access shows it is outside isolation on the menu's trigger", () => {
   mount(() => h(ChatModelModeMenu, { codex: true, models: menuModels, settings: { mode: "bypass" }, disabled: false }));
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
-  expect(trigger.textContent).toContain("Full access (outside isolation)");
-  expect(trigger.getAttribute("aria-label")).toContain("Full access (outside isolation)");
+  expect(trigger.textContent).toContain("Full access");
+  expect(trigger.getAttribute("aria-label")).toContain("Full access");
 });
 
-// A Claude chat, lane or not, is never offered Full access; a stored `bypass` shows as Ask.
-test("a Claude chat's mode menu never offers Full access, even with bypass saved", async () => {
+test("the Full access menu names Claude's managed Auto review", async () => {
+  setSystemTime(new Date(Date.now()));
+  const host = mount(() => h(ChatModelModeMenu, {
+    models: menuModels, settings: { mode: "bypass" }, accessReview: "policy", disabled: false,
+  }));
+  const trigger = host.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
+  trigger.focus();
+  pressKey(trigger, "Enter");
+  await settle();
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain(
+    "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your organization turned off running without checks.");
+  setSystemTime();
+});
+
+test("a Claude chat's mode menu shows Full access and offers sandboxed modes", async () => {
   setSystemTime(new Date(Date.now()));
   mount(() => h(ChatModelModeMenu, { models: menuModels, settings: { mode: "bypass" }, disabled: false }));
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
-  expect(trigger.textContent).toContain("Ask");
+  expect(trigger.textContent).toContain("Full access");
   trigger.focus();
   pressKey(trigger, "Enter");
   await settle();
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim() ?? "");
   expect(modes.length).toBeGreaterThan(0);
-  expect(modes.some((mode) => mode.includes("Full access"))).toBe(false);
+  expect(modes).toContain("Full accessRuns as you: your logins, tools and network. Does not ask first.");
+  expect(modes.some((mode) => mode.startsWith("Ask permissions"))).toBe(true);
   setSystemTime();
 });
 
@@ -7853,7 +7919,7 @@ test("pressing 2 in the open + menu starts the second agent's chat", async () =>
   await newMenuItems(host);
   key(document.activeElement ?? document.body, "2");
   await settleChatDialog();
-  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", title: "Codex chat" } }]]);
+  expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
   expect(document.querySelector(".new-chat-menu")).toBeNull();
 });
 
@@ -7872,7 +7938,7 @@ test("with no project, + then Codex opens New chat with Codex picked, and it sta
   await nextTick();
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls.at(-1)).toEqual([{ op: "session.open", args: { projectRoot: "/tmp/studio", profile: "codex-chat", title: "Codex chat" } }]);
+  expect(command.mock.calls.at(-1)).toEqual([{ op: "session.open", args: { projectRoot: "/tmp/studio", profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]);
 });
 
 test("the New chat dialog lets you change the agent: Claude Code starts a Claude chat", async () => {
@@ -7891,7 +7957,7 @@ test("the New chat dialog lets you change the agent: Claude Code starts a Claude
   await nextTick();
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls.at(-1)).toEqual([{ op: "session.open", args: { projectRoot: "/tmp/studio", profile: "conversation", title: "Claude chat" } }]);
+  expect(command.mock.calls.at(-1)).toEqual([{ op: "session.open", args: { projectRoot: "/tmp/studio", profile: "conversation", mode: "bypass", title: "Claude chat" } }]);
 });
 
 test("each row has a ⋯ button that opens the chat's menu, the same one as a right click", async () => {

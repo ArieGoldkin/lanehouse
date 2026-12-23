@@ -86,7 +86,8 @@ the project; if the project's rules require plain terminals (for example because
 With --agent codex the lane is a Codex chat inside Lanehouse, as a Claude lane is a Claude chat: its
 approvals and questions reach the user as cards, and its report is the last message of each turn. Its sandbox
 and approvals start from your chat mode: Auto is Codex's automatic review; Plan is a read-only sandbox; any other
-mode lets Codex edit in the lane's folder and ask before anything outside it. A lane never starts with Full access.
+mode lets Codex edit in the lane's folder and ask before anything outside it.
+A lane inherits Full access only from a starter that is already running with Full access.
 A worktree Lanehouse made is trusted for the chat's run, even when its repository is not, so the repository's own
 Codex settings load there; with --here or an existing path, the folder keeps the trust Codex has for it.
 --model and --effort are checked against Codex's own model list.

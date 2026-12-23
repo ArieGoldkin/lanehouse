@@ -28,11 +28,11 @@ test("project lead changes identify the project, new session, and expected curre
   }
 });
 
-test("only the four chat permission modes cross the wire", () => {
+test("only Lanehouse chat permission modes cross the wire", () => {
   const id = crypto.randomUUID();
   const base = { type: "command", op: "chat.configure", requestId: id, commandId: id, serverLaunchId: id };
   const target = { sessionId: id, agentId: id, generation: id };
-  for (const mode of ["default", "acceptEdits", "plan", "auto"]) {
+  for (const mode of ["default", "acceptEdits", "plan", "auto", "bypass"]) {
     expect(safeParse(CommandSchema, { ...base, args: { ...target, mode } }).success).toBe(true);
   }
   for (const mode of ["bypassPermissions", "dontAsk", "full-access", ""]) {
@@ -40,6 +40,15 @@ test("only the four chat permission modes cross the wire", () => {
   }
   expect(safeParse(CommandSchema, { ...base, args: { ...target, model: "opus" } }).success).toBe(true);
   expect(safeParse(CommandSchema, { ...base, args: { ...target, model: "opus", mode: "plan" } }).success).toBe(false);
+});
+
+test("a conversation can open with a saved permission mode", () => {
+  const frame = { type: "command", op: "session.open", requestId: "r", commandId: Bun.randomUUIDv7() };
+  const args = { projectRoot: "/tmp/project", mode: "bypass" };
+  for (const profile of ["conversation", "codex-chat"]) {
+    expect(safeParse(CommandSchema, { ...frame, args: { ...args, profile } }).success).toBe(true);
+  }
+  expect(safeParse(CommandSchema, { ...frame, args }).success).toBe(false);
 });
 
 test("command pages validate complete target metadata and bound fields in UTF-8", () => {

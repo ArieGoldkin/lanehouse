@@ -42,7 +42,7 @@ test("lane draft puts a card in the lead's chat and opens nothing", async () => 
   const drafted = await lanehouse(lead, "lane", "draft", "--role", "build", "--agent", "codex", "--message", "Fix the bell");
   expect(drafted).toMatchObject({ code: EXIT.ok, err: "" });
   const [draft] = await drafts(lead);
-  expect(draft).toEqual({ id: expect.any(String), role: "build", agent: "codex", worktree: "new", task: "Fix the bell" });
+  expect(draft).toEqual({ id: expect.any(String), role: "build", agent: "codex", worktree: "new", task: "Fix the bell", mode: "default" });
   expect(drafted.out).toContain(draft!.id.slice(0, 8));
   expect(await chats()).toBe(before);
 });
@@ -51,7 +51,7 @@ test("a --task draft shows the message the lane will get, and --here is the lead
   const lead = await leadChat();
   await lanehouse(lead, "lane", "draft", "--role", "fix", "--here", "--task", "/tmp/bell.task.md");
   expect(await drafts(lead)).toEqual([{ id: expect.any(String), role: "fix", agent: "claude", worktree: "here",
-    task: "Start the task in /tmp/bell.task.md." }]);
+    task: "Start the task in /tmp/bell.task.md.", mode: "default" }]);
 });
 
 test("a draft shows its --name, and its lane is titled by it; without one the task still names the lane", async () => {
@@ -104,13 +104,70 @@ async function gitRepo() {
 const run = (op: "lane.start" | "lane.draft_discard", args: Record<string, unknown>) => world.wire((peer, serverLaunchId) =>
   peer.command({ ...command(op, args as never), serverLaunchId }));
 const lanes = () => world.wire(async (_peer, _launchId, rows) => rows.flatMap((row) => row.entity === "lane" ? [row.value] : []));
-const card = (lead: Chat, { id, ...fields }: LaneDraft) => ({ leadSessionId: lead.sessionId, draftId: id, ...fields });
+const card = (lead: Chat, { id, ...fields }: LaneDraft) => ({ leadSessionId: lead.sessionId, draftId: id, ...fields, mode: undefined });
+
+test("the launch client inherits Full access from a Full access lead, but an older draft cannot after narrowing", async () => {
+  const lead = await world.openChat("Lead");
+  const set = (mode: "bypass" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect(await set("bypass")).toMatchObject({ status: "applied" });
+  const query = await world.say(lead, "Ready");
+  world.fake.save(query.options.sessionId!, world.root, []);
+  await world.setLead(lead, null);
+  expect((await lanehouse(lead, "lane", "draft", "--role", "build", "--agent", "codex", "--here", "--message", "On draft")).code).toBe(EXIT.ok);
+  const [draft] = await drafts(lead);
+  expect(draft?.mode).toBe("bypass");
+  const { result } = await run("lane.start", { leadSessionId: lead.sessionId, role: "build", agent: "codex", worktree: "here", task: "Native" });
+  expect(result?.sessionId).toBeDefined();
+  await world.wire(async (_peer, _launchId, rows) => {
+    expect(rows.find((row) => row.entity === "session" && row.value.id === result!.sessionId)).toMatchObject({
+      value: { chatSettings: { mode: "bypass" } },
+    });
+  });
+  expect(await set("default")).toMatchObject({ status: "applied" });
+  expect(await run("lane.start", card(lead, draft!))).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
+  expect(await drafts(lead)).toEqual([draft!]);
+});
+
+test("a start already preparing a worktree cannot inherit newly revoked Full access", async () => {
+  await gitRepo();
+  const lead = await world.openChat("Lead");
+  const set = (mode: "bypass" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect(await set("bypass")).toMatchObject({ status: "applied" });
+  await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  gitHooksForTests.around = async (args, when) => {
+    if (when === "before" && args.includes("worktree") && args.includes("add")) {
+      held.resolve();
+      await release.promise;
+    }
+  };
+  const starting = lanehouse(lead, "lane", "start", "--role", "build", "--agent", "codex", "--message", "Start");
+  try {
+    await held.promise;
+    expect(await set("default")).toMatchObject({ status: "applied" });
+  } finally {
+    release.resolve();
+    delete gitHooksForTests.around;
+  }
+  expect((await starting).code).toBe(EXIT.error);
+  expect(await lanes()).toEqual([]);
+});
 
 test("Start lane starts a Codex lane from the lead's draft with the edited task, and the draft goes", async () => {
   await gitRepo();
   const lead = await leadChat();
   await lanehouse(lead, "lane", "draft", "--role", "build", "--agent", "codex", "--message", "Fix the bell");
   const [draft] = await drafts(lead);
+  expect(await run("lane.start", { ...card(lead, draft!), mode: "bypass" }))
+    .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
   expect(await run("lane.start", { ...card(lead, draft!), task: "Fix the bell, with a test" })).toMatchObject({ status: "applied" });
   const [lane] = await lanes();
   expect(lane).toMatchObject({ parentAgentId: lead.agentId, role: "build", title: "Fix the bell, with a test" });
@@ -264,7 +321,7 @@ test("a draft carries --model and --effort, checked as lane start checks them, a
     status: "rejected", detail: "Sonnet 5.5 does not take effort max (it takes low, medium)" });
   // The user's edit wins over the draft.
   expect(await start({ leadSessionId: lead.sessionId, draftId: draft!.id, model: "claude-sonnet-5-5", effort: "low" })).toMatchObject({ status: "applied" });
-  expect(await settings("Say hello")).toEqual([{ model: "claude-sonnet-5-5", effort: "low" }]);
+  expect(await settings("Say hello")).toEqual([{ model: "claude-sonnet-5-5", effort: "low", mode: "default" }]);
   expect(await start({ leadSessionId: lead.sessionId, task: "Both default" })).toMatchObject({ status: "applied" });
   expect(await settings("Both default")).toEqual([undefined]);
 });

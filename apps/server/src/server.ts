@@ -99,6 +99,7 @@ export async function startServer({
     const terminalCwd = userInfo().homedir;
     const service = new CommandService(store, projection, auth.launchId, {
       ...commands, agent: commands?.agent, claude: withAgentIdentity(commands?.claude ?? installed, identities),
+      revokeAgentIdentity: (agentId) => identities.revoke(agentId),
       agentIdentity: commands?.agentIdentity ?? ((agentId) => {
         const env = identities.environment(agentId);
         return { env, ...(env[BIN_ENV] && { pathPrefix: env[BIN_ENV] }) };

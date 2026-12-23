@@ -319,6 +319,7 @@ class Peer {
     if (this.inFlight >= COMMANDS_PER_PEER) return this.ack(frame, { status: "rejected", code: "CAPACITY" });
     this.inFlight += 1;
     void this.commands.run(frame, {
+      signedInPage: this.session !== undefined,
       canControl: (target, id) => this.state.ready && !this.closed && this.terminal.canControl(target, id),
       isActive: () => this.state.ready && this.authorized(),
     }).then((receipt) => {

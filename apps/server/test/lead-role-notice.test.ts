@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookCallback, HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { startServer } from "../src/server.ts";
-import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../src/roles/texts.ts";
+import { CLAUDE_LIMITS_TEXT, FULL_ACCESS_NOTICE, LANEHOUSE_CONTRACT, SANDBOX_NOTICE } from "../src/roles/texts.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
 import { reserveTestPorts, type PortLease } from "./ports.ts";
@@ -211,6 +212,25 @@ test("a plain chat gets no role notice, on a message or after a compaction", asy
   expect(await message(chat, "Two")).toBeUndefined();
   const query = queries.get(chat.agentId)!;
   expect(await context(compactHook(query), { hook_event_name: "SessionStart", source: "compact", session_id: sessionOf(query) })).toBeUndefined();
+});
+
+test("a Claude conversation hears each access change once, even across app restarts", async () => {
+  const chat = await openChat("Plain");
+  const mode = (value: string) => {
+    using db = new Database(join(dir, "lanehouse.sqlite"));
+    db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings', json(?)) WHERE id = ?",
+      [JSON.stringify({ mode: value }), chat.sessionId]);
+  };
+  expect(await message(chat, "Before")).toBeUndefined();
+  await restart();
+  mode("bypass");
+  expect(await message(chat, "Wider")).toBe(FULL_ACCESS_NOTICE);
+  expect(queries.get(chat.agentId)?.options.systemPrompt).toMatchObject({ append: LANEHOUSE_CONTRACT });
+  expect(await message(chat, "Still wider")).toBeUndefined();
+  await restart();
+  mode("default");
+  expect(await message(chat, "Narrower")).toBe(SANDBOX_NOTICE);
+  expect(await message(chat, "Still narrower")).toBeUndefined();
 });
 
 test("Make lead tells the running chat once, on its next message, with no restart", async () => {

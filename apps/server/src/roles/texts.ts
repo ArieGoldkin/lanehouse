@@ -13,9 +13,14 @@ Lanehouse may tell you your role in a "Lanehouse role" notice. With none, you ar
 export const CLAUDE_LIMITS_TEXT = `
 Your commands run in a sandbox. They cannot use the user's ssh keys, code host logins, keychain or password manager,
 reach MCP servers or another terminal app, or write outside this chat's folder and its repository. So you cannot push a
-branch, or open, comment on or merge a pull or merge request here. Do not try it or look for a way around it. Finish what
-you can, then give the user the exact commands to run, or ask them to press Open terminal in this chat: the same
-conversation goes on there without the sandbox.`;
+branch, or open, comment on or merge a pull or merge request here. Do not try it or look for a way around it.
+Finish what you can, then give the user the commands
+to run or ask them to switch this chat to Full access.`;
+
+export const FULL_ACCESS_NOTICE = "Access changed to Full access. Your tools can use the user's files, logins and network.";
+export const SANDBOX_NOTICE = "Access changed to a sandboxed mode. The sandbox limits your tools again.";
+export const FULL_ACCESS_LANE_TEXT = `
+- You can commit your work. Push or merge only if the user asks.`;
 
 export const LEAD_TEXT = `## Lanehouse role: project lead
 You lead project "{project}" ({root}), revision {revision}. You were chosen as lead in the app.
@@ -91,7 +96,6 @@ export const CUT_CAUSE_TEXT = { failed: "the turn failed", restart: "a Lanehouse
 export const WORKING_AGAIN_TEXT = "It is working again now.";
 
 // Shown in a chat whose last turn failed or was stopped while lane reports wait for it. Not sent to the agent.
-export const REPORTS_WAITING_TEXT = "Lane reports are waiting for this chat. Send any message here to receive them.";
 
 // The last wake before the user writes in this chat.
 export const LAST_WAKE_TEXT = `This is the last automatic report from this lane until the user writes in this chat. \`{lanehouse} lane list\` shows its

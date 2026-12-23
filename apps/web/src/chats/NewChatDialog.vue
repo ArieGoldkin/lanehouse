@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { cleanChatTitle, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
+import { cleanChatTitle, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
-import { readPreference, writePreference } from "./preferences.ts";
+import { chatModeChoices, FULL_ACCESS_DESCRIPTION, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
 const props = defineProps<{
   initialFolder: string;
@@ -21,7 +21,8 @@ const props = defineProps<{
   // read-only git probe for the Where row. Without it the row offers no worktree check.
   probe?: (root: string) => Promise<GitProbe | undefined>;
 }>();
-const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string]; dismiss: []; edit: [] }>();
+const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean];
+  dismiss: []; edit: [] }>();
 const agent = ref(props.initialProfile ?? "conversation");
 const dialog = ref<HTMLDialogElement>();
 const folderInput = ref<HTMLInputElement>();
@@ -29,6 +30,8 @@ const nameInput = ref<HTMLInputElement>();
 const folder = ref(props.initialFolder);
 const name = ref("");
 const pathError = ref("");
+const access = ref<ChatPermissionMode>();
+const checkingFolder = ref(false);
 let pressedBackdrop = false;
 const PROBE_DELAY_MS = 250;
 const root = computed(() => {
@@ -74,12 +77,15 @@ function probeFolder(path: string) {
 watch(root, probeFolder, { immediate: true });
 onBeforeUnmount(() => clearTimeout(probeTimer));
 const probe = computed(() => probed.value?.root === root.value ? probed.value.result : undefined);
+const canonical = computed(() => probe.value?.root ?? props.folders.find((choice) => choice.root === root.value)?.root);
+const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
 const notRepo = computed(() => probe.value?.state === "not_repo");
 const baseLine = computed(() => {
   const found = probe.value;
   if (found?.state === "repo") return `from ${found.ref === "HEAD" ? "detached HEAD" : found.ref} @ ${found.commit}`;
 });
-const startLabel = computed(() => props.busy && where.value === "new_worktree" && !notRepo.value ? "Creating worktree…" : "Start chat");
+const startLabel = computed(() => checkingFolder.value ? "Checking folder…"
+  : props.busy && where.value === "new_worktree" && !notRepo.value ? "Creating worktree…" : "Start chat");
 
 onMounted(() => {
   dialog.value?.showModal();
@@ -112,24 +118,34 @@ function editFolder() {
   emit("edit");
 }
 
-function submit() {
-  if (!props.canStart) return;
+async function submit() {
+  if (!props.canStart || checkingFolder.value) return;
   if (!root.value.startsWith("/")) {
     pathError.value = "Enter an absolute project folder path.";
     focusFolder();
     return;
   }
-  // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
-  if (notRepo.value) {
-    emit("start", root.value, cleanChatTitle(name.value) || undefined, "local", agent.value);
-    return;
+  const typed = root.value;
+  const shown = chosenAccess.value;
+  if (!canonical.value && !probe.value && !access.value && props.probe) {
+    clearTimeout(probeTimer);
+    checkingFolder.value = true;
+    const result = await props.probe(typed).catch(() => undefined).finally(() => { checkingFolder.value = false; });
+    if (typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
+    if (result) probed.value = { root: typed, result };
+    if (chosenAccess.value !== shown) {
+      dialog.value.querySelector<HTMLElement>("#new-chat-mode")?.focus();
+      return;
+    }
   }
-  rememberWhere(root.value, where.value);
-  emit("start", root.value, cleanChatTitle(name.value) || undefined, where.value, agent.value);
+  // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
+  if (!notRepo.value) rememberWhere(typed, where.value);
+  emit("start", canonical.value ?? typed, cleanChatTitle(name.value) || undefined, notRepo.value ? "local" : where.value,
+    agent.value, chosenAccess.value, !!access.value);
 }
 
 function wrapTab(event: KeyboardEvent) {
-  const controls = dialog.value?.querySelectorAll<HTMLElement>("input, summary, button:not(:disabled)");
+  const controls = dialog.value?.querySelectorAll<HTMLElement>("input, select, summary, button:not(:disabled)");
   if (!controls?.length) return;
   const first = controls[0];
   const last = controls[controls.length - 1];
@@ -170,6 +186,15 @@ function wrapTab(event: KeyboardEvent) {
             :value="profile.id" :disabled="!!profile.unavailable"> {{ profile.id === "conversation" ? "Claude Code" : profile.label }}</label>
         </div>
       </fieldset>
+      <div class="field">
+        <label for="new-chat-mode">Mode</label>
+        <select id="new-chat-mode" :value="chosenAccess" :disabled="busy"
+          @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
+          <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
+            :disabled="agent === 'codex-chat' && id === 'acceptEdits'">{{ label }}</option>
+        </select>
+        <p v-if="chosenAccess === 'bypass'" class="muted">{{ FULL_ACCESS_DESCRIPTION }}</p>
+      </div>
       <fieldset class="field where" :disabled="busy">
         <legend>Where</legend>
         <p v-if="notRepo" class="where-local" data-where-not-repo>Local · not a git repository</p>
@@ -184,7 +209,7 @@ function wrapTab(event: KeyboardEvent) {
       <p v-if="pathError || problem" id="new-chat-error" role="alert">{{ pathError || problem?.message }}</p>
       <details v-if="problem?.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
       <div class="actions">
-        <button class="solid" type="submit" :disabled="!canStart"
+        <button class="solid" type="submit" :disabled="!canStart || checkingFolder"
           :aria-describedby="showTrustNotice ? 'new-chat-trust' : undefined">{{ startLabel }}</button>
         <button class="chats-ghost" type="button" @click="emit('dismiss')">Cancel</button>
       </div>

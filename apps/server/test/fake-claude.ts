@@ -34,6 +34,7 @@ export class FakeQuery {
   interrupts = 0;
   interruptResponse = Promise.resolve(undefined);
   initializationResult?: Query["initializationResult"];
+  getSettings: NonNullable<import("../src/agents/claude/port.ts").QueryHandle["getSettings"]> = async () => ({ effective: {}, sources: [] });
   readonly modelChanges: (string | undefined)[] = [];
   readonly modeChanges: PermissionMode[] = [];
   setModel = async (model?: string) => { this.modelChanges.push(model); };

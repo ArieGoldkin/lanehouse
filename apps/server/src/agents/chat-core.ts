@@ -6,6 +6,7 @@ import type {
 import { CHAT_APPROVAL_PAGE_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
   LABEL_MAX_LENGTH, slashCommandTreatment } from "../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../lanes/report-prompt.ts";
+import { parseReport } from "../lanes/report.ts";
 import type { StateStore } from "../store.ts";
 import type { Binding, BindingStopReason, CurrentBinding, QueuedMessage, SavedQuestion } from "./conversation-state.ts";
 import type { ChatClock } from "./claude/port.ts";
@@ -320,7 +321,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const newWatch = !(room.watchIds ??= new Set()).has(target.watchId);
     room.watchIds.add(target.watchId);
     if (!room.loading || (room.loadFailed && newWatch)) this.startLoad(room, space.cwd);
-    const { models, selectedModel, settings, stillRuns } = this.viewSettings(room, space.cwd, target.sessionId);
+    const { models, selectedModel, settings, stillRuns, accessReview } = this.viewSettings(room, space.cwd, target.sessionId);
     if (models !== room.shownModels) {
       room.shownModels = models;
       room.revision++;
@@ -359,6 +360,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       availableModels: models,
       selectedModel,
       stillRuns,
+      accessReview,
       context: room.context,
       owner: room.owner,
       history: {
@@ -1302,6 +1304,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       if (turn.preparingFresh) this.store.conversations.dropFreshReservation(room.binding.agentId, turn.id);
       else {
         this.store.conversations.finish(room.binding.agentId, turn.id, outcome);
+        if (outcome === "completed" || turn.submitted) {
+          const reply = outcome === "completed" ? room.timeline.lastReply() : undefined;
+          this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
+            reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined);
+        }
         if (room.usage) this.store.conversations.saveUsage(room.binding.agentId, turn.id, room.usage);
         const agent = this.store.get("agent", room.binding.agentId);
         const session = agent && this.store.get("session", agent.sessionId);
@@ -1396,7 +1403,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   // The model and mode the chat shows, with the model list.
   protected abstract viewSettings(room: Room<R, Res>, cwd: string, sessionId: string):
     { models: ChatView["availableModels"]; selectedModel: ChatView["selectedModel"]; settings: ChatView["settings"];
-      stillRuns?: ChatView["stillRuns"] };
+      stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"] };
   // End the agent's process for this room.
   protected abstract release(room: Room<R, Res>, runtime: R, preserveGeneration?: boolean, unconfirmed?: string): Promise<void>;
   // The command that resumes this chat in a terminal (Open terminal).

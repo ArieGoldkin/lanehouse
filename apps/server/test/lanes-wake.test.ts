@@ -104,6 +104,61 @@ function save(chat: Chat) {
 }
 const completed = (chat: Chat) => until(() => view(chat), ({ turn }) => turn?.outcome === "completed");
 
+test.each(["idle", "restart"] as const)("a Full access child's saved report wakes its Full access parent after %s", async (boundary) => {
+  const lead = await world.openChat("Lead");
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation, mode: "bypass" }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  await world.say(lead, "Begin");
+  await world.setLead(lead, null);
+  const parent = (await startLane(lead, "Ready", "Parent")).lane;
+  await completed(parent);
+  const finishParent = await working(parent, "Keep the report waiting");
+  const child = await startLane(parent, "STATUS: DONE the saved report", "Child");
+  await settled(child.lane);
+  const original = world.queries.get(child.lane.agentId)!;
+  for (const chat of [lead, parent, child.lane]) save(chat);
+  if (boundary === "restart") {
+    const options = world.queries.get(parent.agentId)!.options;
+    const parentSession = options.sessionId ?? options.resume!;
+    await world.launch.stop();
+    await world.start();
+    const before = world.fake.queries.length;
+    await send(parent, "Continue");
+    const resumed = await until(async () => world.fake.queries.slice(before).find((query) => query.options.resume === parentSession), Boolean);
+    resumed!.init();
+    resumed!.echo((await resumed!.nextPrompt())!);
+    resumed!.final("continued", { type: "text", text: "Continuing" });
+    resumed!.result();
+  } else {
+    world.clock.advance(300_001);
+    await until(async () => original.closed, Boolean);
+    finishParent();
+  }
+  const shown = await until(() => view(parent), ({ entries }) =>
+    entries.some(({ role, text }) => role === "user" && text?.includes("STATUS: DONE the saved report")));
+  expect(shown.settings?.mode).toBe("bypass");
+});
+
+test("a sandboxed lane's report still wakes the Full access project lead", async () => {
+  const lead = await leadChat();
+  const { id, lane } = await startLane(lead, "Ready");
+  await completed(lane);
+  save(lead);
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation, mode: "bypass" }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  const before = world.fake.queries.length;
+  await world.say(lane, "Report", "STATUS: DONE from the sandbox");
+  const query = await world.fake.liveQuery(before);
+  expect(query.options.allowDangerouslySkipPermissions).toBe(true);
+  expect((await query.nextPrompt())?.message.content).toContain(`about lane ${id}`);
+});
+
 // Runs `work` with every lane or browser command going through `patch`.
 type Run = CommandService["run"];
 async function patched(patch: (run: () => ReturnType<Run>, command: Parameters<Run>[0]) => ReturnType<Run>, work: () => Promise<void>) {

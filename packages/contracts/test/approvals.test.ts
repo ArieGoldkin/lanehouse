@@ -24,6 +24,13 @@ test("approval actions must match whether the complete input is available", () =
   } }).success).toBe(false);
 });
 
+test("a network approval carries its exact host and port", () => {
+  const request = { ...identity, tool: "SandboxNetworkAccess", reviewable: true, actions: ["allow_once", "deny"],
+    summary: { kind: "network", host: "example.test", port: 8443 } };
+  expect(safeParse(ChatApprovalRequestSchema, request).success).toBe(true);
+  expect(safeParse(ChatApprovalRequestSchema, { ...request, summary: { ...request.summary, port: 65536 } }).success).toBe(false);
+});
+
 test("unknown approval fields require complete values on an allow card and only names on a fallback", () => {
   const field = { source: "input", name: "futureOption", value: '{"value":true}' };
   const allow = { ...identity, reviewable: true, summary: { kind: "command", command: "printf sample" },

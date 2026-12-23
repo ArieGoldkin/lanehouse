@@ -4,12 +4,13 @@ import {
   type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
 
-// A Claude chat's mode for the SDK. `bypass` is Codex only and never reaches Claude.
+// Modes a query with Lanehouse isolation can use.
 export function sdkPermissionMode(mode: unknown): Exclude<ChatPermissionMode, "bypass"> {
   return is(ChatPermissionModeSchema, mode) && mode !== "bypass" ? mode : "default";
 }
 
-export function chatPermissionMode(settings: ChatSettings | undefined, model: ChatModel | undefined): Exclude<ChatPermissionMode, "bypass"> {
+export function chatPermissionMode(settings: ChatSettings | undefined, model: ChatModel | undefined): ChatPermissionMode {
+  if (settings?.mode === "bypass") return "bypass";
   const mode = sdkPermissionMode(settings?.mode);
   return mode === "auto" && !model?.supportsAutoMode ? "default" : mode;
 }

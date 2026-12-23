@@ -79,7 +79,7 @@ test("a turn that ended just before a restart gets its report from the saved tra
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tbuild\treported\tSTATUS: DONE shipped\there`);
 });
 
-test("a restart whose transcript lacks the last turn ends it without status, never with the earlier turn's report", async () => {
+test.each([false, true])("a restart with an older transcript never uses its report for the last turn (saved status: %s)", async (hasStatus) => {
   const { lead, lane, id, query, prompt } = await leadAndLane();
   query.final("msg_1", { type: "text", text: "STATUS: DONE first" });
   query.result();
@@ -92,7 +92,7 @@ test("a restart whose transcript lacks the last turn ends it without status, nev
   CommandService.prototype.chatLastReply = () => new Promise(() => {});
   try {
     query.echo(second);
-    query.final("msg_2", { type: "text", text: "STATUS: BLOCKED second" });
+    query.final("msg_2", { type: "text", text: hasStatus ? "STATUS: BLOCKED second" : "I stopped to check the work." });
     query.result();
     for (let i = 0; i < 200 && (binding(lane)?.turnId === firstTurn || binding(lane)?.outcome !== "completed"); i++) {
       await Bun.sleep(10);
@@ -110,12 +110,14 @@ test("a restart whose transcript lacks the last turn ends it without status, nev
   ];
   await restart(new Map([[lane.agentId, first]]));
   const read = (await lanehouse(lead, "lane", "read", id)).out;
-  expect(read).toContain("state: ended_without_status\n");
-  // No report from the earlier turn; the last reply text Lanehouse has is still shown.
-  expect(read).not.toContain("status:");
-  expect(read).toEndWith("reply:\nSTATUS: DONE first");
+  expect(read).toContain(hasStatus ? "state: reported\n" : "state: ended_without_status\n");
+  expect(read).not.toContain("status: STATUS: DONE first");
+  expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
+  if (hasStatus) expect(read).toContain("status: STATUS: BLOCKED second");
+  else expect(read).not.toContain("\nstatus:");
   // Not stuck: the lead can wait and send again.
-  expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out).toBe(`${id} ended_without_status`);
+  expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out)
+    .toBe(hasStatus ? `${id} reported\nSTATUS: BLOCKED second` : `${id} ended_without_status`);
   expect((await lanehouse(lead, "lane", "send", id, "third")).code).toBe(EXIT.ok);
 });
 

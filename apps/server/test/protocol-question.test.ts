@@ -1005,6 +1005,25 @@ async function approvalPending(peer: WireClient, count = 1) {
   return { frame, request: frame.approvals![0]! };
 }
 
+test("sandbox network requests can be allowed for a host without a port", async () => {
+  const chat = await running({ approvals: true });
+  const input = { host: "example.test" };
+  const result = chat.query.options.canUseTool!("SandboxNetworkAccess", input, {
+    signal: new AbortController().signal, toolUseID: "toolu_network", defaultToNo: true,
+    suggestions: [{ type: "addRules", destination: "session", behavior: "allow", rules: [{ toolName: "WebFetch", ruleContent: "domain:example.test" }] }],
+  } as never);
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, defaultToNo: true, actions: ["allow_once", "deny"], summary: { kind: "network", ...input } });
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await result).toEqual({ behavior: "allow", toolUseID: "toolu_network", updatedInput: input });
+});
+
+test("ambiguous sandbox network requests cannot be allowed", () => {
+  for (const host of ["*.example.test", "examp\u200ble.test", "еxample.test", "example.test:443", "0x7f000001", "xn--abc.test"]) {
+    expect(approvalReview("SandboxNetworkAccess", { host, port: 443 }, {}).body).toMatchObject({ reviewable: false });
+  }
+});
+
 function decide(chat: Awaited<ReturnType<typeof beginSend>>, frame: View, request: NonNullable<View["approvals"]>[number],
   decision: "allow_once" | "deny", change: { generation?: string; revision?: number; reason?: string } = {}) {
   return { ...command("approval.decide", {

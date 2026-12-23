@@ -13,7 +13,7 @@ const view = (laneDrafts: unknown) => ({
 
 test("lane.start carries the card's fields; a card opened by hand has no draft", () => {
   for (const args of [{ ...card }, { ...card, draftId: id }, { ...card, worktree: "here" }, { ...card, worktree: "/tmp/wt", agent: "claude" },
-    { ...card, model: "gpt-a", effort: "high" }]) {
+    { ...card, model: "gpt-a", effort: "high" }, { ...card, mode: "bypass" }]) {
     expect(safeParse(CommandSchema, command("lane.start", { leadSessionId: id, ...args })).success).toBe(true);
   }
   for (const args of [{ ...card, task: "" }, { ...card, task: "x".repeat(16001) }, { ...card, agent: "other" }, { ...card, worktree: "relative" },

@@ -8,7 +8,7 @@ import type { ClientRuntime } from "../runtime.ts";
 // the task typed in New lane survive a reload of this tab.
 // `folder`: the existing worktree the draft names or the user picked, offered again after New is picked.
 // `leadChanged`: a new lead took over a form set to the old lead's folder; the form says so until the user picks a folder.
-export type LaneCard = Omit<LaneDraft, "id" | "model" | "effort"> & { model: string; effort: SentEffort; leadSessionId: string; projectId?: string; draftId?: string; folder?: string; leadChanged?: boolean; starting: boolean; problem: string };
+export type LaneCard = Omit<LaneDraft, "id" | "model" | "effort"> & { model: string; effort: SentEffort; leadSessionId: string; projectId?: string; draftId?: string; folder?: string; leadChanged?: boolean; starting: boolean; problem: string; modePicked?: boolean };
 const drafted = new Map<string, LaneCard>();
 const byHand = reactive(new Map<string, LaneCard>());
 const STATUS_EVERY_MS = 2000;
@@ -47,7 +47,7 @@ export function draftCard(leadSessionId: string, { id, ...fields }: LaneDraft): 
   if (!drafted.has(id)) {
     // A draft on Claude Code's own model ("default") starts at Claude Code's own level too.
     const defaults = fields.model === "default" ? { model: "default", effort: "default" as const } : cardDefaults(fields.agent);
-    drafted.set(id, reactive({ ...defaults, ...fields, leadSessionId, draftId: id, starting: false, problem: "",
+    drafted.set(id, reactive({ ...defaults, mode: "default", ...fields, leadSessionId, draftId: id, starting: false, problem: "",
       ...(fields.worktree !== "new" && { folder: fields.worktree }) }));
   }
   return drafted.get(id)!;
@@ -67,7 +67,8 @@ export function openHandCard(projectId: string, leadSessionId: string): LaneCard
     }
     open.leadSessionId = leadSessionId;
   } else {
-    byHand.set(projectId, { projectId, leadSessionId, role: "build", agent: "claude", worktree: "new", ...typedBefore(projectId), ...cardDefaults("claude"), starting: false, problem: "" });
+    byHand.set(projectId, { projectId, leadSessionId, role: "build", agent: "claude", worktree: "new", mode: "bypass",
+      ...typedBefore(projectId), ...cardDefaults("claude"), starting: false, problem: "" });
     const card = byHand.get(projectId)!;
     stops.set(projectId, watch(() => [card.name, card.task], () => keepTyped(projectId, card)));
   }
@@ -81,11 +82,12 @@ export async function startCard(runtime: ClientRuntime, card: LaneCard): Promise
   card.problem = "";
   // A reload during the start must not offer the same lane again.
   if (card.projectId) dropTyped(card.projectId);
-  const { leadSessionId, projectId, draftId, name, role, agent, worktree, task, model, effort } = card;
+  const { leadSessionId, projectId, draftId, name, role, agent, worktree, task, model, effort, mode, modePicked } = card;
   // A Claude card names both, "default" (Claude Code's own) included: a lane started with neither gets Lanehouse's
   // default. A Codex card leaves out Codex's Default, as before.
   const claude = agent !== "codex";
   const { id, receipt } = runtime.startCommand({ op: "lane.start", args: { leadSessionId, ...(draftId && { draftId }), ...(name?.trim() && { name: name.trim() }), role, agent, worktree, task,
+    ...((!draftId || modePicked) && mode && { mode }),
     ...((claude || model !== "default") && { model }), ...((claude || effort !== "default") && { effort }) } });
   let outcome = await receipt.catch(() => undefined);
   // A new worktree can take longer than the browser waits for a reply: the same command is asked about again, never
@@ -102,6 +104,12 @@ export async function startCard(runtime: ClientRuntime, card: LaneCard): Promise
     return outcome.result?.sessionId;
   }
   card.starting = false;
+  if (outcome.code === "STALE_REQUEST" && draftId && !modePicked && mode === "bypass") {
+    card.mode = "default";
+    card.modePicked = true;
+    card.problem = "The lead is now sandboxed. Review the lane mode and try again.";
+    return;
+  }
   if (projectId) keepTyped(projectId, card);
   card.problem = outcome.code === "COMMAND_NOT_FOUND" || outcome.status === "outcome_unknown"
     ? "It is not known whether the lane started. Check the Lanes view before you press Start lane again."

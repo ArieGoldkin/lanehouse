@@ -1,6 +1,6 @@
 import { shownEffort } from "./effort.ts";
 import MarkdownIt from "markdown-it";
-import { chatPromptCommandId, IdSchema, type ChatEntry, type ChatView, type CommandAck } from "@lanehouse/contracts";
+import { chatPromptCommandId, IdSchema, type ChatEntry, type ChatPermissionMode, type ChatView, type CommandAck } from "@lanehouse/contracts";
 import { is } from "valibot";
 import { reactive } from "vue";
 import type { ClientRuntime } from "../runtime.ts";
@@ -10,10 +10,9 @@ export const MAX_DRAFT = 16_000;
 export type ChatWhere = "local" | "new_worktree";
 
 export function openConversation(runtime: ClientRuntime, projectRoot: string, title = "Claude chat", where: ChatWhere = "local",
-  profile = "conversation") {
-  // Local sends the same command as before, so an older server still accepts it.
+  profile = "conversation", mode?: ChatPermissionMode) {
   return runtime.command({ op: "session.open", args: {
-    projectRoot, profile, title, ...(where === "new_worktree" && { workspace: { kind: "new_worktree" as const } }),
+    projectRoot, profile, title, ...(mode && { mode }), ...(where === "new_worktree" && { workspace: { kind: "new_worktree" as const } }),
   } });
 }
 

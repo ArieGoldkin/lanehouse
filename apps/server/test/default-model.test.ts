@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { shownEffort } from "../../web/src/chats/effort.ts";
@@ -23,6 +23,28 @@ let launch: Awaited<ReturnType<typeof startServer>>;
 let fake: FakeClaude;
 let clock: FakeClock;
 const peers = new Set<WireClient>();
+
+test("folder probing and chat creation return the same canonical project for alias spellings", async () => {
+  const alias = join(dir, "Alias");
+  await symlink(root, alias);
+  const peer = await WireClient.page(launch);
+  peers.add(peer);
+  await peer.open();
+  await peer.snapshot();
+  const alternativeCase = join(dir, basename(root).toUpperCase());
+  for (const path of [alias, root, alias + "/", alternativeCase]) {
+    const probeId = crypto.randomUUID();
+    peer.send({ type: "git.probe", probeId, projectRoot: path });
+    const result = await peer.take("git.probe.result");
+    if (path === alternativeCase && !await realpath(path).catch(() => undefined)) {
+      expect(result).toEqual({ type: "git.probe.result", probeId, state: "unavailable" });
+      continue;
+    }
+    expect(result).toMatchObject({ probeId, root });
+    const opened = await peer.command(command("session.open", { projectRoot: path, profile: "conversation", mode: "default" }));
+    expect(opened).toMatchObject({ status: "applied", result: { projectRoot: root } });
+  }
+});
 
 // The CLI's own list on one Mac (supportedModels, CLI 2.1.353), trimmed: Default resolves to Opus 5.5 in the
 // list, but a CLI started with no --model runs the user's settings model.
