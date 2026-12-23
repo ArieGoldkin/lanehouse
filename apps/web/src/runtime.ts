@@ -3,7 +3,7 @@ import {
   CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, CommandSchema, PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
-  type ChatPeekView, type ChatProfile, type ChatView, type ClientMessage, type Command, type CommandAck, type Entity, type ServerMessage, type WorktreeChanges,
+  type ChatPeekView, type ChatProfile, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { safeParse } from "valibot";
 import { Roster } from "./roster.ts";
@@ -22,6 +22,7 @@ export type RuntimeState = {
   // What else only the server's memory knows about the chats.
   marks?: ChatMarks;
   chatProfiles?: readonly ChatProfile[];
+  cliNotices?: readonly CliCompatibilityNotice[];
   pathFallback?: true;
   startingProject?: string;
 };
@@ -100,6 +101,7 @@ export class ClientRuntime {
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private peek?: PeekListener;
   private chatProfiles?: ChatProfile[];
+  private cliNotices?: CliCompatibilityNotice[];
   private activity?: ChatActivity[];
   private marks?: ChatMarks;
   private socket?: Socket;
@@ -675,6 +677,10 @@ export class ClientRuntime {
         this.chatProfiles = frame.chatProfiles;
         if (this.state.connection === "live") this.publish("live", this.state.rows);
         return;
+      case "cli.compatibility":
+        this.cliNotices = frame.notices;
+        if (this.state.connection === "live") this.publish("live", this.state.rows);
+        return;
       case "chat.activity":
         if (this.state.connection === "live") {
           const { type: _type, active, ...marks } = frame;
@@ -759,6 +765,7 @@ export class ClientRuntime {
     this.opened = false;
     this.launch = undefined;
     this.chatProfiles = undefined;
+    this.cliNotices = undefined;
     this.activity = this.marks = undefined;
     this.clearPeek();
     this.roster.disconnected();
@@ -839,6 +846,7 @@ export class ClientRuntime {
       ...(this.activity && { activity: this.activity }),
       ...(this.marks && { marks: this.marks }),
       ...(this.chatProfiles && { chatProfiles: this.chatProfiles }),
+      ...(this.cliNotices?.length && { cliNotices: this.cliNotices }),
       ...(this.pathFallback && { pathFallback: true }),
       ...(this.startingProject && { startingProject: this.startingProject }),
     };

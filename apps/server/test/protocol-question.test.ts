@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import type { PermissionResult, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { CHAT_APPROVAL_FILE_BYTES, CONTROL_FRAME_BYTES } from "../../../packages/contracts/src/index.ts";
 import type { ChatQuestionReply, ServerMessage } from "../../../packages/contracts/src/index.ts";
-import { approvalReview } from "../src/agents/claude/approvals.ts";
+import { approvalForBudget, approvalReview, approvalRow } from "../src/agents/claude/approvals.ts";
+import { CATALOG_DISCOVERY_MS } from "../src/agents/claude/command-catalog.ts";
+import { ClaudeCompatibility } from "../src/agents/claude/compatibility.ts";
 import { ConversationState } from "../src/agents/conversation-state.ts";
 import { CommandService } from "../src/commands.ts";
 import { startServer } from "../src/server.ts";
@@ -1261,6 +1263,7 @@ test.each(["outside", "outside write", "symlink", "hard link", "other session", 
     const callback = approveTool(chat.query, "ExitPlanMode", input);
     const { frame, request } = await approvalPending(chat.peer);
     expect(request).toMatchObject({ reviewable: false, cause: "unsupported_input" });
+    if (kind === "unknown key") expect(request).toMatchObject({ unknownFields: [{ source: "input", name: "futureKey" }] });
     expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
     expect(await callback.answer).toMatchObject({ behavior: "deny" });
   });
@@ -1332,6 +1335,196 @@ test("holds an approval with its exact command and one cross-tab winner", async 
   expect(after.entries.find(({ id }) => id === request.entryId)?.approval?.state).toBe("allowed");
   expect(await peer.command(first)).toEqual(receipts[0]!);
 });
+
+test("unknown approval options wait for a click and return the reviewed nested input", async () => {
+  const chat = await running({ approvals: true });
+  const option = { entries: [true, { text: "<code>literal</code>" }], label: "  spaced  " };
+  const reviewed = { ...bashInput, futureOption: structuredClone(option) };
+  const callback = approveTool(chat.query, "Bash", { ...bashInput, futureOption: option }, { futureHint: false });
+  let answered = false;
+  void callback.answer.then(() => { answered = true; });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, unknownFields: [
+    { source: "metadata", name: "futureHint", value: "false" },
+    { source: "input", name: "futureOption", value: JSON.stringify(option) },
+  ] });
+  expect(answered).toBe(false);
+  option.entries.push(false);
+  option.label = "changed after display";
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toEqual({ behavior: "allow", updatedInput: reviewed, toolUseID: callback.toolUseID });
+});
+
+test("an unknown metadata field on a file-backed plan keeps Approve and the empty reply", async () => {
+  const plans = await plansDirectory();
+  const chat = await running({ approvals: true, mode: "plan" });
+  const planFilePath = join(plans, "proposed.md");
+  await Bun.write(planFilePath, "# Proposed plan");
+  await writePlan(chat, "Write", planFilePath);
+  const callback = approveTool(chat.query, "ExitPlanMode", { planFilePath }, { futureHint: "review this" });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, summary: { kind: "plan" },
+    unknownFields: [{ source: "metadata", name: "futureHint", value: '"review this"' }] });
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect((await callback.answer as { updatedInput: object }).updatedInput).toEqual({});
+});
+
+test("unknown approval fields fit the joint count and text limits exactly", () => {
+  const name = "n".repeat(512);
+  const text = "v".repeat(510);
+  const review = approvalReview("Bash", { ...bashInput, [name]: text, b: null, c: 1 }, { d: [], e: {} });
+  expect(review.body).toMatchObject({ reviewable: true, unknownFields: [
+    { name: "d", value: "[]" }, { name: "e", value: "{}" }, { name, value: JSON.stringify(text) },
+    { name: "b", value: "null" }, { name: "c", value: "1" },
+  ] });
+  const overCount = approvalReview("Bash", { ...bashInput, a: 1, b: 2, c: 3, last: 4 }, { d: 5, e: 6 });
+  expect(overCount.body).toMatchObject({ reviewable: false, moreUnknownFields: true,
+    unknownFields: expect.arrayContaining([{ source: "input", name: "last" }]) });
+});
+
+test("the six forwarded approval metadata fields are known and preserve Allow", async () => {
+  const chat = await running({ approvals: true });
+  const approvalFacts = {
+    planFloorAskOnly: true, askOnlyFalseCause: "prompt policy", protectedFile: "/tmp/settings",
+    commandReason: "The command writes settings.", askRuleSource: "local", plugin: "fixture",
+  };
+  const callback = approveTool(chat.query, "Bash", bashInput, approvalFacts);
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, facts: approvalFacts, actions: ["allow_once", "deny"] });
+  expect(request).not.toHaveProperty("unknownFields");
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedInput: bashInput });
+});
+
+test.each([
+  ["planFloorAskOnly", "yes"], ["askOnlyFalseCause", false], ["protectedFile", 1],
+  ["commandReason", false], ["askRuleSource", {}], ["plugin", ["fixture"]],
+] as const)("approval still rejects the wrong type for forwarded metadata %s", (key, value) => {
+  expect(approvalReview("Bash", bashInput, { [key]: value }).body).toMatchObject({ reviewable: false });
+});
+
+test("ordinary approvals with SDK labels omit the unknown field box", () => {
+  const { body } = approvalReview("Bash", bashInput, { planFloorAskOnly: false, askRuleSource: "project", plugin: "fixture" });
+  expect(body).toMatchObject({ reviewable: true, facts: { askRuleSource: "project", plugin: "fixture" } });
+  expect(body).not.toHaveProperty("unknownFields");
+});
+
+test("CLI compatibility uses a plain bounded notice key", () => {
+  const compatibility = new ClaudeCompatibility();
+  const started = compatibility.start("2.1.358");
+  const name = "x".repeat(512);
+  compatibility.unknownField(started, { source: "input", name });
+  expect(compatibility.notices()).toEqual([{
+    id: "claude:2.1.358:input:" + name,
+    message: "Claude Code 2.1.358 sent an unknown tool option named " + name + ".",
+  }]);
+});
+
+test("CLI compatibility reports an unsupported Codex and stays quiet while missing or checking", () => {
+  const notices = (unavailable?: string) => CommandService.prototype.cliCompatibilityNotices.call(
+    Object.create(CommandService.prototype) as CommandService, [{ id: "codex-chat", label: "Codex", unavailable }],
+  );
+  expect(notices("Codex not found")).toEqual([]);
+  expect(notices("Checking Codex…")).toEqual([]);
+  expect(notices()).toEqual([]);
+  expect(notices("Codex 0.177.4 not supported yet")).toMatchObject([{ message: "Codex 0.177.4 not supported yet" }]);
+});
+
+test("unknown approval options may share a name with another tool's known field", () => {
+  expect(approvalReview("Bash", { ...bashInput, prompt: { note: "sample" } }, {}).body)
+    .toMatchObject({ reviewable: true, unknownFields: [{ name: "prompt", value: '{"note":"sample"}' }] });
+  expect(approvalReview("WebFetch", { url: "https://example.test", prompt: "", command: true }, {}).body)
+    .toMatchObject({ reviewable: true, unknownFields: [{ name: "command", value: "true" }] });
+});
+
+test("approval row uses the reviewed file path when an unknown option is named command", () => {
+  const input = { file_path: "/tmp/sample", content: "Sample", command: "An unfamiliar option" };
+  expect(approvalRow("Write", input, "pending")).toMatchObject({ summary: input.file_path });
+});
+
+test("approval fallback preserves the safe names that fit when the frame is crowded", () => {
+  const { body } = approvalReview("Bash", { ...bashInput, urgent: "\u202e", other: true, long: true }, {});
+  const namesThatFit = (candidate: typeof body) => (candidate.unknownFields?.length ?? 0) <= 2;
+  expect(approvalForBudget(body, namesThatFit)).toMatchObject({ reviewable: false, moreUnknownFields: true,
+    unknownFields: [{ source: "input", name: "urgent" }, { source: "input", name: "other" }] });
+});
+
+test.each([
+  ["an oversized value", "v".repeat(511)],
+  ["hidden nested string", { array: ["x\u200By"] }],
+  ["directional nested name", { "x\u202ey": true }],
+  ["a nested value lost by JSON", { missing: undefined }],
+  ["a non-finite number", { value: Infinity }],
+] as const)("unknown approval options fall back for %s and identify the safe name", (_label, futureKey) => {
+  expect(approvalReview("Write", { file_path: "/tmp/file", content: "ok", futureKey }, {}).body)
+    .toMatchObject({ reviewable: false, actions: ["deny", "open_terminal"],
+      unknownFields: [{ source: "input", name: "futureKey" }] });
+});
+
+test("unknown approval fallback omits an unsafe name and preserves the original known-field checks", () => {
+  expect(approvalReview("Bash", { ...bashInput, ["x\u202ey"]: true }, {}).body)
+    .toMatchObject({ reviewable: false, moreUnknownFields: true });
+  const { body } = approvalReview("Bash", { ...bashInput, timeout: "slow" }, { futureHint: true });
+  expect(body).toMatchObject({ reviewable: false, unknownFields: [{ source: "metadata", name: "futureHint" }] });
+});
+
+test("CLI compatibility reports missing catalogs only when discovery settles and clears a recovered command list", async () => {
+  const metadata = Promise.withResolvers<undefined>();
+  fake.onQuery = (query) => {
+    query.initializationResult = () => metadata.promise as unknown as ReturnType<NonNullable<typeof query.initializationResult>>;
+  };
+  const chat = await beginSend(true);
+  const query = await fake.liveQuery(0);
+  const prompt = (await query.nextPrompt())!;
+  query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, claude_code_version: "2.1.358" });
+  query.echo(prompt);
+  await settle(chat.peer, chat.send.commandId);
+  metadata.resolve(undefined);
+  const missing = await compatibilityNotices(chat.peer, (notices) => notices.length === 2);
+  expect(missing.map(({ message }) => message).sort()).toEqual([
+    "Claude Code 2.1.358 did not send its command list.",
+    "Claude Code 2.1.358 did not send its model list.",
+  ]);
+  query.emit({ type: "system", subtype: "commands_changed", commands: [] });
+  expect(await compatibilityNotices(chat.peer, (notices) => notices.length === 1))
+    .toEqual([expect.objectContaining({ message: "Claude Code 2.1.358 did not send its model list." })]);
+});
+
+test("CLI compatibility reports an unreadable version using plain app text", async () => {
+  const chat = await beginSend(true);
+  const query = await fake.liveQuery(0);
+  const prompt = (await query.nextPrompt())!;
+  query.emit({ type: "system", subtype: "init", cwd: query.options.cwd,
+    claude_code_version: "<img src=x>\u202E", slash_commands: [] });
+  query.echo(prompt);
+  await settle(chat.peer, chat.send.commandId);
+  const notices = await compatibilityNotices(chat.peer, (items) => items.some(({ message }) => message.includes("version")));
+  expect(notices.map(({ message }) => message)).toContain("Claude Code did not report a readable version.");
+  expect(JSON.stringify(notices)).not.toContain("<img");
+});
+
+test("CLI compatibility reports an absent command list when the existing discovery deadline expires", async () => {
+  fake.onQuery = (query) => {
+    query.initializationResult = () => new Promise(() => {});
+    Object.assign(query, { supportedModels: async () => [{ value: "default", displayName: "Default", description: "" }] });
+  };
+  const chat = await beginSend(true);
+  const query = await fake.liveQuery(0);
+  const prompt = (await query.nextPrompt())!;
+  query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, claude_code_version: "2.1.358" });
+  query.echo(prompt);
+  await settle(chat.peer, chat.send.commandId);
+  await view(chat.peer, (item) => item.availableModels?.[0]?.id === "default");
+  clock.advance(CATALOG_DISCOVERY_MS);
+  const notices = await compatibilityNotices(chat.peer, (items) => items.some(({ message }) => message.includes("command list")));
+  expect(notices).toEqual([expect.objectContaining({ message: "Claude Code 2.1.358 did not send its command list." })]);
+});
+
+async function compatibilityNotices(peer: WireClient, matches: (notices: { id: string; message: string }[]) => boolean) {
+  type NoticeFrame = Extract<ServerMessage, { type: "cli.compatibility" }>;
+  return (await peer.find((frame): frame is NoticeFrame =>
+    !(frame instanceof Uint8Array) && frame.type === "cli.compatibility" && matches(frame.notices))).notices;
+}
 
 test.each([
   ["WebFetch", { url: "https://example.invalid/", prompt: "Find the title" },
@@ -1405,7 +1598,6 @@ test("malformed subagent IDs and unvalidated callback metadata are not reviewabl
     expect(body).not.toHaveProperty("subagent");
   }
   for (const metadata of [
-    { newMetadata: "unreviewed" },
     { defaultToNo: "yes" },
     { serverPolicyAskOnly: "yes" },
     { matchedAskRule: { source: "project", toolName: "Bash", ruleContent: 42 } },
@@ -1413,6 +1605,8 @@ test("malformed subagent IDs and unvalidated callback metadata are not reviewabl
     expect(approvalReview("Bash", bashInput, metadata).body)
       .toMatchObject({ reviewable: false, cause: "unsupported_input" });
   }
+  expect(approvalReview("Bash", bashInput, { newMetadata: "unreviewed" }).body)
+    .toMatchObject({ reviewable: true, unknownFields: [{ name: "newMetadata", value: '"unreviewed"' }] });
 });
 
 // What Claude Code 2.1.356 sends with a command that an ask rule matched.
@@ -1863,7 +2057,7 @@ test.each([
   ["Write", { file_path: "/tmp/file", content: "start\u202eend" }, "unsupported_input"],
   ["Bash", { command: "x".repeat(4096) + " && echo hidden" }, "too_large"],
   ["Bash", { command: "字".repeat(4096) }, "too_large"],
-  ["Bash", { command: "echo harmless", extra: "unreviewed" }, "unsupported_input"],
+  ["Bash", { command: "echo harmless", extra: "unreviewed\u202e" }, "unsupported_input"],
 ] as const)("%s offers denial and terminal for input that cannot be reviewed", async (tool, input, cause) => {
   const chat = await running({ approvals: true });
   const callback = approveTool(chat.query, tool, input);
@@ -2162,7 +2356,7 @@ test("ExitPlanMode review uses a plan file only when no plan text is given", () 
   expect(approvalReview("ExitPlanMode", { plan: "# Inline", allowedPrompts: [] }, {}).body)
     .toMatchObject({ reviewable: true });
   expect(approvalReview("ExitPlanMode", { plan: "# Inline", futureKey: 1 }, {}).body)
-    .toMatchObject({ cause: "unsupported_input" });
+    .toMatchObject({ reviewable: true, unknownFields: [{ source: "input", name: "futureKey", value: "1" }] });
   expect(approvalReview("Write", { file_path: "/tmp/file", content: "x", futureKey: 1 }, {}).body)
-    .toMatchObject({ cause: "unsupported_input" });
+    .toMatchObject({ reviewable: true, unknownFields: [{ source: "input", name: "futureKey", value: "1" }] });
 });

@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import {
-  CHAT_APPROVAL_FILE_BYTES, CHAT_APPROVAL_PAGE_UNITS, ChatApprovalSummarySchema,
+  CHAT_APPROVAL_FILE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_APPROVAL_UNKNOWN_FIELDS, CHAT_APPROVAL_UNKNOWN_UNITS,
+  ChatApprovalSummarySchema,
   type ChatApprovalPage, type ChatApprovalRequest, type ChatApprovalSummary, type ChatEntryApproval,
 } from "../../../../../packages/contracts/src/index.ts";
 import type { PlanFile } from "./plan-file.ts";
@@ -16,10 +17,13 @@ type BodyField = ChatApprovalPage["field"];
 type FileBody = Partial<Record<BodyField, string>>;
 type Review = Extract<ChatApprovalRequest, { reviewable: true }>;
 type Fallback = Extract<ChatApprovalRequest, { reviewable: false }>;
-type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent">;
+type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent" | "facts">;
+type UnknownField = NonNullable<Review["unknownFields"]>[number];
+type UnknownName = NonNullable<Fallback["unknownFields"]>[number];
+type FallbackContext = ApprovalContext & Pick<Fallback, "unknownFields" | "moreUnknownFields">;
 export type ApprovalBody = ApprovalContext & (
-  Pick<Review, "reviewable" | "summary" | "actions"> |
-  Pick<Fallback, "reviewable" | "cause" | "excerpt" | "actions">
+  Pick<Review, "reviewable" | "summary" | "actions" | "unknownFields"> |
+  Pick<Fallback, "reviewable" | "cause" | "excerpt" | "actions" | "unknownFields" | "moreUnknownFields">
 );
 type ReviewDetails = { summary: ChatApprovalSummary; file?: FileBody };
 type ReviewCause = Fallback["cause"];
@@ -40,13 +44,15 @@ const optionalText = v.optional(v.string());
 const optionalFlag = v.optional(v.boolean());
 // The SDK supplies only an agent ID in this callback. Known presentation hints and
 // permission suggestions are transport metadata. They never change the input or the decision.
-const callbackMetadata = v.strictObject({
+const callbackMetadata = v.object({
   signal: v.optional(v.instance(AbortSignal)), toolUseID: optionalText, requestId: optionalText,
   decisionReason: optionalText, blockedPath: optionalText, agentID: v.optional(v.pipe(v.string(), v.regex(agentIdPattern))),
   title: optionalText, displayName: optionalText, description: optionalText, decisionReasonType: optionalText,
   defaultToNo: optionalFlag, suppressAlwaysAllowRule: optionalFlag,
   // Whether an app may answer this ask by itself. Lanehouse never does: a person always decides.
   serverPolicyAskOnly: optionalFlag,
+  planFloorAskOnly: optionalFlag, askOnlyFalseCause: optionalText,
+  protectedFile: optionalText, commandReason: optionalText, askRuleSource: optionalText, plugin: optionalText,
   decisionReasonCode: optionalText, managedRulesOnly: optionalFlag, requiresUserInteraction: optionalFlag,
   suggestions: v.optional(v.array(v.unknown())),
   matchedAskRule: v.optional(v.strictObject({ source: v.string(), toolName: v.string(), ruleContent: optionalText })),
@@ -77,28 +83,133 @@ export function approvalReview(toolName: string, input: Record<string, unknown>,
   const checked = v.safeParse(callbackMetadata, metadata);
   const { decisionReason: reason, blockedPath, agentID } = metadata;
   const subagent = approvalSubagent(agentID);
-  const details = tool !== toolName || !checked.success || !safeOptional(reason, 512) ||
+  const facts = checked.success ? approvalFacts(checked.output) : false;
+  const fields = isReviewableApprovalTool(toolName) ? toolFields[toolName] : undefined;
+  const unknown = unknownApprovalFields(metadata, fields ? input : {}, fields ?? [],
+    toolName === PLAN_EXIT_TOOL && !hasInlinePlan(input));
+  const details = tool !== toolName || !fields || unknown.blocked || facts === false || !safeOptional(reason, 512) ||
       (tool === PLAN_EXIT_TOOL && subagent !== undefined) ||
       // On a plan it only says that the user answers. Elsewhere it can stand for a warning that a card would hide.
       (metadata.requiresUserInteraction === true && tool !== PLAN_EXIT_TOOL) ||
       !safeOptional(blockedPath, 1024, true) ? "unsupported_input" : review(toolName, input, planFile);
   const common = { tool, ...(typeof reason === "string" && reason && safeOptional(reason, 512) && { reason }),
     ...(typeof blockedPath === "string" && blockedPath && safeOptional(blockedPath, 1024, true) && { blockedPath }),
+    ...(facts && { facts }),
     ...(subagent && { subagent }) };
-  const excerpt = approvalExcerpt(input);
   if (typeof details === "string") {
-    return { body: fallback(common, details, excerpt) };
+    return { body: fallback({ ...common, unknownFields: unknown.names,
+      ...(unknown.more && { moreUnknownFields: true }) }, details, approvalExcerpt(input, tool)) };
   }
-  const body: ApprovalBody = { ...common, reviewable: true, summary: details.summary, actions: ["allow_once", "deny"] };
+  const body: ApprovalBody = { ...common, reviewable: true, summary: details.summary, actions: ["allow_once", "deny"],
+    ...(unknown.fields.length && { unknownFields: unknown.fields }) };
   return { body, file: details.file };
 }
 
+function approvalFacts(metadata: v.InferOutput<typeof callbackMetadata>): ApprovalContext["facts"] | false {
+  const { planFloorAskOnly, askOnlyFalseCause, protectedFile, commandReason, askRuleSource, plugin } = metadata;
+  if (!safeOptional(protectedFile, 1024, true) ||
+      ![askOnlyFalseCause, commandReason, askRuleSource, plugin].every((text) => safeOptional(text, 512))) return false;
+  const facts = {
+    ...(planFloorAskOnly && { planFloorAskOnly }),
+    ...(askOnlyFalseCause && { askOnlyFalseCause }),
+    ...(protectedFile && { protectedFile }),
+    ...(commandReason && { commandReason }),
+    ...(askRuleSource && { askRuleSource }),
+    ...(plugin && { plugin }),
+  };
+  if (Object.keys(facts).length) return facts;
+}
+
 export function fallback(
-  common: ApprovalContext, cause: ReviewCause, excerpt?: string,
-): ApprovalBody {
-  const { tool, reason, blockedPath, subagent } = common;
+  common: FallbackContext, cause: ReviewCause, excerpt?: string,
+): Extract<ApprovalBody, { reviewable: false }> {
+  const { tool, reason, blockedPath, subagent, facts, unknownFields, moreUnknownFields } = common;
   return { tool, reason, blockedPath, ...(subagent && { subagent }), reviewable: false, cause,
+    ...(facts && { facts }),
+    ...(unknownFields?.length && { unknownFields: unknownFields.map(({ source, name }) => ({ source, name })) }),
+    ...(moreUnknownFields && { moreUnknownFields }),
     ...(excerpt && { excerpt }), actions: ["deny", "open_terminal"] };
+}
+
+export function approvalForBudget(body: ApprovalBody, fits: (body: ApprovalBody) => boolean, excerpt?: string) {
+  if (fits(body)) return body;
+  const full = fallback(body, "too_large", excerpt);
+  if (fits(full)) return full;
+  const names = full.unknownFields ?? [];
+  for (let count = names.length; count >= 0; count--) {
+    const compact = fallback({ tool: full.tool, unknownFields: names.slice(0, count),
+      ...((full.moreUnknownFields || count < names.length) && { moreUnknownFields: true }) }, "too_large");
+    if (fits(compact)) return compact;
+  }
+  const minimal = fallback({ tool: full.tool }, "too_large");
+  if (fits(minimal)) return minimal;
+}
+
+function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<string, unknown>,
+  knownInput: readonly string[], filePlan: boolean) {
+  const fields: UnknownField[] = [];
+  const names: UnknownName[] = [];
+  const blockedNames: UnknownName[] = [];
+  let count = 0;
+  const limit = CHAT_APPROVAL_UNKNOWN_FIELDS;
+  function collect(source: UnknownName["source"], data: Record<string, unknown>, known: (name: string) => boolean) {
+    for (const name of Object.keys(data)) {
+      if (known(name)) continue;
+      count++;
+      if (!safeOptional(name, CHAT_APPROVAL_UNKNOWN_UNITS, true)) continue;
+      const label = { source, name };
+      const value = count <= limit && !(filePlan && source === "input") ? reviewJSON(data[name]) : undefined;
+      if (value !== undefined) fields.push({ ...label, value });
+      const list = value === undefined ? blockedNames : names;
+      if (list.length < limit) list.push(label);
+    }
+  }
+  collect("metadata", metadata, (name) => Object.hasOwn(callbackMetadata.entries, name));
+  collect("input", input, (name) => knownInput.includes(name));
+  const shown = [...blockedNames, ...names].slice(0, limit);
+  return { fields, names: shown, blocked: count !== fields.length, more: count > shown.length };
+}
+
+// Validate strings before JSON escaping and bound the displayed text while walking the SDK's JSON data.
+function reviewJSON(value: unknown): string | undefined {
+  const max = CHAT_APPROVAL_UNKNOWN_UNITS;
+  const invalid = new Error("Unreviewable field");
+  let text = "";
+  function append(part: string) {
+    if (text.length + part.length > max) throw invalid;
+    text += part;
+  }
+  function walk(part: unknown) {
+    if (typeof part === "string" && safeOptional(part, max)) append(JSON.stringify(part));
+    else if (part === null || typeof part === "boolean" ||
+        (typeof part === "number" && Number.isFinite(part) && !Object.is(part, -0))) append(JSON.stringify(part));
+    else if (Array.isArray(part)) {
+      if (part.length > max || Object.keys(part).length !== part.length) throw invalid;
+      append("[");
+      for (let i = 0; i < part.length; i++) {
+        if (i) append(",");
+        walk(part[i]);
+      }
+      append("]");
+    } else if (part && typeof part === "object" &&
+        (Object.getPrototypeOf(part) === Object.prototype || Object.getPrototypeOf(part) === null)) {
+      append("{");
+      const entries = Object.entries(part);
+      for (const [index, [key, child]] of entries.entries()) {
+        if (index) append(",");
+        if (!safeOptional(key, max)) throw invalid;
+        append(JSON.stringify(key) + ":");
+        walk(child);
+      }
+      append("}");
+    } else throw invalid;
+  }
+  try {
+    walk(value);
+    return text;
+  } catch {
+    return undefined;
+  }
 }
 
 export function hasInlinePlan(input: Record<string, unknown>) {
@@ -106,9 +217,6 @@ export function hasInlinePlan(input: Record<string, unknown>) {
 }
 
 function review(tool: string, input: Record<string, unknown>, planFile?: PlanFile): ReviewDetails | ReviewCause {
-  const fields = isReviewableApprovalTool(tool) ? toolFields[tool] : undefined;
-  if (!fields || Object.keys(input).some((key) => !fields.includes(key))) return "unsupported_input";
-
   if (tool === PLAN_EXIT_TOOL) {
     const { planFilePath, allowedPrompts } = input;
     // Claude Code can send no plan text and keep the plan in its plan file; the runtime reads it safely.
@@ -128,12 +236,14 @@ function review(tool: string, input: Record<string, unknown>, planFile?: PlanFil
 
   if (tool === "Bash" || tool === "WebFetch") {
     const { command, description, timeout, run_in_background, dangerouslyDisableSandbox, url, prompt, offset } = input;
-    if ([command, url, prompt].some((value) => typeof value === "string" && value.length > 4096)) return "too_large";
+    const longFields = tool === "Bash" ? [command] : [url, prompt];
+    if (longFields.some((value) => typeof value === "string" && value.length > 4096)) return "too_large";
+    const textFields = tool === "Bash" ? [command, description] : [url, prompt];
     const checked = v.safeParse(ChatApprovalSummarySchema, tool === "Bash"
       ? { kind: "command", command, description, timeoutMs: timeout, background: run_in_background,
         sandboxDisabled: dangerouslyDisableSandbox }
       : { kind: "url", url, prompt, offset });
-    if (!checked.success || ![command, description, url, prompt].every((value) => safeOptional(value, 4096)) ||
+    if (!checked.success || !textFields.every((value) => safeOptional(value, 4096)) ||
         (checked.output.kind === "command" && !checked.output.command.trim()) ||
         (checked.output.kind === "url" && !httpUrl(checked.output.url))) return "unsupported_input";
     return { summary: checked.output };
@@ -182,8 +292,16 @@ function boundary(text: string, offset: number) {
   return char >= 0xdc00 && char <= 0xdfff ? offset - 1 : offset;
 }
 
-export function approvalExcerpt(input: Record<string, unknown>) {
-  const candidate = [input.command, input.file_path, input.url].find((value) => typeof value === "string");
+function approvalPreview(tool: string, input: Record<string, unknown>) {
+  if (tool === "Bash") return input.command;
+  if (tool === "Edit" || tool === "Write") return input.file_path;
+  if (tool === "WebFetch") return input.url;
+  if (tool === PLAN_EXIT_TOOL) return;
+  return [input.command, input.file_path, input.url].find((value) => typeof value === "string");
+}
+
+export function approvalExcerpt(input: Record<string, unknown>, tool = "") {
+  const candidate = approvalPreview(tool, input);
   if (typeof candidate !== "string" || !candidate.length) return;
   const excerpt = candidate.slice(0, boundary(candidate, 400));
   if (safeOptional(excerpt, 400)) return excerpt;
@@ -206,8 +324,8 @@ export function approvalRow(tool: string, input: Record<string, unknown>, state:
     const summary = agentToolDescription(input.description);
     return { tool, state, ...(summary && safeOptional(summary, AGENT_DESCRIPTION_UNITS, true) && { summary }) };
   }
-  const candidate = [input.command, input.file_path, input.url].find((value) => typeof value === "string");
-  const summary = approvalExcerpt(input);
+  const candidate = approvalPreview(tool, input);
+  const summary = approvalExcerpt(input, tool);
   return { tool, state, ...(summary !== undefined && { summary }),
     ...(typeof candidate === "string" && candidate.length !== summary?.length && { shortened: true as const }) };
 }

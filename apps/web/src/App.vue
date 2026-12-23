@@ -15,6 +15,7 @@ import ChatsPeek from "./chats/ChatsPeek.vue";
 import ChatsRail from "./chats/ChatsRail.vue";
 import ChatsThemeMenu from "./chats/ChatsThemeMenu.vue";
 import ChatsTower from "./chats/ChatsTower.vue";
+import CliCompatibilityNotice from "./chats/CliCompatibilityNotice.vue";
 import HomeView from "./chats/HomeView.vue";
 import Lamp from "./chats/Lamp.vue";
 import NewChatDialog from "./chats/NewChatDialog.vue";
@@ -1209,6 +1210,8 @@ onUnmounted(() => {
       <p role="status">Lanehouse could not read your login shell PATH, so tools your shell adds may be missing. Starting Lanehouse from a terminal avoids this.</p>
       <button type="button" class="text-button shell-ghost" @click="pathNoticeDismissed = true">Dismiss</button>
     </div>
+
+    <CliCompatibilityNotice :notices="state.cliNotices" />
 
     <main class="chats-view" :class="{ 'with-rail': showRail, 'phone-list': phoneList }"
       :data-chats-theme="theme" :data-chats-palette="palette"

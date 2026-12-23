@@ -17,6 +17,7 @@ import {
   type CreatedWorktree, type GitProbe,
 } from "./worktrees.ts";
 import { ClaudeChats } from "./agents/claude/runtime.ts";
+import { compatibilityNotice } from "./agents/claude/compatibility.ts";
 import { CodexChats, type CodexOptions } from "./agents/codex/runtime.ts";
 import type { LaneService } from "./lanes/service.ts";
 import { chatClock, type ChatClock, type ClaudePort } from "./agents/claude/port.ts";
@@ -184,6 +185,15 @@ export class CommandService {
     const listed = this.conversations?.listedModels();
     return [...(this.options.claude?.available() ? [{ ...CONVERSATION_PROFILE, ...(listed && { models: listed }) }] : []),
       ...(this.options.codexChat ? [{ ...CODEX_CHAT_PROFILE, ...(unavailable && { unavailable }), ...(models && { models }) }] : [])];
+  }
+
+  cliCompatibilityNotices(profiles: readonly ChatProfile[]) {
+    const notices = this.conversations?.compatibilityNotices() ?? [];
+    const reason = profiles.find(({ id }) => id === CODEX_CHAT_PROFILE.id)?.unavailable;
+    if (reason && reason !== "Checking Codex…" && reason !== "Codex not found") {
+      notices.push(compatibilityNotice("codex:" + reason, reason));
+    }
+    return notices;
   }
 
   // The driver a chat runs on: Codex for a Codex chat, Claude for the rest.

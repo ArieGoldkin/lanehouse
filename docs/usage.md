@@ -237,6 +237,19 @@ not known yet. A crash, or a stop by force, loses the text of a reply that was s
 A finished run of steps folds to how long it took. The newest long reply stays open; older ones open folded, with
 **Read full reply**.
 
+### Approval details and CLI updates
+
+An approval card lists unfamiliar request details and tool options above its buttons. Read those fields before
+choosing **Allow once** or **Approve**. The card offers **Deny** and **Open terminal** when Lanehouse cannot show every
+field safely or when a plan held in a file includes an unfamiliar tool option.
+
+Long approval details scroll above the decision buttons. When you see **Scroll to review it**, scroll the card
+to read the remaining tool input, permission details and unfamiliar fields.
+
+Lanehouse shows a dismissible notice when a chat start is missing version or catalog information, an approval contains
+an unfamiliar field, or an installed Codex version lacks chat support. A different version or finding can
+bring the notice back.
+
 ## The lanes views
 
 A lane that another lane started is one step in under it, in the sidebar and in the **Lanes** view; in the sidebar the

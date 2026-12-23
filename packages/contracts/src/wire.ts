@@ -15,7 +15,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // Bump when the browser and server need a different shared wire contract.
 // 31: the activity frame also carries what else the server only has in memory about a chat, such as a lane's commit.
 // 32: worktree.changes, what a chat's folder changed.
-export const PROTOCOL_VERSION = 32;
+// 33: unknown approval fields and CLI compatibility notices.
+export const PROTOCOL_VERSION = 33;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -229,11 +230,19 @@ export const WorktreeChangesSchema = v.variant("state", [
   v.strictObject({ ...changesBase, state: v.literal("unavailable"), detail: v.optional(visibleText(2400)) }),
 ]);
 
+const CliCompatibilityNoticeSchema = v.strictObject({
+  id: visibleText(700),
+  message: visibleText(700),
+});
+export type CliCompatibilityNotice = v.InferOutput<typeof CliCompatibilityNoticeSchema>;
+
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
     chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
   // 26: the + menu's agents again, when they change after the welcome (a Codex check ends).
   v.strictObject({ type: v.literal("chat.profiles"), chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
+  v.strictObject({ type: v.literal("cli.compatibility"),
+    notices: v.pipe(v.array(CliCompatibilityNoticeSchema), v.maxLength(12)) }),
   v.strictObject({ type: v.literal("pong") }),
   v.strictObject({ type: v.literal("error"), code: ErrorCodeSchema }),
   v.strictObject({ type: v.literal("state.ready"), cursor: CursorSchema }),

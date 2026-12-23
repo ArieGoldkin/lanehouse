@@ -20,10 +20,25 @@ const props = defineProps<{
 const emit = defineEmits<{ decide: [decision: "allow_once" | "deny", reason?: string]; openTerminal: []; retry: [] }>();
 const card = ref<HTMLElement>();
 const body = ref<HTMLElement>();
+const content = ref<HTMLElement>();
 const clipped = ref(false);
 const feedback = ref("");
 const feedbackId = useId();
 const heading = useId();
+const fieldsId = useId();
+const fieldsHeading = useId();
+const hasUnknownFields = computed(() => !!props.request.unknownFields?.length ||
+  (!props.request.reviewable && props.request.moreUnknownFields));
+const facts = computed(() => {
+  const values = props.request.facts;
+  return [
+    { label: "Protected file", text: values?.protectedFile },
+    { label: "Command reason", text: values?.commandReason },
+    { label: "Ask rule source", text: values?.askRuleSource },
+    { label: "Plugin", text: values?.plugin },
+    { label: "Ask policy detail", text: values?.askOnlyFalseCause },
+  ];
+});
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
 const isPlan = computed(() => summary.value?.kind === "plan");
 const planHtml = computed(() => props.fileComplete && props.fileText.plan !== undefined ? renderMessage(props.fileText.plan) : undefined);
@@ -33,15 +48,16 @@ const fieldLabel = { content: "File content", oldText: "Current text", newText: 
 const labels = computed(() => ({ allow_once: isPlan.value ? "Approve" : "Allow once",
   deny: isPlan.value ? "Keep planning" : "Deny", open_terminal: "Open terminal" }));
 
-watch([body, parts, () => props.fileText, () => props.fileComplete], ([body, parts, , complete], _, cleanup) => {
-  if (!body || !parts.length || !complete || isPlan.value) {
+watch([body, content, () => props.request, () => props.fileText, () => props.fileComplete], ([body, content], _, cleanup) => {
+  if (!body || !content) {
     clipped.value = false;
     return;
   }
-  const boxes = [...body.querySelectorAll<HTMLElement>("[data-approval-file]")];
+  const boxes = [body, ...content.querySelectorAll<HTMLElement>("code.approval-text")];
   const measure = () => { clipped.value = boxes.some((box) => box.scrollHeight > box.clientHeight); };
   measure();
   const observer = new ResizeObserver(measure);
+  observer.observe(content);
   for (const box of boxes) observer.observe(box);
   cleanup(() => observer.disconnect());
 }, { flush: "post" });
@@ -64,54 +80,79 @@ defineExpose({ focus, containsFocus });
 </script>
 
 <template>
-  <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
+  <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-describedby="hasUnknownFields ? fieldsId : undefined"
+    :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
     <header class="approval-header">
       <Shield :size="16" aria-hidden="true" />
       <h3 v-if="isPlan" :id="heading">Proposed plan</h3>
       <h3 v-else :id="heading">Approve <ApprovalText :text="request.tool" inline /></h3>
     </header>
-    <div ref="body" class="approval-body" :class="{ 'approval-plan-body': isPlan }" tabindex="0"
+    <div ref="body" class="approval-body" :class="{ 'approval-with-fields': hasUnknownFields }" tabindex="0"
       :role="isPlan ? 'region' : undefined" :aria-label="isPlan ? 'Plan Markdown' : 'Approval details'">
-      <template v-if="summary?.kind === 'command'">
-        <ApprovalText :text="summary.command" label="Command" />
-        <ApprovalText v-if="summary.description" :text="summary.description" label="Description" inline />
-        <p v-if="summary.background">Run in background.</p>
-        <p v-if="summary.sandboxDisabled">Sandbox disabled.</p>
-        <p v-if="summary.timeoutMs !== undefined">Timeout {{ summary.timeoutMs }} ms</p>
-      </template>
-      <template v-else-if="summary?.kind === 'url'">
-        <label>URL</label>
-        <ApprovalText :text="summary.url" label="URL" />
-        <label>Prompt</label>
-        <ApprovalText :text="summary.prompt" label="Prompt" />
-        <p v-if="summary.offset !== undefined">Offset {{ summary.offset }}</p>
-      </template>
-      <template v-else-if="summary?.kind === 'plan'">
-        <ConversationMarkdown v-if="planHtml !== undefined" :html="planHtml" />
-      </template>
-      <template v-else-if="summary">
-        <label>Path</label>
-        <ApprovalText :text="summary.path" label="Path" />
-        <p v-if="summary.kind === 'file_edit' && summary.replaceAll">Replace all matches.</p>
-        <template v-for="{ field, part } in parts" :key="field">
-          <label>{{ fieldLabel[field] }}<span v-if="fileText[field] === undefined"> preview</span></label>
-          <ApprovalText data-approval-file :text="fileText[field] ?? part.excerpt" :label="fieldLabel[field]"
-            :file-body="fileText[field] !== undefined" />
+      <div ref="content" class="approval-content">
+        <template v-if="summary?.kind === 'command'">
+          <ApprovalText :text="summary.command" label="Command" />
+          <ApprovalText v-if="summary.description" :text="summary.description" label="Description" inline />
+          <p v-if="summary.background">Run in background.</p>
+          <p v-if="summary.sandboxDisabled">Sandbox disabled.</p>
+          <p v-if="summary.timeoutMs !== undefined">Timeout {{ summary.timeoutMs }} ms</p>
         </template>
-      </template>
-      <template v-else-if="!request.reviewable">
-        <p>{{ approvalCause(request.cause) }}</p>
-        <ApprovalText v-if="request.excerpt" :text="request.excerpt" label="Request preview" />
-      </template>
-      <template v-if="request.reason">
-        <label>Reason</label>
-        <ApprovalText :text="request.reason" label="Reason" inline />
-      </template>
-      <template v-if="request.blockedPath">
-        <label>Blocked path</label>
-        <ApprovalText :text="request.blockedPath" label="Blocked path" />
-      </template>
-      <p v-if="request.subagent">Requested by a subagent.</p>
+        <template v-else-if="summary?.kind === 'url'">
+          <label>URL</label>
+          <ApprovalText :text="summary.url" label="URL" />
+          <label>Prompt</label>
+          <ApprovalText :text="summary.prompt" label="Prompt" />
+          <p v-if="summary.offset !== undefined">Offset {{ summary.offset }}</p>
+        </template>
+        <template v-else-if="summary?.kind === 'plan'">
+          <ConversationMarkdown v-if="planHtml !== undefined" :html="planHtml" />
+        </template>
+        <template v-else-if="summary">
+          <label>Path</label>
+          <ApprovalText :text="summary.path" label="Path" />
+          <p v-if="summary.kind === 'file_edit' && summary.replaceAll">Replace all matches.</p>
+          <template v-for="{ field, part } in parts" :key="field">
+            <label>{{ fieldLabel[field] }}<span v-if="fileText[field] === undefined"> preview</span></label>
+            <ApprovalText data-approval-file :text="fileText[field] ?? part.excerpt" :label="fieldLabel[field]"
+              :file-body="fileText[field] !== undefined" />
+          </template>
+        </template>
+        <template v-else-if="!request.reviewable">
+          <p>{{ approvalCause(request.cause) }}</p>
+          <ApprovalText v-if="request.excerpt" :text="request.excerpt" label="Request preview" />
+        </template>
+        <template v-if="request.reason">
+          <label>Reason</label>
+          <ApprovalText :text="request.reason" label="Reason" inline />
+        </template>
+        <template v-if="request.blockedPath">
+          <label>Blocked path</label>
+          <ApprovalText :text="request.blockedPath" label="Blocked path" />
+        </template>
+        <p v-if="request.subagent">Requested by a subagent.</p>
+        <p v-if="request.facts?.planFloorAskOnly">Plan mode requires a person to decide.</p>
+        <template v-for="{ label, text } in facts" :key="label">
+          <template v-if="text">
+            <label>{{ label }}</label>
+            <ApprovalText :text="text" :label="label" inline />
+          </template>
+        </template>
+        <section v-if="hasUnknownFields" :id="fieldsId" :aria-labelledby="fieldsHeading" class="approval-fields">
+          <h4 :id="fieldsHeading">New in Claude Code, not known to Lanehouse</h4>
+          <dl v-if="request.unknownFields?.length">
+            <div v-for="field in request.unknownFields" :key="field.source + ':' + field.name">
+              <dt>{{ field.source === 'input' ? 'Tool option' : 'Request metadata' }} <code>{{ JSON.stringify(field.name) }}</code></dt>
+              <dd v-if="'value' in field"><code>{{ field.value }}</code></dd>
+            </div>
+          </dl>
+          <p v-if="!request.reviewable && request.moreUnknownFields">Some field names could not be shown.</p>
+        </section>
+        <div v-if="isPlan" class="approval-feedback-row">
+          <label :for="feedbackId">Feedback for Keep planning (optional)</label>
+          <textarea :id="feedbackId" v-model="feedback" class="approval-feedback" :maxlength="CHAT_APPROVAL_REASON_UNITS"
+            rows="2" :disabled="disabled || sending" />
+        </div>
+      </div>
     </div>
     <footer class="approval-footer">
       <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.' : 'Could not read all file text.' }}</p>
@@ -119,12 +160,8 @@ defineExpose({ focus, containsFocus });
       <p v-else-if="!isPlan && parts.length" role="status">
         {{ fileComplete ? 'All file text loaded.' + (clipped ? ' Scroll to review it.' : '') : 'Reading file text… ' + unitsRead + ' / ' + units }}
       </p>
+      <p v-else-if="clipped" role="status">Scroll to review it.</p>
       <p v-if="error" class="approval-error" role="status">{{ error }}</p>
-      <template v-if="isPlan">
-        <label :for="feedbackId">Feedback for Keep planning (optional)</label>
-        <textarea :id="feedbackId" v-model="feedback" class="approval-feedback" :maxlength="CHAT_APPROVAL_REASON_UNITS"
-          rows="2" :disabled="disabled || sending" />
-      </template>
       <div class="approval-actions">
         <button v-for="action in request.actions" :key="action" type="button"
           :class="action === 'allow_once' ? 'solid' : 'chats-ghost'"
@@ -164,18 +201,35 @@ defineExpose({ focus, containsFocus });
 .approval-header svg { flex: none; }
 .approval-header h3 { margin: 0; font: inherit; font-weight: 600; }
 .approval-body {
-  display: grid;
-  gap: var(--chats-space-4);
-  min-height: 0;
+  min-block-size: var(--chats-space-24);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 2px;
 }
+.approval-content, .approval-feedback-row {
+  display: grid;
+  grid-auto-rows: max-content;
+  gap: var(--chats-space-4);
+}
 .approval-body label { color: var(--muted); font-weight: 500; }
-.approval-plan-body { display: block; }
+.approval-with-fields :deep(code.approval-text) { max-block-size: none; overflow: visible; }
 .approval-body p, .approval-footer p { margin: 0; }
+.approval-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--chats-space-4);
+  padding: var(--chats-space-4) var(--chats-space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--chats-radius-control);
+  background: var(--panel);
+}
+.approval-fields h4, .approval-fields dl, .approval-fields dd, .approval-fields p { margin: 0; }
+.approval-fields h4 { font: inherit; font-weight: 600; }
+.approval-fields dt { color: var(--muted); }
+.approval-fields code { white-space: break-spaces; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .approval-footer {
   display: grid;
+  flex: none;
   gap: var(--chats-space-4);
   font-size: var(--chats-text-small);
   color: var(--muted);

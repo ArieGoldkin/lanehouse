@@ -2038,6 +2038,258 @@ class ApprovalClaude extends FakeClaude {
   }
 }
 
+async function withCliCompatibilityBrowser(
+  check: (page: Page, project: string, fake: ApprovalClaude, setCodexReason: (reason: string) => void) => Promise<void>,
+) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-cli-compatibility-")));
+  const project = await mkdtemp(join(dir, "project-"));
+  const webRoot = join(dir, "web");
+  const ports = await reserveTestPorts();
+  const fake = new ApprovalClaude();
+  let codexReason: string | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  try {
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+      claude: fake, chatClock: new FakeClock(), codexChat: {
+        command: "/fake/codex", env: () => ({}), unavailable: () => codexReason,
+        isolation: () => { throw new Error("The notice fixture does not open Codex chats"); },
+      },
+    } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const context = await browser.newContext({ viewport: { width: 1440, height: 880 }, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(7_000);
+    await page.goto(await pairingLink(dir));
+    await visible(page, "Live");
+    await check(page, project, fake, (reason) => { codexReason = reason; });
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function startCompatibilityTurn(page: Page, fake: ApprovalClaude, version: string) {
+  const opening = fake.nextQuery();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("Review this request.");
+  await page.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
+  await composer.press("Enter");
+  const query = await opening;
+  query.initializationResult = async () => ({ commands: [], agents: [], output_style: "default",
+    available_output_styles: [], account: {},
+    models: [{ value: "default", displayName: "Default", description: "" }],
+  });
+  query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, claude_code_version: version, slash_commands: [] });
+  query.echo((await query.nextPrompt())!);
+  await visible(page, "Message sent.");
+  return query;
+}
+
+test("CLI compatibility approval cards expose complete extra fields before an explicit decision", async () => {
+  await withCliCompatibilityBrowser(async (page, project, fake) => {
+    await createConversation(page, project, "Approval options");
+    await startCompatibilityTurn(page, fake, "2.1.358");
+    const input = { command: "printf sample", futureOption: { text: "<img src=x>", detail: "x".repeat(420) } };
+    const command = fake.approve("Bash", input);
+    let answered = false;
+    void command.answer.then(() => { answered = true; });
+    const card = page.locator(".approval-card");
+    const extras = card.getByRole("region", { name: "New in Claude Code, not known to Lanehouse" });
+    const allow = card.getByRole("button", { name: "Allow once", exact: true });
+    await extras.getByText(JSON.stringify(input.futureOption), { exact: true }).waitFor();
+    expect(await extras.locator("img").count()).toBe(0);
+    expect(await card.getAttribute("aria-describedby")).toBe(await extras.getAttribute("id"));
+    expect(await extras.evaluate((node) =>
+      !!(node.compareDocumentPosition(node.closest(".approval-card")!.querySelector(".approval-actions")!) &
+        Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    const shots = fileURLToPath(new URL("../../../.develop/team/shots/", import.meta.url));
+    const capture = process.env.LANEHOUSE_CARD_SCREENSHOTS === "1";
+    if (capture) await mkdir(shots, { recursive: true });
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 880 });
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+        await page.waitForFunction((scheme) =>
+          matchMedia("(prefers-color-scheme: " + scheme + ")").matches && matchMedia("(prefers-reduced-motion: reduce)").matches,
+        colorScheme);
+        expect(await extras.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
+        if (capture) await page.screenshot({ path: join(shots, "approval-" + width + "-" + colorScheme + ".png"),
+          animations: "disabled" });
+      }
+    }
+    expect(answered).toBe(false);
+    await allow.click();
+    expect(await command.answer).toMatchObject({ behavior: "allow", updatedInput: input });
+    await card.waitFor({ state: "hidden" });
+
+    for (const [tool, options, button, deny] of [
+      ["Write", { file_path: "/tmp/sample", content: "file text" }, "Allow once", "Deny"],
+      ["ExitPlanMode", { plan: "# Proposed plan" }, "Approve", "Keep planning"],
+    ] as const) {
+      const request = fake.approve(tool, { ...options, futureOption: true });
+      await extras.getByText("true", { exact: true }).waitFor();
+      const action = card.getByRole("button", { name: button, exact: true });
+      await page.waitForFunction((text) => [...document.querySelectorAll<HTMLButtonElement>(".approval-actions button")]
+        .some((element) => element.textContent?.trim() === text && !element.disabled), button);
+      expect(await action.isEnabled()).toBe(true);
+      await card.getByRole("button", { name: deny, exact: true }).click();
+      expect(await request.answer).toMatchObject({ behavior: "deny" });
+      await card.waitFor({ state: "hidden" });
+    }
+    const fallback = fake.approve("Bash", { command: "printf sample", opaqueOption: "\u202Ehidden" });
+    await extras.getByText('"opaqueOption"', { exact: true }).waitFor();
+    expect(await allow.count()).toBe(0);
+    await card.getByRole("button", { name: "Deny", exact: true }).click();
+    expect(await fallback.answer).toMatchObject({ behavior: "deny" });
+  });
+}, 60_000);
+
+test("CLI compatibility notice is quiet when healthy and returns for new findings or versions", async () => {
+  await withCliCompatibilityBrowser(async (page, project, fake, setCodexReason) => {
+    await createConversation(page, project, "Compatibility");
+    let query = await startCompatibilityTurn(page, fake, "2.1.358");
+    const notice = page.locator(".cli-compatibility-notice");
+    const dismiss = notice.getByRole("button", { name: "Dismiss", exact: true });
+    const card = page.locator(".approval-card");
+    expect(await notice.count()).toBe(0);
+    const observer = await page.context().newPage();
+    observer.setDefaultTimeout(7_000);
+    await observer.goto(page.url());
+    await visible(observer, "Live");
+    const observerNotice = observer.locator(".cli-compatibility-notice");
+    const deny = async () => {
+      await card.getByRole("button", { name: "Deny", exact: true }).click();
+      await card.waitFor({ state: "hidden" });
+    };
+    fake.approve("Bash", { command: "printf sample", futureOption: true });
+    await notice.getByRole("status").filter({ hasText: /2\.1\.358.*futureOption/ }).waitFor();
+    await observerNotice.getByRole("status").filter({ hasText: /futureOption/ }).waitFor();
+    await dismiss.click();
+    await observerNotice.waitFor({ state: "hidden" });
+    await deny();
+    fake.approve("Bash", { command: "printf sample", futureOption: false });
+    await card.waitFor();
+    expect(await notice.count()).toBe(0);
+    await deny();
+    await page.reload();
+    await visible(page, "Live");
+    expect(await notice.count()).toBe(0);
+    fake.approve("Bash", { command: "printf sample", anotherOption: true });
+    await notice.getByRole("status").filter({ hasText: /anotherOption/ }).waitFor();
+    await observerNotice.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await notice.waitFor({ state: "hidden" });
+    await deny();
+    query.result();
+
+    await createConversation(page, project, "Updated version");
+    query = await startCompatibilityTurn(page, fake, "2.1.359");
+    fake.approve("Bash", { command: "printf sample", futureOption: true });
+    await notice.getByRole("status").filter({ hasText: /2\.1\.359.*futureOption/ }).waitFor();
+    if (process.env.LANEHOUSE_CARD_SCREENSHOTS === "1") {
+      const shots = fileURLToPath(new URL("../../../.develop/team/shots/", import.meta.url));
+      await mkdir(shots, { recursive: true });
+      await page.screenshot({ path: join(shots, "compatibility-notice.png"), animations: "disabled" });
+    }
+    await dismiss.click();
+    await deny();
+    query.result();
+    setCodexReason("Codex 0.177.4 not supported yet");
+    await notice.getByRole("status").getByText("Codex 0.177.4 not supported yet").waitFor();
+    await dismiss.click();
+    await notice.waitFor({ state: "hidden" });
+  });
+}, 60_000);
+
+const approvalReviewSizes = [
+  { width: 390, height: 844 }, { width: 390, height: 664 }, { width: 390, height: 500 },
+  { width: 844, height: 390 }, { width: 1440, height: 880 },
+];
+const longApprovalLine = "Review the sample content before approving.\n";
+
+test.each([
+  ["ExitPlanMode", { plan: "# Long plan\n\n" + (longApprovalLine + "\n").repeat(250) }, "Approve", "Keep planning"],
+  ["Write", { file_path: "/tmp/sample", content: longApprovalLine.repeat(250) }, "Allow once", "Deny"],
+  ["Bash", { command: "printf sample\n".repeat(180) }, "Allow once", "Deny"],
+] as const)("CLI compatibility keeps fields reachable next to long %s content", async (tool, input, allow, deny) => {
+  await withCliCompatibilityBrowser(async (page, project, fake) => {
+    await createConversation(page, project, "Long approval review");
+    await startCompatibilityTurn(page, fake, "2.1.358");
+    const request = fake.approve(tool, { ...input, futureOption: "review the entire value" });
+    const card = page.locator(".approval-card");
+    const extras = card.getByRole("region", { name: "New in Claude Code, not known to Lanehouse" });
+    const name = extras.getByText('"futureOption"', { exact: true });
+    const value = extras.getByText('"review the entire value"', { exact: true });
+    await value.waitFor({ state: "attached" });
+    const action = card.getByRole("button", { name: allow, exact: true });
+    await page.waitForFunction((label) => [...document.querySelectorAll<HTMLButtonElement>(".approval-actions button")]
+      .some((button) => button.textContent?.trim() === label && !button.disabled), allow);
+    const shots = fileURLToPath(new URL("../../../.develop/team/shots/", import.meta.url));
+    const clippedAt: string[] = [];
+    for (const size of approvalReviewSizes) {
+      await page.setViewportSize(size);
+      const { width, height } = size;
+      const label = width + "x" + height;
+      const box = await extras.boundingBox();
+      if (!box?.height || !await reachableApprovalDetail(name) || !await reachableApprovalDetail(value)) clippedAt.push(label);
+      if (tool === "ExitPlanMode" && (label === "390x664" || label === "1440x880") && !clippedAt.includes(label) &&
+          process.env.LANEHOUSE_CARD_SCREENSHOTS === "1") {
+        await mkdir(shots, { recursive: true });
+        await page.screenshot({ path: join(shots, "long-plan-" + label + ".png"), animations: "disabled" });
+      }
+      expect(await action.isEnabled()).toBe(true);
+    }
+    expect(clippedAt).toEqual([]);
+    await card.getByText(/Scroll to review it\./).waitFor();
+    await card.getByRole("button", { name: deny, exact: true }).click();
+    expect(await request.answer).toMatchObject({ behavior: "deny" });
+  });
+}, 60_000);
+
+async function reachableApprovalDetail(detail: Locator) {
+  return detail.evaluate((node) => {
+    node.scrollIntoView({ block: "nearest" });
+    const rect = node.getBoundingClientRect();
+    if (rect.height <= 0 || rect.bottom <= 0 || rect.top >= innerHeight) return false;
+    let bottom = Math.min(innerHeight, rect.bottom);
+    let top = Math.max(0, rect.top);
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      if (getComputedStyle(parent).overflowY === "visible") continue;
+      if (!parent.clientHeight) return false;
+      const bounds = parent.getBoundingClientRect();
+      const innerTop = bounds.top + parent.clientTop;
+      top = Math.max(top, innerTop);
+      bottom = Math.min(bottom, innerTop + parent.clientHeight);
+    }
+    return bottom > top;
+  });
+}
+
+test("CLI compatibility warns about scrolling five long fields while keeping the short command readable", async () => {
+  await withCliCompatibilityBrowser(async (page, project, fake) => {
+    await createConversation(page, project, "Several approval options");
+    await startCompatibilityTurn(page, fake, "2.1.358");
+    await page.setViewportSize({ width: 390, height: 500 });
+    const command = "printf sample";
+    const additions = Object.fromEntries([1, 2, 3, 4, 5].map((n) => ["future" + n, String(n).repeat(500)]));
+    const request = fake.approve("Bash", { command, ...additions });
+    const card = page.locator(".approval-card");
+    const summary = card.getByLabel("Command", { exact: true });
+    await summary.waitFor({ state: "attached" });
+    expect(await summary.textContent()).toBe(command);
+    expect(await reachableApprovalDetail(summary)).toBe(true);
+    await card.getByText("Scroll to review it.", { exact: true }).waitFor();
+    const last = card.getByText(JSON.stringify(additions.future5), { exact: true });
+    expect(await reachableApprovalDetail(last)).toBe(true);
+    await card.getByRole("button", { name: "Deny", exact: true }).click();
+    expect(await request.answer).toMatchObject({ behavior: "deny" });
+  });
+}, 60_000);
+
 test("/clear waits for a pending approval and keeps its row above the new session", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-approval-clear-browser-")));
   const project = await mkdtemp(join(dir, "project-"));
