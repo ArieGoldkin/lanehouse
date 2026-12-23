@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(git push *)",
+      "Bash(git -C * push)",
+      "Bash(git -C * push *)",
+      "Bash(git reset --hard *)",
+      "Bash(git -C * reset --hard*)",
+      "Bash(git clean -f*)",
+      "Bash(git clean -d*)",
+      "Bash(git clean -x*)",
+      "Bash(git clean -q*)",
+      "Bash(git clean --force*)",
+      "Bash(git -C * clean -*)",
+      "Bash(git branch -D *)",
+      "Bash(git -C * branch -D *)",
+      "Bash(git worktree remove *)",
+      "Bash(git -C * worktree remove *)",
+      "Bash(*gh pr merge*)",
+      "Bash(*gh repo delete*)",
+      "Bash(*gh release *)",
+      "Bash(*gh workflow run*)",
+      "Bash(*gh api *-X*)",
+      "Bash(*gh api *--method*)",
+      "Bash(*gh api *-f *)",
+      "Bash(*gh api *-F *)",
+      "Bash(*gh api *--field*)",
+      "Bash(*gh api *--raw-field*)",
+      "Bash(*gh api *--input*)",
+      "Bash(rm -r*)",
+      "Bash(rm -R*)",
+      "Bash(rm -f -r*)",
+      "Bash(rm -fr*)",
+      "Bash(npm publish*)",
+      "Bash(bun publish*)"
+    ]
+  }
+}

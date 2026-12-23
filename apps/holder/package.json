@@ -1,0 +1,15 @@
+{
+  "name": "@lanehouse/holder",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/bin.ts"
+  },
+  "dependencies": {
+    "@lanehouse/contracts": "workspace:*",
+    "@lanehouse/holder-client": "workspace:*"
+  },
+  "devDependencies": {
+    "@xterm/headless": "6.0.0"
+  }
+}

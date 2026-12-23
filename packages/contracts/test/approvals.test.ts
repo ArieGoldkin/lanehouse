@@ -1,0 +1,40 @@
+import { expect, test } from "bun:test";
+import { safeParse } from "valibot";
+import {
+  CHAT_APPROVAL_FILE_BYTES, CHAT_APPROVAL_PAGE_UNITS, ChatApprovalRequestSchema, ChatApprovalPageSchema,
+  ClientMessageSchema,
+} from "../src/index.ts";
+
+const identity = {
+  id: crypto.randomUUID(), turnId: crypto.randomUUID(), revision: 0, state: "pending",
+  askedAt: new Date().toISOString(), tool: "Write",
+};
+
+test("approval actions must match whether the complete input is available", () => {
+  const request = { ...identity, reviewable: false, cause: "too_large", actions: ["deny", "open_terminal"] };
+  expect(safeParse(ChatApprovalRequestSchema, request).success).toBe(true);
+  expect(safeParse(ChatApprovalRequestSchema, { ...request, actions: ["allow_once", "deny"] }).success).toBe(false);
+  expect(safeParse(ChatApprovalRequestSchema, { ...request, revision: 65536 }).success).toBe(false);
+  const summary = { kind: "file_write", path: "/tmp/test.txt",
+    content: { bytes: CHAT_APPROVAL_FILE_BYTES, units: CHAT_APPROVAL_FILE_BYTES, excerpt: "preview" } };
+  const reviewable = { ...identity, reviewable: true, summary, actions: ["allow_once", "deny"] };
+  expect(safeParse(ChatApprovalRequestSchema, reviewable).success).toBe(true);
+  expect(safeParse(ChatApprovalRequestSchema, { ...reviewable, summary: {
+    ...summary, content: { ...summary.content, bytes: CHAT_APPROVAL_FILE_BYTES + 1 },
+  } }).success).toBe(false);
+});
+
+test("approval details validate bounded offsets and exact decision commands", () => {
+  const watch = { watchId: crypto.randomUUID(), generation: crypto.randomUUID(), requestId: identity.id, revision: 0 };
+  const detail = { ...watch, type: "chat.approval.detail", field: "content", offset: 0 };
+  expect(safeParse(ClientMessageSchema, detail).success).toBe(true);
+  expect(safeParse(ClientMessageSchema, { ...detail, offset: CHAT_APPROVAL_FILE_BYTES + 1 }).success).toBe(false);
+  const { watchId: _, ...correlation } = watch;
+  const page = { ...correlation, field: "content", offset: 0, state: "ready", text: "x".repeat(CHAT_APPROVAL_PAGE_UNITS) };
+  expect(safeParse(ChatApprovalPageSchema, page).success).toBe(true);
+  expect(safeParse(ChatApprovalPageSchema, { ...page, text: page.text + "x" }).success).toBe(false);
+  const command = { type: "command", op: "approval.decide", commandId: crypto.randomUUID(), requestId: "a",
+    args: { agentId: crypto.randomUUID(), sessionId: crypto.randomUUID(), ...correlation, decision: "allow_once" } };
+  expect(safeParse(ClientMessageSchema, command).success).toBe(true);
+  expect(safeParse(ClientMessageSchema, { ...command, args: { ...command.args, decision: "always_allow" } }).success).toBe(false);
+});

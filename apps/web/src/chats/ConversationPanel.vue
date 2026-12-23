@@ -1,0 +1,1470 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, toRef, watch } from "vue";
+import { ChevronRight, Mic, MicOff, Slash, TriangleAlert } from "lucide-vue-next";
+import { CHAT_QUEUE_LIMIT, chatPromptCommandId, slashCommandTreatment, statusDescription, type ChatActivity, type ChatEntry, type ChatPermissionMode, type EffortLevel,
+  type ChatQuestionReply, type ChatQuestionRequest, type ChatView, type Lane, type Session } from "@lanehouse/contracts";
+import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
+import {
+  MAX_DRAFT, answerDeliveryFor, editWait, finishComposition, messageQueued, observeDraft, pendingChatPrompt, createMarkdownCache, longReply, sendMessage, shownText, takeBackText, threadRows, trackChatSend, trackRestoredEdit,
+  unconfirmedRestore, workedFor, type Draft, type DraftEdit, type ThreadRow,
+} from "./conversation.ts";
+import { compactsAt, contextMeter } from "./context-meter.ts";
+import ContextRing from "./ContextRing.vue";
+import { useConversationHistory } from "./use-conversation-history.ts";
+import { useReplyAnnouncement } from "./reply-announcement.ts";
+import { useSlashCommands } from "./use-slash-commands.ts";
+import { useDictation } from "./dictation.ts";
+import AssistantMessage from "./AssistantMessage.vue";
+import ConversationLane from "./ConversationLane.vue";
+import ApprovalCard from "./ApprovalCard.vue";
+import QueueStrip from "./QueueStrip.vue";
+import ComposerButton, { useHold, type ComposerMode } from "./ComposerButton.vue";
+import ChatModelModeMenu from "./ChatModelModeMenu.vue";
+import { shownEffort } from "./effort.ts";
+import ChatTurnActivity from "./ChatTurnActivity.vue";
+import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
+import { useApprovalReview } from "./use-approval-review.ts";
+import QuestionDeck from "./QuestionDeck.vue";
+import ToolRow from "./ToolRow.vue";
+import UserMessage from "./UserMessage.vue";
+import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
+import { laneDescription, laneStage } from "./model.ts";
+import type { TurnActivityPhase } from "./working-activity.ts";
+import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
+
+const props = defineProps<{
+  view?: ChatView; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
+  waitingApproval?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
+  viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
+  // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
+  lanes?: readonly Lane[];
+  // The project's lanes, so a report's card has its lane's own title and can open it.
+  projectLanes?: readonly Lane[];
+  // A Codex chat, whose mode menu offers Codex's modes.
+  codex?: boolean;
+  // A lane's chat, whose mode menu never offers Full access.
+  lane?: boolean;
+}>();
+const emit = defineEmits<{ openTerminal: []; openCommandTerminal: []; openLane: [sessionId: string] }>();
+const view = toRef(props, "view");
+const leadHintNow = computed(() => leadHint(view.value?.sessionId));
+// A lane's report can be the message that tells Claude, so nothing was sent from here.
+watch(() => {
+  const { turn, entries, sessionId } = view.value ?? {};
+  return (turn?.delivered || turn?.outcome === "completed") && leadHintTold(sessionId, entries?.findLast(({ role }) => role === "user")?.at);
+}, (told) => { if (told) clearLeadHint(view.value?.sessionId, leadHintGeneration(view.value?.sessionId)); }, { immediate: true });
+// The hint goes once a message is applied, which means Claude has it; a rejected or unconfirmed send keeps it.
+// The hint generation shown when the last message was sent; only that hint goes when the message is applied.
+let hintAtSend: number | undefined;
+watch(() => props.draft.feedback, (feedback) => { if (feedback === "sent") clearLeadHint(view.value?.sessionId, hintAtSend); });
+const conversation = ref<HTMLElement>();
+const editor = ref<HTMLTextAreaElement>();
+let composerEdit: (DraftEdit & { draft: Draft; before: string }) | undefined;
+const replyChoice = ref(new Map<string, boolean>());
+// Replies that were the newest while this chat was open. They stay open until the chat is opened again, so a long reply
+// never folds in front of the reader.
+const newestReplies = ref(new Set<string>());
+const replyOpen = (id: string) => replyChoice.value.get(id) ?? newestReplies.value.has(id);
+const workExpansion = ref(new Map<string, { open: boolean }>());
+const openTools = ref(new Set<string>());
+const copied = ref("");
+const interruptPending = ref(false);
+const interruptFeedback = ref("");
+const settingsPending = ref(false);
+const settingsError = ref("");
+const confirmRetry = ref(false);
+const cancelRetryButton = ref<HTMLButtonElement>();
+const questionDeck = ref<InstanceType<typeof QuestionDeck>>();
+const questionSending = ref<string>();
+const answerDelivery = computed(() => answerDeliveryFor(props.draft));
+const dismissedQuestions = ref(new Set<string>());
+const questionError = ref<{ key: string; message: string; kind?: "unconfirmed" | "stale" }>();
+const staleNotice = ref(false);
+const answerFailed = "The answer was not sent. Try again.";
+const feedback = {
+  sending: "Sending…", sent: "Message sent.", failed: "Message failed to send.",
+  stopped: "Stopped before sending. Your message is back in the box.",
+  unconfirmed: "Send unconfirmed. Check the conversation before trying again.",
+};
+const rejectedSend = {
+  CAPACITY: "All chat slots are busy. Try again when another reply finishes.",
+  SIGN_IN_REQUIRED: "Sign in to send a message. Your draft was kept.",
+  STALE_FRESH_INTENT: "The fresh session selection changed. Review your draft and send it again.",
+};
+const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+const suggestions = ["Explain this project", "Help me plan a change"];
+const numbers = new Intl.NumberFormat();
+const signedOut = computed(() => view.value?.auth?.state === "signed_out");
+
+watch(view, (current) => {
+  if (current) observeDraft(props.runtime, answerDelivery.value, current);
+}, { immediate: true });
+for (const delivery of [toRef(props, "draft"), answerDelivery]) {
+  watch([() => delivery.value.feedback, () => props.readOnly && delivery !== answerDelivery], ([status, readOnly], _, cleanup) => {
+    if (status !== "sent") return;
+    const state = delivery.value;
+    if (readOnly) state.feedback = undefined;
+    else {
+      const timer = setTimeout(() => { state.feedback = undefined; }, 2000);
+      cleanup(() => clearTimeout(timer));
+    }
+  }, { immediate: true });
+}
+onUnmounted(() => {
+  if (props.draft.feedback === "sent") props.draft.feedback = undefined;
+  finishComposition(props.draft);
+});
+
+const freshPending = ref(false);
+const freshFeedback = ref("");
+const stopped = computed(() => view.value?.status.value === "unknown" && view.value.status.reason === "failed" &&
+  !view.value.freshIntentId);
+const canUseConversation = computed(() => view.value?.state === "ready" || !!view.value?.canRetry ||
+  (!!view.value?.canRecoverFresh && !!view.value.freshIntentId));
+const canCompose = computed(() => props.live && !props.readOnly && !freshPending.value &&
+  canUseConversation.value && view.value?.interrupt !== "stopping" && props.draft.feedback !== "sending");
+const approvalCard = ref<InstanceType<typeof ApprovalCard>>();
+const canDecide = computed(() => props.live && !props.readOnly && !interruptPending.value &&
+  view.value?.state === "ready" && view.value.interrupt !== "stopping" &&
+  (!view.value.owner || view.value.owner.state === "conversation"));
+const {
+  current: pendingApproval, notice: approvalNotice, error: approvalError, fileText: approvalText,
+  fileComplete: approvalComplete, readError: approvalReadError, unitsRead: approvalUnits,
+  retry: retryApprovalRead, decide: decideApproval, sending: approvalSending,
+} = useApprovalReview(() => props.runtime, view, canDecide, toRef(props, "watchId"));
+const waitingApproval = computed(() => !approvalNotice.value && activeChatRequest(view.value)?.kind !== "approval" &&
+  (view.value?.status.value === "waiting_approval" || (view.value?.state !== "ready" && props.waitingApproval)));
+// A decision disables the button that has the focus, which drops it before the card leaves.
+let decidedHere = false;
+function decide(...decision: Parameters<typeof decideApproval>) {
+  decidedHere = !!approvalCard.value?.containsFocus();
+  void decideApproval(...decision);
+}
+watch(() => pendingApproval.value?.key, (key) => {
+  const hadFocus = approvalCard.value?.containsFocus() || decidedHere;
+  decidedHere = false;
+  void nextTick(() => {
+    if (key) focusApproval();
+    else if (hadFocus && idleRoomFocus() && !focusQuestion()) {
+      // While the reply runs it can ask again: from here the next card takes the focus, and no phone opens its keyboard.
+      if (view.value?.turn?.outcome === "running") conversation.value?.focus({ preventScroll: true });
+      else focusComposer();
+    }
+  });
+}, { immediate: true });
+
+// By chat, request and revision, not generation: a question that survives a generation change keeps its deck and
+// the answer typed into it. The answer itself carries the generation current when it is sent.
+function requestKey(request: ChatQuestionRequest, current: ChatView) {
+  return `${current.agentId}:${request.id}:${request.revision}`;
+}
+function questionState(current: ChatView, request: ChatQuestionRequest) {
+  return current.entries.find(({ id, question }) =>
+    id === request.entryId || question?.requestId === request.id)?.question?.state;
+}
+const pendingQuestion = computed(() => {
+  const current = view.value;
+  if (current?.state !== "ready") return;
+  const active = activeChatRequest(current);
+  const request = active?.kind === "question" ? active.request : undefined;
+  if (request && dismissedQuestions.value.has(requestKey(request, current))) return;
+  if (request) return { request, key: requestKey(request, current) };
+});
+const replied = useReplyAnnouncement(view, () => props.codex ? "Codex" : "Claude", pendingQuestion);
+const answerFeedback = computed(() => {
+  const { feedback, turnId, questionRequestId } = answerDelivery.value;
+  if (feedback !== "failed") return feedback;
+  if (turnId) return turnId === view.value?.turn?.id ? feedback : undefined;
+  return questionRequestId && questionRequestId === pendingQuestion.value?.request.id ? feedback : undefined;
+});
+watch(view, (current) => {
+  if (!current || current.state !== "ready") return;
+  const available = new Set(current.requests?.map((request) => requestKey(request, current)));
+  for (const key of dismissedQuestions.value) {
+    if (!available.has(key)) dismissedQuestions.value.delete(key);
+  }
+});
+watch(view, (current) => {
+  if (current?.state === "ready" && questionError.value?.kind === "unconfirmed") questionError.value = undefined;
+}, { flush: "post" });
+watch(staleNotice, (visible, _, cleanup) => {
+  if (!visible) return;
+  const timer = setTimeout(() => { staleNotice.value = false; }, 4_000);
+  cleanup(() => clearTimeout(timer));
+});
+watch(pendingQuestion, (pending, previous) => {
+  if (!previous || pending?.key === previous.key) return;
+  const hadFocus = questionDeck.value?.containsFocus();
+  const current = view.value;
+  const issue = questionError.value?.key === previous.key ? questionError.value.kind : undefined;
+  if (current?.state === "ready" && previous.key === requestKey(previous.request, current) &&
+      issue !== "unconfirmed" && questionSending.value !== previous.key) {
+    const state = questionState(current, previous.request);
+    const answered = state === "answered" || state === "declined";
+    if (issue === "stale" && !state) staleNotice.value = !listsPending(current, previous.request.id);
+    else if (answered && (issue === "stale" || hadFocus || questionDeck.value?.hasDraft())) staleNotice.value = true;
+  }
+  if (!hadFocus) return;
+  void nextTick(() => {
+    if (!focusQuestion() && !focusApproval()) focusComposer();
+  });
+});
+
+function listsPending(current: ChatView, requestId: string) {
+  return current.requests?.some((request) => request.id === requestId && request.state === "pending");
+}
+
+function reportStaleAnswer(key: string, request: ChatQuestionRequest, generation: string) {
+  const current = view.value;
+  if (current?.state !== "ready" || current.generation !== generation) return;
+  if (listsPending(current, request.id)) {
+    questionError.value = { key, message: "This question is still pending.", kind: "stale" };
+  } else {
+    const state = questionState(current, request);
+    if (!state || state === "answered" || state === "declined") staleNotice.value = true;
+  }
+}
+
+function reportUnconfirmedAnswer(key: string) {
+  if (pendingQuestion.value?.key !== key) return;
+  questionError.value = { key, message: "The answer is unconfirmed. Check the conversation before retrying.", kind: "unconfirmed" };
+}
+
+async function answerQuestion(reply: ChatQuestionReply) {
+  const current = view.value;
+  const pending = pendingQuestion.value;
+  if (!current || !pending || !canCompose.value || interruptPending.value || questionSending.value || answeringRecoveredQuestion.value) return;
+  const { key, request } = pending;
+  const { sessionId, agentId, generation } = current;
+  const messageAnswer = recoveredQuestion.value && reply.kind === "answers";
+  questionSending.value = key;
+  questionError.value = undefined;
+  staleNotice.value = false;
+  try {
+    const command = { op: "question.answer" as const, args: {
+      sessionId, agentId, generation, requestId: request.id, revision: request.revision, reply,
+      // A recovered question's answers go out as a new prompt, at the effort the menu shows.
+      effort: shownEffort(view.value?.settings, view.value?.selectedModel, view.value?.availableModels),
+    } };
+    const send = messageAnswer ? props.runtime.startCommand(command) : undefined;
+    if (send) {
+      answerDelivery.value.questionRequestId = request.id;
+      trackChatSend(props.runtime, answerDelivery.value, send.id, send.receipt);
+    }
+    const receipt = await (send?.receipt ?? props.runtime.command(command));
+    // A recovered answer goes as a prompt, and the server keeps its question until that prompt is delivered.
+    // So an accepted one leaves the deck in place, disabled while its turn runs, with the typed answer. It goes
+    // when the view drops the question and comes back if the send fails.
+    if (receipt.status === "applied" || (receipt.status === "accepted" && !messageAnswer)) {
+      if (pendingQuestion.value?.key === key) dismissedQuestions.value.add(key);
+    } else if (receipt.status === "accepted") {
+      // Pending: the composer's send status follows it from here.
+    } else if (receipt.status === "outcome_unknown") {
+      if (!messageAnswer) reportUnconfirmedAnswer(key);
+    } else if (receipt.status === "rejected" && receipt.code === "STALE_REQUEST") {
+      reportStaleAnswer(key, request, generation);
+    } else {
+      const invalid = receipt.status === "rejected" && receipt.code === "INVALID_COMMAND";
+      questionError.value = { key, message: invalid ? "The answer did not match this question. Check your choices and try again." : answerFailed };
+    }
+  } catch {
+    if (!messageAnswer) reportUnconfirmedAnswer(key);
+  } finally {
+    questionSending.value = undefined;
+  }
+}
+const canWrite = computed(() => canCompose.value && !pendingQuestion.value && view.value?.turn?.outcome !== "running");
+const recoveredQuestion = computed(() => !!pendingQuestion.value && !!view.value?.turn &&
+  (view.value.turn.outcome !== "running" || pendingQuestion.value.request.turnId !== view.value.turn.id));
+const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && view.value?.turn?.outcome === "running");
+const workingWithDraft = computed(() => view.value?.turn?.outcome === "running" && !!props.draft.text);
+const voice = useDictation((words) => {
+  const draft = props.draft.text;
+  const space = draft && !/\s$/u.test(draft) ? " " : "";
+  const added = (space + words).slice(0, Math.max(0, MAX_DRAFT - draft.length));
+  if (added) {
+    clearComposerNotices();
+    rememberComposerEdit(draft, { start: draft.length, end: draft.length });
+    props.draft.text = draft + added;
+  }
+  if (props.paneFocused !== false) editor.value?.focus();
+});
+const canSubmit = computed(() => canWrite.value && !voice.active.value &&
+  !commandComposing.value && !settingsPending.value);
+const restoredUnconfirmed = computed(() => Boolean(unconfirmedRestore(props.draft)));
+const canSend = computed(() => canSubmit.value && !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing &&
+  props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
+const canRetry = computed(() => canSubmit.value && restoredUnconfirmed.value && !props.draft.composing);
+// While Claude works, the composer queues the message for the next turn instead of sending it.
+const running = computed(() => view.value?.turn?.outcome === "running");
+const queueSending = computed(() => !!props.draft.queueing);
+const queueError = computed({
+  get: () => props.draft.queueError ?? "",
+  set: (text) => { props.draft.queueError = text || undefined; },
+});
+// A queue command whose outcome is unknown is never retried automatically: the draft stays, the user checks the
+// strip, and the next Enter is a new submission.
+const QUEUE_CHECK = "Check the queue before sending again.";
+const queueRemoving = ref(new Set<string>());
+const queueResuming = ref(false);
+const queueFull = computed(() => (view.value?.queue?.items.length ?? 0) >= CHAT_QUEUE_LIMIT);
+// Only a turn Claude really has (the server says it was delivered): while its prompt is pending, or a fresh session
+// is still being prepared, Enter neither queues nor clears the draft.
+const canQueue = computed(() => running.value && !!view.value?.turn?.delivered && canCompose.value && !pendingQuestion.value &&
+  view.value?.interrupt === "available" && !voice.active.value && !commandComposing.value && !settingsPending.value &&
+  !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
+  props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
+const composerMode = computed((): ComposerMode => {
+  const written = !!props.draft.text.trim();
+  const interrupt = running.value ? view.value?.interrupt : undefined;
+  if (!interrupt) return written ? "send" : "empty";
+  if (interruptPending.value || interrupt === "stopping") return "stopping";
+  if (interrupt === "unconfirmed") return "force";
+  return written ? "queue" : "stop";
+});
+const canStop = computed(() => props.live && !props.readOnly);
+const canPress = computed(() => {
+  switch (composerMode.value) {
+    case "send": return canSend.value;
+    case "queue": return canQueue.value;
+    case "stop": case "force": return canStop.value;
+    default: return false;
+  }
+});
+function pressComposer() {
+  if (composerMode.value === "stop" || composerMode.value === "force") void interrupt(composerMode.value === "force");
+  else submit();
+}
+// Enter just after Stop, or just after the stopped reply ends, was meant for the reply. The text stays in the box.
+const { held: enterHeld, hold: holdEnter } = useHold();
+// The small Stop is held when the reply it would stop is another one than a moment ago.
+const { held: stopHeld, hold: holdStop } = useHold();
+let stoppedTurn: string | undefined;
+const runningTurn = computed(() => running.value ? view.value?.turn?.id : undefined);
+watch(runningTurn, (turn, before) => {
+  if (turn) holdStop();
+  if (before && before === stoppedTurn) holdEnter();
+}, { flush: "sync" });
+function enter() { if (!enterHeld.value) submit(); }
+// The button that has the focus can go away or stop working when a reply ends: the box takes the focus.
+watch(composerMode, () => {
+  const focused = conversation.value?.ownerDocument.activeElement;
+  if (!focused?.matches(".composer-button, .turn-stop") || !conversation.value?.contains(focused)) return;
+  void nextTick(() => { if (!focused.isConnected || (focused as HTMLButtonElement).disabled) focusComposer(); });
+});
+const agentName = computed(() => props.codex ? "Codex" : "Claude");
+const queueRefusal = computed((): Partial<Record<string, string>> => ({
+  CAPACITY: "The queue is full. Remove a message or wait for this reply.",
+  SESSION_BUSY: "This chat cannot take queued messages right now. Your draft was kept.",
+  CHAT_COMMAND_TERMINAL: "This command needs the terminal. Your draft was kept.",
+  UNAVAILABLE: `${agentName.value} is unavailable. Your draft was kept.`,
+  STALE_REQUEST: `${agentName.value} has finished this reply. Your draft was kept; press Enter to send it.`,
+}));
+const voiceLabel = computed(() => {
+  if (voice.status.value === "pack") return "Download English speech pack";
+  if (voice.active.value) return "Stop dictation";
+  if (voice.status.value === "denied" || voice.status.value === "retry") return "Retry dictation";
+  return "Dictate";
+});
+const voiceMessage = computed(() => {
+  switch (voice.status.value) {
+    case "unsupported": return "On-device dictation is unavailable in this browser.";
+    case "denied": return "Microphone access was denied. Allow microphone access in your browser and retry.";
+    case "retry": return "Dictation was unavailable. Check your microphone and try again.";
+    case "pack": return "On-device dictation needs the English speech pack.";
+    case "installing": return "Downloading the English speech pack…";
+    case "checking": return "Checking on-device dictation…";
+    case "starting": return "Starting microphone…";
+    case "stopping": return "Finishing dictation…";
+    case "listening": return `${voice.sound.value ? "Sound detected" : "Listening"} · ${voice.elapsed.value}s`;
+    case "idle": return "";
+  }
+});
+// Words added while a message is on its way to the queue would keep that message in the box.
+const canDictate = computed(() => canWrite.value && !queueSending.value);
+watch(canDictate, (allowed) => {
+  if (!allowed && (voice.active.value || voice.status.value === "checking")) voice.discard();
+});
+watch(() => props.paneFocused, (focused) => {
+  if (focused !== false) return;
+  if (voice.status.value === "checking") voice.discard();
+  else if (voice.active.value) void voice.activate();
+});
+onMounted(() => window.addEventListener("keydown", voiceKey));
+onUnmounted(() => window.removeEventListener("keydown", voiceKey));
+const pendingPrompt = computed<ChatEntry | undefined>(() => {
+  const { awaiting, feedback } = props.draft;
+  if (feedback === "sending" && awaiting?.text) return { id: awaiting.id, text: awaiting.text, role: "user", streaming: true };
+});
+const turnActivity = computed(() => {
+  const current = view.value;
+  const activity = props.activity;
+  if (current?.turn?.outcome === "running" && activity?.agentId === current.agentId &&
+      activity.turnId === current.turn.id) return activity;
+});
+const turnStart = computed<Pick<ChatActivity, "turnId" | "startedAt"> | undefined>((previous) => {
+  if (turnActivity.value) return turnActivity.value;
+  // Waiting on user input removes the activity frame, but the turn keeps the same start time.
+  if (view.value?.turn?.outcome === "running" && previous?.turnId === view.value.turn.id) return previous;
+});
+const activityPhase = computed<TurnActivityPhase | undefined>(() => {
+  const current = view.value;
+  if (!props.live || props.readOnly || !current || interruptPending.value ||
+      current.interrupt === "stopping" || current.interrupt === "unconfirmed") return;
+  const { turn } = current;
+  const { awaiting, feedback } = props.draft;
+  const localSend = feedback === "sending" && !awaiting?.stopRequested ? awaiting : undefined;
+  if (turn?.outcome !== "running") {
+    if (canUseConversation.value && localSend && !localSend.turnObserved &&
+        (!turn || turn.id !== localSend.turnId)) return "sending";
+    return;
+  }
+  if (pendingQuestion.value || pendingApproval.value || props.waitingApproval ||
+      current.status.value === "waiting_question" || current.status.value === "waiting_approval") return "input";
+  if (current.status.value === "waiting") return "waiting";
+  if (turnActivity.value?.tool) return "tool";
+  if (current.entries.some(({ role, streaming, text, turnId }) =>
+    role === "assistant" && streaming && text && turnId === turn.id)) return "writing";
+  if (pendingChatPrompt(current) || current.freshIntentId || localSend?.turnId === turn.id) {
+    return "sending";
+  }
+  return "working";
+});
+const activityShowsAnswerSend = computed(() => activityPhase.value === "sending" && answerFeedback.value === "sending");
+const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace } =
+  useConversationHistory(view, () => props.runtime, pendingPrompt, () => (props.lanes ?? []).map((lane) => laneRowId(lane)));
+watch(entries, (rows) => {
+  const last = rows.findLastIndex(({ role, report }) => role === "user" && !report);
+  for (const { id, role } of rows.slice(last + 1)) if (role === "assistant") newestReplies.value.add(id);
+}, { immediate: true });
+const viewedSession = computed(() => props.viewing && props.live && view.value?.state === "ready"
+  ? view.value.sessionId : undefined);
+const viewedTurn = computed(() => {
+  const current = view.value;
+  const reply = props.latestReply;
+  if (!following.value || !current || !reply || current.agentId !== reply.agentId) return;
+  const rendered = current.turn?.id === reply.turnId
+    ? current.turn.outcome === "completed"
+    : entries.value.some(({ turnId }) => turnId === reply.turnId);
+  return rendered ? reply.turnId : undefined;
+});
+// A restored reply may lack its live turn ID in history. An explicit visit can still read it.
+// Keep the handled turn through scroll and connection changes until the next visit.
+let opened = false;
+let handledTurn: string | undefined;
+watch([viewedSession, () => props.visit, viewedTurn], ([sessionId, visit, turnId], [, priorVisit]) => {
+  if (visit !== priorVisit) {
+    opened = false;
+    handledTurn = undefined;
+  }
+  if (!sessionId) return;
+  const firstView = !opened;
+  opened = true;
+  const reply = props.latestReply;
+  if (!reply || reply.agentId !== view.value?.agentId ||
+      reply.turnId === handledTurn || (!firstView && reply.turnId !== turnId)) return;
+  handledTurn = reply.turnId;
+  if (reply.seen) return;
+  void props.runtime.command({
+    op: "chat.set_read", args: { sessionId, turnId: reply.turnId, seen: true, revision: reply.revision ?? 0 },
+  }).catch(() => {});
+}, { flush: "post", immediate: true });
+// A card that is already pending when the chat opens is part of the load, so only later cards enter.
+const cardMotion = ref(false);
+watch(() => view.value?.state, (state) => {
+  if (state === "ready" && !cardMotion.value) void nextTick(() => { cardMotion.value = true; });
+}, { immediate: true });
+const rows = computed(() => threadRows(entries.value));
+const reportLane = (id: string) => props.projectLanes?.find((lane) => lane.id.startsWith(id));
+// The start card leaves out a STATUS line that a report card here already says. An older report is not the same line.
+// The card has the line with single spaces, as the report message does.
+const startLine = ({ id, state, report }: Lane) => state !== "reported" || !report || entries.value.some(({ report: card }) =>
+  card && id.startsWith(card.lane) && card.word === report.word && statusDescription(report.line).replace(/\s+/gu, " ") === card.line) ? undefined : report.line;
+const shownRows = computed(() => placeLaneRows(rows.value, props.lanes ?? []));
+watch(rows, (next) => {
+  for (const row of next) {
+    if (row.kind !== "work") continue;
+    const choice = workChoice(row.entries);
+    if (choice) trackWork(row.entries, choice);
+  }
+});
+// A failed turn that ends in its own end-of-turn notice already says why; a tool-denial notice does not, so
+// the failure banner still shows after it. The view does not mark which notice ended the turn, so match its text.
+const failedUnexplained = computed(() => {
+  const current = view.value;
+  const turn = current?.turn;
+  if (turn?.outcome !== "failed") return false;
+  if (current?.state === "error" && current.message) return false;
+  const last = current?.entries.at(-1);
+  return !(last?.role === "notice" && last.turnId === turn.id &&
+    /^(Not sent|Claude acknowledged|Claude did not confirm|Claude chat stopped)/.test(last.text));
+});
+const usage = computed(() => {
+  const usage = view.value?.turn?.usage;
+  // A stopped reply reports nothing but zeros.
+  if (!usage || !Object.values(usage).some(Boolean)) return [];
+  return ([
+    ["Input", usage.input], ["Output", usage.output],
+    ["Cache read", usage.cacheRead], ["Cache write", usage.cacheWrite],
+  ] as const).flatMap(([label, value]) => value === undefined ? [] : [`${label} ${numbers.format(value)}`]);
+});
+// Behind a click on the context ring: what the model really is, the sign-in, and the last turn's token counts. Codex
+// reports none of these, so its chats show the model the menu knows and the exact size of the context.
+const details = computed(() => {
+  const { model, auth, context, stillRuns, selectedModel } = view.value ?? {};
+  const known = model?.actual ?? model?.configured;
+  const codexModel = props.codex && context ? stillRuns?.model ?? selectedModel?.label ?? "Codex's own model" : undefined;
+  const size = props.codex && context
+    ? `${numbers.format(context.used)} of ${numbers.format(context.window ?? context.limit)} tokens in context` : undefined;
+  return [known ?? codexModel, signedOut.value ? undefined : auth?.label, context && compactsAt(context),
+    usage.value.join(" · ") || size].filter((part): part is string => !!part);
+});
+// The reading is still the old model's until the next message.
+const modelWaits = computed(() => {
+  const { context, stillRuns, settings } = view.value ?? {};
+  return !!context && !stillRuns?.model && contextMeter(context, settings?.model ?? "default") !== contextMeter(context);
+});
+const markdownCache = createMarkdownCache();
+const rendered = computed(() => {
+  const html = new Map(entries.value.filter(({ role }) => role === "assistant").map((entry) => {
+    return [entry.id, markdownCache.html(entry.id, shownText(entry, replyOpen(entry.id)))];
+  }));
+  markdownCache.keep(new Set(html.keys()));
+  return html;
+});
+const subagentApprovals = computed(() => new Set(view.value?.approvals?.filter(({ subagent }) => subagent).map(({ id }) => id)));
+
+// The server can put its own prefix on a sent message's ID when it confirms it. The row keeps one key, so it stays the
+// same element and finishes its way.
+function rowKey(row: ThreadRow | LaneThreadRow) {
+  return row.kind === "entry" && row.entry.role === "user" ? chatPromptCommandId(row.id) : row.id;
+}
+function freshId(row: ThreadRow | LaneThreadRow) {
+  return [row.id, rowKey(row)].find((id) => fresh.value.has(id));
+}
+// Messages sent from this panel; they travel from the box instead of rising.
+const traveling = new Set<string>();
+
+// A queued message whose turn comes travels from its bubble. It gets a new ID when it is sent, so its text tells which
+// one it is. The bubble leaves the page only after this runs.
+watch(() => view.value?.queue?.items ?? [], (items, before) => {
+  const gone = before.filter(({ id }) => !items.some((item) => item.id === id));
+  for (const { id, preview, truncated } of gone) {
+    props.draft.queued?.delete(id);
+    const start = truncated ? preview.slice(0, -1) : preview;
+    const sent = entries.value.findLast(({ id: entryId, role, text }) => role === "user" && fresh.value.has(entryId) &&
+      text.replace(/\s+/gu, " ").trim().startsWith(start));
+    const bubble = conversation.value?.querySelector(`[data-queue-id="${id}"]`)?.getBoundingClientRect();
+    if (!sent || !bubble || !following.value) continue;
+    const key = chatPromptCommandId(sent.id);
+    if (travelFrom(key, bubble)) traveling.add(key);
+  }
+});
+// The queue sits under the thread, so a change there moves the chat too.
+watch(() => view.value?.queue?.items.map(({ id }) => id).join(), moveRows);
+
+// How a fresh row enters. Other messages and lanes rise; tool rows, notices and separators only fade.
+function enterKind(row: ThreadRow | LaneThreadRow) {
+  if (row.kind === "lane") return "rise";
+  if (row.kind === "work") return "fade";
+  if (row.entry.role === "user" && !row.entry.report) return traveling.has(chatPromptCommandId(row.id)) ? "travel" : "rise";
+  if (row.entry.report) return "rise";
+  return row.entry.role === "assistant" ? "reply" : "fade";
+}
+
+function enterEnded(event: AnimationEvent) {
+  // Only a fresh row's own enter: a spinner or lamp inside it ends its own animations too. A cancelled enter (the
+  // panel hidden mid-way) counts as done, so the row does not enter again when the panel is shown.
+  const id = (event.target as HTMLElement).dataset.freshId;
+  if (id && /^chats-(rise|fade|travel)$/.test(event.animationName)) entered(id);
+}
+
+function timeLabel(at?: string) { return at ? timestamp.format(new Date(at)) : undefined; }
+
+// Opening a reply keeps its text where it is, so the reader goes on where it was cut. Folding keeps the button in place.
+function toggle(id: string, button: HTMLElement) {
+  const open = !replyOpen(id);
+  const row = button.closest(".conversation-entry");
+  changeInPlace(open && row ? row : button, () => { replyChoice.value.set(id, open); });
+}
+
+function workChoice(tools: readonly ChatEntry[]) {
+  for (const tool of tools) {
+    const choice = workExpansion.value.get(tool.id);
+    if (choice) return choice;
+  }
+}
+
+// Windows can prepend or trim the first tool. Overlapping tools carry the same choice.
+function trackWork(tools: readonly ChatEntry[], choice: { open: boolean }) {
+  for (const tool of tools) workExpansion.value.set(tool.id, choice);
+}
+
+// An untouched group stays open while its turn runs, so a run of tools does not close it between tools.
+// A tool seen in the running turn stays in it when history later replaces its turn ID.
+// Off the server, the kept view can say running for a turn that has ended, so only a live view counts.
+const liveTurnId = computed(() => props.live && running.value ? view.value?.turn?.id : undefined);
+const liveTurnTools = ref<{ turnId?: string; ids: Set<string> }>({ ids: new Set() });
+watch([liveTurnId, () => view.value?.entries], ([turnId, entries]) => {
+  if (!turnId) return;
+  if (liveTurnTools.value.turnId !== turnId) liveTurnTools.value = { turnId, ids: new Set() };
+  for (const entry of entries ?? []) if (entry.role === "tool" && entry.turnId === turnId) liveTurnTools.value.ids.add(entry.id);
+}, { immediate: true });
+
+function workLive(tools: readonly ChatEntry[]) {
+  const turnId = liveTurnId.value;
+  const seen = turnId && liveTurnTools.value.turnId === turnId ? liveTurnTools.value.ids : undefined;
+  return tools.some((tool) => tool.streaming || (!!turnId && (tool.turnId === turnId || !!seen?.has(tool.id))));
+}
+
+const workLabels = computed(() => new Map(rows.value.flatMap((row, index) => {
+  if (row.kind !== "work") return [];
+  const next = rows.value[index + 1];
+  const time = workLive(row.entries) ? undefined : workedFor(row.entries, next?.kind === "work" ? next.entries[0] : next?.entry);
+  const steps = row.entries.length === 1 ? "1 step" : `${row.entries.length} steps`;
+  return [[row.id, time ? `Worked for ${time} · ${steps}` : steps] as const];
+})));
+// The steps fold away when the turn ends; what is above and below them moves together.
+watch(liveTurnId, (turnId) => { if (!turnId) moveRows(); });
+
+function workOpen(tools: readonly ChatEntry[]) {
+  return workChoice(tools)?.open ?? workLive(tools);
+}
+
+function toggleWork(tools: readonly ChatEntry[]) {
+  const choice = workChoice(tools);
+  if (choice) choice.open = !choice.open;
+  else trackWork(tools, { open: !workOpen(tools) });
+}
+
+// A tool that arrives in a closed group is not seen, and its enter would only run when the group opens.
+// The getter reads whatever workOpen reads, so a group that closes also drops its fresh tools.
+watch(() => rows.value.flatMap((row) => row.kind === "work" && !workOpen(row.entries)
+  ? row.entries.filter((entry) => entry.id !== row.id && fresh.value.has(entry.id)).map(({ id }) => id) : []),
+(unseen) => { if (unseen.length) entered(...unseen); });
+
+function toggleTool(id: string) {
+  if (openTools.value.has(id)) openTools.value.delete(id);
+  else openTools.value.add(id);
+}
+
+async function copy(entry: ChatEntry) {
+  try {
+    await navigator.clipboard.writeText(entry.text);
+    copied.value = entry.id;
+  } catch {
+    copied.value = "";
+  }
+}
+
+const SETTINGS_VIEW_WAIT_MS = 5_000;
+
+// Resolves true once the chat view holds the patch (the server stores each choice as sent), false after the bound.
+function viewShows(patch: { model: string } | { mode: ChatPermissionMode } | { effort: EffortLevel | "default" }) {
+  const [key, value] = Object.entries(patch)[0] as ["model" | "mode" | "effort", string];
+  const shown = () => (view.value?.settings?.[key] ?? "default") === value;
+  if (shown()) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => { stop(); resolve(false); }, SETTINGS_VIEW_WAIT_MS);
+    const stop = watch(shown, (yes) => {
+      if (!yes) return;
+      clearTimeout(timer);
+      stop();
+      resolve(true);
+    }, { flush: "sync" });
+  });
+}
+
+async function configureChat(patch:{ model: string } | { mode: ChatPermissionMode } | { effort: EffortLevel | "default" }) {
+  const current = view.value;
+  if (!current || current.state !== "ready" || props.readOnly || !props.live || settingsPending.value) return;
+  settingsPending.value = true;
+  settingsError.value = "";
+  const { sessionId, agentId, generation } = current;
+  try {
+    const receipt = await props.runtime.command({ op: "chat.configure", args: { sessionId, agentId, generation, ...patch } });
+    if (receipt.status !== "applied") settingsError.value = "Could not save the chat setting. Try again.";
+    // The menu and Send stay locked until the view shows the saved choice, so the next pick and the
+    // next send are made against it. The server sends that view before the receipt; the wait is bounded.
+    else if (!(await viewShows(patch))) settingsError.value = "The chat setting was saved but has not shown yet. Check the selection before you send.";
+  } catch {
+    settingsError.value = "Could not confirm the chat setting. Check the selection and try again.";
+  } finally {
+    settingsPending.value = false;
+  }
+}
+
+// In a Codex chat a message that is nothing but a /command is refused, whatever its name: Codex would read it as text.
+function commandTreatment(text: string) {
+  return slashCommandTreatment(text) ?? (props.codex && /^\/[\w:-]+$/u.test(text.trim()) ? "terminal" : undefined);
+}
+
+async function queueDraft() {
+  const current = view.value;
+  if (!current || !canQueue.value || props.draft.composing) return;
+  const draft = props.draft;
+  const text = draft.text;
+  const treatment = commandTreatment(text);
+  if (treatment && (props.codex || treatment !== "reset")) {
+    commandRefusal.value = { text, treatment };
+    return;
+  }
+  if (treatment === "reset") {
+    freshFeedback.value = "Wait for this reply to finish, then start a fresh session.";
+    return;
+  }
+  draft.queueing = { text };
+  queueError.value = "";
+  const { sessionId, agentId, generation } = current;
+  // The hint shown when this message was queued; a newer one stays.
+  const hint = leadHintGeneration(sessionId);
+  try {
+    const receipt = await props.runtime.command({ op: "chat.queue", args: { sessionId, agentId, generation, text, approvals: true,
+      effort: shownEffort(view.value?.settings, view.value?.selectedModel, view.value?.availableModels) } });
+    if (receipt.status === "outcome_unknown") {
+      queueError.value = QUEUE_CHECK;
+    } else if (receipt.status === "applied") {
+      messageQueued(draft);
+      if (receipt.result?.entryId) (draft.queued ??= new Map()).set(receipt.result.entryId, text);
+      clearLeadHint(sessionId, hint);
+    } else {
+      queueError.value = (receipt.code && queueRefusal.value[receipt.code]) ?? "The message was not queued. Your draft was kept.";
+    }
+  } catch {
+    queueError.value = QUEUE_CHECK;
+  } finally {
+    if (!draft.queueing?.applied) draft.queueing = undefined;
+    focusComposer();
+  }
+}
+
+async function takeQueued(itemId: string, edit?: string) {
+  const current = view.value;
+  if (!current || queueRemoving.value.has(itemId)) return;
+  const draft = props.draft;
+  if (edit !== undefined) draft.queueEditing = true;
+  queueRemoving.value = new Set(queueRemoving.value).add(itemId);
+  queueError.value = "";
+  try {
+    const receipt = await props.runtime.command({ op: "chat.queue_remove", args: {
+      sessionId: current.sessionId, agentId: current.agentId, itemId,
+    } });
+    // NOT_FOUND: it already started or another tab removed it; the view shows which.
+    if (edit !== undefined && receipt.status === "applied") takeBackText(draft, edit);
+    else if (edit !== undefined && receipt.status === "outcome_unknown") unconfirmedEdit(draft, itemId, edit);
+    else if (edit !== undefined && receipt.code === "NOT_FOUND") queueError.value = "That message is no longer in the queue. It may have been sent already.";
+    else if (receipt.status !== "applied" && receipt.code !== "NOT_FOUND") queueError.value = edit === undefined ? "Could not remove that message." : "Could not take that message back.";
+  } catch {
+    if (edit === undefined) queueError.value = "Could not confirm the removal. Check the queue.";
+    else unconfirmedEdit(draft, itemId, edit);
+  } finally {
+    const next = new Set(queueRemoving.value);
+    next.delete(itemId);
+    queueRemoving.value = next;
+    if (edit === undefined) return;
+    draft.queueEditing = false;
+    focusComposer();
+  }
+}
+
+// The text is never lost: it goes in the box, with a warning, since the message may be queued or sent as well.
+function unconfirmedEdit(draft: Draft, itemId: string, text: string) {
+  takeBackText(draft, text);
+  draft.queued?.delete(itemId);
+  draft.queueError = "The edit is unconfirmed. The text is in the box, but it may also be queued or sent: check before you send it.";
+}
+
+function editQueued(itemId: string) {
+  const text = props.draft.queued?.get(itemId);
+  if (text !== undefined && !editWait(props.draft)) void takeQueued(itemId, text);
+}
+
+async function resumeQueue() {
+  const current = view.value;
+  const head = current?.queue?.items[0];
+  if (!current || !head || queueResuming.value) return;
+  queueResuming.value = true;
+  queueError.value = "";
+  try {
+    const receipt = await props.runtime.command({ op: "chat.queue_resume", args: {
+      sessionId: current.sessionId, agentId: current.agentId, itemId: head.id,
+      effort: shownEffort(current.settings, current.selectedModel, current.availableModels),
+    } });
+    if (receipt.status !== "applied") {
+      queueError.value = receipt.code === "SESSION_BUSY" ? `${agentName.value} is still stopping. Try Resume again in a moment.`
+        : receipt.code === "STALE_FRESH_INTENT" ? "Cancel the fresh session first, then resume."
+        : receipt.code === "STALE_REQUEST" ? "The queue changed. Check it, then resume again."
+        : "The queue could not resume. It stays paused.";
+    }
+  } catch {
+    queueError.value = "Could not confirm Resume. Check the queue.";
+  } finally {
+    queueResuming.value = false;
+  }
+}
+
+function submit(retry = false) {
+  if (!retry && running.value) {
+    void queueDraft();
+    return;
+  }
+  const allowed = retry ? confirmRetry.value && canRetry.value : canSend.value;
+  if (!view.value || !allowed || props.draft.composing) return;
+  confirmRetry.value = false;
+  interruptFeedback.value = "";
+  // A note about an earlier queued message must not hide what happens to this one.
+  queueError.value = "";
+  const treatment = retry ? undefined : commandTreatment(props.draft.text);
+  if (treatment && (props.codex || treatment !== "reset")) {
+    commandRefusal.value = { text: props.draft.text, treatment };
+    focusComposer();
+    return;
+  }
+  if (treatment === "reset") {
+    if (!/^\/(?:clear|reset|new)$/u.test(props.draft.text.trim())) {
+      freshFeedback.value = "Use /clear, /reset, or /new without arguments.";
+      focusComposer();
+      return;
+    }
+    void changeFreshContext("arm", true);
+    return;
+  }
+  focusComposer();
+  approvalNotice.value = "";
+  hintAtSend = leadHintGeneration(view.value.sessionId);
+  const box = editor.value?.getBoundingClientRect();
+  sendMessage(props.runtime, props.draft, view.value, retry);
+  const sent = props.draft.awaiting?.id;
+  if (box && sent && travelFrom(sent, box)) traveling.add(sent);
+}
+
+function offerRetry() {
+  if (!canRetry.value) return;
+  confirmRetry.value = true;
+  void nextTick(() => cancelRetryButton.value?.focus());
+}
+
+function cancelRetry() {
+  confirmRetry.value = false;
+  focusComposer();
+}
+
+async function changeFreshContext(action: "arm" | "cancel", clearDraft = false) {
+  const current = view.value;
+  if (!current || !props.live || props.readOnly || freshPending.value) return;
+  const { agentId, sessionId, generation, freshIntentId } = current;
+  if (action === "cancel" && !freshIntentId) return;
+  const target = { agentId, sessionId, generation };
+  const draft = props.draft;
+  const text = draft.text;
+  freshPending.value = true;
+  freshFeedback.value = "";
+  try {
+    const receipt = await props.runtime.command({ op: "chat.fresh_context", args: action === "arm"
+      ? { ...target, action } : { ...target, action, freshIntentId: freshIntentId! } });
+    if (receipt.status === "applied") {
+      if (clearDraft && draft.text === text && !draft.composing) {
+        draft.text = "";
+        if (draft.feedback !== "unconfirmed") {
+          draft.feedback = undefined;
+          draft.rejection = undefined;
+        }
+      }
+    } else if (receipt.code === "SESSION_BUSY") {
+      freshFeedback.value = "Wait for the current reply or terminal handoff to finish.";
+    } else if (receipt.code === "STALE_FRESH_INTENT") {
+      freshFeedback.value = "The fresh session selection changed.";
+    } else {
+      freshFeedback.value = "Could not update the fresh session. Try again.";
+    }
+  } catch {
+    freshFeedback.value = "Could not confirm the change. Check the conversation and try again.";
+  } finally {
+    freshPending.value = false;
+    await nextTick();
+    focusComposer();
+  }
+}
+
+function voiceKey(event: KeyboardEvent) {
+  if (props.paneFocused === false || event.defaultPrevented || event.repeat || event.isComposing || !editor.value?.getClientRects().length) return;
+  if (event.key === "Escape" && voice.active.value) {
+    event.preventDefault();
+    voice.discard();
+  } else if (event.key.toLowerCase() === "m" && event.ctrlKey && event.metaKey && !event.shiftKey && !event.altKey && canDictate.value) {
+    event.preventDefault();
+    void voice.activate();
+  }
+}
+
+async function interrupt(force: boolean) {
+  const current = view.value;
+  if (!props.live || interruptPending.value || current?.turn?.outcome !== "running") return;
+  focusComposer();
+  stoppedTurn = current.turn.id;
+  holdEnter();
+  interruptPending.value = true;
+  interruptFeedback.value = "";
+  const pending = props.draft.awaiting;
+  const prompt = pendingChatPrompt(current);
+  if (pending && ((prompt && chatPromptCommandId(prompt.id) === pending.id) || current.freshIntentId)) pending.stopRequested = true;
+  try {
+    const { agentId, generation, sessionId, turn } = current;
+    const receipt = await props.runtime.command({
+      op: "chat.interrupt", args: { agentId, generation, sessionId, turnId: turn.id, force },
+    });
+    if (receipt.status === "rejected" && receipt.code !== "NOT_FOUND") {
+      interruptFeedback.value = "Could not stop this reply.";
+    } else if (receipt.status === "outcome_unknown") {
+      interruptFeedback.value = "Stop could not be confirmed.";
+    }
+  } catch {
+    interruptFeedback.value = "Stop could not be confirmed.";
+  } finally {
+    interruptPending.value = false;
+  }
+}
+
+function suggest(text: string) {
+  clearComposerNotices();
+  props.draft.text = text;
+  focusComposer();
+}
+
+function focusComposer() {
+  if (props.paneFocused !== false) editor.value?.focus({ preventScroll: true });
+}
+function focusQuestion() {
+  if (!questionDeck.value) return false;
+  questionDeck.value.focus();
+  return true;
+}
+function idleRoomFocus() {
+  const panel = conversation.value;
+  if (!panel || props.paneFocused === false || props.draft.composing || commandComposing.value || trigger.value) return false;
+  const { activeElement, body } = panel.ownerDocument;
+  return activeElement === body || activeElement === panel || activeElement === props.roomHeading;
+}
+function focusApproval() {
+  if (!approvalCard.value) return false;
+  if (!props.readOnly && idleRoomFocus()) approvalCard.value.focus();
+  return true;
+}
+defineExpose({ focusComposer, focusQuestion, focusApproval });
+
+function clearComposerNotices() {
+  commandRefusal.value = undefined;
+  confirmRetry.value = false;
+  freshFeedback.value = "";
+}
+
+function rememberComposerEdit(before: string, edit: DraftEdit) {
+  const change = { ...edit, draft: props.draft, before };
+  composerEdit = change;
+  // Native beforeinput and input can be separated by a microtask checkpoint.
+  setTimeout(() => {
+    if (composerEdit === change && !change.draft.composing) composerEdit = undefined;
+  }, 0);
+}
+
+function takeComposerEdit(draft: Draft, before: string) {
+  const change = composerEdit;
+  composerEdit = undefined;
+  if (change?.draft === draft && change.before === before) return change;
+}
+
+watch([() => props.draft, () => props.draft.text], ([draft, text], [previous, before]) => {
+  if (draft === previous) trackRestoredEdit(draft, before, text, takeComposerEdit(draft, before));
+}, { flush: "sync" });
+
+function beforeTextareaInput(event: Event) {
+  if (props.draft.composing) return;
+  const input = event.currentTarget as HTMLTextAreaElement;
+  rememberComposerEdit(input.value, {
+    start: input.selectionStart, end: input.selectionEnd, inputType: (event as InputEvent).inputType,
+  });
+}
+
+function textareaInput(event: Event) {
+  clearComposerNotices();
+  commands.fromTextarea(event);
+}
+
+function startComposition(event: CompositionEvent) {
+  beforeTextareaInput(event);
+  props.draft.composing = true;
+}
+
+function endComposition() {
+  const draft = props.draft;
+  const text = editor.value?.value;
+  // Let v-model commit the composition before merging any text returned by a failed send.
+  queueMicrotask(() => {
+    finishComposition(draft, text, takeComposerEdit(draft, draft.text));
+    const current = editor.value;
+    if (current) commands.inspectTextarea(current);
+  });
+}
+
+function keydown(event: KeyboardEvent) {
+  const { key, shiftKey, altKey, isComposing, keyCode, repeat } = event;
+  if (key !== "Enter" || shiftKey || altKey || isComposing || props.draft.composing || keyCode === 229) return;
+  event.preventDefault();
+  if (!repeat) enter();
+}
+// What a Codex chat's / menu says, and why it refuses /clear and the other commands.
+const CODEX_COMMANDS = "Codex commands run in Open terminal.";
+const commandRefusal = ref<{ text: string; treatment: NonNullable<ReturnType<typeof slashCommandTreatment>> }>();
+const visibleRefusal = computed(() => commandRefusal.value?.text === props.draft.text ? commandRefusal.value : undefined);
+const commandEnabled = computed(() => canCompose.value && !props.draft.composing && !voice.active.value);
+const catalog = toRef(props, "commandCatalog");
+const commands = useSlashCommands({
+  draft: () => props.draft, catalog: () => props.commandCatalog, codex: () => !!props.codex, enabled: () => commandEnabled.value && !questionDeck.value?.containsFocus(),
+  editor, request: (refresh) => props.runtime.requestChatCommands(refresh),
+  edited: clearComposerNotices, submit: enter,
+});
+const { combo, trigger, active, matches, hint, listId, composing: commandComposing } = commands;
+watch(canRetry, (allowed) => { if (!allowed) confirmRetry.value = false; });
+const commandStatus = computed(() => {
+  if (catalog.value?.restartRequired) return "Claude commands need a Lanehouse restart to load.";
+  if (catalog.value?.state === "failed") return "Claude commands could not load.";
+  if (!catalog.value || catalog.value.state === "loading") return "Loading Claude commands…";
+  if (!matches.value.total) return "No matching commands.";
+  return matches.value.total + (matches.value.total === 1 ? " match" : " matches");
+});
+</script>
+
+<template>
+  <section ref="conversation" class="conversation" aria-label="Conversation" tabindex="-1">
+    <h3 class="sr-only">Conversation</h3>
+    <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
+      <span>Claude Code is signed out. Run <code>claude auth login</code> in your terminal, then send your message.
+        <a href="https://code.claude.com/docs/en/cli-reference#cli-commands" target="_blank" rel="noopener noreferrer">Claude Code sign-in instructions</a>
+      </span>
+    </p>
+    <p v-if="view?.state === 'error'" class="conversation-banner conversation-error" role="alert">
+      {{ view.message }}
+    </p>
+    <div class="conversation-thread" ref="thread" @scroll.passive="scroll" @scrollend="glideEnded"
+      @wheel.passive="glideEnded" @touchstart.passive="glideEnded" @pointerdown="glideEnded" @keydown="glideEnded">
+      <div v-if="!view || view.state === 'loading'" class="conversation-empty" role="status">Loading conversation…</div>
+      <div v-else-if="view.state === 'ready' && !shownRows.length && !view.truncated && !$slots.cards" class="conversation-empty">Write a message to start the conversation.</div>
+      <div v-if="gap || (view?.truncated && !before && !exhausted)" class="conversation-banner" role="status">
+        Some conversation history is unavailable.
+      </div>
+      <button v-if="before" class="chats-ghost conversation-older" type="button"
+        :disabled="!live || readOnly || loadingOlder" @click="loadOlder">
+        {{ loadingOlder ? 'Loading older messages…' : 'Load older messages' }}
+      </button>
+      <!-- Lane rows show even before the lead's transcript has an entry. -->
+      <ol v-if="shownRows.length" class="conversation-messages" aria-label="Messages" @animationend="enterEnded" @animationcancel="enterEnded">
+        <li v-for="row in shownRows" :key="rowKey(row)" class="conversation-entry" :class="{ 'chats-enter': freshId(row) }"
+          :data-enter="freshId(row) ? enterKind(row) : undefined" :data-fresh-id="freshId(row)"
+          :data-entry-id="row.kind === 'lane' ? undefined : row.id" :data-lane-row="row.kind === 'lane' ? row.lane.id.slice(0, 8) : undefined"
+          :data-role="row.kind === 'entry' ? row.entry.report ? 'report' : row.entry.role : row.kind === 'lane' ? 'lane' : 'tool'">
+          <template v-if="row.kind === 'lane'">
+            <ConversationLane kind="Lane" :id="row.lane.id.slice(0, 8)" :title="row.lane.title" :stage="laneStage(row.lane)"
+              :line="startLine(row.lane)" :open="row.lane.state !== 'closed'"
+              :description="row.lane.state === 'closed' ? undefined : laneDescription(row.lane)" @open="emit('openLane', row.lane.sessionId)" />
+          </template>
+          <details v-else-if="row.kind === 'work'" class="conversation-work" :open="workOpen(row.entries)">
+            <summary class="work-summary" :aria-expanded="workOpen(row.entries)" @click.prevent="toggleWork(row.entries)">
+              <span>
+                {{ workLabels.get(row.id) }}
+                <span v-if="row.entries.some((entry) => entry.tool?.status === 'failed')" class="work-failed"> · Failed</span>
+                <span v-if="row.entries.some((entry) => entry.tool?.status === 'running')" class="work-running"> · Working…</span>
+              </span>
+              <ChevronRight class="work-chevron" :size="14" :stroke-width="1.75" aria-hidden="true" />
+            </summary>
+            <div class="work-steps">
+              <ToolRow v-for="entry in row.entries" :key="entry.id" :entry="entry" :time-label="timeLabel(entry.at)"
+                v-bind="entry.id !== row.id && fresh.has(entry.id) ? { class: 'chats-enter', 'data-enter': 'fade', 'data-fresh-id': entry.id } : {}"
+                :open="openTools.has(entry.id)" @toggle="toggleTool(entry.id)" />
+            </div>
+          </details>
+          <template v-else>
+            <div v-if="row.entry.role === 'session_boundary'" class="conversation-session-boundary" role="separator" aria-label="New session">
+              {{ row.entry.text }}
+            </div>
+            <ToolRow v-else-if="row.entry.role === 'tool'" :entry="row.entry" :time-label="timeLabel(row.entry.at)"
+              :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" />
+            <ConversationLane v-else-if="row.entry.report" kind="Report from lane" :id="row.entry.report.lane" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
+              :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
+              :description="[row.entry.report.word, row.entry.report.line].filter(Boolean).join(', ')"
+              @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
+            <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
+              :entry="row.entry" :time-label="timeLabel(row.entry.at)"
+              v-bind="row.entry.role === 'assistant' ? { html: rendered.get(row.entry.id), copied: copied === row.entry.id } : {}"
+              v-on="row.entry.role === 'assistant' ? { copy: () => copy(row.entry) } : {}">
+              <button v-if="longReply(row.entry)" class="chats-ghost" type="button" :aria-expanded="replyOpen(row.entry.id)"
+                @click="toggle(row.entry.id, $event.currentTarget as HTMLElement)">{{ replyOpen(row.entry.id) ? 'Show less' : 'Read full reply' }}</button>
+            </component>
+            <p v-else class="conversation-banner" role="status">{{ row.entry.text }}</p>
+          </template>
+        </li>
+      </ol>
+      <!-- The lead room's Start a lane cards. -->
+      <div v-if="$slots.cards" class="conversation-cards"><slot name="cards" /></div>
+      <p v-if="leadHintNow" class="conversation-banner lead-hint" role="status">{{ leadHintNow }}</p>
+      <p v-if="failedUnexplained && draft.feedback !== 'failed' && !(answerDelivery.turnId && answerFeedback === 'failed')"
+        class="conversation-banner" data-turn="failed" role="status">
+        <TriangleAlert :size="14" :stroke-width="1.75" aria-hidden="true" />
+        The last reply could not finish.
+      </p>
+    </div>
+    <div class="sr-only question-announcement" role="status" aria-live="polite">
+      <span v-if="pendingQuestion" :key="pendingQuestion.key">{{ codex ? "Codex" : "Claude" }} asked a question.</span>
+      <span v-else-if="replied" :key="replied.key">{{ replied.text }}</span>
+    </div>
+    <!-- Leave is instant: without a hook Vue keeps the old card for a frame, beside its replacement. -->
+    <Transition name="chats-card" :css="cardMotion" @leave="(_: Element, done: () => void) => done()">
+    <QuestionDeck v-if="pendingQuestion" :key="pendingQuestion.key" ref="questionDeck" class="conversation-question" :agent="codex ? 'Codex' : 'Claude'"
+      :request="pendingQuestion.request" :disabled="!canCompose || interruptPending || !!questionSending || answeringRecoveredQuestion"
+      :recovered="recoveredQuestion"
+      :sending="questionSending === pendingQuestion.key" :error="questionError?.key === pendingQuestion.key ? questionError.message : undefined"
+      @answer="answerQuestion" />
+    <ApprovalCard v-else-if="pendingApproval" :key="pendingApproval.key" ref="approvalCard" class="conversation-question"
+      :request="pendingApproval.request" :disabled="!canDecide" :sending="approvalSending" :file-text="approvalText"
+      :file-complete="approvalComplete" :units-read="approvalUnits" :read-error="approvalReadError" :error="approvalError"
+      @decide="decide" @retry="retryApprovalRead" @open-terminal="canDecide && emit('openTerminal')" />
+    </Transition>
+    <p v-if="approvalNotice || waitingApproval" class="conversation-question question-notice" role="status">
+      {{ approvalNotice || approvalWaitingElsewhere }}
+    </p>
+    <p v-if="staleNotice" class="conversation-question question-notice" role="status">Already answered</p>
+    <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
+      :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
+      @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />
+    <div class="conversation-activity-row">
+      <ChatTurnActivity :phase="activityPhase" :started-at="turnStart?.startedAt" :tool="turnActivity?.tool"
+        :local-sending="activityShowsAnswerSend || (activityPhase === 'sending' && draft.feedback === 'sending')">
+        <!-- While text waits in the box the round button queues it, so Stop stays here. -->
+        <button v-if="composerMode === 'queue'" class="chats-ghost turn-stop" type="button" :disabled="!canStop"
+          :aria-disabled="stopHeld || undefined" @click="stopHeld || interrupt(false)">Stop</button>
+      </ChatTurnActivity>
+      <Transition name="chats-jump">
+        <button v-if="!following" class="chats-ghost conversation-jump" type="button" @click="jump(true)">
+          {{ newReplies ? `Jump to latest · ${newReplies} new` : 'Jump to latest' }}
+        </button>
+      </Transition>
+    </div>
+    <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
+      <div v-if="view?.freshIntentId" class="composer-fresh-context">
+        <span role="status">Your next message starts a fresh session</span>
+        <button class="chats-ghost" type="button" :disabled="!live || readOnly || freshPending || view.turn?.outcome === 'running'"
+          @click="changeFreshContext('cancel')">Cancel</button>
+      </div>
+      <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
+        :disabled="!live || readOnly || freshPending" @click="changeFreshContext('arm')">Start a fresh session</button>
+      <button v-if="stopped && view?.state === 'error' && view.owner?.canResume" class="chats-ghost composer-recovery-action" type="button"
+        :disabled="!live || readOnly" @click="emit('openTerminal')">Continue in terminal</button>
+      <p v-if="freshFeedback" class="composer-refusal" role="status">{{ freshFeedback }}</p>
+      <div v-if="codex && trigger && !commandComposing && !visibleRefusal" class="command-menu">
+        <p role="status" class="command-status">{{ CODEX_COMMANDS }}</p>
+      </div>
+      <div v-else-if="!codex && trigger && !commandComposing" class="command-menu">
+        <div class="command-menu-heading">
+          <strong>Claude commands</strong>
+          <button v-if="catalog?.source !== 'live' && !catalog?.restartRequired" class="chats-ghost" type="button"
+            @click="runtime.requestChatCommands(true)">Refresh commands</button>
+        </div>
+        <p role="status" class="command-status">{{ commandStatus }}</p>
+        <p v-if="catalog?.source === 'live'" class="command-status">Claude updates this list when it loads command changes.</p>
+        <ul :id="listId" role="listbox" aria-label="Claude commands">
+          <li v-for="(row, index) in matches.rows" :id="commands.optionId(row.name)" :key="row.name"
+            role="option" :aria-selected="index === active" @pointermove="active = index"
+            @mousedown.prevent @click="commands.choose(row)">
+            <span class="command-name">/{{ row.name }}</span>
+            <span v-if="row.description" class="command-description">{{ row.description }}</span>
+          </li>
+        </ul>
+        <p v-if="catalog?.overflow || matches.total > matches.rows.length" class="command-status" role="status">
+          {{ catalog?.overflow ? 'The provider catalog was limited. ' : '' }}
+          {{ matches.total > matches.rows.length ? 'Showing the first 50 matches. Type more to narrow the list.' : '' }}
+        </p>
+      </div>
+      <p v-if="view?.auth?.hint && !signedOut" class="composer-message" role="status">{{ view.auth.hint }}</p>
+      <div v-if="canWrite && !entries.length && !draft.text" class="composer-suggestions">
+        <button v-for="suggestion in suggestions" :key="suggestion" class="chats-ghost" type="button"
+          @click="suggest(suggestion)">{{ suggestion }}</button>
+      </div>
+      <label class="sr-only" :for="'conversation-message' + (idSuffix ?? '')">Message</label>
+      <input v-if="trigger" :id="'composer-command' + (idSuffix ?? '')" ref="combo" class="command-input" type="text" role="combobox"
+        :aria-label="codex ? 'Codex command' : 'Claude command'" :aria-expanded="!codex && !commandComposing" :aria-controls="codex ? undefined : listId" aria-autocomplete="list"
+        :aria-activedescendant="!commandComposing && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
+        :value="draft.text.slice(trigger.start, trigger.end)" :maxlength="MAX_DRAFT - (draft.text.length - trigger.end + trigger.start)"
+        :disabled="readOnly || stopped"
+        autocomplete="off" autocapitalize="off" :spellcheck="false"
+        @input="commands.fromInput" @keydown="commands.keydown" @click="commands.fromInput"
+        @keyup.left="commands.fromInput" @keyup.right="commands.fromInput"
+        @compositionstart="commands.startComposition" @compositionend="commands.commitComposition" />
+      <textarea v-show="!trigger" :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
+        placeholder="Write a message…" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
+        @keyup.left="commands.fromTextarea" @keyup.right="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
+        @compositionend="endComposition"></textarea>
+      <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
+      <p v-if="visibleRefusal" class="composer-refusal" role="status">
+        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Use Commands for available chat commands. Claude’s full help is in the terminal.' : 'This command needs the terminal. Your draft was kept.' }}
+        <button class="chats-ghost" type="button" :disabled="!!view?.freshIntentId" @click="emit('openCommandTerminal')">Open terminal</button>
+      </p>
+      <p v-if="voiceMessage" class="composer-message" :role="voice.active.value ? undefined : 'status'">{{ voiceMessage }}</p>
+      <p v-if="voice.preview.value" class="composer-message conversation-voice-preview">{{ voice.preview.value }}</p>
+      <div v-if="canRetry && confirmRetry" class="composer-refusal" @keydown.esc.stop.prevent="cancelRetry">
+        <span role="status">Resending may deliver this message twice.</span>
+        <button ref="cancelRetryButton" class="chats-ghost" type="button" @click="cancelRetry">Cancel retry</button>
+        <button class="chats-ghost" type="button" @click="submit(true)">Send again</button>
+      </div>
+      <div class="composer-actions">
+        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :lane="lane" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns"
+          :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
+          @effort="configureChat({ effort: $event })" />
+        <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
+          {{ answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback] }}
+        </span>
+        <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
+        <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
+        <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
+        <!-- With no queue yet there is no strip to carry the queue error. -->
+        <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
+        <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
+          class="composer-message" role="status" :data-feedback="draft.feedback">
+          {{ draft.rejection ? rejectedSend[draft.rejection] : feedback[draft.feedback] }}
+        </span>
+        <span v-else-if="readOnly" class="composer-message" role="status">Conversation is read-only during the terminal handoff.</span>
+        <span v-else-if="!live" class="composer-message" role="status">Waiting for the server…</span>
+        <span v-else-if="!answerFeedback && !activityPhase && !stopped" class="composer-message composer-hint">Shift+Enter for a new line</span>
+        <button v-if="canRetry && !confirmRetry" class="chats-ghost" type="button" @click="offerRetry">Retry send</button>
+        <span v-if="draft.text" class="composer-count">{{ draft.text.length.toLocaleString() }} / {{ MAX_DRAFT.toLocaleString() }}</span>
+        <span v-if="modelWaits" class="composer-message context-note">New model applies from your next message</span>
+        <div class="composer-controls">
+          <ContextRing v-if="view?.context || details.length" :context="view?.context" :details="details" />
+          <button class="chats-ghost composer-commands" type="button" aria-label="Commands" title="Commands"
+            :disabled="!commandEnabled || !commands.canOpen.value" @click="commands.open">
+            <Slash :size="16" :stroke-width="1.75" aria-hidden="true" />
+          </button>
+          <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
+            :disabled="!canDictate || ['checking', 'installing', 'stopping'].includes(voice.status.value)" @click="voice.activate">
+            <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
+          </button>
+          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer" />
+        </div>
+      </div>
+    </form>
+  </section>
+</template>
+
+<style scoped>
+.conversation {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+}
+.conversation-composer, .conversation-question, .conversation-activity-row {
+  width: min(calc(100% - 2 * var(--thread-gutter)), var(--chat-column));
+  margin-inline: auto;
+}
+.conversation-thread {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--chats-space-12) var(--thread-gutter) var(--chats-space-24);
+  mask-image: linear-gradient(to bottom, transparent, var(--text) var(--chats-space-12));
+}
+.conversation-messages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--chats-space-12);
+  width: min(100%, var(--chat-column));
+  margin-inline: auto;
+  list-style: none;
+}
+/* Down to the thread's end, so a sent message on its way up is not cut in a short chat. */
+.conversation-messages:last-child { flex: 1 0 auto; }
+.conversation-messages[data-moving] { overflow-y: clip; }
+.conversation-cards {
+  display: flex; flex-direction: column; gap: var(--chats-space-12); width: min(100%, var(--chat-column)); margin-inline: auto;
+}
+.conversation-messages + .conversation-cards { margin-block-start: var(--chats-space-12); }
+.conversation-entry { min-width: 0; }
+.conversation-entry[data-role="user"] { align-self: flex-end; max-width: 80%; }
+.conversation-entry:is([data-role="user"]:not(:first-child), [data-role="tool"]) { margin-block-start: var(--chats-space-12); }
+.conversation-work { min-width: 0; color: var(--muted); font-size: var(--chats-text-label); }
+.work-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--chats-space-8);
+  padding-bottom: var(--chats-space-4);
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.work-summary::-webkit-details-marker { display: none; }
+.work-summary:is(:hover, :focus-visible) { color: var(--text); }
+.work-chevron { transition: transform var(--d-s) var(--ease); }
+.conversation-work[open] > .work-summary .work-chevron { transform: rotate(90deg); }
+.work-steps { padding-block-start: var(--chats-space-8); }
+.work-failed { color: var(--red); }
+.work-running { color: var(--blue); }
+.conversation-empty { margin: auto; color: var(--muted); text-align: center; }
+.conversation-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--chats-space-8);
+  width: min(100%, var(--chat-column));
+  margin: var(--chats-space-8) auto;
+  padding: var(--chats-space-8) var(--chats-space-12);
+  border: 1px solid var(--line);
+  border-radius: var(--chats-radius-surface);
+  background: var(--panel);
+  color: var(--muted);
+}
+.conversation-banner[data-turn="failed"], .conversation-error { color: var(--red); }
+.conversation-banner svg { flex: none; }
+.sign-in-banner, .conversation-error { width: min(calc(100% - 32px), var(--chat-column)); font-size: var(--chats-text-small); }
+.sign-in-banner a { color: var(--link); text-decoration: underline; }
+.conversation-session-boundary {
+  display: flex;
+  align-items: center;
+  gap: var(--chats-space-12);
+  margin-block: var(--chats-space-8);
+  color: var(--muted);
+  font-size: var(--chats-text-small);
+}
+.conversation-session-boundary::before, .conversation-session-boundary::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--line);
+}
+.composer-fresh-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--chats-space-8);
+  color: var(--muted);
+  font-size: var(--chats-text-small);
+}
+.composer-recovery-action { justify-self: start; }
+.conversation-older { align-self: center; margin-block-end: var(--chats-space-12); }
+.conversation-composer {
+  position: relative;
+  container-type: inline-size;
+  display: grid;
+  flex: none;
+  gap: var(--chats-space-8);
+  margin-block-end: var(--chats-space-24);
+  padding: var(--chats-space-12);
+  border: 1px solid var(--input);
+  border-radius: var(--chats-radius-bubble);
+  background: var(--glass);
+  box-shadow: 0 1px 2px var(--shadow);
+  backdrop-filter: blur(var(--chats-composer-blur));
+}
+.conversation-composer:focus-within { border-color: var(--compose-focus); }
+.conversation-question { margin-block: 0 var(--chats-space-4); }
+.conversation-activity-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--chats-space-8);
+  flex: 0 0 32px;
+  min-height: 0;
+  margin-block-end: var(--chats-space-4);
+}
+.question-notice { color: var(--muted); font-size: var(--chats-text-small); }
+.conversation-composer :is(textarea, .command-input) {
+  min-width: 0;
+  border: 0;
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  min-height: 3.1em;
+  max-height: min(13lh, 35dvh);
+  padding-inline: 2px;
+  resize: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: var(--chats-text-base)/1.55 var(--sans);
+}
+.conversation-composer .command-input { min-height: 2em; }
+.command-menu {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--chats-radius-surface);
+  background: var(--panel);
+  padding: var(--chats-space-8);
+}
+.command-menu-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.command-menu-heading strong { font-size: var(--chats-text-meta); }
+.command-status, .command-description { color: var(--muted); font-size: var(--chats-text-small); }
+.command-status { margin: var(--chats-space-4) 0; }
+.command-menu ul {
+  display: grid;
+  gap: 2px;
+  max-height: min(15rem, 27dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.command-menu li {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 6px 8px;
+  border-radius: var(--chats-radius-surface);
+  cursor: pointer;
+}
+.command-menu li[aria-selected="true"] { background: var(--hover); outline: 1px solid var(--input); outline-offset: -1px; }
+.command-name, .command-description, .composer-refusal { overflow-wrap: anywhere; }
+.command-name { font-size: var(--chats-text-meta); }
+.composer-refusal { font-size: var(--chats-text-small); margin: 0; }
+@media (max-width: 700px) {
+  .command-menu li { grid-template-columns: minmax(0, 1fr); min-height: 44px; }
+  .composer-controls .composer-commands { min-width: 40px; min-height: 40px; }
+}
+.conversation-composer textarea:focus-visible { outline: none; }
+.conversation-composer textarea::placeholder { color: var(--muted); }
+.conversation-activity-row .conversation-jump {
+  border-color: var(--line);
+  border-radius: var(--chats-radius-pill);
+  background: var(--panel);
+}
+.composer-actions, .composer-controls, .composer-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--chats-space-8);
+}
+.composer-controls { flex: none; margin-inline-start: auto; }
+.composer-actions .composer-message { flex: 1 1 90px; }
+.composer-message, .composer-count { color: var(--muted); font-size: var(--chats-text-small); }
+.composer-count { font-variant-numeric: tabular-nums; }
+.composer-hint { opacity: 0; white-space: nowrap; transition: opacity var(--d-s) var(--ease); }
+.conversation-composer:is(:focus-within, :hover) .composer-hint { opacity: 1; }
+@container (max-width: 540px) { .composer-hint { display: none; } }
+.composer-message[data-feedback="failed"] { color: var(--red); }
+.composer-message[data-feedback="unconfirmed"] { color: var(--amber); }
+.composer-suggestions .chats-ghost { border-color: var(--line); }
+/* The chips sit in the empty thread just above the composer, so hiding them never changes its height. */
+.composer-suggestions {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(100% + var(--chats-space-8));
+}
+.conversation-voice-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .conversation-entry[data-role="user"] { max-width: 88%; }
+}
+@media (hover: none) { .composer-hint { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .composer-hint, .work-chevron { transition: none; }
+}
+</style>

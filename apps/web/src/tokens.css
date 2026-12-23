@@ -1,0 +1,153 @@
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#fcfcfc, #000000);
+  --sidebar: light-dark(#fafafa, #0f0f0f);
+  --panel: light-dark(#ffffff, #0f0f0f);
+  --agent-bg: light-dark(#fcfcfc, #0f0f0f);
+  --hover: light-dark(#f4f4f5, rgba(255, 255, 255, 0.04));
+  --active: light-dark(#ffffff, rgba(255, 255, 255, 0.07));
+  --message: light-dark(#ececee, #1b1b1b);
+  --bubble: var(--message);
+  --glass: light-dark(rgba(255, 255, 255, 0.85), rgba(15, 15, 15, 0.82));
+  --box: var(--glass);
+  --text: light-dark(#18181b, #f5f5f5);
+  --text-soft: light-dark(rgba(24, 24, 27, 0.9), rgba(245, 245, 245, 0.9));
+  /* Clear 4.5:1 even on the light message background. */
+  --muted: light-dark(#686871, #a3a3a3);
+  --dim: var(--muted);
+  --faint: var(--muted);
+  --border: light-dark(#e4e4e7, rgba(255, 255, 255, 0.08));
+  --border-soft: light-dark(#ececee, rgba(255, 255, 255, 0.06));
+  --input: light-dark(#d4d4d8, rgba(255, 255, 255, 0.11));
+  --line: var(--border);
+  --line-strong: var(--input);
+  --amber: light-dark(#8a5200, #e0a94a);
+  --green: light-dark(#25703f, #6fcf8e);
+  --blue: light-dark(#006d93, #58c8ee);
+  --grey: light-dark(#7f7f78, #76766f);
+  --red: light-dark(#a83232, #f08a80);
+  --shadow: light-dark(#0002, #0006);
+  --cyan: light-dark(#17666e, #5ad2dd);
+  --brass: light-dark(#7a5a1c, #b8924a);
+  --brass-soft: light-dark(rgba(138, 82, 0, 0.1), rgba(232, 182, 74, 0.13));
+  --purple: light-dark(#6b3fa0, #c89bff);
+  --violet: light-dark(#3f4fb0, #94a3ff);
+  --code: light-dark(rgba(24, 24, 27, 0.07), rgba(255, 255, 255, 0.07));
+  --panel-2: var(--hover);
+  --panel-3: var(--code);
+  /* Match the background of the embedded terminal. */
+  --terminal-frame: light-dark(#fafafa, #171717);
+
+  /* ANSI slots can also be cell backgrounds, independent of the terminal surface. */
+  --terminal-ansi-black: #000000;
+  --terminal-ansi-white: #d4d4d8;
+  --terminal-ansi-bright-white: #f5f5f5;
+  --terminal-ansi-bright-red: light-dark(#bd4141, #ffaaa0);
+  --terminal-ansi-bright-green: light-dark(#2b7c49, #9ce9b2);
+  --terminal-ansi-bright-yellow: light-dark(#985b00, #f6cc78);
+  --terminal-ansi-bright-blue: light-dark(#397ac4, #acd7ff);
+  --terminal-ansi-bright-magenta: light-dark(#854dbc, #e1c1ff);
+  --terminal-ansi-bright-cyan: light-dark(#1a7b83, #93edf2);
+
+  --project-1: light-dark(#70790e, #afb965);
+  --project-2: light-dark(#09837c, #4bc7be);
+  --project-3: light-dark(#4766bd, #7c98eb);
+  --project-4: light-dark(#7861af, #b7a3ef);
+  --project-5: light-dark(#93579a, #d399da);
+  --project-6: light-dark(#a4517b, #e694bb);
+
+  --sans: -apple-system, BlinkMacSystemFont, Inter, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
+  --chats-text-meta: 11px;
+  --chats-text-small: 12px;
+  --chats-text-label: 13px;
+  --chats-text-base: 14px;
+  --chats-text-title: 15px;
+  --chats-leading: 1.5;
+  --chat-column: 46rem;
+
+  --chats-space-4: 4px;
+  --chats-space-8: 8px;
+  --chats-space-12: 12px;
+  --chats-space-16: 16px;
+  --chats-space-24: 24px;
+  --chats-room-header-height: 52px;
+  --chats-compact-row-height: 28px;
+  --chats-lamp-size: 6px;
+  --chats-composer-blur: 12px;
+  --chats-radius-swatch: 2px;
+  --chats-radius-code: 4px;
+  --chats-radius-control: 6px;
+  --chats-radius-surface: 8px;
+  --chats-radius-bubble: 16px;
+  --chats-radius-pill: 999px;
+
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  /* Enters decelerate (Material 3 emphasized decelerate); exits accelerate (standard accelerate). */
+  --ease-out: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --ease-in: cubic-bezier(0.3, 0, 1, 1);
+  --d-xs: 100ms;
+  --d-s: 140ms;
+  --d-m: 220ms;
+  --d-l: 300ms;
+}
+
+[data-chats-theme="light"] { color-scheme: light; }
+[data-chats-theme="dark"] { color-scheme: dark; }
+
+/* The picker and the app share palette declarations. Graphite keeps its cyan working hue. */
+:root, [data-chats-palette="graphite"], [data-swatch="graphite"] {
+  --accent: light-dark(#2a4fd1, #3f66e8);
+  --on-accent: light-dark(#ffffff, #ffffff);
+  --accent-foreground: light-dark(#2a4fd1, #7d9bff);
+}
+[data-chats-palette]:not([data-chats-palette="graphite"]) {
+  --blue: light-dark(#2456b8, #8fb8ff);
+  --project-3: light-dark(#067e9d, #56c0e5);
+  --accent-foreground: var(--accent);
+}
+[data-chats-palette="teal"], [data-swatch="teal"] {
+  --accent: light-dark(#057273, #65d2d3);
+  --on-accent: light-dark(#ffffff, #0a1919);
+}
+[data-chats-palette="iris"], [data-swatch="iris"] {
+  --accent: light-dark(#674eb0, #bfb1ff);
+  --on-accent: light-dark(#ffffff, #16141e);
+}
+[data-chats-palette="rose"], [data-swatch="rose"] {
+  --accent: light-dark(#983c75, #eda4cc);
+  --on-accent: light-dark(#ffffff, #1d1218);
+}
+[data-chats-palette="olive"], [data-swatch="olive"] {
+  --accent: light-dark(#596c17, #b2c977);
+  --on-accent: light-dark(#ffffff, #14180d);
+}
+[data-chats-palette="orchid"], [data-swatch="orchid"] {
+  --accent: light-dark(#894095, #e2a3ec);
+  --on-accent: light-dark(#ffffff, #1a131b);
+}
+:root, [data-chats-palette] {
+  --link: var(--accent-foreground);
+  --compose-focus: var(--accent);
+  --unseen: var(--accent);
+}
+
+@source inline("bg-background text-muted-foreground border-border");
+
+@theme inline {
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --color-background: var(--bg);
+  --color-foreground: var(--text);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--text);
+  --color-muted-foreground: var(--muted);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-message: var(--message);
+  --color-glass: var(--glass);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-on-accent: var(--on-accent);
+}

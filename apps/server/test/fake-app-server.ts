@@ -1,0 +1,182 @@
+// A stand-in for `codex app-server` in tests: newline-delimited JSON-RPC on stdio, like the real one.
+// echo → its params; fail → an error; ask → a server request, then a notification with the reply;
+// notify → a notification; child → starts `sleep` in the app server's process group and returns its pid.
+// It exits when stdin closes, as the real app server does.
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+
+const send = (message: object) => process.stdout.write(JSON.stringify(message) + "\n");
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buffer += chunk;
+  for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
+    const line = buffer.slice(0, at);
+    buffer = buffer.slice(at + 1);
+    const message = JSON.parse(line) as { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: unknown };
+    if (message.method === undefined) {
+      send({ method: "answered", params: { id: message.id, result: message.result, error: message.error } });
+      if (message.id === "approve-1" && !withdrawn) approved(message.result as { decision?: string } | undefined);
+      continue;
+    }
+    switch (message.method) {
+      case "echo": send({ id: message.id, result: message.params }); break;
+      case "fail": send({ id: message.id, error: { code: -32000, message: "nope" } }); break;
+      case "ask": send({ id: "server-1", method: "item/commandExecution/requestApproval", params: message.params }); break;
+      case "notify": send({ method: "turn/completed", params: message.params }); break;
+      case "child": send({ id: message.id, result: spawn("sleep", ["60"], { stdio: "ignore" }).pid }); break;
+      case "silent": break;
+      default: codex(message.id!, message.method, (message.params ?? {}) as Record<string, unknown>);
+    }
+  }
+});
+process.stdin.on("end", () => stuck ? setInterval(() => {}, 1000) : process.exit(0));
+
+// Enough of Codex's thread and turn methods for the chat driver. A thread's items are kept in FAKE_STATE (a JSON
+// file) so a new process can list them. A prompt containing "hang" starts a turn that only Stop ends.
+// `model` and `effort` are the thread's, kept from the last turn that named one, as Codex keeps them.
+type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; turns: number; model?: string; effort?: string };
+const statePath = process.env.FAKE_STATE;
+// What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
+// fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt", value: unknown) =>
+  statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
+const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [], turns: 0 };
+const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
+let running: string | undefined;
+// A prompt with "stuck": this process answers no interrupt and stays when its stdin closes, so only a kill ends it.
+let stuck = false;
+// The request Codex answered itself; a late reply to it is ignored, as Codex does.
+let withdrawn = false;
+// Codex refuses its methods before initialize. While the file FAKE_INIT_FAIL names exists, initialize fails and the
+// process keeps running.
+let initialized = false;
+function codex(id: number | string, method: string, params: Record<string, unknown>) {
+  const threadId = "thread-1";
+  const saved = load();
+  if (method === "initialize") {
+    record("init", process.env.FAKE_WHO ?? null);
+    if (process.env.FAKE_INIT_FAIL && existsSync(process.env.FAKE_INIT_FAIL)) {
+      return send({ id, error: { code: -32000, message: "initialize failed" } });
+    }
+    initialized = true;
+    record("launch", process.argv.slice(2));
+    return send({ id, result: {} });
+  }
+  if (!initialized) return send({ id, error: { code: -32600, message: "Not initialized" } });
+  if (method === "model/list") {
+    // A test's own list, when it wrote one.
+    if (process.env.FAKE_MODELS && existsSync(process.env.FAKE_MODELS)) {
+      return send({ id, result: { data: JSON.parse(readFileSync(process.env.FAKE_MODELS, "utf8")) } });
+    }
+    return send({ id, result: { data: [
+      { id: "gpt-a", displayName: "GPT A", hidden: false, isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "ultra" }, { reasoningEffort: "max" }] },
+      { id: "gpt-hidden", displayName: "Hidden", hidden: true, supportedReasoningEfforts: [] },
+    ] } });
+  }
+  if (method === "thread/start" || method === "thread/resume") record("thread", { method, ...params });
+  // The user's own Codex config, when a test wrote one; its model and effort are where a new thread starts.
+  const config = process.env.FAKE_CONFIG && existsSync(process.env.FAKE_CONFIG)
+    ? JSON.parse(readFileSync(process.env.FAKE_CONFIG, "utf8")) as { model?: string; model_reasoning_effort?: string } : {};
+  if (method === "config/read") return send({ id, result: { config, origins: {} } });
+  const settings = { model: saved.model ?? config.model ?? "sol", reasoningEffort: saved.effort ?? config.model_reasoning_effort ?? "medium" };
+  if (method === "thread/start") return send({ id, result: { thread: { id: threadId }, ...settings } });
+  if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
+  if (method === "thread/items/list") {
+    const all = [...saved.items].reverse();
+    const start = typeof params.cursor === "string" ? Number(params.cursor) : 0;
+    const end = start + (typeof params.limit === "number" ? params.limit : all.length);
+    return send({ id, result: { data: all.slice(start, end), nextCursor: end < all.length ? String(end) : null, backwardsCursor: null } });
+  }
+  if (method === "turn/interrupt") {
+    record("interrupt", params);
+    if (stuck) return;
+    send({ id, result: {} });
+    if (running) send({ method: "turn/completed", params: { threadId, turn: { id: running, status: "interrupted" } } });
+    running = undefined;
+    return;
+  }
+  if (method === "turn/steer" && running) {
+    const answer = String((params.input as { text?: string }[])[0]?.text ?? "");
+    send({ id, result: { turnId: running } });
+    return complete(running, `chosen ${answer}`, saved);
+  }
+  if (method !== "turn/start") return send({ id, error: { code: -32601, message: `unknown ${method}` } });
+  const turnId = `turn-${++saved.turns}`;
+  record("start", { approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy,
+    permissions: params.permissions });
+  record("model", { model: params.model, effort: params.effort });
+  if (typeof params.model === "string") saved.model = params.model;
+  if (typeof params.effort === "string") saved.effort = params.effort;
+  const text = String((params.input as { text?: string }[])[0]?.text ?? "");
+  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
+  send({ id, result: { turn: { id: turnId } } });
+  send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  // "usage": the thread's token counts, as Codex sends them: `last` is what the context holds now, `total` adds up every
+  // request. "usage unknown": a model whose window Codex does not know. "usage late": an earlier turn's event.
+  // "usage foreign": another thread's.
+  if (text.includes("usage")) {
+    const tokens = (totalTokens: number) => ({ totalTokens, inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 });
+    send({ method: "thread/tokenUsage/updated", params: { threadId: text.includes("foreign") ? "thread-other" : threadId,
+      turnId: text.includes("late") ? "turn-0" : turnId, tokenUsage: { total: tokens(900_000),
+      last: tokens(text.includes("unknown") ? 99_000 : text.includes("foreign") ? 11_000 : text.includes("late") ? 60_000 : 57_856), modelContextWindow: text.includes("unknown") ? null : 258_400 } } });
+  }
+  if (["hang", "approve", "ask", "patch"].some((word) => text.includes(word))) {
+    running = turnId;
+    save(saved);
+    stuck = text.includes("stuck");
+    if (text.includes("stream")) send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: `msg-${turnId}`, delta: "Half a reply" } });
+    // "hang sleep": a command that is still running when the turn is stopped.
+    if (text.includes("sleep")) {
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "exec-sleep",
+        command: "sleep 60", commandActions: [{ type: "unknown", command: "sleep 60" }], status: "inProgress" } } });
+    }
+    if (text.includes("patch")) {
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "fileChange", id: "patch-1", status: "inProgress",
+        // Codex 0.177.4 sends a whole file's text for an add or a delete (no hunk), and a kind as { type }.
+        changes: [text.includes("patch add") ? { path: "new.ts", kind: { type: "add" }, diff: "first line\nsecond line" }
+          : text.includes("patch delete") ? { path: "old.ts", kind: { type: "delete" }, diff: "gone line\nlast line" }
+          : text.includes("patch move") ? { path: "a.ts", kind: { type: "update",
+            move_path: text.includes("patch move out") ? "../outside/b.ts" : "moved.ts" },
+            diff: "@@ -1,2 +1,2 @@\n keep\n-old line\n+new line" }
+          : text.includes("patch odd") ? { path: "a.ts", kind: { type: "update", move_path: null }, diff: "no hunk here" }
+          : { path: "a.ts", kind: "update", diff: "@@ -1,2 +1,2 @@\n keep\n-old line\n+new line" }] } } });
+      send({ id: "approve-1", method: "item/fileChange/requestApproval", params: { threadId, turnId, itemId: "patch-1" } });
+    } else if (text.includes("approve")) {
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "exec-1",
+        command: "touch x", commandActions: [{ type: "unknown", command: "touch x" }], status: "inProgress" } } });
+      send({ id: "approve-1", method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId, itemId: "exec-1", command: "touch x", cwd: "/w", availableDecisions: ["accept", "decline"] } });
+      // "reviewed": Codex's automatic review answers the request itself, a moment later; the turn goes on.
+      if (text.includes("reviewed")) setTimeout(() => (withdrawn = true) && send({ method: "serverRequest/resolved", params: { threadId, requestId: "approve-1" } }), 100);
+    }
+    if (text.includes("ask")) {
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "call-q1", delivery: "async",
+        text: "Favourite colour?", startedAtMs: 1, completedAtMs: 2, questions: [{ title: "Favourite colour?", options: ["Red", "Blue"] }] } } });
+    }
+    return;
+  }
+  // "blocked": a turn that ends needing its lead (no commit).
+  complete(turnId, `Reply to ${text}\nSTATUS: ${text.includes("blocked") ? "BLOCKED stuck" : "DONE ok"}`, saved);
+}
+
+function complete(turnId: string, words: string, saved: Saved) {
+  const threadId = "thread-1";
+  const reply = { type: "agentMessage", id: `msg-${turnId}`, text: words, startedAtMs: 1, completedAtMs: 2 };
+  send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: reply.id, delta: "Reply" } });
+  send({ method: "item/completed", params: { threadId, turnId, item: reply } });
+  saved.items.push({ turnId, item: reply });
+  save(saved);
+  running = undefined;
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+}
+
+function approved(result: { decision?: string } | undefined) {
+  if (!running) return;
+  const accepted = result?.decision === "accept";
+  send({ method: "item/completed", params: { threadId: "thread-1", turnId: running, item: { type: "commandExecution", id: "exec-1",
+    command: "touch x", commandActions: [{ type: "unknown", command: "touch x" }], status: accepted ? "completed" : "declined",
+    exitCode: accepted ? 0 : null, aggregatedOutput: "" } } });
+  complete(running, accepted ? "Made x" : "Not allowed", load());
+}

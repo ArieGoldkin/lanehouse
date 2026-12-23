@@ -1,0 +1,12 @@
+node_modules/
+.env*
+.claude/settings.local.json
+.claude/context/
+.claude/continuity/
+.claude/feedback/
+.claude/lanes/
+.develop/
+*.log
+.DS_Store
+state/
+apps/web/dist/

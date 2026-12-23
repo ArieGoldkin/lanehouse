@@ -1,0 +1,178 @@
+<script setup lang="ts">
+import { computed, nextTick, ref } from "vue";
+import { Check, ChevronDown } from "lucide-vue-next";
+import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
+  DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
+import type { ChatModel, ChatPermissionMode, ChatSettings, ChatView, EffortLevel } from "@lanehouse/contracts";
+import { CLAUDE_CODE_SETTING, effortLabels, shownEffort, shownModel, unlistedModelName } from "./effort.ts";
+import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
+import DropdownMenu from "./ui/DropdownMenu.vue";
+
+// pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
+// that was not sent, and the effort row is the confirmed model's.
+const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
+  pending?: boolean; codex?: boolean; lane?: boolean;
+  // On Default, the model or effort Codex still runs because its own default is not known.
+  stillRuns?: ChatView["stillRuns"] }>();
+const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"] }>();
+const open = ref(false);
+const modes = [
+  ["default", "Ask permissions"],
+  ["acceptEdits", "Accept edits"],
+  ["plan", "Plan"],
+  ["auto", "Auto"],
+] as const satisfies readonly [ChatPermissionMode, string][];
+// A Codex chat offers its own modes, each with a line on what it allows. Full access is the one mode
+// outside Lanehouse's isolation, and says so wherever the mode shows (the menu and its trigger).
+const codexModes = [
+  ["default", "Ask", "Edits this worktree; asks you before anything else."],
+  ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
+  ["bypass", "Full access (outside isolation)", "No sandbox and no asks, network included; Lanehouse's isolation is off."],
+] as const satisfies readonly [ChatPermissionMode, string, string][];
+// Claude Code checks its own rules and hooks before it asks, so "Ask" does not promise a card for every tool.
+const hint = (id: ChatPermissionMode) => props.codex ? codexModes.find(([mode]) => mode === id)?.[2]
+  : id === "default" ? "Your Claude Code rules and hooks can allow a tool without asking." : undefined;
+const model = computed(() => props.settings?.model ?? "default");
+const selected = computed(() => shownModel(props.settings, props.selectedModel, props.models));
+// A Codex chat's Default is Codex's own; a Claude chat's is Claude Code's own setting, named as such.
+const defaultLabel = computed(() => props.codex ? "Default" : CLAUDE_CODE_SETTING);
+const modelLabel = computed(() => model.value === "default" ? defaultLabel.value
+  : selected.value?.label ?? (props.codex ? model.value : unlistedModelName(model.value)));
+const triggerModel = computed(() => props.stillRuns?.model ? `${modelLabel.value} (still ${props.stillRuns.model})` : modelLabel.value);
+const stillRunsNote = computed(() => {
+  const { model: still, effort: level } = props.stillRuns ?? {};
+  return [still && `Codex still runs ${still}: its default model is not known yet.`,
+    level && `Effort is still ${effortLabels[level as EffortLevel] ?? level}: the model's default is not known yet.`].filter(Boolean).join(" ");
+});
+// A lane never runs in Full access; a saved one runs as Ask (codex/runtime.ts), so it shows as Ask.
+const mode = computed(() => props.settings?.mode === "auto" && !props.codex && !selected.value?.supportsAutoMode
+  || props.settings?.mode === "bypass" && props.lane ? "default" : props.settings?.mode ?? "default");
+const shownModes = computed((): readonly (readonly [ChatPermissionMode, string, ...string[]])[] => props.codex ? codexModes : modes);
+const modeLabel = computed(() => shownModes.value.find(([id]) => id === mode.value)?.[1] ?? "Ask");
+// Codex's own review (Auto) does not depend on the model.
+// Full access is never offered on a lane.
+const availableModes = computed(() => shownModes.value.filter(([id]) => (id !== "auto" || props.codex || selected.value?.supportsAutoMode)
+  && (id !== "bypass" || !props.lane)));
+// The shortlist holds the newest models; a chat on an older one still lists it, so its effort row can be changed.
+const modelChoices = computed(() => {
+  const listed = props.models?.filter(({ id }) => id !== "default") ?? [];
+  const chosen = model.value !== "default" && selected.value && !listed.some(({ id }) => id === model.value)
+    ? [{ ...selected.value, id: model.value }] : [];
+  return [{ id: "default", label: props.codex ? "Default (recommended)" : CLAUDE_CODE_SETTING }, ...chosen, ...listed];
+});
+const effortLevels = computed(() => selected.value?.effortLevels ?? []);
+// A saved level the model does not take runs as Claude Code's own setting, so it shows as Default. A send
+// carries this same value (shownEffort).
+const effort = computed(() => shownEffort(props.settings, props.selectedModel, props.models));
+const effortChoices = computed(() => [
+  { id: "default" as const, label: "Default" },
+  ...effortLevels.value.map((id) => ({ id, label: effortLabels[id] })),
+]);
+const triggerLabel = computed(() =>
+  [triggerModel.value, ...(effort.value === "default" ? [] : [effortLabels[effort.value]]), modeLabel.value].join(" · "));
+
+// A choice applies at once and leaves the menu open, so model, effort and mode can be set in one visit.
+// Preventing the select event keeps it open and focus on the chosen item; outside, Escape or the trigger close it.
+function selectModel(event: Event, model: string) {
+  event.preventDefault();
+  emit("model", model);
+}
+
+function selectMode(event: Event, mode: ChatPermissionMode) {
+  event.preventDefault();
+  emit("mode", mode);
+}
+
+function selectEffort(event: Event, level: EffortLevel | "default") {
+  event.preventDefault();
+  emit("effort", level);
+}
+
+// Up and Down step through every menu item, as elsewhere; Left and Right also move along the effort row.
+function moveInRow(event: KeyboardEvent, step: 1 | -1) {
+  const item = event.currentTarget as HTMLElement;
+  const row = [...(item.parentElement?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
+  const next = row[(row.indexOf(item) + step + row.length) % row.length];
+  if (!next) return;
+  event.preventDefault();
+  next.focus({ preventScroll: true });
+}
+
+function leaveWithTab() {
+  void nextTick(() => { open.value = false; });
+}
+</script>
+
+<template>
+  <DropdownMenu v-model:open="open" :modal="false">
+    <DropdownMenuTrigger type="button" class="chats-ghost model-mode-trigger" :disabled="disabled"
+      :aria-label="`Model and mode: ${triggerLabel}`" @keydown.capture="guardMenuKeys">
+      <span class="model-name">{{ triggerModel }}</span>
+      <template v-if="effort !== 'default'"><span aria-hidden="true">·</span>{{ effortLabels[effort] }}</template>
+      <span aria-hidden="true">·</span>{{ modeLabel }}
+      <ChevronDown :size="12" :stroke-width="1.75" aria-hidden="true" />
+    </DropdownMenuTrigger>
+    <DropdownMenuContent class="chats-popover theme-menu model-mode-menu" :class="{ 'effort-menu': effortLevels.length }"
+      side="top" :side-offset="6" align="start" loop
+      :aria-labelledby="undefined" aria-label="Model and mode" @open-auto-focus="focusCheckedMenuItem"
+      @keydown.capture="guardMenuKeys" @keydown.tab="leaveWithTab" @keydown.esc.stop.prevent="open = false">
+      <DropdownMenuRadioGroup :model-value="model" aria-label="Model">
+        <DropdownMenuLabel class="group-name">Model</DropdownMenuLabel>
+        <template v-for="choice in modelChoices" :key="choice.id">
+          <DropdownMenuRadioItem :value="choice.id" class="item" :disabled="pending" @select="selectModel($event, choice.id)">
+            <span class="check" aria-hidden="true">
+              <DropdownMenuItemIndicator><Check :size="12" :stroke-width="1.75" /></DropdownMenuItemIndicator>
+            </span>
+            <span class="model-name">{{ choice.label }}</span>
+          </DropdownMenuRadioItem>
+          <!-- The chosen model's effort levels, as a compact row under it; none when it takes none. -->
+          <DropdownMenuRadioGroup v-if="choice.id === model && effortLevels.length" :model-value="effort"
+            :aria-label="`Effort for ${modelLabel}`" class="effort-row">
+            <DropdownMenuRadioItem v-for="level in effortChoices" :key="level.id" :value="level.id" class="effort-level" :disabled="pending"
+              @select="selectEffort($event, level.id)" @keydown.left="moveInRow($event, -1)" @keydown.right="moveInRow($event, 1)">
+              {{ level.label }}
+            </DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+        </template>
+        <p v-if="!models?.length" class="group-name" role="status">
+          {{ models === undefined ? "Loading models…" : "Models unavailable" }}
+        </p>
+      </DropdownMenuRadioGroup>
+      <DropdownMenuSeparator class="separator" />
+      <DropdownMenuRadioGroup :model-value="mode" aria-label="Mode">
+        <DropdownMenuLabel class="group-name">Mode</DropdownMenuLabel>
+        <DropdownMenuRadioItem v-for="[id, label] in availableModes" :key="id" :value="id" class="item" :disabled="pending" @select="selectMode($event, id)">
+          <span class="check" aria-hidden="true">
+            <DropdownMenuItemIndicator><Check :size="12" :stroke-width="1.75" /></DropdownMenuItemIndicator>
+          </span><span class="mode-two"><span>{{ label }}</span><small v-if="hint(id)">{{ hint(id) }}</small></span>
+        </DropdownMenuRadioItem>
+      </DropdownMenuRadioGroup>
+      <DropdownMenuSeparator class="separator" />
+      <p v-if="stillRunsNote" class="group-name model-mode-note" role="status" data-still-runs>{{ stillRunsNote }}</p>
+      <p class="group-name model-mode-note" aria-live="polite">
+        {{ pending ? "Saving…" : "Applies from your next message, in this chat only." }}
+      </p>
+    </DropdownMenuContent>
+  </DropdownMenu>
+</template>
+
+<style scoped>
+.chats-view .model-mode-trigger {
+  flex: 0 1 auto; min-width: 0; max-width: min(100%, 280px); justify-content: start; white-space: nowrap;
+}
+.model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-mode-note { margin: 0; padding-bottom: 6px; }
+.mode-two { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
+/* The segmented row on the chats tokens. */
+.effort-row {
+  display: flex; gap: 2px; width: fit-content; max-width: calc(100% - 28px); box-sizing: border-box;
+  margin: 2px 0 6px 28px; padding: 2px; border-radius: var(--chats-radius-control); background: var(--hover);
+}
+.effort-level {
+  padding: 6px 7px; border-radius: 6px; color: var(--muted); font: 500 12px/1 var(--sans); white-space: nowrap; cursor: pointer;
+}
+.effort-level:hover { color: var(--text); }
+.effort-level[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow); }
+.effort-level:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+</style>

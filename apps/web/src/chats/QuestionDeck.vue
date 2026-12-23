@@ -1,0 +1,299 @@
+<script setup lang="ts">
+import { computed, ref, useId } from "vue";
+import { Check, CircleHelp, Minus } from "lucide-vue-next";
+import type { ChatQuestionReply, ChatQuestionRequest } from "@lanehouse/contracts";
+
+// `agent` names who asks ("Claude asks", "Codex asks").
+const props = defineProps<{ request: ChatQuestionRequest; disabled: boolean; sending: boolean; recovered?: boolean; error?: string;
+  agent?: string }>();
+const emit = defineEmits<{ answer: [reply: ChatQuestionReply] }>();
+const deck = ref<HTMLElement>();
+const heading = useId();
+const index = ref(0);
+const previews = ref(new Set<string>());
+const drafts = ref(props.request.questions.map(() => ({ optionIds: [] as string[], other: "", skipped: false })));
+const question = computed(() => props.request.questions[index.value]!);
+const draft = computed(() => drafts.value[index.value]!);
+const locked = computed(() => props.disabled || props.sending);
+
+const answers = computed(() => props.request.questions.map(({ id, options }, position) => {
+  const { optionIds, other, skipped } = drafts.value[position]!;
+  const typed = other.trim();
+  return {
+    questionId: id,
+    optionIds: options.filter((option) => optionIds.includes(option.id)).map((option) => option.id),
+    ...(typed && { other: typed }),
+    ...(skipped && { skipped: true as const }),
+  };
+}));
+const progress = computed(() => answers.value.map(({ skipped, optionIds, other }) =>
+  skipped ? "Skipped" : optionIds.length || other ? "Answered" : "Unanswered"));
+const ready = computed(() => progress.value.every((state) => state !== "Unanswered"));
+const otherAnswer = computed({
+  get: () => draft.value.other,
+  set: (other: string) => {
+    draft.value.other = other;
+    if (other.trim()) {
+      draft.value.skipped = false;
+      if (!question.value.multiSelect) draft.value.optionIds = [];
+    }
+  },
+});
+
+function pick(id: string) {
+  if (locked.value) return;
+  const current = draft.value;
+  current.skipped = false;
+  if (question.value.multiSelect) {
+    current.optionIds = current.optionIds.includes(id) ? current.optionIds.filter((option) => option !== id) : [...current.optionIds, id];
+  } else {
+    current.optionIds = [id];
+    current.other = "";
+  }
+}
+
+function skip() {
+  drafts.value[index.value] = { optionIds: [], other: "", skipped: !draft.value.skipped };
+}
+
+function togglePreview(id: string) {
+  if (!previews.value.delete(id)) previews.value.add(id);
+}
+
+function submit() {
+  if (locked.value || !ready.value) return;
+  emit("answer", answers.value.every(({ skipped }) => skipped) ? { kind: "decline" } : { kind: "answers", answers: answers.value });
+}
+
+function onKey(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+    event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const target = event.target as HTMLElement;
+  if (event.key === "Enter") {
+    if (event.repeat || target.closest("input")) {
+      event.preventDefault();
+    } else if (!target.closest("button")) {
+      event.preventDefault();
+      submit();
+    }
+    return;
+  }
+  if (!locked.value && !event.repeat && /^[1-4]$/.test(event.key) && !target.closest("input")) {
+    const option = question.value.options[Number(event.key) - 1];
+    if (!option) return;
+    event.preventDefault();
+    pick(option.id);
+  }
+}
+
+function focus() { deck.value?.focus(); }
+function containsFocus() { return deck.value?.contains(deck.value.ownerDocument.activeElement); }
+function hasDraft() { return progress.value.some((state) => state !== "Unanswered"); }
+defineExpose({ focus, containsFocus, hasDraft });
+</script>
+
+<template>
+  <section ref="deck" class="question-deck" :aria-labelledby="heading" :aria-busy="sending" tabindex="0" @keydown="onKey">
+    <header class="question-header">
+      <CircleHelp :size="18" :stroke-width="1.75" aria-hidden="true" />
+      <span>{{ agent ?? "Claude" }} asks</span>
+      <span v-if="question.header" class="question-topic">{{ question.header }}</span>
+      <span v-if="request.questions.length > 1" class="question-position" role="status">
+        {{ index + 1 }} of {{ request.questions.length }}
+      </span>
+    </header>
+    <nav v-if="request.questions.length > 1" class="question-nav" aria-label="Questions">
+      <button v-for="(state, position) in progress" :key="position" class="chats-ghost" type="button"
+        :aria-current="index === position ? 'step' : undefined" :aria-label="`Question ${position + 1}, ${state}`"
+        :disabled="locked" @click="index = position">
+        {{ position + 1 }}
+        <Check v-if="state === 'Answered'" :size="13" aria-hidden="true" />
+        <Minus v-else-if="state === 'Skipped'" :size="13" aria-hidden="true" />
+      </button>
+    </nav>
+    <div :key="question.id" class="question-body">
+      <h3 :id="heading">{{ question.text }}</h3>
+      <p v-if="question.context" class="question-context">{{ question.context }}</p>
+      <p v-if="request.truncated" class="question-shortened">Part of the question was shortened.</p>
+      <p v-if="question.multiSelect" class="question-hint">Select any that apply.</p>
+      <ul class="question-options" aria-label="Options">
+        <li v-for="(option, position) in question.options" :key="option.id">
+          <button class="question-option" type="button" :aria-pressed="draft.optionIds.includes(option.id)"
+            :aria-keyshortcuts="String(position + 1)" :disabled="locked" @click="pick(option.id)">
+            <span class="option-mark" :class="{ multiple: question.multiSelect }" aria-hidden="true">
+              <Check v-if="question.multiSelect && draft.optionIds.includes(option.id)" :size="12" />
+            </span>
+            <span class="option-copy">
+              <strong>{{ option.label }}</strong>
+              <span v-if="option.recommended" class="option-recommended">{{ " Recommended" }}</span>
+              <span v-if="option.description" class="option-description">{{ option.description }}</span>
+            </span>
+            <kbd aria-hidden="true">{{ position + 1 }}</kbd>
+          </button>
+          <button v-if="option.preview" class="chats-ghost question-preview" type="button"
+            :aria-label="`Preview for ${option.label}`" :aria-expanded="previews.has(question.id + ':' + option.id)"
+            :disabled="locked" @click="togglePreview(question.id + ':' + option.id)">Preview</button>
+          <pre v-if="option.preview && previews.has(question.id + ':' + option.id)" tabindex="0">{{ option.preview }}</pre>
+        </li>
+      </ul>
+      <label v-if="question.allowOther" class="question-other">
+        Other
+        <input v-model="otherAnswer" type="text" maxlength="2000" aria-label="Other answer" :disabled="locked" />
+      </label>
+    </div>
+    <footer class="question-footer">
+      <p v-if="error" class="question-error" role="alert">{{ error }}</p>
+      <div class="question-actions">
+        <button class="chats-ghost" type="button" :disabled="locked" @click="skip">{{ draft.skipped ? 'Undo skip' : 'Skip' }}</button>
+        <button class="chats-ghost decline" type="button" :disabled="locked" @click="emit('answer', { kind: 'decline' })">Decline</button>
+        <button class="solid" type="button" :disabled="!ready || locked" @click="submit">
+          {{ sending ? 'Sending…' : 'Send answers' }}
+        </button>
+      </div>
+      <p class="question-hint">{{ recovered ? 'Your answer will be sent as a new message.' : 'Stop or Open terminal cancels this question.' }}</p>
+    </footer>
+  </section>
+</template>
+
+<style scoped>
+.question-deck {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: var(--chats-space-8);
+  min-width: 0;
+  max-height: min(58dvh, 500px);
+  padding: var(--chats-space-12);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: var(--chats-radius-bubble) var(--chats-radius-bubble) var(--chats-radius-surface) var(--chats-radius-surface);
+  background: var(--glass);
+  font-size: var(--chats-text-label);
+  overflow-wrap: anywhere;
+}
+.question-deck:focus-visible, .question-option:focus-visible {
+  outline: 2px solid var(--accent-foreground);
+  outline-offset: -2px;
+}
+.question-header, .question-nav, .question-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--chats-space-4) var(--chats-space-8);
+  min-width: 0;
+}
+.question-header { color: var(--accent-foreground); font-weight: 600; }
+.question-header svg { flex: none; }
+.question-topic, .question-position, .question-hint, .option-description { color: var(--muted); font-weight: 400; }
+.question-position { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.question-nav button { display: inline-flex; align-items: center; justify-content: center; gap: var(--chats-space-4); }
+.question-nav [aria-current] { border-color: var(--accent-foreground); color: var(--accent-foreground); }
+.question-body {
+  display: grid;
+  align-content: start;
+  gap: var(--chats-space-4);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1px;
+}
+.question-body h3, p, pre { margin: 0; }
+.question-body h3 { font-size: var(--chats-text-base); font-weight: 600; white-space: pre-wrap; }
+.question-context {
+  padding: var(--chats-space-4) var(--chats-space-8);
+  border-inline-start: 2px solid var(--input);
+  background: var(--hover);
+  white-space: pre-wrap;
+}
+.question-context, .question-hint, .question-shortened, .question-error { font-size: var(--chats-text-small); }
+.question-shortened { color: var(--amber); }
+.question-error { color: var(--red); }
+.question-options { display: grid; gap: var(--chats-space-4); margin: 0; padding: 0; list-style: none; }
+.question-options li { min-width: 0; }
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--chats-space-8);
+  width: 100%;
+  min-width: 0;
+  padding: var(--chats-space-8);
+  border: 1px solid transparent;
+  border-radius: var(--chats-radius-surface);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.question-option:hover:enabled { background: var(--hover); }
+.question-option[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.question-option:disabled { cursor: default; }
+.option-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+  color: var(--accent-foreground);
+}
+.option-mark.multiple { border-radius: var(--chats-radius-code); }
+[aria-pressed="true"] .option-mark { border-color: currentColor; }
+[aria-pressed="true"] .option-mark:not(.multiple)::after {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+.option-copy { flex: 1; min-width: 0; }
+.option-copy strong { font-weight: 600; }
+.option-recommended {
+  margin-inline-start: var(--chats-space-4);
+  color: var(--accent-foreground);
+  font-size: var(--chats-text-meta);
+}
+.option-description { display: block; font-size: var(--chats-text-small); white-space: pre-wrap; }
+kbd {
+  flex: none;
+  padding-inline: var(--chats-space-4);
+  border: 1px solid var(--input);
+  border-radius: var(--chats-radius-code);
+  color: var(--muted);
+  font: var(--chats-text-meta) var(--mono);
+}
+.question-preview { margin-inline-start: var(--chats-space-24); }
+.question-body pre {
+  max-height: 10em;
+  overflow: auto;
+  padding: var(--chats-space-8);
+  border-radius: var(--chats-radius-control);
+  background: var(--code);
+  font: var(--chats-text-small) var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.question-other { display: flex; align-items: center; gap: var(--chats-space-8); }
+.question-other input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--chats-compact-row-height);
+  padding-inline: var(--chats-space-8);
+  border: 1px solid var(--input);
+  border-radius: var(--chats-radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+.question-footer { display: grid; gap: var(--chats-space-4); }
+.question-actions .decline { margin-inline-start: auto; }
+@media (max-width: 700px) {
+  .question-deck :is(button, input) { min-height: 40px; min-width: 40px; }
+  .question-deck { padding: var(--chats-space-8); }
+  .question-other input { font-size: 16px; }
+}
+</style>

@@ -1,0 +1,171 @@
+#!/usr/bin/env -S bun --no-env-file
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { requireSupportedBun } from "../../../packages/bun-version.ts";
+import { openBrowser } from "./browser.ts";
+import { runAgentCli } from "./lanes/cli.ts";
+import type { CommandOptions } from "./commands.ts";
+import { discoverPairing, findPairing } from "./discovery.ts";
+import { ServerAlreadyRunning } from "./owner.ts";
+import { startServer } from "./server.ts";
+import { stopHolder } from "./holder-stop.ts";
+import { terminalAccount, terminalEnvironment } from "./terminal-environment.ts";
+import { UnixHolder } from "./unix-holder.ts";
+
+const webSource = fileURLToPath(new URL("../../web/", import.meta.url));
+const webRoot = join(webSource, "dist");
+const workspaceRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+export async function main(options: Pick<CommandOptions, "shell"> = {}) {
+  requireSupportedBun();
+  // An agent inside Lanehouse: `lanehouse role` and `lanehouse lane <verb>` (lanes/cli.ts).
+  const agentCommand = Bun.argv[2];
+  if (agentCommand === "role" || agentCommand === "lane") {
+    process.exitCode = await runAgentCli(Bun.argv.slice(2));
+    return;
+  }
+  const defaultStateDir = resolve(homedir(), ".lanehouse");
+  const { values, positionals } = parseArgs({
+    args: Bun.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      "no-open": { type: "boolean" },
+      print: { type: "boolean" },
+      "port-base": { type: "string" },
+      "port-limit": { type: "string" },
+      "state-dir": { type: "string", default: defaultStateDir },
+    },
+  });
+  const stateDir = resolve(values["state-dir"]);
+  const command = positionals.length === 1 ? positionals[0] : undefined;
+  if (command === "open" || command === "pair") {
+    const print = command === "pair" || values.print;
+    const pairing = await discoverPairing(stateDir, { print, command });
+    if (print) {
+      console.log(pairing.address);
+      console.log("Paste this address into your browser. It works once and expires in five minutes.");
+      return;
+    }
+    return openDiscoveredBrowser(pairing);
+  }
+  if (command === "holder-stop") {
+    if (values.print) throw new Error("Use --print with lanehouse open");
+    const outcome = await stopHolder(stateDir);
+    console.log(outcome === "stopped" ? "Lanehouse holder stopped." : "No Lanehouse holder is running for this state directory.");
+    return;
+  }
+  if (positionals.length) throw new Error("Unknown Lanehouse command");
+  if (values.print) throw new Error("Use --print with lanehouse open");
+  const noOpen = values["no-open"];
+  const projectRoot = noOpen ? undefined : invokingDirectory();
+  if (!noOpen) {
+    const pairing = await findPairing(stateDir, { projectRoot });
+    if (pairing) return openDiscoveredBrowser(pairing);
+  }
+
+  const inherited = { ...process.env };
+
+  const portBase = values["port-base"] === undefined ? undefined : Number(values["port-base"]);
+  const portLimit = values["port-limit"] === undefined ? undefined : Number(values["port-limit"]);
+  const account = terminalAccount();
+  const { environment, pathFallback } = await terminalEnvironment(inherited, undefined, {
+    ...account, shell: options.shell ?? account.shell,
+  }, workspaceRoot);
+  const holder = new UnixHolder(stateDir, environment);
+  const launch = await startServer({
+    stateDir, webRoot, portBase, portLimit, holder, loginShellPath: environment.PATH, terminalEnvironment: environment, pathFallback,
+    preview: stateDir !== defaultStateDir,
+    requireHolder: true, commands: { shell: environment.SHELL }, prepareWeb, codexChats: true,
+  }).catch(async (error: unknown) => {
+    if (!(error instanceof ServerAlreadyRunning) || noOpen) throw error;
+    const pairing = await waitForPairing(stateDir, projectRoot);
+    if (!pairing) throw error;
+    await openDiscoveredBrowser(pairing);
+  });
+  if (!launch) return;
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await launch.stop();
+    } catch (error) {
+      reportError(error);
+    } finally {
+      process.exit();
+    }
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+
+  if (!noOpen) {
+    try {
+      const { address } = await discoverPairing(stateDir, { projectRoot });
+      if (!await openBrowser(address)) console.warn("Could not open the browser.");
+    } catch {
+      console.warn("Could not open the browser.");
+    }
+  }
+  printBrowserHint(new URL(launch.url).origin);
+}
+
+function invokingDirectory() {
+  try {
+    const cwd = process.cwd();
+    return cwd === realpathSync(homedir()) ? undefined : cwd;
+  } catch {
+    // A removed working directory cannot be selected in the app.
+  }
+}
+
+async function waitForPairing(stateDir: string, projectRoot: string | undefined) {
+  const deadline = performance.now() + 15_000;
+  do {
+    const pairing = await findPairing(stateDir, { projectRoot });
+    if (pairing) return pairing;
+    await Bun.sleep(50);
+  } while (performance.now() < deadline);
+}
+
+async function openDiscoveredBrowser({ address, origin }: { address: string; origin: string }) {
+  const opened = await openBrowser(address);
+  printBrowserHint(origin);
+  if (!opened) throw new Error("Could not open the browser");
+}
+
+async function prepareWeb() {
+  if (await webBuildNeeded()) {
+    const { buildWeb } = await import("../../web/build.ts");
+    await buildWeb();
+  }
+}
+
+async function webBuildNeeded(): Promise<boolean> {
+  const index = Bun.file(join(webRoot, "index.html"));
+  if (!await index.exists()) return true;
+
+  const sourceFiles = ["index.html", "build.ts", "package.json"];
+  const sources = new Bun.Glob("src/**/*");
+  for await (const path of sources.scan({ cwd: webSource })) {
+    sourceFiles.push(path);
+  }
+  for (const path of sourceFiles) {
+    const input = Bun.file(join(webSource, path));
+    if (await input.exists() && input.lastModified > index.lastModified) return true;
+  }
+  return false;
+}
+
+function printBrowserHint(origin: string) {
+  console.log(`Lanehouse is running at ${origin}/lanehouse/. If your browser did not open, run \`lanehouse open\`.`);
+}
+
+function reportError(error: unknown) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+}
+
+if (import.meta.main) await main().catch(reportError);

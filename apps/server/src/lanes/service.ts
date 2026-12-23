@@ -1,0 +1,1032 @@
+import { realpathSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { basename, extname, isAbsolute } from "node:path";
+import * as v from "valibot";
+import {
+  canRemoveWorktree, cleanChatTitle, CommandSchema, LANE_DRAFT_LIMIT, type ChatPermissionMode, type Command, type Receipt, type Worktree,
+} from "../../../../packages/contracts/src/index.ts";
+import { CODEX_CHAT_PROFILE, type CommandContext, type CommandService } from "../commands.ts";
+import { reportPromptId } from "./report-prompt.ts";
+import { projectName, renderWake } from "../roles/notices.ts";
+import { REPORTS_WAITING_TEXT, WORKING_AGAIN_TEXT } from "../roles/texts.ts";
+import type { StateStore } from "../store.ts";
+import { checkWorktreeRemoval, commitLane, laneEvidence, WorktreeError } from "../worktrees.ts";
+import { jsonSize, type SavedLaneDraft, type UnexpectedEnd } from "../agents/chat-core.ts";
+import type { AgentReply, AgentVerbs, StartArgs } from "./api.ts";
+import type { LaneLink, LaneReport } from "./lane-state.ts";
+import { laneState, parseReport, type LaneState } from "./report.ts";
+
+export const WAIT_DEFAULT_S = 300;
+export const WAIT_MAX_S = 540;
+// How often one lane's reports may wake the same chat before the user writes there, so two agents never keep each
+// other awake without end.
+export const WAKE_LIMIT = 10;
+const CLOSE_SETTLE_MS = 10_000;
+const POLL_MS = 1000;
+// All of a lead's drafts together: they share its chat view's frame with the messages.
+const DRAFTS_BYTES = 16 * 1024;
+// A terminal Codex lane still open from before Codex lanes became chats runs on in its terminal only.
+const TERMINAL_LANE = "this lane is a Codex terminal from an earlier Lanehouse: use its terminal, or close it";
+
+function sameFolder(folder: string, other: string | undefined) {
+  if (other === undefined) return false;
+  const real = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  return real(folder) === real(other);
+}
+
+// Whose lanes a caller controls. The lead: every lane of its project. A lane (`parent` set): only the ones it started.
+type Scope = { projectId: string; worktreeRoot: string; parent?: string };
+type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
+type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
+  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice">;
+type CardStart = Extract<Command, { op: "lane.start" }>["args"];
+// Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
+// `tasks` is the folder for a Codex lane message too long for its prompt.
+const context = { canControl: () => false };
+const fail = (code: Extract<AgentReply, { ok: false }>["code"], text: string): AgentReply => ({ ok: false, code, text });
+
+// The lane verbs, one function each. The agent CLI reaches them through the agent API; the browser reaches the
+// same functions through its own commands. Every change goes through CommandService.run, the path a
+// browser click takes. Only the project's current lead and a Claude lane it started may use them.
+export class LaneService implements AgentVerbs {
+  private readonly waiters = new Set<() => void>();
+  private readonly reconciling = new Map<string, Promise<void>>();
+  private readonly unsubscribe: () => void;
+  private closed = false;
+  private settling = false;
+  // In memory: the lanes whose newest report nobody has heard yet, and how many reports of a lane each chat got
+  // since the user last wrote there (chat, then lane). What was heard is saved (agent_links.heard_turn_id), so
+  // recover() finds the reports not heard before a restart or crash.
+  private readonly unheard = new Set<string>();
+  // The reports whose message the chat took, until their turn reaches the agent (lane, then
+  // the message's command id and the report's turn). Set before the message is sent (`sending` until the chat
+  // answers), so the wake's own turn answering or closing the lane clears it even before that answer comes.
+  private readonly owed = new Map<string, { commandId: string; reportTurnId: string; sending: boolean }>();
+  // The chats told that reports wait for them, with the ended turn they were told after (chat, then turn).
+  private readonly toldWaiting = new Map<string, string>();
+  private readonly wakes = new Map<string, Map<string, number>>();
+  // The lanes whose saved STOPPED report ended a turn that failed or a restart cut (lane, then that turn and its
+  // cause). In memory only, like the cause itself: a STOPPED report saved before this launch is never passed on.
+  private readonly cuts = new Map<string, { turnId: string; cause: UnexpectedEnd }>();
+  // The `lane wait` calls running now, and the lanes `lane close` is closing: no report is sent past either.
+  private readonly waiting = new Set<{ caller: string; laneId: string }>();
+  private readonly closing = new Set<string>();
+  private recovering = false;
+  // The Codex lanes whose DONE work Lanehouse is committing now (their report waits for it), and the
+  // note each lane's last commit attempt left, for its report's turn. In memory: after a restart a report goes out
+  // without it; the commit itself is on the branch. The commit runs beside reconcile, not in it, so lane read, list,
+  // send and startup never wait for a slow `git add`; lane wait and close --remove-worktree do.
+  // A lane's commits run one after another.
+  private readonly commits = new Map<string, Promise<void>>();
+  private readonly commitNotes = new Map<string, { turnId: string; text: string; heard?: true }>();
+  // The last commit Lanehouse made for each open lane, short, for the lanes table. In memory, as the notes are.
+  private readonly committed = new Map<string, string>();
+  // The drafts whose lane is starting now.
+  private readonly starting = new Set<string>();
+
+  constructor(private readonly store: StateStore, private readonly commands: Commands, private readonly launchId: string) {
+    this.unsubscribe = store.subscribe(() => {
+      this.wake();
+      this.settle();
+    });
+  }
+
+  stop() {
+    this.closed = true;
+    this.unsubscribe();
+    this.wake();
+  }
+
+  // After a restart, every open lane's last ended turn gets its report.
+  async recover() {
+    // Reports are read first, all of them; then each one its chat has not heard is passed on below.
+    this.recovering = true;
+    try {
+      await Promise.all(this.store.lanes.openLinks().map((link) => this.reconcile(link.agentId)));
+    } finally {
+      this.recovering = false;
+    }
+    // A report its chat had not heard when Lanehouse stopped, or first read now, is passed on as any other.
+    for (const laneId of this.store.lanes.unheard()) this.unheard.add(laneId);
+    // So is a turn this restart cut, or one that failed, read now.
+    for (const [laneId, cut] of this.cuts) if (this.store.lanes.link(laneId)?.reportTurnId === cut.turnId) this.unheard.add(laneId);
+    this.settle();
+  }
+
+  // A lane's report is written when its turn ends, without anyone asking. The store listener only schedules
+  // this: a write inside the listener's call stack would nest in store.write's publish loop.
+  // The last logged report failure of each lane.
+  private readonly reportErrors = new Map<string, string>();
+
+  settle() {
+    if (this.closed || this.settling) return;
+    this.settling = true;
+    queueMicrotask(() => {
+      this.settling = false;
+      if (this.closed) return;
+      let due: string[];
+      try {
+        due = this.store.lanes.unreported();
+      } catch (error) {
+        console.warn(`Lanehouse could not list lane reports: ${message(error)}`);
+        return;
+      }
+      this.forgetClosed();
+      try {
+        this.deliver();
+      } catch (error) {
+        console.warn(`Lanehouse could not pass on lane reports: ${message(error)}`);
+      }
+      // A read that fails leaves the lane as it is; the next wake or lane command tries again. Each lane's failure is
+      // logged once until it changes or a read succeeds, as the retry runs on every publishing write.
+      for (const laneId of due) {
+        this.reconcile(laneId).catch((error: unknown) => {
+          // A read that fails after its lane closed is not a failure of an open lane: nothing is logged
+          // or kept for it.
+          if (this.stillOpen(laneId) === false) return;
+          const text = message(error);
+          if (this.reportErrors.get(laneId) === text) return;
+          this.reportErrors.set(laneId, text);
+          console.warn(`Lanehouse could not read lane ${laneId.slice(0, 8)}'s report: ${text}`);
+        });
+      }
+    });
+  }
+
+  // A lane that closes or is deleted while its read fails is never read again, so its logged failure goes with it,
+  // and so does its last commit. One key lookup per logged lane, so an ordinary write with nothing logged reads nothing more.
+  private forgetClosed() {
+    for (const kept of [this.reportErrors, this.committed]) {
+      for (const laneId of kept.keys()) if (this.stillOpen(laneId) === false) kept.delete(laneId);
+    }
+  }
+
+  lastCommits() {
+    return [...this.committed].map(([agentId, commit]) => ({ agentId, commit }));
+  }
+
+  // True while the lane is open, false once it is closed or gone, undefined when the store cannot say.
+  private stillOpen(laneId: string): boolean | undefined {
+    try {
+      const facts = this.store.lanes.facts(laneId);
+      return !!facts && !facts.closed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // `lead <project>`, `lane <role> <project> parent <lead>` or `chat`. Open to every agent.
+  role(agentId: string): AgentReply {
+    const lead = this.store.leadRole(agentId);
+    const project = lead && this.store.get("project", lead.projectId);
+    if (project) return { ok: true, text: `lead ${projectName(project.root)}` };
+    const link = this.store.lanes.link(agentId);
+    const laneProject = link && this.store.get("project", link.projectId);
+    if (link && laneProject) {
+      return { ok: true, text: `lane ${link.role} ${projectName(laneProject.root)} parent ${JSON.stringify(this.title(link.parentAgentId))}` };
+    }
+    return { ok: true, text: "chat" };
+  }
+
+  async start(agentId: string, args: StartArgs): Promise<AgentReply> {
+    return (await this.startLane(agentId, args)).reply;
+  }
+
+  // Start lane on a card. It is `lane start` by the lead the card belongs to, with the fields as the user left
+  // them. The lead's draft goes once its lane runs; a failed start keeps it, and `detail` says why in one line.
+  async startCard({ leadSessionId, draftId, name, role, agent, worktree, task, model, effort }: CardStart): Promise<Receipt> {
+    const leadId = this.leadOf(leadSessionId);
+    if (!leadId) return { status: "rejected", code: "FORBIDDEN", detail: "this chat is not the project's lead" };
+    const draft = draftId ? this.commands.laneDrafts(leadId).find(({ id }) => id === draftId) : undefined;
+    if (draftId && !draft) return { status: "rejected", code: "NOT_FOUND", detail: "this card was already started or cancelled" };
+    // Two open browsers show the same draft: only one start of it runs at a time.
+    if (draftId && this.starting.has(draftId)) return { status: "rejected", code: "SESSION_BUSY", detail: "this lane is already starting" };
+    if (!task.trim()) return { status: "rejected", code: "INVALID_COMMAND", detail: "the task is empty" };
+    if (draftId) this.starting.add(draftId);
+    try {
+      const missing = agent === "codex" ? this.commands.chatProfiles().find(({ id }) => id === CODEX_CHAT_PROFILE.id)?.unavailable : undefined;
+      if (missing) return { status: "rejected", code: "UNAVAILABLE", detail: missing };
+      const { reply, refused, sessionId } = await this.startLane(leadId, { role, agent, worktree, model, effort,
+        // A tab or another control character goes; a name with nothing left is no name.
+        ...(name && cleanChatTitle(name) && { name: cleanChatTitle(name) }),
+        ...(draft?.taskFile && task === draft.task ? { task: draft.taskFile } : { message: task }) });
+      if (!reply.ok) return { status: "rejected", code: refused?.code ?? "UNAVAILABLE", detail: oneLine(refusedOpen(refused) ?? cardWords(reply.text)) };
+      if (draftId) this.dropDraft(leadId, draftId);
+      return { status: "applied", result: { sessionId } };
+    } finally {
+      if (draftId) this.starting.delete(draftId);
+    }
+  }
+
+  // Cancel on a card the lead drafted. One that is gone already is what Cancel asked for.
+  discardDraft({ leadSessionId, draftId }: { leadSessionId: string; draftId: string }): Receipt {
+    const leadId = this.leadOf(leadSessionId);
+    if (!leadId) return { status: "rejected", code: "FORBIDDEN" };
+    if (this.starting.has(draftId)) return { status: "rejected", code: "SESSION_BUSY" };
+    this.dropDraft(leadId, draftId);
+    return { status: "applied" };
+  }
+
+  private leadOf(sessionId: string) {
+    const session = this.store.get("session", sessionId);
+    const agent = session && this.store.conversationAgent(session.id, session.worktreeId);
+    return agent && this.lead(agent.id) ? agent.id : undefined;
+  }
+
+  private dropDraft(leadId: string, draftId: string) {
+    this.commands.setLaneDrafts(leadId, this.commands.laneDrafts(leadId).filter(({ id }) => id !== draftId));
+  }
+
+  // `refused`: the receipt of a chat that did not open, for the card's own words. `sessionId`: the new lane's chat,
+  // which the page opens.
+  private async startLane(agentId: string, args: StartArgs): Promise<{ reply: AgentReply; refused?: Receipt; sessionId?: string }> {
+    const caller = this.scope(agentId);
+    if (!caller.ok) return { reply: caller.reply };
+    const { projectId, worktreeRoot } = caller.scope;
+    const project = this.store.get("project", projectId)!;
+    // Checked before anything opens, so a refusal leaves nothing behind. No flag: no settings, as before.
+    const chosen = args.model !== undefined || args.effort !== undefined;
+    const codex = args.agent === "codex";
+    const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
+      : undefined;
+    if (typeof checked === "string") return { reply: fail("USAGE", checked) };
+    const workspace = await this.workspace(project.root, worktreeRoot, args.worktree);
+    if ("error" in workspace) return { reply: fail("USAGE", workspace.error) };
+    const first = args.task ? fileTask(args.task) : args.message!;
+    // A Codex lane is a Codex chat: the same path as a Claude lane, on the codex-chat profile. Its link keeps
+    // provider "claude", which means a chat lane; the web shows its kind from the chat's profile.
+    // The caller must still be one that may start lanes when the chat is admitted (after the folder and worktree work),
+    // and the chat and its link commit together.
+    const opened = await this.run({ op: "session.open", args: {
+      projectRoot: project.root, profile: codex ? CODEX_CHAT_PROFILE.id : "conversation", title: args.name ?? laneTitle(args.task, first),
+      ...workspace.args,
+    } }, {
+      admit: () => {
+        const now = this.scope(agentId);
+        return now.ok && now.scope.projectId === projectId ? undefined : "FORBIDDEN";
+      },
+      opened: (result) => {
+        if (result.agentId) this.store.lanes.saveLink({ agentId: result.agentId, parentAgentId: agentId,
+          projectId, provider: "claude", role: args.role, taskFile: args.task ?? null,
+          startedAt: new Date().toISOString() });
+        // The chosen model and effort, as the chat menu saves them, before the first message reads them.
+        // A Codex lane starts in its parent's chat mode as it is now, at admission (not when the start began),
+        // never Full access (that is a Codex chat's own pick only).
+        const parentMode = codex ? this.chatMode(agentId) : undefined;
+        const chosen = { ...checked?.settings, ...(parentMode && { mode: parentMode }) };
+        const settings = Object.keys(chosen).length ? chosen : undefined;
+        // A Claude lane opens on Lanehouse's default; checked flags replace it whole, "default" included.
+        const replace = codex ? !!settings : !!checked;
+        const session = replace && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
+        if (session) this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+        if (checked?.models && result.agentId) this.commands.laneOpened(result.agentId, checked.models);
+      },
+    });
+    const after = this.scope(agentId);
+    // A start refused after its worktree failed says what was left behind, whoever the caller is now.
+    if (opened.status !== "applied" && !after.ok) {
+      const detail = opened.code === "WORKTREE_FAILED" ? opened.detail : undefined;
+      return { reply: detail ? { ...after.reply, text: `${after.reply.text}. ${detail}` } : after.reply };
+    }
+    const sessionId = opened.result?.sessionId;
+    const laneId = opened.result?.agentId;
+    if (opened.status !== "applied" || !sessionId || !laneId) {
+      return { reply: failed("Could not open the lane chat", opened), refused: opened };
+    }
+    const lane = this.lane(laneId)!;
+    const sent = await this.send_(lane, first);
+    const where = `worktree: ${lane.worktreeRoot}`;
+    if (sent.status !== "accepted" && sent.status !== "applied") {
+      // No lane may stay in `starting` with no turn: a lane whose first message is refused is closed again.
+      const closed = await this.run({ op: "session.close", args: { sessionId } });
+      const outcome = closed.status === "applied" ? "the lane was closed" : `closing the lane failed too (${closed.code ?? closed.status})`;
+      return { reply: failed(`lane ${short(laneId)} (${where}): its first message was not sent; ${outcome}`, sent) };
+    }
+    return { sessionId, reply: { ok: true, text: `lane ${short(laneId)} started (${args.role}, ${codex ? "codex" : "claude"})\n${where}` } };
+  }
+
+  // A lane the user starts, or cancels, from a card in the lead's chat. Nothing is opened or checked here but the
+  // caller's role: the card's Start does what `lane start` does.
+  draft(agentId: string, args: StartArgs): AgentReply {
+    if (!this.lead(agentId)) {
+      const caller = this.scope(agentId);
+      return caller.ok ? fail("NOT_LEAD", "not lead: only the project lead's chat shows lane cards: use lanehouse lane start") : caller.reply;
+    }
+    const drafts = this.commands.laneDrafts(agentId);
+    if (drafts.length >= LANE_DRAFT_LIMIT) {
+      return fail("FAILED", `your chat already has ${drafts.length} lane drafts: the user must start or cancel one first`);
+    }
+    const agent = args.agent ?? "claude";
+    const { model, effort } = args;
+    // Checked now, so the lead can correct it; Start lane checks what the user leaves on the card.
+    const checked = model !== undefined || effort !== undefined ? this.commands.laneSettings(agentId, { model, effort }, agent) : undefined;
+    if (typeof checked === "string") return fail("USAGE", checked);
+    const draft: SavedLaneDraft = { id: crypto.randomUUID(), ...(args.name !== undefined && { name: args.name }), role: args.role, agent,
+      // "default" (Claude Code's or Codex's own) is kept, so the card does not show the new-chat default.
+      ...(model && { model }), ...(effort && { effort }),
+      worktree: args.worktree ?? "new", task: args.task ? fileTask(args.task) : args.message!,
+      ...(args.task && { taskFile: args.task }) };
+    if (jsonSize([...drafts, draft]) > DRAFTS_BYTES) {
+      return fail("FAILED", "the lane drafts in your chat would be too long together (at most 16 KiB): put the task in a file and pass --task");
+    }
+    if (!this.commands.setLaneDrafts(agentId, [...drafts, draft])) return fail("FAILED", "this chat cannot keep a lane draft now");
+    return { ok: true, text: `draft ${short(draft.id)} is in your chat (${draft.role}, ${draft.agent}): the user edits and starts it there` };
+  }
+
+  async list(agentId: string): Promise<AgentReply> {
+    const caller = this.scope(agentId);
+    if (!caller.ok) return caller.reply;
+    const lines: string[] = [];
+    for (const link of this.links(caller.scope)) {
+      const lane = this.lane(link.agentId);
+      if (!lane) continue;
+      await this.reconcile(link.agentId);
+      const state = this.state(lane);
+      if (state === "closed") continue;
+      // Last column: `here` for a lane in the project's own folder, otherwise the folder it runs in.
+      const folder = sameFolder(lane.worktreeRoot, this.store.get("project", link.projectId)?.root) ? "here" : lane.worktreeRoot;
+      lines.push([short(link.agentId), link.role, state, this.report(link.agentId)?.reportLine ?? "", folder].join("\t"));
+    }
+    const now = this.scope(agentId);
+    if (!now.ok) return now.reply;
+    return { ok: true, text: lines.length ? lines.join("\n") : "no open lanes" };
+  }
+
+  async send(agentId: string, laneRef: string, text: string): Promise<AgentReply> {
+    const found = this.find(agentId, laneRef);
+    if (!found.ok) return found.reply;
+    const { lane } = found;
+    await this.reconcile(lane.link.agentId);
+    const stale = this.recheck(agentId, lane);
+    if (stale) return stale;
+    const state = this.state(lane);
+    if (state === "closed") return fail("NOT_FOUND", `lane ${short(lane.link.agentId)} is closed`);
+    // Never queued, so a restart cannot drop it. A lane in `starting` has no turn reserved (its first message
+    // was refused and the close after it failed too), so it is not busy: this send starts its first turn.
+    if (state === "working" || state === "waiting_on_you") {
+      return fail("BUSY", `lane ${short(lane.link.agentId)} is ${state}: run lanehouse lane wait first`);
+    }
+    if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
+    const sent = await this.send_(lane, text);
+    if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
+    if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
+    // The caller answered the lane, so its held report is not sent to it.
+    this.heard(lane.link.agentId, agentId, this.store.lanes.link(lane.link.agentId));
+    return { ok: true, text: `sent to lane ${short(lane.link.agentId)}` };
+  }
+
+  // `signal` aborts when the waiting command is gone: nobody hears this wait any more.
+  async wait(agentId: string, laneRef: string, timeoutS = WAIT_DEFAULT_S, signal?: AbortSignal): Promise<AgentReply> {
+    const found = this.find(agentId, laneRef);
+    if (!found.ok) return found.reply;
+    const wait = { caller: agentId, laneId: found.lane.link.agentId };
+    this.waiting.add(wait);
+    try {
+      return await this.waitFor(agentId, found.lane, timeoutS, signal);
+    } finally {
+      this.waiting.delete(wait);
+      this.settle();
+    }
+  }
+
+  private async waitFor(agentId: string, lane: Lane, timeoutS: number, signal?: AbortSignal): Promise<AgentReply> {
+    const deadline = Date.now() + Math.min(Math.max(timeoutS, 1), WAIT_MAX_S) * 1000;
+    for (;;) {
+      // The deadline also covers reading the lane's reply, which can be slow (its history loads from disk).
+      const read = await within(this.reconcile(lane.link.agentId), deadline - Date.now());
+      const stale = this.recheck(agentId, lane);
+      if (stale) return stale;
+      const state = this.state(lane);
+      if (!read) return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is still ${state}`);
+      // Only a running turn is waited on. `starting` means no turn is reserved, so nothing would end it.
+      if (state !== "working") {
+        // And Lanehouse's commit of its work, so the answer can say what was committed.
+        const commit = this.commits.get(lane.link.agentId);
+        if (commit && !(await within(commit, deadline - Date.now()))) {
+          return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is ${state}; Lanehouse is still committing its work`);
+        }
+        if (!signal?.aborted) this.heard(lane.link.agentId, agentId);
+        return { ok: true, text: this.summary(lane, state) };
+      }
+      if (this.closed) return fail("UNAVAILABLE", "Lanehouse is stopping: run lanehouse lane wait again");
+      if (signal?.aborted) return fail("TIMEOUT", "the waiting command is gone");
+      if (Date.now() >= deadline) return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is still ${state}`);
+      await this.changed(Math.min(POLL_MS, deadline - Date.now()));
+    }
+  }
+
+  async read(agentId: string, laneRef: string): Promise<AgentReply> {
+    const found = this.find(agentId, laneRef);
+    if (!found.ok) return found.reply;
+    const { lane } = found;
+    await this.reconcile(lane.link.agentId);
+    if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
+    // The git evidence first, so the state and report below are read after it and the one returned is the one heard.
+    // A report saved meanwhile may come with work the evidence missed, so it is read again; after two tries the
+    // read says the evidence may be older than the report.
+    const reportTurn = () => this.store.lanes.link(lane.link.agentId)?.reportTurnId;
+    let evidence: string[] = [];
+    let reply: Awaited<ReturnType<typeof this.commands.chatLastReply>>;
+    for (let tries = 1; ; tries++) {
+      const seen = reportTurn();
+      evidence = await this.evidence(lane.sessionId);
+      reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: lane.link.agentId });
+      if (reportTurn() === seen) break;
+      if (tries === 2) {
+        evidence.push("git: this evidence may be older than the report below; read the lane again.");
+        break;
+      }
+    }
+    const stale = this.recheck(agentId, lane);
+    if (stale) return stale;
+    const link = this.store.lanes.link(lane.link.agentId)!;
+    const state = this.state(lane);
+    // The reply is the current turn's, or, once that turn ended without a reply Lanehouse could read, the last
+    // reply text it has.
+    const turnId = this.store.conversations.get(link.agentId)?.turnId;
+    const current = this.report(link.agentId);
+    // A chat lane is named by its agent: a Codex chat lane is codex, as lane start says.
+    const kind = this.store.get("agent", link.agentId)?.profile === CODEX_CHAT_PROFILE.id ? "codex" : "claude";
+    const lines = [`lane: ${short(link.agentId)} (${link.role}, ${kind})`, `state: ${state}`,
+      `worktree: ${lane.worktreeRoot}`, ...evidence];
+    if (link.taskFile) lines.push(`task: ${link.taskFile}`);
+    if (current?.reportLine) lines.push(`status: ${current.reportLine}`);
+    if (current?.resultPath) lines.push(`result: ${current.resultPath}`);
+    const note = this.commitNote(current);
+    if (note) lines.push(`commit: ${note}`);
+    lines.push(reply?.text && (reply.turnId === turnId || !!current) ? `reply:\n${reply.text}` : "reply: (none)");
+    // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
+    if (!this.commits.has(link.agentId)) this.heard(link.agentId, agentId, current);
+    return { ok: true, text: lines.join("\n") };
+  }
+
+  async close(agentId: string, laneRef: string, removeWorktree?: true): Promise<AgentReply> {
+    const found = this.find(agentId, laneRef);
+    if (!found.ok) return found.reply;
+    const { lane } = found;
+    const target = { sessionId: lane.sessionId, agentId: lane.link.agentId };
+    const id = short(lane.link.agentId);
+    const session = removeWorktree && this.store.get("session", lane.sessionId);
+    const removing = session && this.store.get("worktree", session.worktreeId);
+    const folder = (removing && removing.checkout) || lane.worktreeRoot;
+    const alreadyClosed = async (): Promise<AgentReply> => {
+      const text = `lane ${id} was already closed`;
+      if (!removeWorktree) return { ok: true, text };
+      const exists = await stat(folder).then((found) => found.isDirectory(), () => false);
+      return fail("FAILED", exists ? `${text}. Worktree kept at ${folder}.` : text);
+    };
+    if (this.state(lane) === "closed") return alreadyClosed();
+    if (removeWorktree && (!removing || !canRemoveWorktree(removing))) return fail("FAILED", `lane ${id} has no removable worktree`);
+    if (removing) {
+      // A commit of the lane's work that is still running decides whether the worktree is clean.
+      await this.commits.get(lane.link.agentId);
+      const project = this.store.get("project", removing.projectId);
+      if (!project) return fail("FAILED", `lane ${id} has no removable worktree`);
+      try {
+        await checkWorktreeRemoval(removing, project.root);
+      } catch (error) {
+        if (!(error instanceof WorktreeError)) throw error;
+        return failed("Could not remove the lane's worktree", { status: "rejected", code: error.code, detail: error.detail });
+      }
+      const stale = this.recheck(agentId, lane);
+      if (stale) return stale;
+      if (this.state(lane) === "closed") return alreadyClosed();
+      if (this.store.openSessionsIn(folder).some(({ id }) => id !== lane.sessionId)) {
+        return fail("BUSY", "another chat still uses this worktree");
+      }
+    }
+    this.closing.add(target.agentId);
+    try {
+      const reply = await this.closeLane(agentId, lane, target, removing || undefined);
+      // A lane its listener closed has no report left to send it.
+      if (reply.ok) this.heard(target.agentId, agentId, this.store.lanes.link(target.agentId));
+      return reply;
+    } finally {
+      this.closing.delete(target.agentId);
+      this.settle();
+    }
+  }
+
+  private async closeLane(agentId: string, lane: Lane, target: { sessionId: string; agentId: string },
+    removing: Worktree | undefined): Promise<AgentReply> {
+    const id = short(lane.link.agentId);
+    const binding = this.store.conversations.get(lane.link.agentId);
+    if (binding?.outcome === "running" && binding.turnId) {
+      const view = this.view(lane);
+      if (view) await this.run({ op: "chat.interrupt", args: { ...target, generation: view.generation, turnId: binding.turnId } });
+    }
+    // A Codex lane's process is stopped through the holder, by its terminal, before its session can close.
+    const terminal = lane.link.provider === "terminal" ? this.store.terminalForAgent(lane.link.agentId) : undefined;
+    if (terminal && terminal.lifecycle !== "exited") {
+      await this.run({ op: "agent.stop", args: { agentId: lane.link.agentId, generation: terminal.holderEpoch } });
+    }
+    const deadline = Date.now() + CLOSE_SETTLE_MS;
+    const busy = () => this.commands.chatBusy(lane.sessionId) ||
+      this.store.activeTerminals().some((active) => active.sessionId === lane.sessionId);
+    while (busy() && Date.now() < deadline) await this.changed(100);
+    const stale = this.recheck(agentId, lane);
+    if (stale) return stale;
+    if (removing) {
+      const removed = await this.run({ op: "worktree.remove", args: { worktreeId: removing.id, sessionId: lane.sessionId } });
+      if (removed.code === "SESSION_BUSY") return fail("BUSY", `lane ${id} or another chat still uses this worktree`);
+      if (removed.status !== "applied") return failed("Could not remove the lane's worktree", removed);
+      return { ok: true, text: `lane ${id} closed. Its worktree was removed (branch ${removing.branch} kept).` };
+    }
+    const closed = await this.run({ op: "session.close", args: { sessionId: lane.sessionId } });
+    if (closed.code === "SESSION_BUSY") return fail("BUSY", `lane ${id} did not stop in time; try again`);
+    if (closed.status !== "applied") return failed("Could not close the lane", closed);
+    // Only a folder Lanehouse made is "its worktree", and only once no other open chat uses it: a --here lane runs in
+    // the project's own checkout, and a lane opened in another lane's worktree (or its promoted lead's) shares it.
+    // A folder already gone (state `missing`, which the web may still remove) is not "kept", nor is one removed
+    // during this launch that no reconcile has marked yet, so the disk is checked now.
+    const agent = this.store.get("agent", lane.link.agentId);
+    const worktree = agent ? this.store.get("worktree", agent.worktreeId) : undefined;
+    if (!worktree || !canRemoveWorktree(worktree) || worktree.state !== "ready"
+      || this.store.openSessionsIn(worktree.checkout ?? worktree.root).length
+      || !await stat(worktree.checkout ?? worktree.root).then((found) => found.isDirectory(), () => false)) {
+      return { ok: true, text: `lane ${id} closed.` };
+    }
+    const branch = worktree?.branch ? ` (branch ${worktree.branch})` : "";
+    return { ok: true, text: `lane ${id} closed. Its worktree is kept at ${worktree?.checkout ?? lane.worktreeRoot}${branch}.` };
+  }
+
+  // The caller's project if it leads one now, with its own worktree root.
+  private lead(agentId: string) {
+    const lead = this.store.leadRole(agentId);
+    const agent = this.store.get("agent", agentId);
+    const worktree = agent && this.store.get("worktree", agent.worktreeId);
+    return lead && worktree ? { projectId: lead.projectId, worktreeRoot: worktree.root } : undefined;
+  }
+
+  // The lanes this caller controls, or why it controls none. The lead: all of its project's. An open Claude lane the
+  // lead started: its own children. A lane at depth 2 and a Codex lane start none, so they control none.
+  private scope(agentId: string): { ok: true; scope: Scope } | { ok: false; reply: AgentReply } {
+    const lead = this.lead(agentId);
+    if (lead) return { ok: true, scope: lead };
+    const lane = this.lane(agentId);
+    if (!lane || this.state(lane) === "closed") return { ok: false, reply: notLead() };
+    if (!this.store.lanes.startsLanes(lane.link, this.store.get("agent", agentId)?.profile)) {
+      return { ok: false, reply: fail("NOT_LEAD", this.store.lanes.depth(lane.link) === 2
+        ? "depth limit: a lane started by a lane cannot start lanes" : "not lead: a Codex lane cannot start lanes") };
+    }
+    return { ok: true, scope: { projectId: lane.link.projectId, worktreeRoot: lane.worktreeRoot, parent: agentId } };
+  }
+
+  private links({ projectId, parent }: Scope) {
+    return this.store.lanes.links(projectId).filter((link) => !parent || link.parentAgentId === parent);
+  }
+
+  // The parent's chat mode as its own view shows it, for a Codex lane it starts: a saved Auto on a model that does
+  // not take Auto (or while the model list is unknown) is Ask there, so it is Ask here too. No view, no mode. Full
+  // access (`bypass`) never passes to a lane.
+  private chatMode(agentId: string): ChatPermissionMode | undefined {
+    const agent = this.store.get("agent", agentId);
+    const mode = agent && this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
+    return mode && mode !== "bypass" ? mode : undefined;
+  }
+
+  private lane(laneId: string): Lane | undefined {
+    const link = this.store.lanes.link(laneId);
+    const agent = this.store.get("agent", laneId);
+    const worktree = agent && this.store.get("worktree", agent.worktreeId);
+    return link && agent && worktree ? { link, sessionId: agent.sessionId, worktreeRoot: worktree.root } : undefined;
+  }
+
+  // A lane the caller controls, by id or a unique prefix of at least 8 characters.
+  private find(agentId: string, ref: string): { ok: true; lane: Lane } | { ok: false; reply: AgentReply } {
+    const caller = this.scope(agentId);
+    if (!caller.ok) return caller;
+    const matches = this.links(caller.scope).filter((link) => link.agentId.startsWith(ref.toLowerCase()));
+    const lane = matches.length === 1 ? this.lane(matches[0]!.agentId) : undefined;
+    if (lane) return { ok: true, lane };
+    const where = caller.scope.parent ? "among the lanes you started" : "in this project";
+    return { ok: false, reply: fail("NOT_FOUND", matches.length > 1 ? `lane id ${ref} is ambiguous` : `no lane ${ref} ${where}`) };
+  }
+
+  // The caller's control is checked again where a delayed change is admitted: after an await the caller may no longer control the lane, or the lane
+  // may have been made project lead, and the command must not reach the chat that now holds that place.
+  private recheck(agentId: string, lane: Lane): AgentReply | undefined {
+    if (!this.store.lanes.link(lane.link.agentId)) return promoted(lane);
+    const found = this.find(agentId, lane.link.agentId);
+    return found.ok ? undefined : found.reply;
+  }
+
+  // The same facts and order the browser feed uses.
+  private state(lane: Lane): LaneState {
+    const facts = this.store.lanes.facts(lane.link.agentId);
+    return facts ? laneState(facts) : "closed";
+  }
+
+  private summary(lane: Lane, state: LaneState) {
+    const line = this.report(lane.link.agentId)?.reportLine;
+    const note = line ? this.commitNote(this.report(lane.link.agentId)) : undefined;
+    return `${short(lane.link.agentId)} ${state}${line ? `\n${line}` : ""}${note ? `\n${note}` : ""}`;
+  }
+
+  // The lane's saved report, only when it is the report of the chat's current turn: read, wait and list never show
+  // an earlier turn's report.
+  private report(laneId: string): LaneLink | undefined {
+    const link = this.store.lanes.link(laneId);
+    const turnId = this.store.lanes.facts(laneId)?.turnId;
+    return link && turnId && link.reportTurnId === turnId ? link : undefined;
+  }
+
+  private view(lane: Lane) {
+    return this.commands.chatView({ sessionId: lane.sessionId, agentId: lane.link.agentId, watchId: lane.link.agentId });
+  }
+
+  // Writes the report of the lane's last ended turn once: STATUS line, none, or stopped.
+  private reconcile(laneId: string): Promise<void> {
+    const running = this.reconciling.get(laneId);
+    if (running) return running;
+    let exhausted = false;
+    let ended = false;
+    let work: Promise<void> | undefined;
+    // The in-flight entry is released inside the work, in the step it ends, not in a promise step after it: a turn
+    // that ends in between would otherwise join a finished check. A work that ends before
+    // it is stored, because it had nothing to read, is never stored.
+    const release = () => {
+      ended = true;
+      if (work && this.reconciling.get(laneId) === work) this.reconciling.delete(laneId);
+      // After the entry is released, so the next settle starts a new reconcile instead of joining this one.
+      if (exhausted) this.settle();
+    };
+    work = (async () => {
+      try {
+        // A newer turn can end while an older turn's reply is being read. That read's report is then stale and is
+        // dropped, so the loop looks again and reads the newer turn too. Each pass either saves the
+        // current turn's report or finds a newer turn. The bound keeps one call from running forever; when it is
+        // reached, a fresh reconcile is scheduled once this one is released, so the latest turn still gets its report.
+        for (let pass = 0; pass < 8; pass++) {
+          const lane = this.lane(laneId);
+          const binding = this.store.conversations.get(laneId);
+          if (!lane || !binding?.turnId || binding.outcome === "running" || binding.outcome === null) return this.succeeded(laneId);
+          if (lane.link.reportTurnId === binding.turnId) return this.succeeded(laneId);
+          if (binding.outcome !== "completed") {
+            const cause = this.commands.chatUnexpectedEnd(laneId, binding.turnId);
+            this.saveReport(laneId, binding.turnId, "failed", { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null },
+              cause);
+            continue;
+          }
+          const reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
+          // Only the ended turn's own reply makes its report. When the history does not reach that turn (a restart
+          // before the transcript was written, or its rows were evicted), the turn ends without status: never an
+          // earlier turn's report, and never a lane stuck in working.
+          const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full)
+            : { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
+          // A Codex lane cannot commit (its sandbox denies .git), so its DONE work is committed here, once: only
+          // the call that saved the report commits. The commit is queued before the report's delivery runs (a
+          // microtask), so the report waits for it.
+          const saved = this.saveReport(laneId, binding.turnId, "completed", report);
+          if (saved && report.report === "DONE" && report.line && this.store.get("agent", laneId)?.profile === CODEX_CHAT_PROFILE.id) {
+            this.queueCommit(laneId, binding.turnId, report.line);
+          }
+        }
+        exhausted = true;
+        this.succeeded(laneId);
+      } finally {
+        release();
+      }
+    })();
+    if (!ended) this.reconciling.set(laneId, work);
+    return work;
+  }
+
+  private queueCommit(laneId: string, turnId: string, line: string) {
+    const work = (this.commits.get(laneId) ?? Promise.resolve()).then(() => this.commitWork(laneId, turnId, line))
+      .catch(() => undefined).finally(() => {
+        if (this.commits.get(laneId) === work) this.commits.delete(laneId);
+        this.settle();
+      });
+    this.commits.set(laneId, work);
+  }
+
+  // Commits the Codex lane's worktree with Lanehouse's guarded git and keeps what happened for its report.
+  private async commitWork(laneId: string, turnId: string, line: string) {
+    const agent = this.store.get("agent", laneId);
+    const worktree = this.store.get("worktree", agent?.worktreeId ?? "");
+    const project = worktree && this.store.get("project", worktree.projectId);
+    // Only the worktree Lanehouse made for this very lane, so its first chat. In any other folder the lane's
+    // work may be someone else's: no commit, and a note only when there is work.
+    const first = worktree && this.store.worktreeSessions(worktree.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+    // Checked first and again just before the branch moves.
+    const busy = () => worktree && agent ? this.busyFolder(laneId, agent.sessionId, worktree.id, turnId) : undefined;
+    const owned = first?.id === agent?.sessionId;
+    const now = owned ? busy() : undefined;
+    const result = !worktree || !project ? { state: "refused" as const, reason: "Lanehouse could not find the lane's worktree." }
+      : now ? { state: "refused" as const, reason: now }
+      : await commitLane(worktree, project.root, line, { owned, beforeUpdate: busy });
+    const text = result.state === "committed" ? `Lanehouse committed ${result.commit} on ${result.branch}: ${filesNote(result)}.`
+      : result.state === "refused" ? `Lanehouse made no commit: ${result.reason}`
+      : result.state === "unsure" ? `Lanehouse may have committed on ${worktree!.branch}; check that branch: ${result.reason}` : undefined;
+    if (result.state === "committed") this.committed.set(laneId, result.commit);
+    // The lane's own chat says it too.
+    if (text && agent) this.commands.chatCommitNotice({ sessionId: agent.sessionId, agentId: laneId }, text);
+    // A note whose report nobody heard (a newer turn ended first) rides on the newer report, so no commit goes untold.
+    const earlier = this.commitNotes.get(laneId);
+    const carried = earlier && !earlier.heard ? earlier.text : undefined;
+    const joined = [carried, text].filter(Boolean).join("\n");
+    // A newer report saved while the commit ran, and not heard yet, carries the note: it is the one the lead gets next.
+    const latest = this.report(laneId)?.reportTurnId;
+    const key = latest && latest !== turnId && this.unheard.has(laneId) ? latest : turnId;
+    if (joined) this.commitNotes.set(laneId, { turnId: key, text: joined });
+    else this.commitNotes.delete(laneId);
+  }
+
+  // Another chat with a turn running in the lane's folder may be halfway through its own work; an idle open chat
+  // does not block. A new turn of the lane itself may be writing files the finished turn did not make.
+  private busyFolder(laneId: string, sessionId: string, worktreeId: string, turnId: string) {
+    if (this.store.conversations.get(laneId)?.turnId !== turnId) {
+      return "a new turn of the lane started before Lanehouse committed; a later turn ending STATUS: DONE commits its work.";
+    }
+    for (const session of this.store.worktreeSessions(worktreeId)) {
+      if (session.id === sessionId) continue;
+      const other = this.store.conversationAgent(session.id, worktreeId);
+      if (other && this.store.conversations.get(other.id)?.outcome === "running") {
+        return `chat "${session.title}" (${short(other.id)}) has a turn running in that folder; Lanehouse commits only while no other chat works there.`;
+      }
+    }
+  }
+
+  // The lane's head, diff and clean or dirty, the same for a Claude and a Codex lane.
+  private evidence(sessionId: string) {
+    const worktree = this.store.get("worktree", this.store.get("session", sessionId)?.worktreeId ?? "");
+    const project = worktree && this.store.get("project", worktree.projectId);
+    return project ? laneEvidence(worktree, project.root) : Promise.resolve(["git: not shown; Lanehouse could not find the lane's project."]);
+  }
+
+  // The commit note of the lane's saved report, if Lanehouse tried to commit for it.
+  private commitNote(link: LaneLink | undefined) {
+    const note = link && this.commitNotes.get(link.agentId);
+    return note && note.turnId === link.reportTurnId ? note.text : undefined;
+  }
+
+  // Any successful read, from a wake or a lane command, clears the lane's logged failure.
+  private succeeded(laneId: string) {
+    this.reportErrors.delete(laneId);
+  }
+
+  // Inside store.write, and only while the chat is still on that ended turn with the same kind of outcome.
+  private saveReport(laneId: string, turnId: string, ended: "completed" | "failed", report: LaneReport, cause?: UnexpectedEnd): boolean {
+    let saved = false;
+    this.store.write(() => {
+      const now = this.store.conversations.get(laneId);
+      const link = this.store.lanes.link(laneId);
+      if (!link || link.reportTurnId === turnId || now?.turnId !== turnId) return;
+      if (ended === "completed" ? now.outcome !== "completed" : now.outcome === "running" || now.outcome === "completed") return;
+      this.store.lanes.saveReport(laneId, report);
+      saved = true;
+    });
+    if (!saved) return false;
+    // A commit note nobody heard moves to the newer report, so the lead still hears of that commit.
+    const note = this.commitNotes.get(laneId);
+    if (note && !note.heard) note.turnId = turnId;
+    // A STOPPED report whose turn failed, or that a restart cut, is passed on once, as a report is.
+    if (cause) this.cuts.set(laneId, { turnId, cause });
+    else this.cuts.delete(laneId);
+    if (this.recovering) return true;
+    // Only the newest turn's report is passed on, and a turn with no STATUS line has none, unless it failed or a
+    // restart cut it.
+    if (report.line || cause) this.unheard.add(laneId);
+    else this.unheard.delete(laneId);
+    this.settle();
+    return true;
+  }
+
+  // The chat that hears this lane's reports: the agent that started it while that agent controls it, else the
+  // project's current lead (a closed parent's lanes are the lead's).
+  private hears(link: LaneLink): string | undefined {
+    const parent = link.parentAgentId ? this.scope(link.parentAgentId) : undefined;
+    if (parent?.ok && parent.scope.projectId === link.projectId) return link.parentAgentId!;
+    const lead = this.store.projectLeadSession(link.projectId);
+    return lead && this.leadOf(lead.id);
+  }
+
+  // `by` read this lane's report itself, or answered or closed the lane, so it is not sent it again.
+  private heard(laneId: string, by: string, link = this.report(laneId)) {
+    if (link && this.hears(link) === by) {
+      // A newer report saved since this one was read is still owed to the lead.
+      if (this.store.lanes.link(laneId)?.reportTurnId !== link.reportTurnId) return;
+      this.unheard.delete(laneId);
+      this.owed.delete(laneId);
+      if (link.reportTurnId) this.saveHeard(laneId, link.reportTurnId);
+      const note = this.commitNotes.get(laneId);
+      if (note && note.turnId === link.reportTurnId) note.heard = true;
+    }
+  }
+
+  // Kept across a restart. Only ever the turn of the report heard, never its text: two equal reports are two.
+  private saveHeard(laneId: string, reportTurnId: string) {
+    this.store.write(() => this.store.lanes.saveHeard(laneId, reportTurnId));
+  }
+
+  // On every store change, each report nobody has heard goes to the chat that hears it now, as its next message,
+  // once that chat is idle with nothing queued. A chat whose last turn was stopped or failed is left alone.
+  private deliver() {
+    // A report is heard once the turn its message started reaches the agent. A turn refused
+    // or failed before then owes it again, unless a newer report of that lane came meanwhile. With no receipt left to
+    // tell, it counts as heard, as before.
+    for (const [laneId, { commandId, reportTurnId, sending }] of this.owed) {
+      if (sending) continue;
+      const status = this.store.receipt(commandId)?.receipt.status;
+      if (status === "accepted") continue;
+      this.owed.delete(laneId);
+      const failed = status === "rejected" || status === "outcome_unknown";
+      const link = this.store.lanes.link(laneId);
+      if (!failed) this.saveHeard(laneId, reportTurnId);
+      else if (link?.reportTurnId === reportTurnId && link.heardTurnId !== reportTurnId) this.unheard.add(laneId);
+    }
+    for (const laneId of this.unheard) {
+      // The report of a Codex lane whose work is being committed waits for the commit's note.
+      if (this.commits.has(laneId)) continue;
+      const link = this.store.lanes.link(laneId);
+      const facts = this.store.lanes.facts(laneId);
+      // A closed lane's report, or one heard already, is never sent.
+      const cut = this.cuts.get(laneId);
+      // A report with no STATUS line is passed on only for its known failure or restart cut.
+      if (!link || link.heardTurnId === link.reportTurnId || facts?.closed !== false
+        || (link.reportLine === null && cut?.turnId !== link.reportTurnId)) {
+        this.unheard.delete(laneId);
+        continue;
+      }
+      // A newer turn of the lane has ended and its report is not saved yet. The older report waits
+      // for it, and saving it decides what is sent: the newer report, or none.
+      if (facts.turnId !== link.reportTurnId && facts.outcome !== "running" && facts.outcome !== null) continue;
+      const to = this.hears(link);
+      const agent = to && this.store.get("agent", to);
+      const sent = to ? this.wakes.get(to)?.get(laneId) ?? 0 : 0;
+      if (!agent || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId)) continue;
+      // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
+      const { outcome, turnId } = this.store.conversations.get(to) ?? {};
+      if (outcome === "failed" || outcome === "cancelled") this.tellWaiting({ sessionId: agent.sessionId, agentId: to }, turnId);
+      if (outcome === "running" || outcome === "failed" || outcome === "cancelled") continue;
+      if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
+      // Out of the set while it is sent, so the turn it starts does not send it again. A refused one goes back.
+      this.unheard.delete(laneId);
+      // The user may have given the lane more work since; the report says so.
+      const again = facts.outcome === "running" ? `\n${WORKING_AGAIN_TEXT}` : "";
+      const shown = { id: short(laneId), title: this.title(laneId), last: sent + 1 === WAKE_LIMIT };
+      const wake = link.reportLine !== null ? { ...shown, line: link.reportLine, resultPath: link.resultPath }
+        : cut ? { ...shown, cause: cut.cause } : undefined;
+      if (!wake) {
+        this.unheard.delete(laneId);
+        continue;
+      }
+      const note = this.commitNote(link);
+      const text = renderWake(wake, this.store.directory) + (note ? `\n${note}` : "") + again;
+      const commandId = reportPromptId(text);
+      const reportTurnId = link.reportTurnId!;
+      const owed = { commandId, reportTurnId, sending: true };
+      this.owed.set(laneId, owed);
+      void this.say({ sessionId: agent.sessionId, agentId: to }, text, commandId).catch(() => undefined).then((receipt) => {
+        // The turn may have answered or closed the lane already, which cleared what it owes.
+        const still = this.owed.get(laneId) === owed;
+        if (receipt?.status !== "accepted") {
+          if (still) {
+            this.owed.delete(laneId);
+            this.unheard.add(laneId);
+          }
+          return;
+        }
+        this.wakes.set(to, (this.wakes.get(to) ?? new Map<string, number>()).set(laneId, sent + 1));
+        // Its turn may have reached the agent, or failed, before this answer came.
+        owed.sending = false;
+        this.settle();
+      });
+    }
+  }
+
+  // A chat whose last turn failed or was stopped holds its reports until the user writes there. It is told so once
+  // per such turn, as a notice in the chat; a restart forgets the notice with the chat's memory, so it is told again.
+  private tellWaiting(chat: { sessionId: string; agentId: string }, turnId: string | null | undefined) {
+    if (!turnId || this.toldWaiting.get(chat.agentId) === turnId) return;
+    if (this.commands.chatNotice(chat, REPORTS_WAITING_TEXT)) this.toldWaiting.set(chat.agentId, turnId);
+  }
+
+  // The user wrote in this chat, so its lanes may wake it again.
+  userWrote(agentId: string) {
+    this.wakes.delete(agentId);
+  }
+
+  private send_(lane: Lane, text: string): Promise<Receipt> {
+    return this.say({ sessionId: lane.sessionId, agentId: lane.link.agentId }, text);
+  }
+
+  // `approvals`: a tool that needs approval asks the user in the app, as in a turn the user starts. Without it the
+  // chat denies the tool at once.
+  private async say(target: { sessionId: string; agentId: string }, text: string, commandId?: string): Promise<Receipt> {
+    const view = this.commands.chatView({ ...target, watchId: target.agentId });
+    if (!view || (view.state === "error" && !view.canRetry)) return { status: "rejected", code: "UNAVAILABLE" };
+    // The effort the chat shows (its saved setting, else the default), as a click on Send would carry.
+    const effort = this.store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
+    return this.run({ op: "chat.send", args: { ...target, generation: view.generation, text, approvals: true, effort } }, undefined, commandId);
+  }
+
+  // Checked against the wire schema, like a browser's command, so a contract change fails here and not silently.
+  private run(command: { op: Command["op"]; args: unknown }, hooks?: Pick<CommandContext, "admit" | "opened">,
+    commandId: string = Bun.randomUUIDv7()): Promise<Receipt> {
+    return this.commands.run(v.parse(CommandSchema, { type: "command", requestId: "lanes", commandId,
+      serverLaunchId: this.launchId, ...command }), { ...context, ...hooks });
+  }
+
+  private async workspace(projectRoot: string, leadRoot: string, worktree: StartArgs["worktree"]):
+    Promise<{ args: { worktreeRoot?: string; workspace?: { kind: "new_worktree" } } } | { error: string }> {
+    if (worktree === "here") return { args: leadRoot === projectRoot ? {} : { worktreeRoot: leadRoot } };
+    if (worktree && worktree !== "new") {
+      return isAbsolute(worktree) ? { args: { worktreeRoot: worktree } } : { error: "--worktree takes new or an absolute path" };
+    }
+    const probe = await this.commands.probeFolder(projectRoot);
+    if (probe.state !== "repo") {
+      if (worktree === "new") return { error: "this project is not a git repository: pass --here" };
+      return { error: "this project is not a git repository, so a lane cannot get its own worktree: pass --here" };
+    }
+    return { args: { workspace: { kind: "new_worktree" as const } } };
+  }
+
+  private title(agentId: string | null) {
+    const agent = agentId ? this.store.get("agent", agentId) : undefined;
+    return (agent && this.store.get("session", agent.sessionId)?.title) ?? "unknown";
+  }
+
+  private wake() {
+    for (const waiter of [...this.waiters]) waiter();
+  }
+
+  private changed(ms: number) {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(ms, 0));
+      this.waiters.add(done);
+    });
+  }
+}
+
+// A lane's first message for a task file.
+function fileTask(path: string) { return `Start the task in ${path}.`; }
+
+function short(id: string) { return id.slice(0, 8); }
+
+// True when `work` settles within `ms`; false when the time runs out first (the work goes on in the background).
+async function within(work: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(ms, 0)); });
+  try {
+    return await Promise.race([work.then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// A lane's link goes only when the user makes it project lead; a call in flight on it then ends cleanly.
+function promoted(lane: Lane): AgentReply {
+  return fail("NOT_FOUND", `lane ${short(lane.link.agentId)} is no longer a lane: it was made project lead`);
+}
+
+function notLead(): AgentReply {
+  return fail("NOT_LEAD", "not lead: only this project's lead, and a Claude lane it started, may use lane commands");
+}
+
+// Why a card's lane chat did not open, in the user's words; undefined when the lane command's own text says it.
+function refusedOpen(receipt: Receipt | undefined): string | undefined {
+  switch (receipt?.code) {
+    case "WORKTREE_FAILED": return `the worktree could not be made${receipt.detail ? ` (${receipt.detail})` : ""}`;
+    case "NOT_FOUND": case "FORBIDDEN": return "that worktree is not available";
+    case "CAPACITY": return "too many chats are open";
+    case "UNAVAILABLE": return "the agent is not available";
+  }
+}
+
+// A refused model or effort names the command's flags; a card has fields.
+function cardWords(text: string) { return text.replace(/--(model|effort)\b/gu, "$1"); }
+
+// A receipt's detail is one short line.
+function oneLine(text: string) {
+  return text.toWellFormed().replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 240).toWellFormed();
+}
+
+function failed(text: string, receipt: Receipt): AgentReply {
+  return fail("FAILED", `${text}${receipt.code ? ` (${receipt.code}${receipt.detail ? `: ${receipt.detail}` : ""})` : ""}`);
+}
+
+// A lane its starter did not name is titled by its task: the task file's name without its extension, or the first six words of its
+// message. The role is not repeated here; the Inbox tag, the Lanes view and the lane commands show it.
+function laneTitle(task: string | undefined, first: string) {
+  const words = task ? basename(task, extname(task)) : first.replace(/\s+/gu, " ").trim().split(" ").slice(0, 6).join(" ");
+  return (words || "lane").slice(0, 80);
+}
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// How many files the commit changed and added, and the first added ones (already escaped).
+function filesNote({ files, added, deleted, names }: { files: number; added: number; deleted: number; names: string[] }) {
+  const changed = `${files} ${files === 1 ? "file" : "files"}`;
+  const fresh = added ? `, ${added} new (${names.join(", ")}${added > names.length ? ", …" : ""})` : "";
+  // A deletion is said, so a branch moved under the lane shows what the commit undoes.
+  return `${changed}${fresh}${deleted ? `, ${deleted} deleted` : ""}`;
+}

@@ -1,0 +1,220 @@
+import * as v from "valibot";
+import {
+  CHAT_APPROVAL_FILE_BYTES, CHAT_APPROVAL_PAGE_UNITS, ChatApprovalSummarySchema,
+  type ChatApprovalPage, type ChatApprovalRequest, type ChatApprovalSummary, type ChatEntryApproval,
+} from "../../../../../packages/contracts/src/index.ts";
+import type { PlanFile } from "./plan-file.ts";
+
+export const APPROVAL_BYTES = 8 * 1024;
+const FILE_UNITS = 128 * 1024;
+const AGENT_DESCRIPTION_UNITS = 80;
+export const TOOL_DECLINED = "The user declined this tool call.";
+export const APPROVAL_ENDED = "The tool approval ended before the user answered.";
+export const PLAN_EXIT_TOOL = "ExitPlanMode";
+
+type BodyField = ChatApprovalPage["field"];
+type FileBody = Partial<Record<BodyField, string>>;
+type Review = Extract<ChatApprovalRequest, { reviewable: true }>;
+type Fallback = Extract<ChatApprovalRequest, { reviewable: false }>;
+type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent">;
+export type ApprovalBody = ApprovalContext & (
+  Pick<Review, "reviewable" | "summary" | "actions"> |
+  Pick<Fallback, "reviewable" | "cause" | "excerpt" | "actions">
+);
+type ReviewDetails = { summary: ChatApprovalSummary; file?: FileBody };
+type ReviewCause = Fallback["cause"];
+
+// Keep tabs, LF and CRLF, and reject characters and mark runs that can obscure plain text.
+const unsafe = /[^\P{Cc}\n\t\r]|\r(?!\n)|[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]|\p{M}{4,}/u;
+const unsafeFieldCodePoint = /[\p{Co}\p{Cn}]/u;
+// Mask emoji only for the file-body safety check. The original text is kept for review and approval.
+const emojiElement = String.raw`(?:\p{Extended_Pictographic}|\p{Emoji_Modifier_Base})(?:\uFE0F|\p{Emoji_Modifier})?`;
+const emojiSequences = new RegExp([
+  emojiElement + String.raw`(?:\u200D` + emojiElement + ")+",
+  // The three emoji subdivision flags: England (gbeng), Scotland (gbsct), Wales (gbwls).
+  String.raw`\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}`,
+  String.raw`[#*0-9]\uFE0F\u20E3|\p{Extended_Pictographic}\uFE0F`,
+].join("|"), "gu");
+const agentIdPattern = /^[a-zA-Z0-9_-]{1,128}$/u;
+const optionalText = v.optional(v.string());
+const optionalFlag = v.optional(v.boolean());
+// The SDK supplies only an agent ID in this callback. Known presentation hints and
+// permission suggestions are transport metadata. They never change the input or the decision.
+const callbackMetadata = v.strictObject({
+  signal: v.optional(v.instance(AbortSignal)), toolUseID: optionalText, requestId: optionalText,
+  decisionReason: optionalText, blockedPath: optionalText, agentID: v.optional(v.pipe(v.string(), v.regex(agentIdPattern))),
+  title: optionalText, displayName: optionalText, description: optionalText, decisionReasonType: optionalText,
+  defaultToNo: optionalFlag, suppressAlwaysAllowRule: optionalFlag,
+  // Whether an app may answer this ask by itself. Lanehouse never does: a person always decides.
+  serverPolicyAskOnly: optionalFlag,
+  decisionReasonCode: optionalText, managedRulesOnly: optionalFlag, requiresUserInteraction: optionalFlag,
+  suggestions: v.optional(v.array(v.unknown())),
+  matchedAskRule: v.optional(v.strictObject({ source: v.string(), toolName: v.string(), ruleContent: optionalText })),
+});
+const toolFields = {
+  Bash: ["command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox"],
+  Edit: ["file_path", "old_string", "new_string", "replace_all"],
+  Write: ["file_path", "content"],
+  WebFetch: ["url", "prompt", "offset"],
+  [PLAN_EXIT_TOOL]: ["plan", "planFilePath", "allowedPrompts"],
+};
+
+export function isReviewableApprovalTool(tool: string): tool is keyof typeof toolFields {
+  return Object.hasOwn(toolFields, tool);
+}
+
+export function approvalSubagent(agentID: unknown) {
+  return typeof agentID === "string" && agentIdPattern.test(agentID) ? agentID : undefined;
+}
+
+export function approvalToolName(toolName: string) {
+  return toolName.trim() && safeOptional(toolName, 128, true) ? toolName : "Tool";
+}
+
+export function approvalReview(toolName: string, input: Record<string, unknown>, metadata: Record<string, unknown>,
+  planFile?: PlanFile): { body: ApprovalBody; file?: FileBody } {
+  const tool = approvalToolName(toolName);
+  const checked = v.safeParse(callbackMetadata, metadata);
+  const { decisionReason: reason, blockedPath, agentID } = metadata;
+  const subagent = approvalSubagent(agentID);
+  const details = tool !== toolName || !checked.success || !safeOptional(reason, 512) ||
+      (tool === PLAN_EXIT_TOOL && subagent !== undefined) ||
+      // On a plan it only says that the user answers. Elsewhere it can stand for a warning that a card would hide.
+      (metadata.requiresUserInteraction === true && tool !== PLAN_EXIT_TOOL) ||
+      !safeOptional(blockedPath, 1024, true) ? "unsupported_input" : review(toolName, input, planFile);
+  const common = { tool, ...(typeof reason === "string" && reason && safeOptional(reason, 512) && { reason }),
+    ...(typeof blockedPath === "string" && blockedPath && safeOptional(blockedPath, 1024, true) && { blockedPath }),
+    ...(subagent && { subagent }) };
+  const excerpt = approvalExcerpt(input);
+  if (typeof details === "string") {
+    return { body: fallback(common, details, excerpt) };
+  }
+  const body: ApprovalBody = { ...common, reviewable: true, summary: details.summary, actions: ["allow_once", "deny"] };
+  return { body, file: details.file };
+}
+
+export function fallback(
+  common: ApprovalContext, cause: ReviewCause, excerpt?: string,
+): ApprovalBody {
+  const { tool, reason, blockedPath, subagent } = common;
+  return { tool, reason, blockedPath, ...(subagent && { subagent }), reviewable: false, cause,
+    ...(excerpt && { excerpt }), actions: ["deny", "open_terminal"] };
+}
+
+export function hasInlinePlan(input: Record<string, unknown>) {
+  return typeof input.plan === "string" && !!input.plan.trim();
+}
+
+function review(tool: string, input: Record<string, unknown>, planFile?: PlanFile): ReviewDetails | ReviewCause {
+  const fields = isReviewableApprovalTool(tool) ? toolFields[tool] : undefined;
+  if (!fields || Object.keys(input).some((key) => !fields.includes(key))) return "unsupported_input";
+
+  if (tool === PLAN_EXIT_TOOL) {
+    const { planFilePath, allowedPrompts } = input;
+    // Claude Code can send no plan text and keep the plan in its plan file; the runtime reads it safely.
+    const inline = hasInlinePlan(input);
+    if (input.plan !== undefined && typeof input.plan !== "string") return "unsupported_input";
+    if (!inline && planFile === "too_large") return "too_large";
+    const plan = inline ? input.plan : planFile !== "too_large" ? planFile?.plan : undefined;
+    if (typeof plan !== "string" || !plan.trim() || !safeOptional(planFilePath, 1024, true) ||
+        // allowedPrompts is passed back as asked, so a plan card is shown only when it grants nothing.
+        (allowedPrompts !== undefined && (!Array.isArray(allowedPrompts) || allowedPrompts.length > 0))) {
+      return "unsupported_input";
+    }
+    const invalid = fileInvalid([plan]);
+    if (invalid) return invalid;
+    return { summary: { kind: "plan", plan: filePart(plan) }, file: { plan } };
+  }
+
+  if (tool === "Bash" || tool === "WebFetch") {
+    const { command, description, timeout, run_in_background, dangerouslyDisableSandbox, url, prompt, offset } = input;
+    if ([command, url, prompt].some((value) => typeof value === "string" && value.length > 4096)) return "too_large";
+    const checked = v.safeParse(ChatApprovalSummarySchema, tool === "Bash"
+      ? { kind: "command", command, description, timeoutMs: timeout, background: run_in_background,
+        sandboxDisabled: dangerouslyDisableSandbox }
+      : { kind: "url", url, prompt, offset });
+    if (!checked.success || ![command, description, url, prompt].every((value) => safeOptional(value, 4096)) ||
+        (checked.output.kind === "command" && !checked.output.command.trim()) ||
+        (checked.output.kind === "url" && !httpUrl(checked.output.url))) return "unsupported_input";
+    return { summary: checked.output };
+  }
+
+  const { file_path: path, old_string: oldText, new_string: newText, replace_all: replaceAll, content } = input;
+  if (typeof path !== "string" || !path.startsWith("/") || !safeOptional(path, 1024, true)) return "unsupported_input";
+  if (tool === "Write") {
+    if (typeof content !== "string") return "unsupported_input";
+    const invalid = fileInvalid([content]);
+    if (invalid) return invalid;
+    return { summary: { kind: "file_write", path, content: filePart(content) }, file: { content } };
+  }
+  if (typeof oldText !== "string" || typeof newText !== "string" ||
+      (replaceAll !== undefined && typeof replaceAll !== "boolean")) return "unsupported_input";
+  const invalid = fileInvalid([oldText, newText]);
+  if (invalid) return invalid;
+  return { summary: { kind: "file_edit", path, oldText: filePart(oldText), newText: filePart(newText), replaceAll },
+    file: { oldText, newText } };
+}
+
+function safeOptional(value: unknown, max: number, singleLine = false) {
+  return value === undefined || (typeof value === "string" && value.length <= max &&
+    !unsafe.test(value) && !unsafeFieldCodePoint.test(value) && (!singleLine || !/[\t\n\r]/u.test(value)));
+}
+
+function httpUrl(text: string) {
+  if (!/^https?:\/\//iu.test(text) || /\s/u.test(text)) return false;
+  try { return !!new URL(text).hostname; } catch { return false; }
+}
+
+function fileInvalid(parts: string[]): ReviewCause | undefined {
+  // Across four asks and eight live children, file-body data is bounded by 8 MiB
+  // at two bytes per UTF-16 unit. The SDK has already parsed the incoming strings.
+  if (parts.reduce((size, part) => size + part.length, 0) > FILE_UNITS ||
+      parts.reduce((size, part) => size + Buffer.byteLength(part), 0) > CHAT_APPROVAL_FILE_BYTES) return "too_large";
+  if (parts.some((part) => unsafe.test(part) && unsafe.test(part.replace(emojiSequences, "⭐")))) return "unsupported_input";
+}
+
+function filePart(text: string) {
+  return { bytes: Buffer.byteLength(text), units: text.length, excerpt: text.slice(0, boundary(text, 400)) };
+}
+
+function boundary(text: string, offset: number) {
+  const char = text.charCodeAt(offset);
+  return char >= 0xdc00 && char <= 0xdfff ? offset - 1 : offset;
+}
+
+export function approvalExcerpt(input: Record<string, unknown>) {
+  const candidate = [input.command, input.file_path, input.url].find((value) => typeof value === "string");
+  if (typeof candidate !== "string" || !candidate.length) return;
+  const excerpt = candidate.slice(0, boundary(candidate, 400));
+  if (safeOptional(excerpt, 400)) return excerpt;
+}
+
+export function isAgentTool(tool: string) {
+  return tool === "Agent" || tool === "Task";
+}
+
+export function agentToolDescription(value: unknown) {
+  if (typeof value !== "string") return;
+  const description = value.trim().replace(/\s+/gu, " ");
+  if (!description) return;
+  if (description.length <= AGENT_DESCRIPTION_UNITS) return description;
+  return description.slice(0, boundary(description, AGENT_DESCRIPTION_UNITS - 1)) + "…";
+}
+
+export function approvalRow(tool: string, input: Record<string, unknown>, state: ChatEntryApproval["state"]): ChatEntryApproval {
+  if (isAgentTool(tool)) {
+    const summary = agentToolDescription(input.description);
+    return { tool, state, ...(summary && safeOptional(summary, AGENT_DESCRIPTION_UNITS, true) && { summary }) };
+  }
+  const candidate = [input.command, input.file_path, input.url].find((value) => typeof value === "string");
+  const summary = approvalExcerpt(input);
+  return { tool, state, ...(summary !== undefined && { summary }),
+    ...(typeof candidate === "string" && candidate.length !== summary?.length && { shortened: true as const }) };
+}
+
+export function approvalPageText(file: FileBody | undefined, field: BodyField, offset: number) {
+  const value = file?.[field];
+  if (value === undefined || offset > value.length || boundary(value, offset) !== offset) return;
+  const end = boundary(value, Math.min(value.length, offset + CHAT_APPROVAL_PAGE_UNITS));
+  return { text: value.slice(offset, end), ...(end < value.length && { nextOffset: end }) };
+}

@@ -1,0 +1,1902 @@
+import type { CanUseTool, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  ChatAuth, ChatModel, ChatPeekSummary, ChatUsage, ChatView,
+  ChatCommandCatalog, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
+} from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, CLAUDE_CHAT_DEFAULT, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
+import type { StateStore } from "../../store.ts";
+import { isWorkspaceCwd } from "../../workspace.ts";
+import type { Binding, BindingStopReason, CurrentBinding } from "../conversation-state.ts";
+import { ChatCore, beforeSegment, bindingStopMessage, earliestOrigin, jsonSize, PENDING_REQUEST_BYTES,
+  previousCut, publicRequests, reject, segmentBoundary, segmentTail, targetIds, uncertain, VIEW_BYTES, viewEntries,
+  type Answer, type ApprovalDetail, type Ask as CoreAsk, type AskState, type Decide, type FreshContext, type HistoryCut,
+  type Room as CoreRoom, type Send, type SendAttempt, type Target, type Turn, type Workspace,
+} from "../chat-core.ts";
+import type { AuthStatus, ChatClock, ClaudePort, QueryHandle } from "./port.ts";
+import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_COMMANDS, providerCatalog, queryCatalogMetadata,
+  selectedProviderModel, WorkspaceCommandCatalog, type ClaudeModelCatalog } from "./command-catalog.ts";
+import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
+import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
+import { chatPermissionMode } from "./settings.ts";
+import { APPROVAL_BYTES, APPROVAL_ENDED, TOOL_DECLINED, approvalExcerpt, approvalReview, approvalRow, approvalSubagent,
+  fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
+import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
+import { windowKey } from "./compact-settings.ts";
+import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
+import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
+import { hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
+
+const WARM_SLOTS = 4;
+// Chats waiting on a question leave the warm slots; this ceiling bounds all live children.
+const PROCESS_CEILING = 8;
+const MAX_ASKS = 4;
+const IDLE_MS = 300_000;
+// Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
+const COMPACT_SHARE = 0.8;
+const MIN_COMPACT_WINDOW = 100_000;
+// Push to init covers process boot, MCP start-up and the user's prompt hooks. Boot gets five
+// minutes because it can take about a minute on a heavily loaded host; the CLI waits up to 30 s
+// per MCP server and a prompt hook may run for 60 s. Meanwhile the prompt row shows "Pending", the
+// chat shows "working" and Stop stays available. A started lifecycle frame ends this budget early.
+export const STARTUP_MS = 300_000;
+const TURN_IDLE_MS = 600_000;
+// A warm or freshly initialized provider must show delivery evidence for a prompt this soon.
+const DELIVERY_MS = 15_000;
+const STARTUP_STDERR_CHARS = 4096;
+const REASON_CHARS = 300;
+const NOT_SENT = "Not sent: Claude's prompt check stopped this message before it reached the model. Your draft was kept.";
+const NEVER_STARTED = "Claude acknowledged this message but never started a turn for it. It may not have been sent. Send it again to retry.";
+const CONFIGURE_MS = 10_000;
+const HISTORY_MESSAGES = 24;
+const EXIT_UNCONFIRMED = "Claude's exit could not be confirmed. Restart Lanehouse before sending again.";
+const RESTART_FAILED = "Claude could not restart to apply the new compaction window: its exit could not be confirmed. "
+  + "Restart Lanehouse before sending again.";
+const EFFORT_RESTART_FAILED = "Claude could not restart to apply this chat's effort level: its exit could not be confirmed. "
+  + "Restart Lanehouse before sending again.";
+// Shown, never sent: a restart to Claude Code's own level would drop the model typed with /model.
+const EFFORT_AFTER_MODEL = "Effort Default needs Claude to restart, which would undo the model you chose with /model. " +
+  "Choose the model in the menu, then send. Your draft was kept.";
+const EFFORT_BUSY = "Effort Default needs Claude to restart, which would end its background work. " +
+  "Send again when it finishes. Your draft was kept.";
+// Claude Code's own model is the one its settings name. A running CLI asked for "the default
+// model" (setModel with none) runs the SDK's built-in default instead, so going back to it restarts the CLI.
+const MODEL_RESTART_FAILED = "Claude could not restart to go back to Claude Code's own model: its exit could not be " +
+  "confirmed. Restart Lanehouse before sending again.";
+const MODEL_AFTER_TYPED = "Going back to Claude Code's own model needs Claude to restart, which would undo the model you " +
+  "chose with /model. Choose the model in the menu, then send. Your draft was kept.";
+const MODEL_BUSY = "Going back to Claude Code's own model needs Claude to restart, which would end its background work. " +
+  "Send again when it finishes. Your draft was kept.";
+// The CLI's own turn (after a task reported back) is not background work; say what a restart would stop.
+const MODEL_OWN_TURN = "Going back to Claude Code's own model needs Claude to restart, which would stop the turn it is " +
+  "running on its own. Send again when it finishes. Your draft was kept.";
+const effortUnconfirmed = (level: EffortLevel) => `The model you chose with /model may not take ${level} effort. ` +
+  "Choose the model in the menu, or choose effort Default. Your draft was kept.";
+const modelChanged = (model: string, level: EffortLevel) => `The chat's model changed to ${model}, which does not take ` +
+  `${level} effort. Check the effort in the menu, then send again. Your draft was kept.`;
+const effortUnlisted = (level: EffortLevel) => `Claude's model list has not loaded, so ${level} effort cannot be ` +
+  "confirmed for this chat. Send again once the menu shows the levels, or choose effort Default. Your draft was kept.";
+const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
+const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
+const DENIAL = "Approving tools is unavailable in the app. Open terminal starts a project shell.";
+const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
+const APPROVAL_TOO_LARGE = "This tool request is too large to approve here.";
+const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Open terminal to continue there.";
+const ASK_ENDED = "The question was withdrawn before the user answered.";
+type CommandWatch = Target & { watchId: string };
+type Configure = Extract<Command, { op: "chat.configure" }>["args"];
+type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
+type Callback = Parameters<CanUseTool>[2];
+type Room = CoreRoom<Runtime, PermissionResult>;
+type Ask = CoreAsk<Runtime, PermissionResult>;
+type Runtime = {
+  input: PromptInput;
+  abort: AbortController;
+  handle?: QueryHandle;
+  startup: {
+    exited: PromiseWithResolvers<boolean>;
+    stderr: string;
+    missing: boolean;
+  };
+  initialized: boolean;
+  model?: string;
+  modelNeedsApply?: boolean;
+  // The model's context window reported by this runtime's last result, for the current model.
+  window?: number;
+  // The canonical name of the model that window was measured on, which user modelSettings are keyed by.
+  windowModel?: string;
+  // The autoCompactWindow this CLI was started with. A running CLI does not take a new one (CLI 2.1.337).
+  compactWindow?: number;
+  // The effort level this CLI was started with or last took live. Undefined: Claude Code's own setting.
+  effort?: EffortLevel;
+  // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
+  // so the retry applies it again. The mode works the same way through permissionMode = undefined.
+  effortNeedsApply?: boolean;
+  // The model the last reply came from, cleared by a typed /model until a reply names the new one.
+  answeredModel?: string;
+  // Background tasks of this CLI: the latest background_tasks_changed level, and backgrounded tasks not yet
+  // settled by their task_notification or a final task_updated (an empty level can come before it).
+  backgroundLevel: Set<string>;
+  backgroundOpen: Set<string>;
+  // The CLI's own session_state (running and requires_action are busy until idle), and a turn open since its
+  // init or a task report, until its result: the CLI runs turns of its own, with no prompt from Lanehouse.
+  cliState?: string;
+  reporting?: boolean;
+  // The last context reading said auto-compact is off: no window applies, so none is worth a restart.
+  autoCompactOff?: boolean;
+  // The account this CLI was started under, which its measured window is saved for.
+  account: string;
+  permissionMode?: string;
+  models?: ClaudeModelCatalog | null;
+  cancelModelDiscovery?: () => void;
+  catalog?: ChatCommandCatalog;
+  commandUpdate?: ChatCommandCatalog;
+  // The CLI has sent a command_lifecycle frame for one of this runtime's prompts.
+  lifecycle?: boolean;
+  lastUsed: number;
+  timeout?: () => void;
+  closing?: Promise<void>;
+  interrupted?: boolean;
+  // The CLI accepts annotations[question].unanswered on an answer.
+  unanswered?: boolean;
+};
+
+// The Claude driver of the chat core: the Claude Agent SDK's query, its frames, hooks and transcript.
+export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
+  protected readonly profile = "conversation";
+  private readonly catalogs: WorkspaceCommandCatalog;
+  private reported?: ClaudeModelCatalog;
+  private readonly roles: RoleNotices;
+  // laneOpened: a lane's checked model list, until a list of its own is reported.
+  private readonly laneLists = new Map<string, ClaudeModelCatalog>();
+
+  constructor(
+    store: StateStore,
+    private readonly port: ClaudePort,
+    clock: ChatClock,
+    workspace: (target: Target) => Workspace | undefined,
+    verifyWorkspace: (cwd: string) => Promise<boolean>,
+    recoveryBlocked?: () => boolean,
+    // A chat whose worktree Remove is deleting: nothing new starts there, queued messages included.
+    sessionBlocked?: (sessionId: string) => boolean,
+  ) {
+    super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
+    this.catalogs = new WorkspaceCommandCatalog(port, clock, (reserved) => this.hasSpace("probe", reserved));
+    this.roles = new RoleNotices(store);
+  }
+
+  protected available() {
+    return this.port.available();
+  }
+
+  protected hasSavedPrompt(binding: Binding, cwd: string) {
+    return hasSavedEcho(this.port, binding, cwd);
+  }
+
+  protected historyExists(binding: CurrentBinding, cwd: string) {
+    return locateHistory(this.port, binding, cwd);
+  }
+
+  protected terminalLaunch(nativeId: string) {
+    return this.port.terminalResume(nativeId);
+  }
+
+  // Whether a known model list lacks a model id (no list known anywhere: false).
+  modelUnlisted(cwd: string, id: string) {
+    const catalog = this.catalogs.models(cwd) ?? this.reported ?? this.catalogs.anyModels();
+    return !!catalog && !catalog.full.some(({ model }) => model.id === id);
+  }
+
+  // A chat saved on Lanehouse's default model whose model list turns out not to have it (another provider's
+  // ids) falls back to Claude Code's own model and level, for good, so no send is refused for a model it never chose.
+  private settledSettings(room: Room, cwd: string, sessionId: string): ChatSettings | undefined {
+    const session = this.store.get("session", sessionId);
+    const saved = session?.chatSettings;
+    if (!session || saved?.model !== CLAUDE_CHAT_DEFAULT.model) return saved;
+    const catalog = this.availableModels(room, cwd);
+    if (!catalog || catalog.full.some(({ model }) => model.id === saved.model)) return saved;
+    const { model: _model, effort: _effort, ...rest } = saved;
+    const settings = Object.keys(rest).length ? rest : undefined;
+    this.store.write(() => this.store.put({ entity: "session", value: { ...session, chatSettings: settings } }));
+    return settings;
+  }
+
+  protected viewSettings(room: Room, cwd: string, sessionId: string) {
+    const catalog = this.availableModels(room, cwd);
+    const savedSettings = this.settledSettings(room, cwd, sessionId);
+    const selected = selectedProviderModel(catalog, savedSettings?.model);
+    // A named model says its window once this account has measured it ("Opus 5.5 1M"). Claude Code's own
+    // model ("default") does not: the list's resolved Default is not always the model it runs.
+    const withWindow = <M extends ChatModel>(model: M): M => {
+      const resolved = model.id === "default" ? undefined : resolvedModel(catalog, model.id);
+      const window = resolved === undefined ? undefined : this.store.conversations.modelWindow(room.account ?? "", resolved);
+      return window ? { ...model, label: windowLabel(model.label, window) } : model;
+    };
+    const models = catalog?.latest.map(withWindow) ?? this.emptyModelChoices(room, cwd);
+    const selectedModel = selected && withWindow(selected);
+    const settings = savedSettings?.mode === "auto"
+      ? { ...savedSettings, mode: chatPermissionMode(savedSettings, selectedModel) } : savedSettings;
+    return { models, selectedModel, settings };
+  }
+
+  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>) {
+    const mapped = replyAnswers(ask.held, reply, !!ask.runtime.unanswered);
+    if (mapped === "INVALID_COMMAND") return mapped;
+    const result: PermissionResult = { behavior: "allow", updatedInput: {
+      questions: ask.input.questions, answers: mapped.answers, ...(mapped.annotations && { annotations: mapped.annotations }),
+    } };
+    return { result, items: mapped.items };
+  }
+
+  protected endResult(ask: Ask, state: AskState): PermissionResult {
+    return state === "declined" ? { behavior: "deny", message: DECLINED }
+      : ask.kind === "approval" ? { behavior: "deny", message: APPROVAL_ENDED, toolUseID: ask.toolUseID, interrupt: true }
+      : { behavior: "deny", message: ASK_ENDED, interrupt: true };
+  }
+
+  protected endingResult(room: Room, ask: Ask, turn: Turn, source?: "lost" | "result"): PermissionResult | undefined {
+    if (source === "result" && ask.kind === "approval" && ask.fromSubagent) {
+      room.timeline.notice(SUBAGENT_ENDED, turn.id);
+      return { behavior: "deny", message: SUBAGENT_ENDED, toolUseID: ask.toolUseID, interrupt: true };
+    }
+  }
+
+  protected stopRuntime(room: Room & { turn: Turn }, turn: Turn, runtime: Runtime | undefined, force: boolean | undefined) {
+    if (!runtime?.handle) {
+      this.finish(room, "cancelled", reject("UNAVAILABLE"));
+    } else if (!turn.submitted || !runtime.initialized || force || (turn.queued && !turn.confirmed)) {
+      // A queued prompt is not stopped by an interrupt: the CLI aborts only its own turn and then starts the
+      // prompt. Closing the CLI before it starts the prompt keeps it out of the transcript.
+      void this.closeInterrupted(room, runtime, turn);
+    } else {
+      try {
+        void runtime.handle.interrupt().catch(() => this.unconfirmedInterrupt(room, turn));
+      } catch {
+        this.unconfirmedInterrupt(room, turn);
+      }
+    }
+  }
+
+  protected forgetSession(sessionId: string) {
+    for (const agentId of this.laneLists.keys()) {
+      if (this.store.get("agent", agentId)?.sessionId === sessionId) this.laneLists.delete(agentId);
+    }
+  }
+
+  protected forgetWorkspace(cwd: string) {
+    this.catalogs.forget(cwd);
+  }
+
+  protected closeDriver() {
+    return this.catalogs.close();
+  }
+
+  commandCatalog(target: Target) {
+    const space = this.workspace(target);
+    const room = space && this.rooms.get(space.agent.id);
+    if (!space || !room || this.closed || room.binding.stopped || this.recoveryBlocked?.() || !this.port.available()) {
+      return FAILED_COMMANDS;
+    }
+    const live = room.runtime && !room.runtime.closing ? room.runtime.catalog : undefined;
+    return live ?? this.catalogs.get(space.cwd) ?? LOADING_COMMANDS;
+  }
+
+  async verifyCommandTarget(target: Target, probeCwd?: string) {
+    const space = this.workspace(target);
+    if (!space || this.closed || (probeCwd !== undefined && probeCwd !== space.cwd)) return false;
+    if (!await this.verifyWorkspace(space.cwd).catch(() => false)) {
+      // A probe discovering an invalid path must publish failure instead of cancelling itself.
+      this.catalogs.forget(space.cwd, probeCwd === undefined);
+      return false;
+    }
+    return !this.closed && this.workspace(target)?.cwd === space.cwd;
+  }
+
+  requestCommands(target: CommandWatch, order: number, refresh?: boolean) {
+    const space = this.workspace(target);
+    const room = space && this.rooms.get(space.agent.id);
+    if (!space || !room) return;
+    const eligible = () => !this.closed && !room.runtime && room.owner?.state === "conversation"
+      && !room.binding.stopped && !this.recoveryBlocked?.() && this.port.available()
+      && this.workspace(target)?.cwd === space.cwd;
+    if (!eligible()) return;
+    room.cwd = space.cwd;
+    this.catalogs.request(target, {
+      cwd: space.cwd, order, refresh, eligible,
+      verify: () => this.verifyCommandTarget(target, space.cwd),
+    });
+  }
+
+  pumpCommands() {
+    this.catalogs.pump();
+  }
+
+  unwatchCommands(target: CommandWatch) {
+    this.catalogs.unwatch(target);
+  }
+
+  protected async verifiedPeekHistory(binding: Binding, cwd: string): Promise<ChatPeekSummary> {
+    try {
+      if (this.port.available() && await this.verifyWorkspace(cwd)) {
+        const summary = await readPeekHistory(this.port, binding, cwd);
+        if (await this.verifyWorkspace(cwd)) return summary;
+      }
+    } catch {
+      // Provider errors may include path or transcript data.
+    }
+    return { state: "unavailable", reason: "HISTORY_UNAVAILABLE" };
+  }
+
+  protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, cwd: string) {
+    if (cut.boundary) {
+      const boundary = segmentBoundary(binding);
+      return { entries: boundary ? [boundary] : [], before: previousCut(binding) };
+    }
+    if (!cut.at) {
+      const timeline = await this.readArchive(binding, cwd);
+      if (timeline) return segmentTail(timeline, binding, VIEW_BYTES);
+      return;
+    }
+
+    try {
+      if (!await locateHistory(this.port, binding, cwd)) return;
+      const anchor = "entryId" in cut.at ? await this.resolveHistoryAnchor(binding, cut.at.entryId, cwd) : cut.at;
+      if (!anchor) return;
+      const start = Math.max(0, anchor.offset - HISTORY_MESSAGES);
+      const saved = await this.port.history.messages(binding.nativeId, cwd, { offset: start, limit: anchor.offset - start + 1 });
+      const last = saved.at(-1);
+      if (last?.uuid !== anchor.uuid || last.session_id !== binding.nativeId) return;
+      const page = projectHistory(saved, start, binding, this.clock.now,
+        (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
+        (ids) => this.store.conversations.approvals(binding, ids));
+      const boundary = start === 0 ? segmentBoundary(binding) : undefined;
+      const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
+      const first = earliestOrigin(page, rendered.entries, binding);
+      const next = first && first.offset < anchor.offset ? first : saved[0] && { offset: start, uuid: saved[0].uuid };
+      return { entries: rendered.entries, before: next && next.offset > 0 ? { ordinal: binding.ordinal, at: next }
+        : beforeSegment(binding, rendered.entries) };
+    } catch {
+      return;
+    }
+  }
+
+  private async resolveHistoryAnchor(binding: CurrentBinding, entryId: string, cwd: string) {
+    const saved = await this.readSegment(binding, cwd);
+    return saved.origin(entryId) ?? saved.historyHead;
+  }
+
+  private async readArchive(binding: CurrentBinding, cwd: string) {
+    try {
+      const timeline = await this.readSegment(binding, cwd);
+      if (timeline.hasSavedHistory) return timeline;
+    } catch {
+      // Retention and workspace changes can make a previous segment unavailable.
+    }
+  }
+
+  async decide(target: Decide, isActive?: () => boolean): Promise<Receipt> {
+    const space = this.workspace(target);
+    if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) {
+      return reject("FORBIDDEN");
+    }
+    if (isActive?.() === false || this.closed || this.recoveryBlocked?.()) return reject("UNAVAILABLE");
+    const room = this.rooms.get(space.agent.id);
+    const ask = room && this.liveApproval(room, target);
+    if (!room || !ask) return reject("STALE_REQUEST");
+    const plan = ask.body.reviewable && ask.body.summary.kind === "plan";
+    const outcome = target.decision === "allow_once" ? "allowed" : "denied";
+    if (outcome === "allowed" && (!ask.body.reviewable || !ask.input)) return reject("INVALID_COMMAND");
+    if (outcome === "allowed" && ask.planUnchanged && !ask.planUnchanged()) {
+      // The CLI runs the plan file as it is at approval. Text the user did not review is never approved.
+      // The request takes a new revision so clients replace the plan card with the fallback card.
+      const revision = ask.revision + 1;
+      try {
+        this.store.write(() => this.store.put({ entity: "request", value: {
+          id: ask.id, agentId: room.binding.agentId, generation: room.generation, revision, kind: ask.kind, surface: "typed",
+        } }));
+      } catch {
+        return reject("UNAVAILABLE");
+      }
+      ask.revision = revision;
+      ask.body = fallback(ask.body, "unsupported_input");
+      ask.input = ask.file = ask.planUnchanged = undefined;
+      room.revision++;
+      return reject("STALE_REQUEST");
+    }
+    if (target.reason !== undefined && (!plan || outcome !== "denied")) return reject("INVALID_COMMAND");
+    // Save the user's decision before resolving the live callback. The subsequent tool result
+    // reports execution independently, and a reload can recover the decision without tool input.
+    try {
+      if (!this.store.write(() => {
+        if (!this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome)) return false;
+        if (plan) this.savePlanDecisionMode(target.sessionId, outcome === "allowed" ? "default" : "plan");
+        return true;
+      })) {
+        return reject("STALE_REQUEST");
+      }
+    } catch {
+      return reject("UNAVAILABLE");
+    }
+    this.settle(room, ask, outcome, outcome === "allowed"
+      ? { behavior: "allow", updatedInput: ask.input, toolUseID: ask.toolUseID,
+          ...(plan && { updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }] }) }
+      : { behavior: "deny", message: plan ? target.reason?.trim() || "The user chose to keep planning." : TOOL_DECLINED,
+          toolUseID: ask.toolUseID });
+    return { status: "applied" };
+  }
+
+  private savePlanDecisionMode(sessionId: string, mode: "default" | "plan") {
+    const session = this.store.get("session", sessionId);
+    if (!session || session.closedAt) throw new Error("Plan approval chat is unavailable");
+    if (session.chatSettings?.mode === mode) return;
+    this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode } } });
+  }
+
+  async checkFreshContext(target: FreshContext): Promise<FreshCheck> {
+    const space = this.workspace(target);
+    if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return "FORBIDDEN";
+    const binding = this.store.conversations.get(space.agent.id);
+    if (!binding) return "NOT_FOUND";
+    if (target.action === "arm" && binding.stopped) {
+      if (!this.recoverable(binding)) return "UNAVAILABLE";
+      try {
+        if (!(await this.readSegment(binding, space.cwd)).hasSavedHistory) return "UNAVAILABLE";
+      } catch {
+        return "UNAVAILABLE";
+      }
+    }
+    return { nativeId: binding.nativeId, verifiedRecovery: !!binding.stopped };
+  }
+
+  freshContext(target: FreshContext, checked?: FreshCheck) {
+    if (typeof checked === "string" || !checked) return { receipt: reject(checked ?? "UNAVAILABLE") };
+    const space = this.workspace(target);
+    const room = space && this.room(space.agent);
+    if (!room) return { receipt: reject("NOT_FOUND") };
+    this.syncOwner(room);
+    const { binding } = room;
+    if (target.action === "cancel" && target.freshIntentId !== binding.freshIntentId) {
+      return { receipt: reject("STALE_FRESH_INTENT") };
+    }
+    if (room.generation !== target.generation || checked.nativeId !== binding.nativeId) return { receipt: reject("NOT_FOUND") };
+    if (this.freshBusy(room) || room.recoveredQuestions.size) return { receipt: reject("SESSION_BUSY") };
+    // A queued message must not land in a fresh session it was not written for: remove it first.
+    if (target.action === "arm" && room.queue) return { receipt: reject("SESSION_BUSY") };
+    if (target.action === "arm" && (this.recoveryBlocked?.() || !this.port.available() ||
+        (binding.stopped && (!this.recoverable(binding) || !checked.verifiedRecovery)))) return { receipt: reject("UNAVAILABLE") };
+    const intent = target.action === "arm" ? binding.freshIntentId ?? crypto.randomUUID() : null;
+    if (intent === binding.freshIntentId) return { receipt: { status: "applied" } satisfies Receipt };
+    if (intent) this.store.conversations.armFresh(binding.agentId, intent);
+    else if (target.action === "cancel" && !this.store.conversations.cancelFresh(binding.agentId, target.freshIntentId)) {
+      return { receipt: reject("STALE_FRESH_INTENT") };
+    }
+    return { receipt: { status: "applied" } satisfies Receipt, dispatch: () => {
+      room.binding.freshIntentId = intent;
+      this.syncOwner(room);
+      room.revision++;
+    } };
+  }
+
+  // Lanes: the chat settings a new lane starts with, checked by chat.configure's rules against the lead's own
+  // list (laneModels). A flag left out takes Lanehouse's default: its model when the list has it, its level
+  // when the lane's model takes it; "default" is Claude Code's own and needs no list, and --model default keeps Claude
+  // Code's own level too. A string refuses; `models` is the list checked against, for laneOpened.
+  laneSettings(leadAgentId: string, wanted: { model?: string; effort?: SentEffort }, defaults: ChatSettings = CLAUDE_CHAT_DEFAULT):
+    { settings: ChatSettings; models?: ClaudeModelCatalog } | string {
+    const named = (value: string | undefined) => value === undefined || value === "default" ? undefined : value;
+    const model = named(wanted.model);
+    const effort = named(wanted.effort) as EffortLevel | undefined;
+    const catalog = this.laneModels(leadAgentId);
+    if ((model !== undefined || effort !== undefined) && !catalog) {
+      // Lanehouse's own default pair needs no list: a Start a lane card names it as it starts.
+      const pair = { model: model ?? (wanted.model === undefined ? defaults.model : undefined),
+        effort: effort ?? (wanted.effort === undefined && wanted.model !== "default" ? defaults.effort : undefined) };
+      if (isClaudeChatDefault(pair)) return { settings: pair };
+      return "Claude's model list has not loaded yet: try again in a moment, or start the lane without --model and --effort";
+    }
+    const settings: ChatSettings = {};
+    if (model !== undefined) {
+      if (!catalog!.full.some((entry) => entry.model.id === model)) {
+        const ids = catalog!.full.map((entry) => entry.model.id).filter((id) => id !== "default");
+        return `--model ${model} is not in Claude's model list (${ids.join(", ") || "none listed"})`;
+      }
+      settings.model = model;
+    } else if (wanted.model === undefined && defaults.model !== undefined &&
+      (!catalog || catalog.full.some((entry) => entry.model.id === defaults.model))) {
+      settings.model = defaults.model;
+    }
+    if (effort !== undefined) {
+      const selected = selectedProviderModel(catalog!, settings.model);
+      const levels = selected?.effortLevels ?? [];
+      if (!levels.includes(effort)) {
+        return `${selected?.label ?? settings.model ?? "the default model"} does not take --effort ${effort}` +
+          ` (it takes ${levels.join(", ") || "no level"})`;
+      }
+      settings.effort = effort;
+    } else if (wanted.effort === undefined && wanted.model !== "default" && defaults.effort !== undefined && (catalog
+      ? selectedProviderModel(catalog, settings.model)?.effortLevels?.includes(defaults.effort)
+      : isClaudeChatDefault({ model: settings.model, effort: defaults.effort }))) {
+      settings.effort = defaults.effort;
+    }
+    return { settings, ...(catalog && { models: catalog }) };
+  }
+
+  // A lane opened with a model or level keeps the list it was checked against until its own CLI reports one: its
+  // folder may have none yet, or a narrower cached one, and effortGate refuses a level it cannot confirm.
+  laneOpened(laneAgentId: string, models: ClaudeModelCatalog) {
+    this.laneLists.set(laneAgentId, models);
+  }
+
+  // The lead's own list: its chat's, else its workspace's cached one, so a lead with no chat open (after a restart)
+  // is still checked. Never another chat's or workspace's list.
+  private laneModels(leadAgentId: string) {
+    const agent = this.store.get("agent", leadAgentId);
+    const space = agent && this.workspace({ agentId: leadAgentId, sessionId: agent.sessionId });
+    if (!space) return;
+    const lead = this.rooms.get(leadAgentId);
+    return lead ? this.availableModels(lead, space.cwd) : this.catalogs.models(space.cwd);
+  }
+
+  // The newest list any chat's CLI reported, else one a workspace check found, so the project list can name a
+  // chat's model while that chat is closed. Absent until Claude has reported one.
+  listedModels(): ChatModel[] | undefined {
+    return (this.reported ?? this.catalogs.anyModels())?.full.map(({ model }) => model).slice(0, CHAT_MODEL_LIMIT);
+  }
+
+  // A lane made lead is an ordinary chat from then on: the list it borrowed at its start goes.
+  laneDropped(agentId: string) {
+    if (!this.laneLists.delete(agentId)) return;
+    const room = this.rooms.get(agentId);
+    if (room) room.revision++;
+  }
+
+  private availableModels(room: Room, cwd: string) {
+    const workspace = this.catalogs.models(cwd);
+    // Superseded for good once any workspace refresh completes after it was kept.
+    const retained = room.liveModels?.refreshes === this.catalogs.refreshes(cwd) ? room.liveModels.models : undefined;
+    // A lane's checked list holds until its own CLI reports one, over a cached list for its folder.
+    return room.runtime?.models ?? this.laneLists.get(room.binding.agentId) ?? retained ?? workspace;
+  }
+
+  private discoverLiveCatalog(room: Room, runtime: Runtime) {
+    if (!runtime.handle) return;
+    const current = () => room.runtime === runtime && !runtime.closing;
+    const metadata = queryCatalogMetadata(runtime.handle);
+    const cancel = runtime.cancelModelDiscovery = this.clock.after(CATALOG_DISCOVERY_MS, () => {
+      if (current()) runtime.models = null;
+    });
+    // A list that arrives after the deadline still wins over the "no list" the deadline set, and goes
+    // out at once: no other event may follow to carry it.
+    void metadata.models.then((models) => {
+      if (!current() || (runtime.models !== undefined && (runtime.models !== null || !models))) return;
+      this.store.write(() => {
+        runtime.models = models ?? null;
+        if (models) {
+          this.reported = models;
+          room.liveModels = { models, refreshes: this.catalogs.refreshes(room.cwd ?? "") };
+          this.laneLists.delete(room.binding.agentId);
+        }
+        room.revision++;
+      });
+    }).finally(cancel);
+    void metadata.commands.then((commands) => {
+      if (current() && !runtime.commandUpdate) runtime.catalog = providerCatalog(commands, "live") ?? runtime.catalog;
+    });
+  }
+
+  // The existing optional array is absent during discovery and empty after a failed lookup.
+  private emptyModelChoices(room: Room, cwd: string) {
+    if (room.binding.stopped || room.state === "error" || this.recoveryBlocked?.()) return NO_MODELS;
+    if (room.runtime) return room.runtime.models === null ? NO_MODELS : undefined;
+    const state = this.catalogs.modelDiscovery(cwd);
+    if (state === "unavailable" || (state === "idle" && room.modelDiscoveryFailed)) return NO_MODELS;
+  }
+
+  configure(target: Configure): SendAttempt {
+    const space = this.workspace(target);
+    if (!space) return { receipt: reject("FORBIDDEN") };
+    const room = this.room(space.agent);
+    const session = this.store.get("session", target.sessionId);
+    if (this.closed || !session || !room || room.generation !== target.generation) {
+      return { receipt: reject("NOT_FOUND") };
+    }
+    this.syncOwner(room);
+    if (room.owner?.state !== "conversation") return { receipt: reject("SESSION_BUSY") };
+    const catalog = this.availableModels(room, space.cwd);
+    const settings = { ...session.chatSettings };
+    if ("model" in target) {
+      if (target.model !== "default" && target.model !== settings.model &&
+          !catalog?.full.some(({ model }) => model.id === target.model)) return { receipt: reject("INVALID_COMMAND") };
+      settings.model = target.model;
+      const selected = selectedProviderModel(catalog, settings.model);
+      if (settings.mode === "auto") settings.mode = chatPermissionMode(settings, selected);
+      // The level stays when the new model takes it; otherwise the chat goes back to Claude Code's own. While the
+      // model list is unknown the saved level stays: it is not sent until the list says the model takes it.
+      if (settings.effort && catalog && !selected?.effortLevels?.includes(settings.effort)) delete settings.effort;
+    } else if ("effort" in target) {
+      if (target.effort === "default") delete settings.effort;
+      else if (!selectedProviderModel(catalog, settings.model)?.effortLevels?.includes(target.effort)) {
+        return { receipt: reject("INVALID_COMMAND") };
+      } else settings.effort = target.effort;
+    } else {
+      // Full access (`bypass`) is Codex only.
+      if (target.mode === "bypass" || (target.mode === "auto" && !selectedProviderModel(catalog, settings.model)?.supportsAutoMode)) {
+        return { receipt: reject("INVALID_COMMAND") };
+      }
+      settings.mode = target.mode;
+    }
+    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+    return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+  }
+
+  protected reserveFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
+    const { commandId } = turn;
+    turn.preparingFresh = true;
+    turn.freshAdmissionGeneration = room.generation;
+    this.store.conversations.reserveFresh(room.binding.agentId, turn.id, commandId);
+    const status = this.status("working", "lifecycle");
+    this.putStatus(room.binding.agentId, status, turn.id);
+    const receipt: Receipt = {
+      status: "accepted", result: { ...targetIds(target), turnId: turn.id, entryId: commandId },
+    };
+    return { receipt, chatTitle: turn.title, dispatch: () => {
+      room.turn = turn;
+      room.status = status;
+      room.revision++;
+      void this.activateFresh(room, target, cwd, turn, intent).catch(() => {
+        if (this.active(room, turn)) this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
+      });
+    } };
+  }
+
+  private async activateFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
+    const old = room.binding;
+    const runtime = room.runtime;
+    if (!await this.verifyWorkspace(cwd)) throw new Error("Workspace changed");
+    const auth = await this.port.auth(cwd).catch(() => UNAVAILABLE_AUTH);
+    if (!this.active(room, turn)) return;
+    if (auth.state !== "signed_in") {
+      return this.finish(room, "failed", reject(auth.state === "signed_out" ? "SIGN_IN_REQUIRED" : "UNAVAILABLE"));
+    }
+    if (!this.port.available() || this.recoveryBlocked?.()) throw new Error("Provider unavailable");
+    const saved = await this.readSegment(old, cwd).catch((error: unknown) => {
+      if (!(error instanceof MissingHistoryError)) throw error;
+    });
+    if (old.stopped && (!this.recoverable(old) || !saved?.hasSavedHistory)) throw new Error("Unverified stopped conversation");
+    // Keep a prior divider even if its first send failed, and keep a delivered segment with pruned history.
+    const archive = !!(saved?.hasSavedHistory || old.boundaryAt || old.delivered);
+    if (!this.active(room, turn) || turn.interrupt) return;
+    // Before the old CLI is released, so a refusal keeps it and the fresh-context choice; sendCold checks again
+    // before the launch. The new CLI is cold, so no warm runtime is passed.
+    const refusal = this.sendGate(room, cwd, turn);
+    if (refusal) return this.refuseTurn(room, turn, refusal);
+    if (runtime) {
+      await this.release(room, runtime, true);
+      if (room.runtime === runtime) throw new Error("Previous query did not close");
+    }
+    await this.sendCold(room, target, cwd, turn, false, () => {
+      if (this.workspace(target)?.cwd !== cwd) throw new Error("Workspace changed");
+      if (room.generation !== target.generation || room.binding !== old || room.asks.size || !this.port.available() ||
+          this.recoveryBlocked?.()) throw new Error("Binding changed");
+      const binding = this.store.write(() => this.store.conversations.rotateFresh(old, intent,
+        crypto.randomUUID(), turn.id, turn.commandId, room.timeline.timestamp(), archive));
+      if (!binding) throw new Error("Fresh reservation changed");
+      delete turn.preparingFresh;
+      room.binding = binding;
+      room.generation = crypto.randomUUID();
+      room.history = { revision: crypto.randomUUID(), cursors: new Map() };
+      this.setAuth(room, auth);
+      room.context = undefined;
+      room.usage = undefined;
+      room.message = undefined;
+      room.state = "ready";
+      room.loading = Promise.resolve();
+      if (archive) room.previous = { binding: old, timeline: saved?.hasSavedHistory ? saved : undefined };
+      room.timeline = new Timeline(this.clock.now);
+      room.timeline.user(turn.commandId, target.text, turn.id, turn.startedAt, true);
+      room.revision++;
+    });
+  }
+
+  private readSegment(binding: Binding, cwd: string) {
+    return readHistory(this.port, binding, cwd, this.clock.now,
+      (ids) => this.store.conversations.interrupted(binding.agentId, ids),
+      (ids) => this.store.conversations.approvals(binding, ids));
+  }
+
+  protected async load(room: Room, cwd: string) {
+    const history = room.history;
+    if (room.binding.stopped && room.stoppedCanResume === undefined) void this.checkStoppedSession(room, cwd);
+    if (!this.port.available()) {
+      room.state = "error";
+      room.message ??= CLAUDE_UNAVAILABLE;
+      room.revision++;
+      return;
+    }
+    try {
+      if (!await this.verifyWorkspace(cwd)) throw new Error("Workspace changed");
+      const auth = this.port.auth(cwd).catch(() => UNAVAILABLE_AUTH);
+      const timeline = await this.readSegment(room.binding, cwd).catch((error) => {
+        // A saved question can render on its own. Its answer uses the usual delivery checks.
+        if (!room.recoveredQuestions.size) throw error;
+        return new Timeline(this.clock.now);
+      });
+      const previous = room.binding.ordinal > 0
+        ? this.store.conversations.segment(room.binding.agentId, room.binding.ordinal - 1) : undefined;
+      const archived = previous && await this.readArchive(previous, cwd);
+      if (this.closed || room.history !== history) return;
+      room.previous = previous && { binding: previous, timeline: archived };
+      const pending = room.timeline.rows.find((entry) => entry.role === "user" && entry.streaming);
+      if (pending) timeline.user(pending.id, pending.text, pending.turnId, pending.at, true);
+      for (const { id, entryId, turnId, questions } of room.recoveredQuestions.values()) {
+        if (entryId) timeline.ask(entryId, {
+          requestId: id, state: "pending", items: questionItems({ questions: questions.map(({ text, header }) => ({ question: text, header })) }),
+        }, turnId);
+      }
+      room.timeline = timeline;
+      const account = await auth;
+      if (this.closed || room.history !== history) return;
+      this.setAuth(room, account);
+      room.state = room.binding.stopped ? "error" : "ready";
+      room.revision++;
+    } catch {
+      if (this.closed || room.history !== history) return;
+      room.state = "error";
+      room.revision++;
+    }
+  }
+
+  protected async send(room: Room, target: Target & { text: string }, cwd: string, turn: Turn) {
+    room.loading ??= this.load(room, cwd);
+    await room.loading;
+    if (!this.active(room, turn)) return;
+    // A send built on the default before the list showed it missing goes on Claude Code's own settings.
+    const sent = turn.settings;
+    if (sent?.model === CLAUDE_CHAT_DEFAULT.model) {
+      const settled = this.settledSettings(room, cwd, target.sessionId);
+      if (settled?.model !== CLAUDE_CHAT_DEFAULT.model) {
+        if (turn.effort === sent.effort) turn.effort = "default";
+        turn.settings = settled;
+      }
+    }
+    if (room.state === "error" || !this.workspace(target) || !await this.verifyWorkspace(cwd)) {
+      return this.finish(room, "failed", reject("UNAVAILABLE"));
+    }
+
+    if (!this.active(room, turn)) return;
+    const restart = room.runtime && this.restartFor(room, room.runtime, cwd, turn);
+    if (restart) {
+      const old = room.runtime!;
+      await this.release(room, old, true, restart);
+      if (!this.active(room, turn)) return;
+      // The old CLI did not confirm its exit and still holds the chat: the restart failed, so stop here.
+      if (room.runtime === old) return this.finish(room, "failed", reject("UNAVAILABLE"));
+    }
+    if (room.runtime) return this.sendWarm(room, room.runtime, turn, target.text, cwd);
+
+    const auth = await this.port.auth(cwd).catch(() => UNAVAILABLE_AUTH);
+    this.setAuth(room, auth);
+    room.revision++;
+    if (!this.active(room, turn)) return;
+    if (auth.state === "signed_out") return this.finish(room, "failed", reject("SIGN_IN_REQUIRED"));
+    let resume: boolean;
+    // Idle eviction and process failures can happen after the initial history read.
+    try {
+      resume = !!await locateHistory(this.port, room.binding, cwd);
+    } catch (error) {
+      if (!this.active(room, turn)) return;
+      if (error instanceof MissingHistoryError) this.dropRecovered(room, turn);
+      if (!room.recoveredQuestions.size) room.state = "error";
+      return this.finish(room, "failed", reject("UNAVAILABLE"));
+    }
+    if (turn.resumeOnly && !resume) {
+      this.dropRecovered(room, turn);
+      return this.finish(room, "failed", reject("UNAVAILABLE"));
+    }
+    await this.sendCold(room, target, cwd, turn, resume);
+  }
+
+  private async sendCold(room: Room, target: Target & { text: string }, cwd: string, turn: Turn, resume: boolean,
+    prepareFresh?: () => void) {
+    for (let attempt = 0; ; attempt++) {
+      if (!this.active(room, turn)) return;
+      const startFresh = attempt === 0 ? prepareFresh : undefined;
+      if (!startFresh && (!this.workspace(target) || !await this.verifyWorkspace(cwd))) {
+        if (this.active(room, turn)) this.finish(room, "failed", reject("FORBIDDEN"));
+        return;
+      }
+      const resumeCatalogs = startFresh && this.catalogs.pause();
+      try {
+        while (true) {
+          const foundSpace = await this.makeSpace(room, turn);
+          if (!this.active(room, turn) || (startFresh && turn.interrupt)) return;
+          if (this.hasSpace()) {
+            if (startFresh) {
+              if (!await this.verifyWorkspace(cwd)) throw new Error("Workspace changed");
+              if (!this.active(room, turn) || turn.interrupt) return;
+              if (!this.hasSpace()) continue;
+            }
+            // From here to the launch below nothing awaits, so the list checked is the one the launch meets.
+            const refusal = this.sendGate(room, cwd, turn);
+            if (refusal) return this.refuseTurn(room, turn, refusal);
+            startFresh?.();
+            break;
+          }
+          // Another Send can claim the slot while this turn waits for a shared close.
+          if (!foundSpace) return this.finish(room, "failed", reject("CAPACITY"));
+        }
+      } finally {
+        // Keep discovery paused through the fresh workspace check and the synchronous open below.
+        if (resumeCatalogs) setImmediate(resumeCatalogs);
+      }
+      if (attempt === 2) {
+        // A metadata-only file can reserve the old ID without holding a resumable conversation.
+        // Preserve the file and switch the chat's ID only while there is no proven delivery.
+        const nativeId = crypto.randomUUID();
+        if (!this.store.write(() => this.store.conversations.replaceEmptyNativeId(room.binding, nativeId))) {
+          return this.finish(room, "failed", uncertain());
+        }
+        room.binding.nativeId = nativeId;
+      }
+
+      const id = room.binding.nativeId;
+      const runtime = this.open(room, cwd, resume, turn.settings, turn.effort);
+      turn.submitted = false;
+      // A notice added for a CLI that then refused the prompt was never heard: add it again on this attempt.
+      turn.roleTold = turn.roleBase = undefined;
+      this.push(room, runtime, turn, target.text);
+      if (!await runtime.startup.exited.promise) return;
+      await runtime.closing;
+      if (!this.active(room, turn) || turn.interrupt) return;
+
+      const { stderr, missing } = runtime.startup;
+      const diagnostic = resume ? missingConversation(id) : `Error: Session ID ${id} is already in use.`;
+      const refused = (resume && missing) || stderr.split(/\r?\n/u).includes(diagnostic);
+      // A failed resume must preserve the conversation after a confirmed delivery.
+      // For an undelivered chat, rotate only after NEW was refused, then RESUME reported no conversation.
+      if (room.runtime === runtime || !refused || (resume && (room.binding.delivered || turn.resumeOnly)) ||
+          attempt === 2 || (attempt === 1 && !resume)) {
+        if (!room.runtime) this.rotateGeneration(room);
+        return this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+      }
+      resume = !resume;
+    }
+  }
+
+  private push(room: Room, runtime: Runtime, turn: Turn, text: string) {
+    room.timeline.approvalTurn = turn.approvals ? turn.id : undefined;
+    if (runtime.initialized) {
+      this.watchTurn(room, runtime);
+      // The 15 s from the push relies on the CLI sending command_lifecycle started (or queued) as
+      // soon as it reads the prompt, before its prompt hooks run; claude 2.1.334 does. A CLI that
+      // has not sent any is silent until its hooks finish, so the deadline starts at the init it
+      // emits for each turn after them, and a provider that stays silent is ended by the turn idle limit.
+      // Minimum CLI: claude 2.1.334, the version checked to send both lifecycle frames and a per-turn
+      // init. An older CLI that sends neither has only the ten-minute turn idle limit for a warm prompt it drops.
+      if (runtime.lifecycle) this.watchDelivery(room, runtime, turn);
+    } else {
+      runtime.timeout = this.clock.after(STARTUP_MS, () => this.lost(room, runtime));
+    }
+    runtime.input.push({
+      type: "user", uuid: turn.commandId as SDKUserMessage["uuid"], session_id: room.binding.nativeId,
+      message: { role: "user", content: text }, parent_tool_use_id: null,
+    }, () => {
+      turn.submitted = true;
+      turn.promptText = text;
+      runtime.lastUsed = this.clock.now();
+      if (/^\/model(?:\s|$)/u.test(text.trimStart())) {
+        runtime.modelNeedsApply = true;
+        runtime.window = runtime.windowModel = undefined;
+        runtime.answeredModel = undefined;
+      }
+    });
+  }
+
+  private async sendWarm(room: Room, runtime: Runtime, turn: Turn, text: string, cwd: string) {
+    runtime.timeout?.();
+    // Checked before the setters, so a refused level is never applied, and again just before the push, since the
+    // model list can change while a setter is pending.
+    const before = this.sendGate(room, cwd, turn, runtime);
+    if (before) {
+      this.refuseTurn(room, turn, before);
+      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime);
+      return;
+    }
+    try {
+      await this.applySettings(room, runtime, turn, cwd);
+    } catch {
+      if (!this.active(room, turn) || turn.interrupt) return;
+      room.timeline.notice("Claude could not apply this chat’s model, effort and mode. Your draft was kept.", turn.id);
+      this.finish(room, "failed", reject("UNAVAILABLE"));
+      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime);
+      return;
+    }
+    if (!this.active(room, turn) || turn.interrupt) return;
+    if (room.runtime !== runtime || runtime.closing) return this.finish(room, "failed", reject("UNAVAILABLE"));
+    const after = this.sendGate(room, cwd, turn, runtime);
+    if (after) {
+      this.refuseTurn(room, turn, after);
+      this.idle(room, runtime);
+      return;
+    }
+    this.push(room, runtime, turn, text);
+  }
+
+  private async applySettings(room: Room, runtime: Runtime, turn: Turn, cwd: string) {
+    const model = sdkModel(turn.settings);
+    const selected = selectedProviderModel(this.availableModels(room, cwd), turn.settings?.model);
+    const permissionMode = chatPermissionMode(turn.settings, selected);
+    const updateModel = runtime.model !== model || (!!turn.settings?.model && runtime.modelNeedsApply);
+    const updateMode = updateModel || runtime.permissionMode !== permissionMode || permissionMode === "plan";
+    // A level goes through the CLI's session flag layer, never a settings file. It is sent again after a model
+    // change in case the CLI resets it. Default is never sent live: null would mean the model's default, not
+    // Claude Code's own setting, so going back to Default restarts the CLI instead (restartFor). The level is
+    // the one the prompt was sent with, never worked out again from a catalog.
+    const effort = turn.effort === "default" ? undefined : turn.effort;
+    const updateEffort = effort !== undefined && (updateModel || runtime.effortNeedsApply || runtime.effort !== effort);
+    if (!updateMode && !updateEffort) return;
+    // Back to Claude Code's own model always restarts (restartFor); setModel with none would run another model.
+    if (updateModel && model === undefined && runtime.model !== undefined) throw new Error("Claude Code's own model needs a restart");
+    const deadline = Promise.withResolvers<void>();
+    const cancel = this.clock.after(CONFIGURE_MS, () => {
+      if (!runtime.closing) void this.release(room, runtime, true);
+      deadline.reject(new Error("Claude chat settings timed out"));
+    });
+    const apply = async () => {
+      if (updateModel) {
+        runtime.modelNeedsApply = true;
+        runtime.effortNeedsApply = true;
+        runtime.permissionMode = undefined;
+        await runtime.handle!.setModel(model);
+        if (runtime.model !== model) runtime.window = runtime.windowModel = undefined;
+        runtime.model = model;
+        runtime.modelNeedsApply = false;
+      }
+      if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+      if (updateEffort) {
+        // A refusal applies nothing (SDK applyFlagSettings), so the CLI keeps the level it had. The level is also the
+        // ceiling (maxEffortLevel), so a skill's own `effort:` cannot raise the turn above it.
+        await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
+        runtime.effort = effort;
+        runtime.effortNeedsApply = false;
+        if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+      }
+      if (!updateMode) return;
+      runtime.permissionMode = undefined;
+      const effective = await runtime.handle!.setPermissionMode(permissionMode);
+      runtime.permissionMode = effective?.mode;
+      if (runtime.permissionMode !== permissionMode) throw new Error("Claude refused the chat permission mode");
+    };
+    try {
+      await Promise.race([apply(), deadline.promise]);
+    } finally {
+      cancel();
+    }
+  }
+
+  private open(room: Room, cwd: string, resume: boolean, settings: ChatSettings | undefined, sent: SentEffort) {
+    const model = sdkModel(settings);
+    // A resumed session runs the model it last ran, so Claude Code's own setting is passed by name, as the
+    // folder's fresh CLI reported it. A fresh session needs none: Claude Code applies its setting itself.
+    const cliModel = model ?? (resume ? this.settingsModel(cwd) : undefined);
+    const selected = selectedProviderModel(this.availableModels(room, cwd), settings?.model);
+    const permissionMode = chatPermissionMode(settings, selected);
+    // Exactly the level the prompt was sent with; Default starts with no flag (Claude Code's own setting).
+    const effort = sent === "default" ? undefined : sent;
+    const runtime: Runtime = {
+      input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
+      backgroundLevel: new Set(), backgroundOpen: new Set(), account: room.account ?? "",
+      model, permissionMode, effort,
+      startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
+    };
+    const id = room.binding.nativeId;
+    const compactWindow = this.compactWindow(room, cwd, model);
+    runtime.compactWindow = compactWindow;
+    room.runtime = runtime;
+    const projectRoot = this.projectRoot(room.binding.agentId);
+    try {
+      runtime.handle = this.port.query({
+        prompt: runtime.input, ...(projectRoot && { projectRoot }),
+        owner: { agentId: room.binding.agentId, generation: room.generation },
+        exited: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true); },
+        options: {
+          cwd, abortController: runtime.abort,
+          ...(resume ? { resume: id } : { sessionId: id }),
+          includePartialMessages: true, extraArgs: { "replay-user-messages": null },
+          stderr: (data) => {
+            if (!runtime.initialized) {
+              runtime.startup.stderr = (runtime.startup.stderr + data).slice(-STARTUP_STDERR_CHARS);
+            }
+          },
+          // A session-only level (--effort): it takes every level, max included, which the settings key
+          // does not, and writes no settings file. None leaves Claude Code's own setting.
+          ...(effort === undefined ? {} : { effort }),
+          ...(cliModel === undefined ? {} : { model: cliModel }), permissionMode, settingSources: [...CLAUDE_SETTING_SOURCES],
+          // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
+          // Lanehouse owns what its chats are told: its contract, and the default output style over a user one.
+          systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
+          settings: { outputStyle: "default", ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
+            // The chosen level is a ceiling too, as live (applySettings); Default sends none.
+            ...(effort !== undefined && { maxEffortLevel: effort }) },
+          hooks: {
+            UserPromptSubmit: [{ hooks: [this.promptHook(room, runtime)] }],
+            SessionStart: [{ matcher: "compact", hooks: [this.compactHook(room, runtime)] }],
+          },
+          canUseTool: async (tool, input, options) => {
+            if (tool === QUESTION_TOOL) return this.ask(room, runtime, input, options);
+            return this.approve(room, runtime, tool, input, options);
+          },
+        },
+      });
+    } catch (error) {
+      void this.release(room, runtime);
+      throw error;
+    }
+    void this.consume(room, runtime, cwd);
+    return runtime;
+  }
+
+  // The project root Lanehouse recorded for this chat's worktree (isolation.ts: a lane's git write grant).
+  private projectRoot(agentId: string) {
+    const worktreeId = this.store.get("agent", agentId)?.worktreeId;
+    const worktree = worktreeId ? this.store.get("worktree", worktreeId) : undefined;
+    return worktree ? this.store.get("project", worktree.projectId)?.root : undefined;
+  }
+
+  private async consume(room: Room, runtime: Runtime, cwd: string) {
+    try {
+      for await (const value of runtime.handle!) {
+        if (this.closed || room.runtime !== runtime || runtime.closing) return;
+        const frame = record(value);
+        if (frame.type === "conversation_reset") {
+          this.stopBinding(room, runtime, "conversation_reset", cwd);
+          return;
+        }
+        trackActivity(runtime, frame);
+        if (frame.type === "system" && frame.subtype === "commands_changed") {
+          if (frame.session_id === room.binding.nativeId) {
+            const update = providerCatalog(frame.commands, "live");
+            if (update) {
+              runtime.commandUpdate = update;
+              if (runtime.initialized) runtime.catalog = update;
+            }
+          }
+          continue;
+        }
+        if (frame.type === "system" && frame.subtype === "init") {
+          if (frame.session_id !== room.binding.nativeId) {
+            this.stopBinding(room, runtime, "session_changed", cwd);
+            return;
+          }
+          // Init needs to settle before a provider exit can classify the turn as a startup refusal.
+          if (!isWorkspaceCwd(cwd, frame.cwd)) {
+            this.stopBinding(room, runtime, "workspace_changed", cwd);
+            return;
+          }
+          if (!runtime.initialized) {
+            runtime.catalog = runtime.commandUpdate ?? providerCatalog(frame.slash_commands, "live");
+            this.discoverLiveCatalog(room, runtime);
+          }
+          runtime.initialized = true;
+          runtime.startup.exited.resolve(false);
+          runtime.startup.stderr = "";
+          runtime.unanswered = Array.isArray(frame.capabilities) && frame.capabilities.includes("ask_user_question_unanswered_v1");
+          room.configuredModel = label(frame.model);
+          if (typeof frame.permissionMode === "string") runtime.permissionMode = frame.permissionMode;
+          room.revision++;
+          this.watchTurn(room, runtime);
+          if (room.turn) this.watchDelivery(room, runtime, room.turn);
+          this.account(room, runtime);
+          continue;
+        }
+        if (!runtime.initialized) {
+          // The CLI starts a prompt before its prompt hooks run and before init; that is enough
+          // evidence that it has the prompt, so only the turn idle limit applies from here.
+          const turn = room.turn;
+          if (frame.session_id === room.binding.nativeId && frame.type === "result" &&
+              frame.subtype === "error_during_execution" && frame.is_error === true &&
+              Array.isArray(frame.errors) && frame.errors.includes(missingConversation(room.binding.nativeId))) {
+            runtime.startup.missing = true;
+          }
+          const state = turn?.submitted && frame.session_id === room.binding.nativeId
+            ? lifecycle(frame, turn.commandId) : undefined;
+          if (state === "started") this.watchTurn(room, runtime);
+          if (state) this.promptState(room, runtime, turn!, state);
+          continue;
+        }
+        if (typeof frame.session_id !== "string") continue;
+        if (frame.session_id !== room.binding.nativeId) {
+          this.stopBinding(room, runtime, "session_changed", cwd);
+          return;
+        }
+        if (frame.type === "system" && frame.subtype === "status" && typeof frame.permissionMode === "string") {
+          runtime.permissionMode = frame.permissionMode;
+        }
+        this.roleCompactHeard(room, runtime, frame);
+        this.frame(room, runtime, frame);
+      }
+    } catch {
+      // Do not surface provider diagnostics containing paths, credentials or prompt text.
+    }
+    if (!this.closed && room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true);
+  }
+
+  private ask(room: Room, runtime: Runtime, input: Record<string, unknown>, { signal, toolUseID }: Callback) {
+    const turn = this.liveCallback(room, runtime, signal);
+    if (turn && room.asks.size + room.recoveredQuestions.size < MAX_ASKS) {
+      const identity = this.requestIdentity(turn, toolUseID, room);
+      const empty = { ...identity, state: "pending" as const, questions: [], truncated: false };
+      const remaining = PENDING_REQUEST_BYTES - jsonSize(publicRequests(room, empty)) + 2;
+      const held = heldQuestions(input, remaining);
+      if (held) {
+        const answer = Promise.withResolvers<PermissionResult>();
+        const ask: Ask = { ...identity, kind: "question", input, held, runtime, resolve: answer.resolve, unbind: () => {} };
+        if (this.hold(room, ask, turn, signal) === "held") return answer.promise;
+      }
+    }
+    return this.denyCallback(room, turn?.id, QUESTION_DENIAL);
+  }
+
+  private approve(room: Room, runtime: Runtime, tool: string, input: Record<string, unknown>, options: Callback) {
+    const { signal, toolUseID } = options;
+    const turn = this.liveCallback(room, runtime, signal);
+    if (!turn && !room.turn && room.binding.turnId && !this.closed && room.runtime === runtime &&
+        !runtime.closing && !signal.aborted && approvalSubagent(options.agentID)) {
+      return this.denyCallback(room, room.binding.turnId, SUBAGENT_ENDED);
+    }
+    if (!turn?.approvals) return this.denyCallback(room, turn?.id, DENIAL);
+    if (!turn.submitted || room.binding.stopped || this.recoveryBlocked?.() ||
+        this.store.conversations.handoff(room.binding.agentId)) {
+      return this.denyCallback(room, turn.id, "Tool declined because this turn cannot take an approval.");
+    }
+    if (typeof toolUseID !== "string" || !/^[a-zA-Z0-9_-]{1,159}$/u.test(toolUseID)) {
+      return this.denyCallback(room, turn.id, "Tool declined because its approval ID is invalid.");
+    }
+    if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
+      return this.denyCallback(room, turn.id, "Tool declined because the approval queue is full.");
+    }
+
+    const identity = this.requestIdentity(turn, toolUseID, room);
+    // Claude Code may send ExitPlanMode without plan text after writing the plan to its plans folder.
+    const planFile = tool === PLAN_EXIT_TOOL && !hasInlinePlan(input) && !approvalSubagent(options.agentID)
+      ? readPlanFile(this.port.plansDir?.(), turn.planWrite, input.planFilePath) : undefined;
+    const review = approvalReview(tool, input, options, planFile);
+    const reviewedHash = planFile && planFile !== "too_large" ? planHash(planFile.plan) : undefined;
+    const planUnchanged = reviewedHash === undefined ? undefined : () => {
+      const now = readPlanFile(this.port.plansDir?.(), turn.planWrite, input.planFilePath);
+      return !!now && now !== "too_large" && planHash(now.plan) === reviewedHash;
+    };
+    let body = review.body;
+    const fits = (candidate: ApprovalBody) => {
+      const request = { ...identity, ...candidate, state: "pending" as const };
+      return jsonSize(request) <= APPROVAL_BYTES && jsonSize(publicRequests(room, undefined, request)) <= PENDING_REQUEST_BYTES;
+    };
+    if (!fits(body)) body = fallback(body, "too_large", approvalExcerpt(input));
+    if (!fits(body)) body = fallback({ tool: body.tool }, "too_large");
+    if (!fits(body)) return this.denyCallback(room, turn.id, APPROVAL_TOO_LARGE);
+
+    const answer = Promise.withResolvers<PermissionResult>();
+    // Plan approval authorizes only the reviewed plan: suggested permission updates are never applied,
+    // and allowedPrompts is passed back only as asked (the SDK marks it deprecated and unused). The CLI runs only
+    // a call answered as asked, so the answer is never a rebuilt object: an inline plan is answered with
+    // the original input (its keys are on the strict list), and a plan read from its file with an empty
+    // input, which the CLI runs with its own plan file. That file is checked again at approval.
+    const filePlan = body.reviewable && body.summary.kind === "plan" && !hasInlinePlan(input);
+    const approvedInput = filePlan ? {} : input;
+    const ask: Ask = {
+      ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve, unbind: () => {},
+      fromSubagent: !!review.body.subagent,
+      row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
+      input: body.reviewable ? Object.freeze({ ...approvedInput }) : undefined,
+      file: body.reviewable ? review.file : undefined,
+      planUnchanged: body.reviewable && filePlan ? planUnchanged : undefined,
+    };
+    const held = this.hold(room, ask, turn, signal);
+    if (held === "held") {
+      if (!body.reviewable && body.cause === "too_large") {
+        room.timeline.notice(APPROVAL_TOO_LARGE, turn.id);
+        room.revision++;
+      }
+      return answer.promise;
+    }
+    if (held === "duplicate") {
+      return this.denyCallback(room, turn.id, "Tool declined because this approval was already requested.");
+    }
+    return this.denyCallback(room, turn.id, "Tool declined because its approval could not be recorded.");
+  }
+
+  private notePlanWrite(turn: Turn, message: unknown) {
+    const content = record(message).content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      const { type, id, name, input } = record(block);
+      if (type !== "tool_use" || typeof id !== "string" || (name !== "Write" && name !== "Edit")) continue;
+      const path = record(input).file_path;
+      if (isPlanChild(this.port.plansDir?.(), path)) (turn.planWrites ??= new Map()).set(id, path);
+    }
+  }
+
+  // A plan write counts only once it ran: a denied or failed Write/Edit never names the plan.
+  private notePlanResults(turn: Turn, content: unknown) {
+    if (!turn.planWrites || !Array.isArray(content)) return;
+    for (const block of content) {
+      const { type, tool_use_id: id, is_error: failed } = record(block);
+      const path = typeof id === "string" ? turn.planWrites.get(id) : undefined;
+      if (type !== "tool_result" || path === undefined) continue;
+      turn.planWrites.delete(id as string);
+      if (failed !== true) turn.planWrite = path;
+    }
+  }
+
+  private denyCallback(room: Room, turnId: string | undefined, message: string): PermissionResult {
+    if (turnId) {
+      room.timeline.notice(message, turnId);
+      room.revision++;
+    }
+    return { behavior: "deny", message };
+  }
+
+  private stopBinding(room: Room, runtime: Runtime, reason: BindingStopReason, cwd: string) {
+    const status = this.stoppedStatus();
+    this.store.write(() => {
+      this.store.conversations.stop(room.binding.agentId, reason);
+      for (const id of room.recoveredQuestions.keys()) this.store.conversations.removeRequest(id);
+      this.putStatus(room.binding.agentId, status, room.turn?.id);
+    });
+    room.recoveredQuestions.clear();
+    room.binding.stopped = 1;
+    room.binding.stopReason = reason;
+    room.binding.freshIntentId = null;
+    room.stoppedCanResume = undefined;
+    room.state = "error";
+    room.message = bindingStopMessage(reason);
+    room.status = status;
+    room.revision++;
+    this.lost(room, runtime);
+    void this.checkStoppedSession(room, cwd);
+  }
+
+  protected checkStoppedSession(room: Room, cwd: string) {
+    if (!this.allowsStoppedHandoff(room.binding)) return;
+    room.stoppedResumeCheck ??= this.verifyStoppedSession(room, cwd).finally(() => { room.stoppedResumeCheck = undefined; });
+    return room.stoppedResumeCheck;
+  }
+
+  private async verifyStoppedSession(room: Room, cwd: string) {
+    const binding = room.binding;
+    let canResume = false;
+    try {
+      // Claude may still be saving the session as its process closes.
+      await room.runtime?.closing;
+      if (!room.runtime && this.port.available() && await this.verifyWorkspace(cwd)) {
+        // Without proven delivery, metadata alone could be an unused reservation.
+        canResume = binding.delivered ? !!await locateHistory(this.port, binding, cwd)
+          : (await this.readSegment(binding, cwd)).hasSavedHistory;
+      }
+    } catch {
+      // The transcript could have been removed or moved to a different workspace.
+    }
+    if (this.closed || room.binding !== binding) return;
+    room.stoppedCanResume = canResume;
+    room.revision++;
+  }
+
+  protected watchTurn(room: Room, runtime: Runtime) {
+    const turn = room.turn;
+    if (!turn || turn.preparingFresh || turn.interrupt || room.asks.size) return;
+    runtime.timeout?.();
+    runtime.timeout = this.clock.after(TURN_IDLE_MS, () => {
+      if (!this.active(room, turn) || room.runtime !== runtime || runtime.closing) return;
+      room.timeline.notice("Claude chat stopped after ten minutes without a response. Send a message to retry.", turn.id);
+      this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
+      void this.release(room, runtime);
+    });
+  }
+
+  // The idle limit alone would leave a prompt that a warm provider took but never acknowledged pending for ten minutes.
+  private watchDelivery(room: Room, runtime: Runtime, turn: Turn) {
+    if (turn.cancelDelivery || turn.interrupt || turn.confirmed || turn.queued || room.asks.size) return;
+    turn.cancelDelivery = this.clock.after(DELIVERY_MS, () => {
+      if (!this.active(room, turn) || turn.interrupt || room.runtime !== runtime || runtime.closing) return;
+      room.timeline.notice("Claude did not confirm this message within 15 seconds. It may not have been sent. Send it again to retry.", turn.id);
+      this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
+      void this.release(room, runtime);
+    });
+  }
+
+  private setAuth(room: Room, { account, ...shown }: AuthStatus) {
+    room.auth = shown;
+    room.account = account;
+  }
+
+  private account(room: Room, runtime: Runtime) {
+    void runtime.handle!.accountInfo().then(({ subscriptionType }) => {
+      if (this.closed || room.runtime !== runtime || runtime.closing || room.auth?.state === "signed_out") return;
+      if (subscriptionType && /^[\p{L}\p{N} .()\-+]{1,100}$/u.test(subscriptionType)) {
+        room.auth = { state: "signed_in", label: subscriptionType };
+        room.revision++;
+      }
+    }).catch(() => {});
+  }
+
+  private frame(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
+    if (room.turn?.preparingFresh) return;
+    this.watchTurn(room, runtime);
+    if (frame.parent_tool_use_id || frame.parent_agent_id) return;
+    const turn = room.turn;
+    if (frame.type === "system" && frame.subtype === "session_state_changed") {
+      if (frame.state === "requires_action" && turn) this.observe(room, "waiting");
+      else if (frame.state === "running" && turn) this.observe(room, "working");
+      else if (frame.state === "idle" && !turn) this.observe(room, "ready");
+      return;
+    }
+    if (!turn || !turn.submitted) return;
+    // A lifecycle CLI sends started before any frame of this prompt's turn. Until then, every frame but a
+    // lifecycle frame or the echo of this prompt belongs to the CLI's own work (a background task
+    // reporting back), the own turn's result included. Its frames can already be in flight when the prompt is
+    // pushed, so the gate starts at the push, not at queued. Their activity still renews the turn
+    // idle limit above. A Stop in progress keeps the normal path, so the result it causes ends the turn.
+    if (runtime.lifecycle && !turn.confirmed && !turn.interrupt && frame.type !== "command_lifecycle" && frame.uuid !== turn.commandId) return;
+    if (frame.type === "user") {
+      const content = record(frame.message).content;
+      room.timeline.results(content);
+      this.notePlanResults(turn, content);
+      const text = frame.uuid === turn.commandId && !frame.isSynthetic ? textContent(content) : "";
+      if (text) {
+        room.timeline.providerUser(turn.commandId, text, turn.id, providerTimestamp(frame.timestamp));
+        this.confirm(room, turn);
+      }
+    } else if (frame.type === "command_lifecycle") {
+      const state = lifecycle(frame, turn.commandId);
+      if (state) this.promptState(room, runtime, turn, state);
+      if (room.turn !== turn) return;
+    } else if (frame.type === "system" && frame.subtype === "informational") {
+      const reason = turn.delivered ? undefined : blockReason(frame);
+      if (reason) {
+        const kind = record(frame.prompt_submit_outcome).kind;
+        turn.blockReason = reason;
+        turn.blockKind = typeof kind === "string" ? kind : undefined;
+      }
+      return;
+    } else if (frame.type === "stream_event" || frame.type === "assistant") {
+      turn.answeredModel = replyModel(frame) ?? turn.answeredModel;
+      runtime.answeredModel = turn.answeredModel ?? runtime.answeredModel;
+      if (frame.type === "stream_event") room.timeline.partial(frame, turn.id);
+      else if (!isInterruptPlaceholder(frame.message, !!turn.interrupt)) {
+        room.timeline.final(frame.message, frame.uuid, turn.id, providerTimestamp(frame.timestamp), room.timeline.timestamp(), isPeekFinal(frame));
+        this.notePlanWrite(turn, frame.message);
+      } else return;
+      turn.replied = true;
+      this.confirm(room, turn);
+    } else if (frame.type === "result") {
+      runtime.timeout?.();
+      if (!turn.delivered && !turn.interrupt && turn.confirmed) {
+        // No echo, stream or reply: the CLI's own prompt check (a UserPromptSubmit hook) stopped the
+        // prompt before the model saw it, even though the CLI had started it. Keep the user's draft.
+        // A result for a prompt never started is not this one's: a CLI without lifecycle frames ends
+        // it below as unconfirmed.
+        room.timeline.notice(turn.blockReason ? `${NOT_SENT} Reason: ${turn.blockReason}` : NOT_SENT, turn.id);
+        this.finish(room, "failed", reject("FORBIDDEN"), "result");
+        this.idle(room, runtime);
+        return;
+      }
+      room.usage = turnUsage(frame.usage);
+      // After a /model command the CLI runs a model the chat's choice does not name: measure nothing then.
+      // Measure only on the model that answered this turn: a turn with no reply (a local command after a model
+      // change) would otherwise store the previous model's window under the new choice.
+      if (!runtime.modelNeedsApply) {
+        const choice = resolvedModel(runtime.models ?? (room.cwd ? this.catalogs.models(room.cwd) : undefined), runtime.model);
+        const measured = modelWindow(frame.modelUsage, turn.answeredModel, choice);
+        if (measured) [runtime.window, runtime.windowModel] = [measured.window, measured.model];
+      }
+      // A prompt hook that returned continue: false (stopped_by_hook) lets the echo through, then ends the
+      // turn with no reply. Say so, or the user sees "Message sent." and then nothing.
+      if (turn.blockReason && turn.blockKind === "stopped_by_hook" && !turn.replied && !turn.interrupt && frame.is_error !== true && frame.subtype === "success") {
+        room.timeline.notice(`Stopped by a prompt hook: ${turn.blockReason}`, turn.id);
+      }
+      const aborted = frame.terminal_reason === "aborted_streaming" || frame.terminal_reason === "aborted_tools";
+      this.finish(room, turn.interrupt && aborted ? "cancelled"
+        : frame.is_error === true || frame.subtype !== "success" ? "failed" : "completed", uncertain(), "result");
+      if (turn.interrupt) {
+        // A delayed interrupt control must never reach a later turn.
+        runtime.interrupted = true;
+        void this.release(room, runtime);
+        return;
+      }
+      this.contextUsage(room, runtime);
+      this.idle(room, runtime);
+      room.revision++;
+      this.advance(room);
+      return;
+    }
+    room.revision++;
+  }
+
+  private idle(room: Room, runtime: Runtime) {
+    runtime.timeout?.();
+    runtime.lastUsed = this.clock.now();
+    runtime.timeout = this.clock.after(IDLE_MS, () => { void this.release(room, runtime); });
+  }
+
+  // A lifecycle frame for the turn's own prompt, before or after init.
+  private promptState(room: Room, runtime: Runtime, turn: Turn, state: string) {
+    runtime.lifecycle = true;
+    // started means the CLI has the prompt, not that the model has it: a prompt hook can still block it.
+    if (state === "started") this.started(turn);
+    else if (state === "queued") this.queued(turn);
+    // completed alone is not evidence that a turn ran: the CLI also completes prompts it never started,
+    // and then no turn follows, so end it now rather than at the turn limit.
+    else if ((state === "completed" || state === "cancelled") && !turn.confirmed && !turn.interrupt) {
+      room.timeline.notice(NEVER_STARTED, turn.id);
+      this.finish(room, "failed", uncertain());
+      // Before init, release the CLI and its start-up timer: a re-send on it would otherwise
+      // replace that timer without cancelling it, and the old one would end the next turn early.
+      if (runtime.initialized) this.idle(room, runtime);
+      else void this.release(room, runtime);
+    }
+    room.revision++;
+  }
+
+  // About 80% of the model's own window, once a result has reported it. For a named model: the account's window for
+  // the model the choice resolves to in a model list (the chat's own, else any this server has seen: aliases resolve
+  // alike in every folder), so a fresh project starts with a known window; else what this chat measured on that
+  // choice. For Claude Code's own model (no --model): what this chat measured on it, by the model that answered, never
+  // the list's resolved Default, which a CLI started without --model may not run. Windows are kept per
+  // choice, so a switch never loses the window of the model it goes back to. Until one is known Claude Code's own
+  // default applies. Any explicit autoCompactWindow for that model (top level, or modelSettings as /autocompact saves
+  // it; user, project or local settings) wins: then Lanehouse sends none.
+  private compactWindow(room: Room, cwd: string, model: string | undefined) {
+    const saved = this.store.conversations.contextWindow(room.binding.agentId, modelKey(model));
+    // Claude Code's own model: what this chat measured on it first (the model that answered, [1m] kept), then the
+    // settings model the folder's CLI reported. The CLI reports a bare id for an "opus[1m]" setting.
+    const settingsModel = model === undefined && !saved?.measured ? this.settingsModel(cwd) : undefined;
+    const resolved = model !== undefined ? resolvedModel(this.windowCatalog(room, cwd), model)
+      : saved?.measured ?? (settingsModel !== undefined ? windowKey(settingsModel) : undefined);
+    const shared = resolved === undefined ? undefined : this.store.conversations.modelWindow(room.account ?? "", resolved);
+    const known = shared !== undefined ? { window: shared, measured: resolved } : saved;
+    if (!known) return;
+    if (this.port.settingsSetCompactWindow(cwd, known.measured ?? model)) return;
+    const window = Math.floor(known.window * COMPACT_SHARE);
+    return window >= MIN_COMPACT_WINDOW ? window : undefined;
+  }
+
+  // The model Claude Code's settings name, as a fresh CLI in this folder reported it.
+  private settingsModel(cwd: string) {
+    return this.catalogs.settingsModel(cwd);
+  }
+
+  // The list a model choice is resolved in for its window: the chat's own, else the last any CLI reported, else any
+  // folder's cached one.
+  private windowCatalog(room: Room, cwd: string) {
+    return this.availableModels(room, cwd) ?? this.reported ?? this.catalogs.anyModels();
+  }
+
+  // A running CLI keeps the autoCompactWindow it started with: live applyFlagSettings does not move its
+  // threshold (CLI 2.1.337). Once a window is known for the turn's model and differs from the
+  // running one, the send restarts the CLI, resuming, so the meter shows it after this turn. A restart ends
+  // the CLI's background work, so while any runs the old window stays and the next send checks again.
+  // Why the next send restarts this CLI, as the message for an unconfirmed exit; undefined keeps it. One restart
+  // covers both reasons: the new CLI starts with the turn's window and level.
+  private restartFor(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
+    if (this.compactWindowChanged(room, runtime, cwd, turn)) return RESTART_FAILED;
+    // Back to Claude Code's own model: no live call names it (setModel with none runs the SDK's default), so the send
+    // restarts the CLI, resuming, with no --model. Background work or a typed /model keeps this CLI: the gate refuses.
+    if (!runtime.closing && runtime.model !== undefined && sdkModel(turn.settings) === undefined && !busy(runtime) &&
+        !typedModel(runtime, turn)) return MODEL_RESTART_FAILED;
+    // The turn was sent at Claude Code's own level but this CLI has one of ours. No live call restores the user's
+    // own setting (applyFlagSettings null gives the model's default), so the send restarts the CLI, resuming.
+    // A restart that would end background work or drop a typed /model is not taken: the send stays on this CLI and
+    // effortGate refuses it there.
+    if (!runtime.closing && turn.effort === "default" && runtime.effort !== undefined && !busy(runtime) &&
+        !typedModel(runtime, turn)) return EFFORT_RESTART_FAILED;
+  }
+
+  // Every place a prompt is handed to a CLI, or a CLI is launched for it, checks this first: the chat's isolation
+  // (a settings file with sandbox.excludedCommands; a running CLI reloads its settings files, so a warm
+  // send is checked too), then its effort.
+  private sendGate(room: Room, cwd: string, turn: Pick<Turn, "effort" | "settings">, runtime?: Runtime) {
+    return this.port.startRefusal?.(cwd) ?? this.ownModelGate(turn, runtime) ?? this.effortGate(room, cwd, turn, runtime);
+  }
+
+  // A running CLI on a named model cannot be moved back to Claude Code's own one without a restart (restartFor). While
+  // a restart would end background work or drop a typed /model, the send is refused rather than sent on another model.
+  // A warm send that reaches here on a named model was not restarted, whatever changed since restartFor, so
+  // it is always refused here, by its cause, and never reaches applySettings.
+  private ownModelGate(turn: Pick<Turn, "settings">, runtime?: Runtime) {
+    const warm = runtime && !runtime.closing ? runtime : undefined;
+    if (!warm || warm.model === undefined || sdkModel(turn.settings) !== undefined) return;
+    if (typedModel(warm, turn)) return MODEL_AFTER_TYPED;
+    return backgroundWork(warm) || !ownTurn(warm) ? MODEL_BUSY : MODEL_OWN_TURN;
+  }
+
+  // The only place that refuses a prompt for its effort. A prompt goes out at exactly the effort the chat showed
+  // when it was sent (turn.effort), never one worked out again here. Every route calls this where the prompt is
+  // handed to a CLI or a CLI is launched for it, with no await between the check and that handoff, so the model
+  // list it reads is the one delivery meets: sendWarm before and after its setters, sendCold before the launch,
+  // and fresh context before it releases the old CLI. `runtime` is the warm CLI that would take the prompt.
+  private effortGate(room: Room, cwd: string, turn: Pick<Turn, "effort" | "settings">, runtime?: Runtime) {
+    const warm = runtime && !runtime.closing ? runtime : undefined;
+    if (turn.effort === "default") {
+      if (warm?.effort === undefined) return;
+      // Clearing a level needs a restart, which would end background work or drop the typed model.
+      if (busy(warm)) return EFFORT_BUSY;
+      if (typedModel(warm, turn)) return EFFORT_AFTER_MODEL;
+      return;
+    }
+    // After a typed /model with no chat model, the running model is the one the last reply named, if any.
+    if (warm && typedModel(warm, turn)) {
+      const running = !warm.answeredModel ? undefined : selectedProviderModel(this.availableModels(room, cwd), warm.answeredModel);
+      return running?.effortLevels?.includes(turn.effort) ? undefined : effortUnconfirmed(turn.effort);
+    }
+    // Otherwise the chat's model must take the level in the latest list. The SDK runs Max as High on a model
+    // without Max, silently, so a level that cannot be confirmed is refused too.
+    const catalog = this.availableModels(room, cwd);
+    // Lanehouse's own default pair goes together, so a fresh project's first message is not refused
+    // while its model list loads. Any other level waits for the list.
+    if (!catalog) return isClaudeChatDefault({ model: turn.settings?.model, effort: turn.effort }) ? undefined : effortUnlisted(turn.effort);
+    const selected = selectedProviderModel(catalog, turn.settings?.model);
+    if (!selected?.effortLevels?.includes(turn.effort)) return modelChanged(selected?.label ?? "another model", turn.effort);
+  }
+
+  private refuseTurn(room: Room, turn: Turn, reason: string) {
+    room.timeline.notice(reason, turn.id);
+    this.finish(room, "failed", reject("UNAVAILABLE"));
+  }
+
+  private compactWindowChanged(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
+    // After a /model command the CLI runs a model the chat's choice does not name; a restart would drop it.
+    // With auto-compact off no window applies, so a restart would end the CLI for nothing.
+    if (runtime.closing || runtime.modelNeedsApply || runtime.autoCompactOff || busy(runtime)) return false;
+    const wanted = this.compactWindow(room, cwd, sdkModel(turn.settings));
+    return wanted !== undefined && wanted !== runtime.compactWindow;
+  }
+
+  // The reading after a turn's result. A queued message can start before it arrives; the reading still holds for
+  // the same conversation, unless a later one was asked for.
+  private contextUsage(room: Room, runtime: Runtime) {
+    const reading = room.contextReading = (room.contextReading ?? 0) + 1;
+    const nativeId = room.binding.nativeId;
+    void runtime.handle!.getContextUsage({ detail: "summary" }).then(({ maxTokens, totalTokens, autoCompactThreshold, isAutoCompactEnabled }) => {
+      if (this.closed || room.runtime !== runtime || runtime.closing || room.contextReading !== reading ||
+          room.binding.nativeId !== nativeId) return;
+      runtime.autoCompactOff = isAutoCompactEnabled === false;
+      if (!count(maxTokens) || count(totalTokens) === undefined) return;
+      const key = modelKey(runtime.model);
+      const saved = this.store.conversations.contextWindow(room.binding.agentId, key);
+      // A result without modelUsage keeps the window already measured for this model choice.
+      const fresh = runtime.modelNeedsApply ? undefined : runtime.window;
+      const kept = !runtime.modelNeedsApply ? saved : undefined;
+      const window = fresh ?? kept?.window;
+      const measured = fresh ? runtime.windowModel : kept?.measured;
+      // With auto-compact off there is no point at which Claude Code compacts.
+      const compactAt = isAutoCompactEnabled === false ? undefined : count(autoCompactThreshold) || undefined;
+      // The choice the reading was taken on, so a change saved since shows as waiting for the next message.
+      const context = { used: totalTokens, limit: maxTokens, ...(window && { window }), ...(compactAt && { compactAt }), model: key };
+      this.store.write(() => {
+        this.store.conversations.saveContext(room.binding.agentId, context);
+        if (window) this.store.conversations.saveContextWindow(room.binding.agentId, key, window, measured);
+        if (fresh && measured) this.store.conversations.saveModelWindow(runtime.account, measured, fresh);
+      });
+      room.context = context;
+      room.revision++;
+    }).catch(() => {});
+  }
+
+  // The role notice rides on the user's next message. A prompt the CLI made itself, with no Lanehouse
+  // turn, carries none. The notice is saved as told only once the prompt is delivered, so a lost prompt
+  // sends it again with the next one.
+  private promptHook(room: Room, runtime: Runtime): HookCallback {
+    return async (input) => {
+      const turn = room.turn;
+      if (this.closed || room.runtime !== runtime || !turn?.submitted || turn.roleTold) return {};
+      if (!isUserPrompt(input, room.binding.nativeId, turn.promptText)) return {};
+      try {
+        const notice = this.roles.due(room.binding.agentId, !!room.roleCompact || !room.roleChecked);
+        if (!notice) {
+          room.roleChecked = true;
+          return {};
+        }
+        turn.roleTold = notice.told;
+        turn.roleBase = notice.base;
+        if (turn.delivered) this.saveRoleTold(room, turn);
+        return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notice.text } };
+      } catch {
+        return {};
+      }
+    };
+  }
+
+  // A compaction summary may drop the notice: a chat that was told its role hears its current one again.
+  // Only this chat's live CLI, in its session, and not once cancelled. The notice counts as told when that CLI goes
+  // on after the compaction (roleCompactHeard); if it exits first, the next message tells it again.
+  private compactHook(room: Room, runtime: Runtime): HookCallback {
+    return async (input, _toolUseId, { signal }) => {
+      if (this.closed || signal.aborted || room.runtime !== runtime || input.session_id !== room.binding.nativeId) return {};
+      try {
+        const notice = this.roles.due(room.binding.agentId, true);
+        if (!notice) return {};
+        room.roleCompact = { runtime, told: notice.told, base: notice.base };
+        return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: notice.text } };
+      } catch {
+        return {};
+      }
+    };
+  }
+
+  // The CLI that took a compaction notice went on to reply: the notice was heard.
+  private roleCompactHeard(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
+    const pending = room.roleCompact;
+    if (pending?.runtime !== runtime || (frame.type !== "assistant" && frame.type !== "stream_event")) return;
+    // Only the root context's reply shows the notice was heard; a subagent's reply does not.
+    if (frame.parent_tool_use_id !== null && frame.parent_tool_use_id !== undefined) return;
+    // Nor does a frame the model did not write: a synthetic placeholder after a cancel, an API error, an aborted reply.
+    if (frame.type === "assistant" && (!isPeekFinal(frame) || isInterruptPlaceholder(frame.message))) return;
+    room.roleCompact = undefined;
+    try {
+      this.store.write(() => this.roles.save(room.binding.agentId, pending.told, pending.base));
+    } catch {
+      // Not saved: the notice is sent again with the next message.
+    }
+  }
+
+  protected saveRoleTold(room: Room, turn: Turn) {
+    const told = turn.roleTold;
+    if (!told || !turn.delivered || turn.roleSaved) return;
+    try {
+      // Not saved when a lead change came in since the hook chose the notice: the next message tells it.
+      this.store.write(() => this.roles.save(room.binding.agentId, told, turn.roleBase ?? null));
+      turn.roleSaved = true;
+      room.roleChecked = true;
+      // This message carried the current notice, which also covers a compaction notice not yet heard.
+      if (turn.roleTold === told) room.roleCompact = undefined;
+    } catch {
+      // Not saved: the notice is sent again with the next message.
+    }
+  }
+
+  private liveRooms() {
+    return [...this.rooms.values()].filter((room) => room.runtime);
+  }
+
+  private hasSpace(kind: "chat" | "probe" = "chat", probeReserved = false) {
+    const live = this.liveRooms();
+    const probes = this.catalogs.active - Number(probeReserved);
+    return live.length + probes < PROCESS_CEILING
+      && (kind === "probe" || live.filter((room) => !room.asks.size).length < WARM_SLOTS);
+  }
+
+  private async makeSpace(room: Room, turn: Turn) {
+    const resumeCatalogs = this.catalogs.pause();
+    try {
+      while (this.active(room, turn) && !this.hasSpace()) {
+        const warmFull = this.liveRooms().filter((live) => !live.asks.size).length >= WARM_SLOTS;
+        const preempted = !warmFull && !this.hasSpace("probe") && this.catalogs.preempt();
+        if (preempted) {
+          await preempted;
+          continue;
+        }
+        const idle = this.liveRooms().filter((room) => !room.turn && !room.runtime!.closing)
+          .sort((a, b) => a.runtime!.lastUsed - b.runtime!.lastUsed)[0];
+        if (!idle) return false;
+        await this.release(idle, idle.runtime!);
+      }
+      return this.active(room, turn);
+    } finally {
+      // Let the awaiting Send claim the slot before discovery can use it again.
+      setImmediate(resumeCatalogs);
+    }
+  }
+
+  private lost(room: Room, runtime: Runtime, providerExited = false) {
+    if (!this.closed && room.turn?.interrupt) {
+      void this.closeInterrupted(room, runtime, room.turn);
+      return;
+    }
+    if (!this.closed && room.turn) {
+      if (providerExited && !room.binding.stopped && !runtime.initialized && !room.turn.confirmed && !room.turn.queued) {
+        // Give the cold send the final startup diagnostics after the process closes.
+        runtime.startup.exited.resolve(true);
+        void this.release(room, runtime, true);
+        return;
+      }
+      this.finish(room, "failed", room.turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+    }
+    void this.release(room, runtime);
+  }
+
+  protected release(room: Room, runtime: Runtime, preserveGeneration = false, unconfirmed = EXIT_UNCONFIRMED) {
+    if (runtime.closing) return runtime.closing;
+    runtime.timeout?.();
+    runtime.cancelModelDiscovery?.();
+    runtime.startup.exited.resolve(false);
+    runtime.input.close();
+    const closed = Promise.withResolvers<void>();
+    runtime.closing = closed.promise;
+    void (async () => {
+      try {
+        const outcome = await runtime.handle?.close();
+        if (room.runtime === runtime) {
+          room.runtime = undefined;
+          room.modelDiscoveryFailed = runtime.models === null;
+          if (outcome === "forced" && !this.closed) {
+            room.timeline.notice("Claude did not close in time and was stopped. Send a message to continue.", room.turn?.id);
+          }
+          if (!preserveGeneration) this.rotateGeneration(room);
+          room.revision++;
+          if (!this.closed && !room.turn && room.status.value === "ready") {
+            room.status = this.status("ready", "lifecycle");
+            this.store.write(() => this.putStatus(room.binding.agentId, room.status));
+          }
+        }
+      } catch {
+        // A process whose close is unconfirmed keeps its room and capacity slot occupied.
+        if (room.runtime === runtime && !this.closed) {
+          room.timeline.notice(unconfirmed, room.turn?.id);
+          room.revision++;
+        }
+      } finally {
+        runtime.abort.abort();
+        closed.resolve();
+      }
+    })();
+    return closed.promise;
+  }
+}
+
+
+function modelKey(model: string | undefined) { return model ?? "default"; }
+
+// "Opus 5.5" with a 1,000,000 window: "Opus 5.5 1M"; 200,000: "Haiku 4.5 200k". Within the label's 128 characters.
+function windowLabel(label: string, window: number) {
+  const size = window >= 1_000_000 ? `${(window / 1_000_000).toFixed(1).replace(/\.0$/u, "")}M` : `${Math.round(window / 1_000)}k`;
+  return `${label.slice(0, 120)} ${size}`;
+}
+
+// result.modelUsage is keyed by model and can include helper models, so take the turn's own model.
+// An entry can be keyed by another spelling of the model (dated, [1m], provider ids), so fall back
+// to its canonical name or the key without a bracket suffix. When the session used both a [1m] and a
+// standard variant, the one the chat's choice resolves to wins. The model returned is the window key:
+// the canonical name with the key's [1m] suffix kept, since the two variants have different windows.
+function modelWindow(value: unknown, model: string | undefined, choice: string | undefined) {
+  if (!model) return;
+  const entries = Object.entries(record(value)).map(([key, raw]) => {
+    const usage = record(raw);
+    const canonical = typeof usage.canonicalModel === "string" && usage.canonicalModel;
+    return { key, usage, windowKey: windowKey(canonical ? canonical + bracket(key) : key) };
+  });
+  const matching = entries.filter(({ key, usage }) =>
+    key === model || usage.canonicalModel === model || key.replace(/\[[^\]]*\]$/u, "") === model);
+  const entry = matching.find((candidate) => candidate.windowKey === choice)
+    ?? matching.find(({ key }) => key === model) ?? matching[0];
+  const window = count(entry?.usage.contextWindow);
+  if (!entry || !window) return;
+  return { window, model: entry.windowKey };
+}
+
+function bracket(model: string) { return /\[[^\]]*\]$/u.exec(model.trim())?.[0] ?? ""; }
+
+// The window key of the model a chat's choice runs: the catalog row's resolvedModel, or a full id chosen directly.
+function resolvedModel(catalog: ClaudeModelCatalog | null | undefined, model: string | undefined) {
+  const row = catalog?.full.find((entry) => entry.model.id === (model ?? "default"));
+  const resolved = row?.resolvedModel ?? (row || model === undefined ? undefined : model);
+  return resolved === undefined ? undefined : windowKey(resolved);
+}
+
+const SETTLED_TASK = new Set(["completed", "failed", "killed"]);
+
+// Counts every live task, ambient watchers too: a restart would end them all. Also tracks the CLI's own
+// turns: after a task reports back the CLI answers it with no prompt from Lanehouse.
+function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
+  if (frame.parent_tool_use_id || frame.parent_agent_id) return;
+  if (frame.type === "result") {
+    runtime.reporting = false;
+    return;
+  }
+  if (frame.type !== "system") return;
+  if (frame.subtype === "session_state_changed" && typeof frame.state === "string") {
+    runtime.cliState = frame.state;
+    if (frame.state === "idle") runtime.reporting = false;
+    return;
+  }
+  // init opens every turn, including the bare turn a Monitor event wakes the CLI with, which has no
+  // task_notification; a task report starts a turn too. The turn's result or idle ends it.
+  if (frame.subtype === "task_notification" || frame.subtype === "init") runtime.reporting = true;
+  const id = typeof frame.task_id === "string" ? frame.task_id : undefined;
+  if (frame.subtype === "background_tasks_changed" && Array.isArray(frame.tasks)) {
+    runtime.backgroundLevel = new Set(frame.tasks.map((task) => record(task).task_id)
+      .filter((task): task is string => typeof task === "string"));
+    for (const task of runtime.backgroundLevel) runtime.backgroundOpen.add(task);
+  } else if (!id) {
+    return;
+  } else if (frame.subtype === "task_started" && frame.is_backgrounded === true) {
+    runtime.backgroundOpen.add(id);
+  } else if (frame.subtype === "task_notification"
+    || (frame.subtype === "task_updated" && SETTLED_TASK.has(String(record(frame.patch).status)))) {
+    runtime.backgroundOpen.delete(id);
+  }
+}
+
+// A typed /model with no chat model: the CLI runs a model the menu does not name.
+function typedModel(runtime: Runtime, turn: Pick<Turn, "settings">) {
+  return runtime.modelNeedsApply && !turn.settings?.model;
+}
+
+function busy(runtime: Runtime) {
+  return backgroundWork(runtime) || ownTurn(runtime);
+}
+
+// Background tasks the CLI runs: a restart ends them.
+function backgroundWork(runtime: Runtime) {
+  return runtime.backgroundLevel.size > 0 || runtime.backgroundOpen.size > 0;
+}
+
+// A turn the CLI runs on its own (a task's report, a Monitor event): a restart stops it.
+function ownTurn(runtime: Runtime) {
+  return !!runtime.reporting || runtime.cliState === "running" || runtime.cliState === "requires_action";
+}
+
+// The model a main-thread reply names: an assistant message, or the message_start of its stream.
+function replyModel(frame: Record<string, unknown>) {
+  const event = record(frame.event);
+  const message = frame.type === "assistant" ? frame.message : event.type === "message_start" ? event.message : undefined;
+  const model = label(record(message).model);
+  return model && model !== "<synthetic>" ? model : undefined;
+}
+
+function sdkModel(settings: ChatSettings | undefined) {
+  return settings?.model === "default" ? undefined : settings?.model;
+}
+
+function missingConversation(id: string) { return `No conversation found with session ID: ${id}`; }
+
+function lifecycle(frame: Record<string, unknown>, commandId: string) {
+  if (frame.type !== "command_lifecycle" || (frame.command_uuid !== commandId && frame.uuid !== commandId)) return;
+  return typeof frame.state === "string" ? frame.state : undefined;
+}
+function count(value: unknown) {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+}
+function turnUsage(value: unknown): ChatUsage | undefined {
+  const usage = record(value);
+  const counts = {
+    input: count(usage.input_tokens), output: count(usage.output_tokens),
+    cacheRead: count(usage.cache_read_input_tokens), cacheWrite: count(usage.cache_creation_input_tokens),
+  };
+  if (Object.values(counts).some((value) => value !== undefined)) return counts;
+}
+// The CLI's reason for blocking a prompt, as plain text: prompt_submit_outcome.reason (sent by claude
+// 2.1.334 but not in the SDK types), else the typed content of a line above info level. Capped.
+function blockReason(frame: Record<string, unknown>) {
+  const reason = record(frame.prompt_submit_outcome).reason;
+  const text = typeof reason === "string" ? reason
+    // The content names the hook script ("[<path>]: ") and repeats the prompt ("Original prompt: …"); drop both.
+    : frame.level !== "info" && typeof frame.content === "string"
+      ? frame.content.split("\n\nOriginal prompt:")[0]!.replace(/^\[[^\]\n]*\]: /m, "") : "";
+  const plain = text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  // Count characters, not UTF-16 code units, so the cut never splits a surrogate pair.
+  const chars = Array.from(plain);
+  if (plain) return chars.length > REASON_CHARS ? `${chars.slice(0, REASON_CHARS - 1).join("")}…` : plain;
+}
+
+class PromptInput implements AsyncIterable<SDKUserMessage> {
+  private next = Promise.withResolvers<{ message: SDKUserMessage; submitted(): void } | undefined>();
+  private closed = false;
+
+  push(message: SDKUserMessage, submitted: () => void) {
+    if (!this.closed) this.next.resolve({ message, submitted });
+  }
+
+  close() {
+    this.closed = true;
+    this.next.resolve(undefined);
+  }
+
+  async *[Symbol.asyncIterator]() {
+    while (!this.closed) {
+      const input = await this.next.promise;
+      if (!input || this.closed) return;
+      this.next = Promise.withResolvers();
+      input.submitted();
+      yield input.message;
+    }
+  }
+}

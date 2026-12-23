@@ -1,0 +1,63 @@
+{
+  "name": "lanehouse",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://github.com/ArieGoldkin/lanehouse#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArieGoldkin/lanehouse.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ArieGoldkin/lanehouse/issues"
+  },
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": "1.4.5"
+  },
+  "workspaces": [
+    "apps/server",
+    "apps/web",
+    "apps/desktop",
+    "packages/contracts",
+    "apps/holder",
+    "packages/holder-client"
+  ],
+  "bin": {
+    "lanehouse": "./apps/server/src/bin.ts"
+  },
+  "files": [
+    "apps/server/src",
+    "apps/holder/src",
+    "apps/web/dist",
+    "bunfig.toml",
+    "packages/bun-version.ts",
+    "packages/contracts/src",
+    "packages/holder-client/src",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "dev": "bun run build && bun run --parallel dev:server dev:web",
+    "dev:server": "bun --watch ./apps/server/src/bin.ts --no-open",
+    "dev:web": "bun ./apps/web/build.ts --watch",
+    "build": "bun ./apps/web/build.ts",
+    "prepack": "bun run build",
+    "start": "bun ./apps/server/src/bin.ts",
+    "test": "bun test --isolate",
+    "typecheck": "vue-tsc --noEmit",
+    "check": "bun run typecheck && bun run test",
+    "smoke": "bun --no-env-file ./apps/web/test/browser-port-isolation.browser.ts && bun --no-env-file test ./apps/web/test/real-browser.smoke.ts",
+    "smoke:fake": "bun ./apps/web/test/browser-smoke.ts",
+    "holder": "bun --no-env-file ./apps/holder/src/bin.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "~5.9.3",
+    "vue-tsc": "^3.1.8"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.334",
+    "valibot": "1.4.2"
+  }
+}

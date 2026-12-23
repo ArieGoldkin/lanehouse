@@ -1,0 +1,307 @@
+import { computed, nextTick, ref, shallowRef, watch, type Ref } from "vue";
+import { chatPromptCommandId, type ChatEntry, type ChatView } from "@lanehouse/contracts";
+import type { ClientRuntime } from "../runtime.ts";
+
+const MAX_RETAINED_ENTRIES = 400;
+const NEAR_END = 48;
+// A glide that sends no scroll event for this long has ended: some browsers never send scrollend, and a keyboard or
+// scrollbar scroll sends nothing else that could end it. Chrome glides a long thread for well over a second, so the
+// wait restarts on every scroll event; a fixed deadline stopped following mid-glide and a resize then did not follow.
+const GLIDE_QUIET_MS = 1000;
+// How long rows take to move to a new place, and their curve: --d-m and --ease-out in tokens.css.
+const MOVE = { duration: 220, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" };
+
+export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>, runtime: () => ClientRuntime,
+  pendingPrompt: Readonly<Ref<ChatEntry | undefined>>, laneIds: () => readonly string[] = () => []) {
+  const thread = ref<HTMLElement>();
+  const following = ref(true);
+  const newReplies = ref(0);
+  const older = shallowRef<ChatEntry[]>([]);
+  const retained = shallowRef<ChatEntry[]>([]);
+  const cursor = ref<string | null>();
+  const loadingOlder = ref(false);
+  const gap = ref(false);
+  const latest = computed(() => view.value?.entries ?? []);
+  const before = computed(() => cursor.value === undefined ? view.value?.history?.before : cursor.value ?? undefined);
+  const exhausted = computed(() => cursor.value === null);
+  const entries = computed(() => {
+    const rows = mergeEntries(older.value, retained.value, latest.value);
+    const pending = pendingPrompt.value;
+    if (pending && !rows.some(({ id, role }) => role === "user" && chatPromptCommandId(id) === pending.id)) rows.push(pending);
+    return rows;
+  });
+  // Rows on screen when the view first loads, and rows from Load older, are settled. A row that arrives later
+  // is fresh until its enter animation ends, so it enters exactly once. A chat switch remounts the panel.
+  const fresh = shallowRef<ReadonlySet<string>>(new Set());
+  const settled = new Set<string>();
+  let baselined = false;
+  let width = 0;
+  let height = 0;
+  // A smooth Jump to latest fires scroll events on its way down; they must not stop following.
+  let gliding = false;
+  let glideTimer: ReturnType<typeof setTimeout> | undefined;
+  let measured = false;
+  let moves: Animation[] = [];
+  let moveCount = 0;
+  // Where a message that is being sent starts its travel, by prompt command ID.
+  const origins = new Map<string, Point>();
+
+  watch(thread, (list, _, cleanup) => {
+    if (!list) return;
+    const observer = new ResizeObserver(() => {
+      width = list.clientWidth;
+      height = list.clientHeight;
+      if (following.value && height) jump();
+    });
+    observer.observe(list);
+    cleanup(() => observer.disconnect());
+  });
+  watch(() => view.value?.generation, () => { gap.value = false; });
+  watch(() => view.value?.history?.revision, () => {
+    cursor.value = undefined;
+    older.value = [];
+    retained.value = [];
+    settled.clear();
+    baselined = false;
+    fresh.value = new Set();
+  });
+  // The baseline is the first ready view: an error view before it has no history yet, and its retry keeps the revision.
+  watch([entries, laneIds, () => view.value?.state], ([rows, lanes, state]) => {
+    if (state !== "ready" && !baselined) return;
+    const known = ({ id, key }: { id: string; key: string }) => settled.has(id) || settled.has(key);
+    const entryIds = rows.map(({ id, role }) => ({ id, key: role === "user" ? chatPromptCommandId(id) : id }));
+    const laneRows = lanes.map((id) => ({ id, key: id }));
+    // Only rows after the newest known one are new: older rows can come back at the top when the view has room.
+    const newest = entryIds.findLastIndex(known);
+    // Rows that arrive while the thread is hidden (another view, a background tab) would all enter on return.
+    const added = baselined && !hidden()
+      ? [...entryIds.slice(newest + 1), ...laneRows].filter((row) => !known(row)) : [];
+    // Only the rows the panel still holds: older pages are in `entries`, so Load older keeps them settled.
+    settled.clear();
+    for (const { id, key } of [...entryIds, ...laneRows]) settled.add(id).add(key);
+    baselined = true;
+    // A fresh row that left the panel before its enter ended will not end it.
+    const kept = [...fresh.value].filter((id) => settled.has(id));
+    if (added.length || kept.length !== fresh.value.size) fresh.value = new Set([...kept, ...added.map(({ id }) => id)]);
+    if (added.length) moveRows();
+  }, { immediate: true });
+  watch([latest, () => view.value?.history?.revision], ([next, revision], [previous, oldRevision]) => {
+    if (revision !== oldRevision || following.value || !next.length || !previous.length) return;
+    const ids = new Set(previous.map(({ id }) => id));
+    newReplies.value += next.filter(({ role, id }) => role === "assistant" && !ids.has(id)).length;
+    // Pending prompts belong to the live view until the provider confirms them.
+    const confirmed = previous.filter(({ role, streaming }) => role !== "user" || !streaming);
+    const tail = mergeEntries(retained.value, confirmed);
+    if (tail.length > MAX_RETAINED_ENTRIES) gap.value = true;
+    retained.value = tail.slice(-MAX_RETAINED_ENTRIES);
+  });
+  watch(entries, () => {
+    if (following.value) {
+      void nextTick(jump);
+      return;
+    }
+    const list = thread.value;
+    const anchor = list && visibleAnchor(list);
+    if (!list || !anchor) return;
+    void nextTick(() => {
+      const matching = [...list.querySelectorAll<HTMLElement>("[data-entry-id]")]
+        .find((entry) => entry.dataset.entryId === anchor.id);
+      if (matching) list.scrollTop += matching.getBoundingClientRect().top - anchor.top;
+    });
+  });
+
+  // Call before the page changes: at the end, the rows then move from where they are now to their new places, so the
+  // chat glides by exactly the height that was added or folded away. Text growing inside a reply is followed at once.
+  // The scroll position itself changes at once, so following and the scroll anchor never see a move in progress.
+  function moveRows() {
+    const list = thread.value;
+    if (measured || !list || !baselined || !following.value || hidden() || reducedMotion()) return;
+    measured = true;
+    // Sent from further up: the chat goes to its end at once, only the message itself travels.
+    const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
+    const before = new Map(atEnd ? rowElements(list).map((row) => [row, row.getBoundingClientRect().top]) : []);
+    void nextTick(() => {
+      measured = false;
+      if (!following.value) return;
+      endMoves();
+      jump();
+      const { top, bottom } = list.getBoundingClientRect();
+      const places = rowElements(list).map((row) => ({ row, place: row.getBoundingClientRect() }));
+      const rows = places[0]?.row.parentElement;
+      if (!rows) return;
+      // While they move, rows are cut at the list's edge, so they never make the thread look longer than it is.
+      rows.dataset.moving = "";
+      const trips: Animation[] = [];
+      let shift = 0;
+      for (const { row, place } of places) {
+        const travels = row.dataset.enter === "travel";
+        const origin = travels ? takeOrigin(row.dataset.freshId) : undefined;
+        if (travels) trips.push(...row.getAnimations());
+        if (origin) {
+          // The bubble, not its row: the row gets wider when the time shows under it.
+          row.style.setProperty("--from-y", "0px");
+          const bubble = (row.querySelector(".conversation-prompt") ?? row).getBoundingClientRect();
+          row.style.setProperty("--from-x", `${origin.left - bubble.left}px`);
+          row.style.setProperty("--from-y", `${origin.top - bubble.top}px`);
+          continue;
+        }
+        // A new row comes along with the one before it.
+        const prior = before.get(row);
+        if (prior !== undefined) shift = prior - place.top;
+        const seen = Math.min(place.top, place.top + shift) < bottom && Math.max(place.bottom, place.bottom + shift) > top;
+        // More than a screen of new rows goes to its place at once: a longer way is a blur, not a glide.
+        if (Math.abs(shift) >= 1 && Math.abs(shift) <= list.clientHeight && seen) moves.push(row.animate([{ translate: `0 ${shift}px` }, { translate: "none" }], MOVE));
+      }
+      const own = ++moveCount;
+      void Promise.allSettled([...moves, ...trips].map(({ finished }) => finished)).then(() => { if (own === moveCount) delete rows.dataset.moving; });
+    });
+  }
+
+  function endMoves() {
+    for (const move of moves) move.cancel();
+    moves = [];
+  }
+
+  // The user sent this message: show the end, and let it travel from where it was written. False when it will not.
+  function travelFrom(id: string, { left, top }: Point) {
+    following.value = true;
+    newReplies.value = 0;
+    if (reducedMotion()) return false;
+    origins.set(id, { left, top });
+    return true;
+  }
+
+  // Changes how much of a row shows, with `element` staying where the reader sees it. The browser would keep a row
+  // further down in place instead, and so move the reader.
+  function changeInPlace(element: Element, change: () => void) {
+    const list = thread.value;
+    const top = element.getBoundingClientRect().top;
+    if (list) list.style.overflowAnchor = "none";
+    change();
+    if (list) void nextTick(() => {
+      list.scrollTop += element.getBoundingClientRect().top - top;
+      scroll();
+      requestAnimationFrame(() => { list.style.overflowAnchor = ""; });
+    });
+  }
+
+  function takeOrigin(id = "") {
+    const key = chatPromptCommandId(id);
+    const origin = origins.get(key);
+    origins.delete(key);
+    return origin;
+  }
+
+  function scroll() {
+    const list = thread.value;
+    if (!list) return;
+    // Scroll anchoring can fire a scroll event before the observer handles a resize.
+    if (list.clientWidth !== width || list.clientHeight !== height) return;
+    const near = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
+    if (gliding && !near) {
+      armGlide();
+      return;
+    }
+    stopGlide();
+    following.value = near;
+    if (following.value) newReplies.value = 0;
+    // The reader is on the way to another row, which must be where it looks.
+    else endMoves();
+  }
+
+  // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
+  function glideEnded() {
+    if (!gliding) return;
+    stopGlide();
+    scroll();
+  }
+
+  function armGlide() {
+    clearTimeout(glideTimer);
+    glideTimer = setTimeout(glideEnded, GLIDE_QUIET_MS);
+  }
+
+  function stopGlide() {
+    gliding = false;
+    clearTimeout(glideTimer);
+  }
+
+  // Only the Jump to latest button scrolls smoothly, and never under reduced motion.
+  function jump(smooth = false) {
+    const list = thread.value;
+    stopGlide();
+    // At the end already, a smooth scroll sends no event that could end the glide.
+    if (list && smooth === true && !reducedMotion() && list.scrollHeight - list.scrollTop - list.clientHeight > 1) {
+      gliding = true;
+      armGlide();
+      list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+    } else if (list) list.scrollTop = list.scrollHeight;
+    following.value = true;
+    newReplies.value = 0;
+  }
+
+  function hidden() {
+    const list = thread.value;
+    return globalThis.document?.visibilityState === "hidden" || (!!list && !list.getClientRects().length);
+  }
+
+  function entered(...ids: string[]) {
+    if (!ids.some((id) => fresh.value.has(id))) return;
+    const next = new Set(fresh.value);
+    for (const id of ids) next.delete(id);
+    fresh.value = next;
+  }
+
+  async function loadOlder() {
+    const current = view.value;
+    const requested = before.value;
+    if (!current || !requested || loadingOlder.value) return;
+    loadingOlder.value = true;
+    try {
+      const page = await runtime().readChatPage(current.watchId, requested);
+      if (view.value?.watchId !== current.watchId || view.value.history?.revision !== current.history?.revision) return;
+      if (page.gap) {
+        gap.value = true;
+        cursor.value = undefined;
+        return;
+      }
+      if (view.value.history?.revision !== page.history.revision) return;
+      following.value = false;
+      for (const { id, role } of page.entries) settled.add(id).add(role === "user" ? chatPromptCommandId(id) : id);
+      const joined = mergeEntries(page.entries, older.value);
+      if (joined.length > MAX_RETAINED_ENTRIES) gap.value = true;
+      older.value = joined.slice(0, MAX_RETAINED_ENTRIES);
+      cursor.value = page.history.before ?? null;
+    } catch {
+      gap.value = true;
+    } finally {
+      loadingOlder.value = false;
+    }
+  }
+
+  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder,
+    fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
+}
+
+type Point = { left: number; top: number };
+
+function rowElements(list: HTMLElement) {
+  return [...list.querySelectorAll<HTMLElement>(".conversation-entry")];
+}
+
+function reducedMotion() {
+  return globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+}
+
+function mergeEntries(...lists: ReadonlyArray<readonly ChatEntry[]>) {
+  const byId = new Map<string, ChatEntry>();
+  for (const rows of lists) for (const row of rows) byId.set(row.id, row);
+  return [...byId.values()];
+}
+
+function visibleAnchor(list: HTMLElement) {
+  const top = list.getBoundingClientRect().top;
+  const entry = [...list.querySelectorAll<HTMLElement>("[data-entry-id]")]
+    .find((row) => row.getBoundingClientRect().bottom > top);
+  return entry && { id: entry.dataset.entryId, top: entry.getBoundingClientRect().top };
+}

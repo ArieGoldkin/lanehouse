@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The macOS job runs only when started by hand.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    container: oven/bun:1.4.5
+    timeout-minutes: 15
+    steps:
+      # The worktrees suite drives real git, which the image does not ship. Installed before the checkout, so the
+      # checkout is a real repository.
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The container's user does not own the checkout, and git refuses such a folder unless it is named here.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: bun --no-env-file install --frozen-lockfile
+      - run: bun --no-env-file run typecheck
+      # Every *.test.ts runs, found by Bun's own glob, in one process with a fresh global per file.
+      # Only two kinds are left out, each by pattern or by name:
+      # - apps/web/test/**/*-browser.test.ts needs Chromium and runs in the browser-tests job.
+      # - These files start the real holder, which calls macOS libSystem ("The holder requires macOS"). They run in the
+      #   macos-tests job. A new file that needs macOS fails here first; add it to both lists with the same reason.
+      - run: >
+          bun --no-env-file test --isolate
+          --path-ignore-patterns='apps/web/test/**/*-browser.test.ts'
+          --path-ignore-patterns='apps/holder/test/holder.test.ts'
+          --path-ignore-patterns='apps/holder/test/registry.test.ts'
+          --path-ignore-patterns='apps/server/test/holder-faults.test.ts'
+          --path-ignore-patterns='apps/server/test/holder-generation.test.ts'
+          --path-ignore-patterns='apps/server/test/holder-stop.test.ts'
+          --path-ignore-patterns='apps/server/test/local-cli-start.test.ts'
+          --path-ignore-patterns='apps/server/test/protocol-process.test.ts'
+          --path-ignore-patterns='apps/server/test/real-websocket.test.ts'
+          --path-ignore-patterns='apps/server/test/start.test.ts'
+          --path-ignore-patterns='apps/server/test/terminal-environment.test.ts'
+          --path-ignore-patterns='apps/server/test/unix-holder.test.ts'
+
+  browser-tests:
+    runs-on: ubuntu-latest
+    container: oven/bun:1.4.5
+    timeout-minutes: 15
+    steps:
+      # Debian's Chromium. Playwright finds it on PATH and runs it without the sandbox, so root works.
+      # git: lane-card-browser.test.ts makes a repository with worktrees.
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends chromium git ca-certificates
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: bun --no-env-file install --frozen-lockfile
+      # Every *-browser.test.ts and *.browser.ts under apps/web/test, at any depth. The tests job ignores the same
+      # *-browser.test.ts rule, and *.browser.ts never matches its test glob, so each file runs in one job.
+      # browser-port-isolation.browser.ts is a plain script and runs on its own below. find -exec hands Bun
+      # each path as one argument, so a name with a space still runs, and find fails when the tests fail.
+      - run: >
+          find ./apps/web/test -type f \( -name '*-browser.test.ts' -o -name '*.browser.ts' \)
+          ! -path './apps/web/test/browser-port-isolation.browser.ts'
+          -exec bun --no-env-file test --isolate {} +
+      - run: bun --no-env-file ./apps/web/test/browser-port-isolation.browser.ts
+      - run: bun --no-env-file ./apps/web/test/browser-smoke.ts
+      # real-browser.smoke.ts is left out: it drives the real holder, which needs macOS.
+
+  # The files the tests job leaves out because they start the real holder.
+  macos-tests:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - run: bun --no-env-file install --frozen-lockfile
+      - run: >
+          bun --no-env-file test --isolate
+          ./apps/holder/test/holder.test.ts
+          ./apps/holder/test/registry.test.ts
+          ./apps/server/test/holder-faults.test.ts
+          ./apps/server/test/holder-generation.test.ts
+          ./apps/server/test/holder-stop.test.ts
+          ./apps/server/test/local-cli-start.test.ts
+          ./apps/server/test/protocol-process.test.ts
+          ./apps/server/test/real-websocket.test.ts
+          ./apps/server/test/start.test.ts
+          ./apps/server/test/terminal-environment.test.ts
+          ./apps/server/test/unix-holder.test.ts

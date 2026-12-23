@@ -1,0 +1,272 @@
+# Using Lanehouse
+
+How the app behaves today, in detail. [README](../README.md) has the short version.
+
+## Start, stop and sign in
+
+The installer keeps a `lanehouse` launcher that came from somewhere else, and says so. Uninstall works only from the
+checkout that installed it. Click the Lanehouse icon in `~/Applications` to start or reopen Lanehouse signed in; you can drag
+it to the Dock.
+
+Run `lanehouse` from the project you want to work on. On macOS, it builds the web app when needed, starts the server and
+terminal holder, and opens the default browser signed in. A second invocation reopens the running server. In the page it
+opens, a new chat you start from Home begins in that folder, until you reload the page.
+
+Lanehouse opens on **Home**, which lists the chats and lanes of every project. **Needs you** comes first, and its
+number is the headline: a question, an approval, a report other than DONE, a lane that stopped or ended without a
+STATUS line, or a chat whose conversation failed. Each row has one phrase saying why, and **Answer** opens a waiting
+question or approval. Then come
+**Working** and **Finished**. Finished holds DONE lanes, and any other chat whose last reply you have not read; it is
+not part of the number. Other idle chats are only in the sidebar. A direct link to a chat, a reload and Back still open
+that chat. After a restart, opening either chat of a split brings both back. To return to Home, click **Home** in
+the sidebar or **Lanehouse** at the top, or choose Home in the command palette. On a phone, the arrow at the top of Home
+opens the list of projects and chats.
+
+The command palette (Ctrl+K or Cmd+K) also starts a chat with Claude Code or Codex, or a lane, as the **+** menu does.
+
+Use `lanehouse --no-open` to start without opening the browser, or `lanehouse open` to open an active launch. From the
+checkout, `bun run start` also works.
+Launch state lives in `~/.lanehouse` by default. Use `--state-dir <path>` to choose another
+directory. An existing state directory must be owned by you and have mode `0700`.
+
+The server binds to `127.0.0.1` and tries ports `47200` through `47219` in order on the first launch. To sign in another
+browser profile on the same machine, run `lanehouse pair` and paste the printed link into that profile within five
+minutes. It works once. Bookmark the clean address after signing in.
+
+Stopping the server leaves the holder and its terminals running. Restart with the same state directory to reconnect and
+replay terminal output. A running server replaces a holder after its endpoint disappears and its lock becomes free. To
+stop the holder and its terminals, stop the server first, then run:
+
+```sh
+bun run start holder-stop
+```
+
+Include the same `--state-dir` if you used a custom directory.
+
+### After an uninstall
+
+Uninstall removes only the `lanehouse` command and the app. To remove the rest:
+
+1. Stop the server: Ctrl+C in the terminal that runs it. If you started it with the app icon, it has no terminal: run
+   `kill <pid>` with the `pid` from `~/.lanehouse/launch.json`.
+2. Stop the terminals: run `bun run start holder-stop` in the checkout. Whatever still runs in them ends.
+3. Look in `~/.lanehouse/worktrees` for lane work that is not committed. Then delete `~/.lanehouse` by hand. Your chats'
+   names, queued messages and those worktrees go with it. The conversations stay in Claude Code's and Codex's own
+   history, and the lanes' branches stay in your repositories; `git worktree prune` there clears the missing folders.
+
+## Lanes
+
+A project's lead chat can start lanes: other chats in the same project that work on a task and report back. A lane
+is an SDK chat. Lanehouse does not check the project, so do not start lanes in a repository whose rules
+require plain terminals.
+
+Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothing to install:
+
+```sh
+lanehouse role                     # lead <project>, lane <role> <project> parent "<lead>", chat, or none
+lanehouse lane start --role research --name "Say hello" --here --message "hey"
+lanehouse lane wait <lane>         # returns when the lane's turn ends; at most 540 seconds
+lanehouse lane read <lane>         # its state, git evidence, STATUS line, result path and last reply
+lanehouse lane list                # id, role, state, STATUS line and worktree folder (or `here`), tab-separated
+lanehouse lane send <lane> <text> | close <lane> [--remove-worktree]
+```
+
+The project's current lead may run `lanehouse lane`, and so may a Claude lane it started: that lane can start lanes of its
+own, which cannot start more. The lead controls every lane of its project; a lane controls only the ones it started.
+Closing a lane leaves its own lanes open, under the lead's control. Each chat proves who it is with a token file in
+`<state-dir>/agents` that only its own process is pointed to. Each server start writes a fresh token into that file,
+so a token from an earlier launch is refused. A lane ends a turn that finishes, or needs its lead,
+with a line `STATUS: <WORD> <one line>`: DONE, CHECKPOINT or BLOCKED, or its own project word. `lanehouse lane --help`
+lists the exit codes.
+
+Any word after `STATUS:` is accepted and shown as written. A word that starts with `DONE` counts as done, `BLOCKED`
+as blocked, and every other word (for example `NEEDS_CONTEXT`) as a checkpoint: the lane waits for someone. Lanehouse
+saves a lane's report as soon as its turn ends.
+
+`lane read` also shows what a lane left in its worktree, read with Lanehouse's own git (see [Lanehouse's own
+git](isolation.md#lanehouses-own-git)) and the same for Claude and Codex lanes: `head:` the lane's head commit and its
+subject, with a note
+when HEAD is on another branch or detached; `diff:` the committed change since the lane's base branch and its HEAD last
+met (`git diff --shortstat` from their merge base, so a newer main merged in or rebased onto is not counted; the
+commit Lanehouse made the worktree from when that branch is gone); and `tree:` clean, or dirty with the count of
+changed or untracked files and up to three of their files or folders, whatever `status.showUntrackedFiles` says, plus
+the count of files not checked because of a filter, and a note when a merge, cherry-pick, revert, rebase or bisect is in
+progress. A diff git cannot make (from a base
+Lanehouse cannot find, for example) replaces only the `diff:` line, with git's reason. If the lane's report changes
+while `lane read` runs its git, it reads the evidence again; if it changes once more, a `git:` line says the evidence
+may be older than the report. A lane whose worktree folder is gone, a lane started with `--here` or `--worktree <path>`,
+and a
+repository Lanehouse refuses each get one `git:` line saying so.
+
+**Codex lanes** (`lane start --agent codex`) cannot write `.git`, so they cannot commit. Instead, when a Codex lane ends
+a turn with `STATUS: DONE` and its worktree has changes, Lanehouse commits them all to the lane's branch: every file
+not ignored by `.gitignore`, a tool's scratch folders such as `.claude/context/` included, with the STATUS line as the
+message (control characters escaped) and your git identity. It runs `git add -A`, then `git write-tree`,
+`git commit-tree` and `git update-ref` on the lane's own branch with the branch's old tip as the expected value, so a
+HEAD switched meanwhile cannot take the commit; HEAD, the lane's git folder and other chats are checked again just
+before the branch moves. A change gone before `git add` makes no empty commit. The lane's report then says
+`Lanehouse committed <sha> on <branch>: <n> files, <m> new (<first three new files>), <k> deleted.`, or why no commit
+was made, and so do `lane wait` and `lane read`. The
+lane's own chat shows the same line, and the lanes table the short commit, until Lanehouse restarts. Lanehouse
+reads the branch afterwards: it says "committed" only when the branch is at the new commit and "made no commit" only
+when it is still at the old tip. Otherwise it says `Lanehouse may have committed on <branch>; check that branch:` with
+the reason. The report and `lane wait` wait for the commit; `lane read` during it shows no commit line, and the report
+still comes. If a newer turn ends before that report is heard, the commit line goes with the newer report. After a
+restart, a report not yet sent goes out without that line; the commit stays on the branch. If Lanehouse stops after
+the report is saved but before the commit is made, no commit is made for that turn: commit it yourself.
+
+The commit is made only in the worktree Lanehouse made for that lane when it started, on the lane's own branch. It is
+never made for a lane started with `--here` or `--worktree <path>`, even when that folder is another lane's worktree;
+the report says so when that folder has changes, and says nothing when it is clean. It is also refused, with the reason
+in the report, while another chat in that folder has a turn running (an idle open chat does not block it), once the
+lane itself has started a new turn (a later DONE turn commits the work), while the worktree holds a submodule or a
+nested repository (commit that yourself), while a merge, cherry-pick, revert, rebase or bisect is in progress or a
+path is unmerged, while `index`, `HEAD`, `COMMIT_EDITMSG`, `ORIG_HEAD` or `logs/HEAD` in the lane's git folder is a
+link or has a second hard link, while the repository's `objects` folder holds a link, and while Lanehouse refuses the
+repository (see [Lanehouse's own git](isolation.md#lanehouses-own-git)). It runs no repository hook (`pre-commit`
+included) and no automatic gc or maintenance, and it is never signed, whatever `commit.gpgsign` says. There is one commit per DONE turn. No other STATUS word commits
+anything, and Claude lanes commit for themselves as before. Once the commit is made,
+`lane close <lane> --remove-worktree` waits for a commit still running, then removes the clean worktree.
+
+A lane's report is also the next message of the chat that started the lane, or of the project's lead when that chat can no
+longer control the lane. An idle chat gets it at once; a working one gets it after its turn, once nothing you queued
+there is waiting. A chat that hears the report from `lane wait` or `lane read` is not sent it again. A turn with no
+STATUS line sends nothing, nor does a lane turn you stop. A lane turn that fails, or that a Lanehouse restart cuts,
+sends its chat one message that says so and that the lane must not be restarted or resumed without you; Lanehouse
+never restarts it. A turn that ended before a restart with no known cause sends nothing. The cause is kept only while
+Lanehouse runs: if it restarts again before that chat has heard the message, the message is not sent after that restart.
+A Stop still
+under way when Lanehouse restarts counts as the restart. A chat whose last turn was
+stopped or failed gets its reports after a later turn there completes. One lane can send a chat 10 reports in a row;
+after that, its reports only show on screen until you write in that chat, and then the newest one follows. The chat
+shows each report as a card that opens its lane; reports saved by older versions, and a failed or cut turn's message,
+stay ordinary messages.
+
+A page left open from an older build reloads. A closed lane stays listed while Lanehouse could still remove its worktree
+(at most 16).
+
+The sidebar has **Home** on top, with the number of chats that need you, then every project with all its chats. A
+project's arrow folds it, and its name opens the project's own page, with the same rows,
+where the **+** menu then starts its chats. A folded project
+shows how many chats need you, are finished or work, whichever is most urgent.
+A project shows its lead, then its lanes, then its other chats in a **Chats** fold; folded, that still shows the ones that
+need you, have an unread reply or are open. A project with no lead and no lanes lists its chats directly. The collapsed
+sidebar keeps Home and its number.
+
+Lanes and chats go by urgency, on Home and in the sidebar alike: blocked, asks you, stopped, finished, working, idle. Each
+row has the name, the icon of its agent (Claude, Codex, or a terminal) and the same phrase as on Home; the lane's
+8-character id, its model, effort and branch are in the row's tooltip. A row can move while you reach for it, so in both
+places a mouse click on a row that moved by itself in
+the last half second does nothing. A row that moves because of something you did here, such as reading a reply, does not
+count. A row's **⋯** menu, also on a right click, has Open beside, Mark unread, Make project lead, Open
+terminal and Close….
+
+The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
+elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.
+
+**Changes**, in the header of every lane's chat and of any chat in a worktree Lanehouse made, or the **]** key outside a
+text field, a menu and a dialog, opens a panel beside the chat: the files the lane changed since its branch and its base
+last met, with the lines
+added and removed, what is not committed first. It lists at most 200 files and says how many it left out; the totals
+count them all. Names are
+plain text: a control or direction character shows as a code such as `\u{202E}`. When the folder is on another branch
+than the lane's own, or on none, the panel
+says so. The lines of a new file are counted up to 1 MB, for at most 20 MB of new files, and never through a link that
+leads out of the folder; Lanehouse never opens a new env file (`.env*` or `*.env`). A folder Lanehouse did not make
+(`--here`, `--worktree <path>`)
+shows only what is not committed, and a folder more than one chat has used says so. The panel is no proof against a lane
+that hides its work, with `git replace` or
+`git update-index --skip-worktree` for example; `lane read` neither. The panel only reads, with
+Lanehouse's own git (see [isolation](isolation.md#lanehouses-own-git)): when it opens, when a turn there ends, after
+Lanehouse
+commits a Codex lane's work, and when the window or the panel gets the focus. A file you edit in a terminal shows at the
+next read. A read that takes over 10 seconds is stopped and says so; the chat never waits for it. In a split the panel
+shows the side with the focus, or the other one when that has no Changes, and names the chat. On a phone it has the
+chat's place until you close it. **Sessions** is beside it only for a
+chat with more than one agent, and always on a phone.
+
+A lane needs you when it waits for an answer, reported anything but DONE, ended without a STATUS line, or stopped. So
+does any chat with a paused queue, which says **Queue paused**. A new lane is named by `--name "<name>"`; without it, by
+the first six words of its
+message, or the task file's name.
+
+## Chats
+
+**Model and effort.** Every new Claude chat, lead and lane starts on Opus 5.5 at medium effort, chosen by Lanehouse
+itself; your Claude Code settings are not read or changed for it. Where Claude's model list has no `opus` (another
+provider's model names), a chat goes on Claude Code's setting instead. The menu shows it as "Opus 5.5 1M · Medium" once
+this account has measured the model's 1M window. A lane started with `--model` but no `--effort` gets medium when that
+model takes it. Chats made before that default came keep what they had. **Claude Code's setting** in the menu is the
+model your
+Claude Code settings name. Lanehouse learns it by asking a new Claude in that folder which model it runs (no settings
+file is read), and passes it by name when it resumes a conversation, since a resumed conversation would otherwise keep
+the model it last ran. Going back to it restarts the chat's Claude, resuming the conversation, so it never runs another
+model by mistake. Known limits: after you change the model in your settings, a folder can keep the old one for up to
+5 minutes, until Lanehouse asks again; in a folder Lanehouse has not asked yet (a lane's new worktree, say), or where
+Claude could not say, a resumed conversation keeps the model it last ran, as before; and for a setting such as
+`opus[1m]` Claude reports the plain model name, so a resumed conversation runs that name, which is the 1M variant
+only where the plain model has a 1M window. The folder's model list
+also waits for that question: if Claude never answers it, the list falls back at its deadline to the slash commands
+Claude listed at start. Each chat remembers the context window of every model it ran, so a new chat on a model this
+account already measured compacts at about 80% of its window from the first message (about 800k for a 1M window), and
+the first message after a switch to a model with another window restarts Claude, resuming, with that model's
+compaction point. Until that message, the context ring in the composer still shows the old model's reading and says "new
+model applies from your next message". Click the ring for the model, the sign-in and the token counts.
+
+**Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
+it would open the keyboard. The composer has one round button: it sends, stops the reply, or queues your message behind it.
+After its meaning changes it ignores clicks for half a second, and Enter is ignored for as long after a Stop, so a late
+click or key never does the wrong thing; your text stays in the box. While you type during a reply, **Stop** is in the
+line above the box. Queued messages wait above the box in dashed bubbles. **Edit** takes one back into the box, with its
+line breaks. It waits while another message is on its way or unconfirmed; sending again or sending another message ends
+that wait. It shows only in the page that queued the message, and until that page reloads; elsewhere there is
+**Remove**. If the message was already sent, nothing changes and the chat says so.
+
+After Stop or a failed reply the queue pauses until you press **Resume queue**. A restart or a crash of Lanehouse keeps
+the queue and pauses it too: nothing is sent until you resume. A message that was being delivered at that moment, and
+that the saved conversation does not show, comes back marked **May have been sent**. For a Codex chat Lanehouse cannot
+check the saved conversation, so such a message always comes back marked. The full text of queued messages is stored on
+this Mac, in the state folder (`~/.lanehouse` by default), until each is delivered or removed.
+
+Stopping Lanehouse while a reply streams interrupts the reply first, so a Claude chat still shows its text after the next
+start. The stop waits for this at most 2 seconds. Codex replies are interrupted too, but whether Codex keeps their text is
+not known yet. A crash, or a stop by force, loses the text of a reply that was streaming.
+
+A finished run of steps folds to how long it took. The newest long reply stays open; older ones open folded, with
+**Read full reply**.
+
+## The lanes views
+
+A lane that another lane started is one step in under it, in the sidebar and in the **Lanes** view; in the sidebar the
+two go by the more urgent of them. Once its parent closes, it moves to the top level and still says where it
+came from. Its questions and approvals come to you, never to its parent.
+
+The lead's chat has a **Conversation | Lanes** switch. **Lanes** is a table of the project's open lanes, in
+the sidebar's order and with its phrases: the lane, what it waits on (with its result path and Copy, and
+for a Codex lane the short commit Lanehouse made), what it changed (files and lines, or `not read` when git could not
+say), its agent, and one button. The button is **Answer** for a question or an approval, **Close…** for a DONE lane
+whose last reply you have read,
+and **Open** otherwise; a click on the row opens the lane's chat too, except in the half second after the row moved by
+itself. A lane's role, id, model, branch and age are in the row's tooltip, and in the row itself on a touch screen or in
+a narrow room. On a phone and in a narrow split the table is a list, without the changes. Below it, **Closed** lists the
+closed lanes whose worktree can still be removed, newest first. **Remove worktree…**
+there asks before it deletes the folder, asks again if the folder has changes (naming where they are), and never
+deletes the branch. It waits while another open chat uses the folder. In the conversation itself, each lane the lead
+started has one row where it started, showing its live state.
+
+**New lane** starts a lane yourself: in the **+** menu (for the open project; on Home, for every project with a lead),
+in the command palette (for any
+project) and at the top of the lead's chat. Lanes need a lead, so a project without one offers only chats. The form is the
+same one a lead's drafts have in its conversation. Escape or a click outside closes it and keeps what you typed; after a
+reload of the page the name and the task are still there. **Cancel** discards it. If the project gets another lead
+meanwhile, a form set to the lead's own folder goes back
+to a new worktree and says so. When the lane starts, its chat opens. If you closed the form before that, you stay
+where you are, and the page says so if the start fails. A draft you start in the lead's conversation leaves you there.
+
+A new worktree's folder is named after its branch: branch `lanehouse/fix-login-3fa1c2` lives in folder
+`fix-login-3fa1c2`. Folders made by earlier builds keep their names.
+
+## Replies
+
+While a reply streams in, its new words fade in over 420 ms and nothing on the page moves. Code blocks, a chat you open,
+older messages and an expanded reply show at once. With reduced motion on, so does everything else in a reply.

@@ -1,0 +1,735 @@
+import { resolve } from "node:path";
+import * as v from "valibot";
+import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
+import type { StateStore } from "../../store.ts";
+import type { Binding, CurrentBinding } from "../conversation-state.ts";
+import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
+  type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
+import type { ChatClock } from "../claude/port.ts";
+import { Timeline } from "../claude/timeline.ts";
+import { AppServer } from "./app-server.ts";
+import { CodexTimeline, commandText, toolEntryId } from "./timeline-map.ts";
+import { codexPermissions, codexResumeArgs, codexTrustArgs } from "./permissions.ts";
+import { codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
+import { RoleNotices } from "../../roles/notices.ts";
+import { approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { heldQuestions, replyAnswers } from "../claude/requests.ts";
+
+// The Codex driver of the chat core: one app server per chat, its thread id kept as the chat's
+// native id. It covers the turn, its timeline, Stop, release, history, approvals and questions.
+
+const REQUEST_MS = 60_000;
+const HISTORY_ITEMS = 100;
+const PEEK_ITEMS = 20;
+const READER_IDLE_MS = 300_000;
+const RESUME_TRIES = 10;
+const RESUME_WAIT_MS = 500;
+const ACTIVE = "Codex chat";
+
+// A chat's app server, one per Codex chat that has run a turn. Unlike a Claude chat's runtime it is not evicted
+// when idle, and there is no cap on how many run: it ends when its chat closes, opens a terminal, or the server
+// stops.
+export type CodexRuntime = CoreRuntime & {
+  server: AppServer;
+  // The Lanehouse permission profiles this app server was started with; each thread and turn names one.
+  profiles: CodexProfiles;
+  map: CodexTimeline;
+  // The thread this process has loaded (started or resumed).
+  threadId?: string;
+  // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
+  // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
+  thread: { model?: string; effort?: string; left: boolean };
+  // The model and effort the user's own Codex config sets for this folder: Codex's defaults here, before its list's.
+  config: { model?: string; effort?: string };
+  // The model choice the running turn runs on, for the meter: "default", or a named model.
+  turnModel?: string;
+  // Codex's own id for the running turn.
+  codexTurn?: string;
+  // Held asks by the app server's request id, so Codex can withdraw one (serverRequest/resolved).
+  requests: Map<string, string>;
+  // File changes by item id, from their item events, for their approval cards.
+  changes: Map<string, { path: string; kind: string; diff: string; moved: boolean }[]>;
+  // The chat's folder; Codex may name changed files relative to it.
+  cwd: string;
+};
+// What an ask is answered with: an approval decision, or the text that answers a question.
+export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
+type Room = CoreRoom<CodexRuntime, CodexAnswer>;
+type Configure = Extract<Command, { op: "chat.configure" }>["args"];
+type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
+
+export type CodexOptions = {
+  command: string;
+  // The command's arguments; `app-server` when none (tests run a fake script).
+  args?: readonly string[];
+  // The env an app server runs with: a chat's with its agent identity; with no agent id, none (the peek reader).
+  env(agentId?: string): Record<string, string>;
+  // What a chat in this folder is isolated from (isolation.ts), read as its app server starts.
+  isolation(cwd: string): CodexIsolation;
+  // Whether this Codex passed the version check (version.ts).
+  supported(): boolean;
+};
+
+// One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
+// The file headers (`---`, `+++`) come only before the first hunk: inside a hunk such a line is a changed line whose
+// text starts with -- or ++, so it stays in the review.
+export function diffSide(diff: string, side: "-" | "+") {
+  let inHunk = false;
+  return diff.split("\n").filter((line) => {
+    if (line.startsWith("@@")) return !(inHunk = true);
+    return inHunk && (line.startsWith(side) || line.startsWith(" "));
+  }).map((line) => line.slice(1)).join("\n");
+}
+
+// A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
+// the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
+// oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
+function replayPage(timeline: Timeline, listed: Record<string, unknown>, page: string | null, after = -1) {
+  const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
+  const more = typeof listed.nextCursor === "string" ? 1 : 0;
+  const replay = new CodexTimeline(timeline);
+  let count = 0;
+  for (let index = items.length - 1; index > after; index--) {
+    const entry = items[index]!;
+    timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
+    replay.item({ ...record(entry.item), completedAtMs: record(entry.item).completedAtMs ?? entry.completedAtMs },
+      typeof entry.turnId === "string" ? entry.turnId : undefined, true);
+    count++;
+  }
+  timeline.historySource = undefined;
+  return count;
+}
+
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+// A model or effort as Codex names it. Both become launch arguments too (Open terminal), so only a plain word.
+const word = (value: unknown) => typeof value === "string" && /^\w[\w.:/-]{0,127}$/u.test(value) ? value : undefined;
+
+export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
+  protected readonly profile = "codex-chat";
+  private models?: ChatModel[];
+  // Codex's default model, when its list names one, and each listed model's own default effort.
+  private defaults: { model?: string; efforts: Map<string, string> } = { efforts: new Map() };
+  private modelsReading?: Promise<void>;
+  private modelsAsked = false;
+  private readonly roles = new RoleNotices(this.store);
+  // The app server that reads closed chats' threads for the peek.
+  private reader?: { server: AppServer; ready: Promise<void>; idle?: ReturnType<typeof setTimeout> };
+
+  constructor(
+    store: StateStore,
+    clock: ChatClock,
+    workspace: (target: Target) => Workspace | undefined,
+    verifyWorkspace: (cwd: string) => Promise<boolean>,
+    private readonly codex: CodexOptions,
+    recoveryBlocked?: () => boolean,
+    sessionBlocked?: (sessionId: string) => boolean,
+  ) {
+    super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
+  }
+
+  protected available() {
+    return this.codex.supported();
+  }
+
+  protected async load(room: Room, cwd: string) {
+    const history = room.history;
+    try {
+      if (!await this.verifyWorkspace(cwd)) throw new Error("Workspace changed");
+      const timeline = new Timeline(this.clock.now);
+      if (room.binding.delivered) {
+        const runtime = await this.runtime(room, cwd);
+        await this.thread(room, runtime, cwd);
+        const listed = record(await runtime.server.request("thread/items/list",
+          { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
+        timeline.hasSavedHistory = replayPage(timeline, listed, null) > 0;
+      }
+      if (this.closed || room.history !== history) return;
+      // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
+      const pending = room.timeline.rows.find((entry) => entry.role === "user" && entry.streaming);
+      if (pending) timeline.user(pending.id, pending.text, pending.turnId, pending.at, true);
+      room.timeline = timeline;
+      room.state = room.binding.stopped ? "error" : "ready";
+      room.revision++;
+    } catch {
+      if (this.closed || room.history !== history) return;
+      room.state = "error";
+      // Codex may be back by then: a new watch or a send loads again.
+      room.loadFailed = true;
+      room.revision++;
+    }
+  }
+
+  // An older page of the thread's items, from the cursor the page after it gave; a closed chat shows a gap.
+  protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, _cwd: string) {
+    const runtime = this.rooms.get(binding.agentId)?.runtime;
+    let anchor: unknown;
+    try { anchor = cut.at && "uuid" in cut.at ? JSON.parse(cut.at.uuid) : undefined; } catch {}
+    if (!runtime?.threadId || runtime.closing || !Array.isArray(anchor)) return;
+    const [page, index] = anchor as [unknown, unknown];
+    if ((page !== null && typeof page !== "string") || typeof index !== "number") return;
+    const list = (cursor: string | null) => runtime.server.request("thread/items/list", { threadId: binding.nativeId,
+      ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
+    const timeline = new Timeline(this.clock.now);
+    const listed = await list(page);
+    if (!replayPage(timeline, listed, page, index) && typeof listed.nextCursor === "string") {
+      replayPage(timeline, await list(listed.nextCursor), listed.nextCursor);
+    }
+    return segmentTail(timeline, binding, VIEW_BYTES);
+  }
+
+  // A closed chat's last reply, read from its thread without loading it (no writer lock, so a terminal holding the
+  // thread is not disturbed). One reader app server serves every peek; starting one takes about 0.6 s, so it stays
+  // up while peeks keep coming and the first peek after a quiet spell may time out.
+  protected async verifiedPeekHistory(binding: Binding, cwd: string): Promise<ChatPeekSummary> {
+    const unavailable = { state: "unavailable" as const, reason: "HISTORY_UNAVAILABLE" as const };
+    try {
+      if (!binding.delivered || !this.available() || !await this.verifyWorkspace(cwd)) return unavailable;
+      const server = await this.peekReader(cwd);
+      const listed = record(await server.request("thread/items/list",
+        { threadId: binding.nativeId, sortDirection: "desc", limit: PEEK_ITEMS }, REQUEST_MS));
+      const timeline = new Timeline(this.clock.now);
+      replayPage(timeline, listed, null);
+      if (!await this.verifyWorkspace(cwd)) return unavailable;
+      return { state: "ready", reply: timeline.latestReply };
+    } catch {
+      return unavailable;
+    }
+  }
+
+  private async peekReader(cwd: string) {
+    const reader = this.reader;
+    if (reader?.server.running) {
+      clearTimeout(reader.idle);
+      reader.idle = setTimeout(() => void reader.server.close(), READER_IDLE_MS);
+      await reader.ready;
+      return reader.server;
+    }
+    const server = new AppServer({ command: this.codex.command, args: this.codex.args, cwd, env: this.codex.env(),
+      onNotification: () => {}, onRequest: async () => ({ decision: "cancel" }), onExit: () => {} });
+    const ready = server.request("initialize", {
+      clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
+    }, REQUEST_MS).then(() => {}, (error: unknown) => {
+      // A reader that never initialized is closed and not reused: the next peek starts a fresh one.
+      if (this.reader?.server === server) {
+        clearTimeout(this.reader.idle);
+        this.reader = undefined;
+      }
+      void server.close();
+      throw error;
+    });
+    this.reader = { server, ready, idle: setTimeout(() => void server.close(), READER_IDLE_MS) };
+    await ready;
+    return server;
+  }
+
+  protected async closeDriver() {
+    clearTimeout(this.reader?.idle);
+    await this.reader?.server.close();
+  }
+
+  // A thread exists once a prompt reached it; Codex keeps it in its own sessions folder.
+  protected async historyExists(binding: CurrentBinding, _cwd: string) {
+    return !!binding.delivered;
+  }
+
+  // A turn running at a restart is not proven delivered: its outcome is unknown.
+  protected async hasSavedPrompt(_binding: Binding, _cwd: string) {
+    return false;
+  }
+
+  protected async send(room: Room, target: Target & { text: string }, cwd: string, turn: Turn) {
+    if (!room.loading || room.loadFailed) this.startLoad(room, cwd);
+    await room.loading;
+    if (!this.active(room, turn)) return;
+    if (room.state === "error" || !this.workspace(target) || !await this.verifyWorkspace(cwd)) {
+      return this.finish(room, "failed", reject("UNAVAILABLE"));
+    }
+    const runtime = await this.runtime(room, cwd);
+    await this.thread(room, runtime, cwd, turn);
+    if (!this.active(room, turn) || turn.interrupt) return;
+    const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
+    runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
+    const started = record(await runtime.server.request("turn/start", {
+      threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
+      ...named,
+      ...this.mode(room, runtime, turn).turn,
+    }, REQUEST_MS));
+    turn.submitted = true;
+    if (named.model || named.effort) runtime.thread = { ...runtime.thread, ...named, left: true };
+    const codexTurn = record(started.turn).id;
+    if (typeof codexTurn === "string") runtime.codexTurn = codexTurn;
+  }
+
+  protected stopRuntime(room: Room & { turn: Turn }, turn: Turn, runtime: CodexRuntime | undefined, force: boolean | undefined) {
+    if (!runtime || !runtime.codexTurn || !turn.submitted) {
+      if (!runtime) return this.finish(room, "cancelled", reject("UNAVAILABLE"));
+      void this.closeInterrupted(room, runtime, turn);
+      return;
+    }
+    if (force) {
+      void this.closeInterrupted(room, runtime, turn);
+      return;
+    }
+    runtime.interrupted = true;
+    void runtime.server.request("turn/interrupt", { threadId: runtime.threadId, turnId: runtime.codexTurn }, REQUEST_MS)
+      .catch(() => this.unconfirmedInterrupt(room, turn));
+  }
+
+  // The answer goes back as text the running turn takes in (turn/steer).
+  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>) {
+    const mapped = replyAnswers(ask.held, reply, false);
+    if (mapped === "INVALID_COMMAND") return mapped;
+    const text = Object.entries(mapped.answers).map(([question, answer]) => `${question}\nAnswer: ${answer}`).join("\n\n");
+    return { result: { text }, items: mapped.items };
+  }
+
+  // Allow once or Deny on a held approval: the decision is saved first, then Codex gets accept or decline. The
+  // command must still be authorized after the awaited workspace check, as in a Claude chat.
+  async decide(target: Decide, isActive?: () => boolean): Promise<Receipt> {
+    const space = this.workspace(target);
+    if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return reject("FORBIDDEN");
+    if (isActive?.() === false || this.closed || this.recoveryBlocked?.()) return reject("UNAVAILABLE");
+    const room = this.rooms.get(space.agent.id);
+    const ask = room && this.liveApproval(room, target);
+    if (!room || !ask) return reject("STALE_REQUEST");
+    const outcome = target.decision === "allow_once" ? "allowed" : "denied";
+    if (target.reason !== undefined || (outcome === "allowed" && !ask.body.reviewable)) return reject("INVALID_COMMAND");
+    try {
+      if (!this.store.write(() => this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome))) {
+        return reject("STALE_REQUEST");
+      }
+    } catch {
+      return reject("UNAVAILABLE");
+    }
+    this.settle(room, ask, outcome, { decision: outcome === "allowed" ? "accept" : "decline" });
+    return { status: "applied" };
+  }
+
+  // The chat's mode as app-server fields, from the table the Codex lane uses too (permissions.ts). A turn uses the
+  // settings the core captured when it accepted the send, so a mode changed while the turn starts applies to the next one.
+  private mode(room: Room, runtime: CodexRuntime, turn?: Turn) {
+    const agent = this.store.get("agent", room.binding.agentId);
+    const saved = turn ? turn.settings?.mode : agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode;
+    // A lane whose saved mode is Full access anyway (an older store, a direct write) runs as Ask.
+    const mode = saved === "bypass" && this.isLane(room.binding.agentId) ? undefined : saved;
+    const { approvalPolicy, reviewer } = codexPermissions(mode);
+    // A profile id in place of a sandbox, for the thread and for each turn; Full access is Codex's own
+    // profile, outside isolation.
+    const permissions = codexProfileFor(mode, runtime.profiles);
+    return { permissions, turn: { approvalPolicy, approvalsReviewer: reviewer, permissions } };
+  }
+
+  // Codex keeps the model and effort a turn names for the thread's later turns. So on Default a
+  // turn names Codex's own default when the thread is on another, and nothing when it is not. When that default is not
+  // known, nothing is named and `stillRuns` says what still applies.
+  private naming(runtime: CodexRuntime, model = "default", effort: string = "default") {
+    const { thread, config } = runtime;
+    const named: { model?: string; effort?: string } = {};
+    const stillRuns: { model?: string; effort?: string } = {};
+    const own = config.model ?? this.defaults.model;
+    if (model !== "default") named.model = model;
+    else if (thread.left && !own) stillRuns.model = thread.model;
+    else if (thread.left && own !== thread.model) named.model = own;
+    if (effort !== "default") named.effort = effort;
+    else if (thread.effort && (thread.left || named.model)) {
+      const level = config.effort ?? this.defaults.efforts.get(named.model ?? thread.model ?? "");
+      if (!level) stillRuns.effort = thread.effort;
+      else if (level !== thread.effort) named.effort = level;
+    }
+    return { named, ...((stillRuns.model || stillRuns.effort) && { stillRuns }) };
+  }
+
+  // A chat a lead started (it has a lane link), as lanes/service.ts tells lanes from other chats.
+  private isLane(agentId: string) {
+    return !!this.store.lanes.link(agentId);
+  }
+
+  // A request from the app server: an approval becomes a card; anything else is declined.
+  private async request(room: Room, runtime: CodexRuntime, method: string, params: unknown, requestId: number | string) {
+    const turn = room.turn;
+    const event = record(params);
+    const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
+    if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
+    const reason = typeof event.reason === "string" ? event.reason.slice(0, 512) : undefined;
+    let body: ApprovalBody;
+    let input: Record<string, unknown> = {};
+    // A one-file edit's two sides, served page by page to the browser's edit card (approvalDetail).
+    let file: ReturnType<typeof approvalReview>["file"];
+    if (method === "item/commandExecution/requestApproval") {
+      input = { command: commandText(event) };
+      // Reviewed as a shell command; named as the Codex row is.
+      body = { ...approvalReview("Bash", input, reason ? { decisionReason: reason } : {}).body, tool: "Shell" };
+    } else if (method === "item/fileChange/requestApproval" && runtime.changes.get(itemId)?.length === 1) {
+      // One file: the same reviewable card as Claude's, from the whole change. An add is the new
+      // file's text (a write card), a delete the old file's text, an update the two sides of its hunks. A change
+      // that cannot be shown in full gets a card that cannot be allowed here: it is denied, or retried in the terminal.
+      const [change] = runtime.changes.get(itemId)!;
+      const path = resolve(runtime.cwd, change!.path);
+      const metadata = reason ? { decisionReason: reason } : {};
+      if (change!.kind === "add") {
+        input = { file_path: path, content: change!.diff };
+        ({ body, file } = approvalReview("Write", input, metadata));
+      } else if (change!.kind === "delete" || (change!.kind === "update" && !change!.moved && /^@@/mu.test(change!.diff))) {
+        input = change!.kind === "delete" ? { file_path: path, old_string: change!.diff, new_string: "" }
+          : { file_path: path, old_string: diffSide(change!.diff, "-"), new_string: diffSide(change!.diff, "+") };
+        ({ body, file } = approvalReview("Edit", input, metadata));
+      } else {
+        body = fallback({ tool: "Edit", ...(reason && { reason }) }, "unsupported_input");
+      }
+    } else if (method === "item/fileChange/requestApproval" || method === "item/permissions/requestApproval") {
+      body = fallback({ tool: method === "item/fileChange/requestApproval" ? "Edit" : "Permissions", ...(reason && { reason }) },
+        "unsupported_input");
+    } else return { decision: "decline" };
+    const answer = Promise.withResolvers<CodexAnswer>();
+    const identity = this.requestIdentity(turn, itemId, room);
+    const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID: itemId, body, resolve: answer.resolve,
+      unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
+      input: body.reviewable ? input : undefined, file: body.reviewable ? file : undefined };
+    if (this.hold(room, ask, turn, new AbortController().signal) !== "held") return { decision: "decline" };
+    runtime.requests.set(String(requestId), ask.id);
+    const result = await answer.promise.finally(() => runtime.requests.delete(String(requestId)));
+    return { decision: "decision" in result ? result.decision : "decline" };
+  }
+
+  // Codex asks in the default mode with a message that carries its questions, then waits.
+  private question(room: Room, runtime: CodexRuntime, item: Record<string, unknown>) {
+    const turn = room.turn;
+    const id = typeof item.id === "string" ? item.id : undefined;
+    const asked = Array.isArray(item.questions) ? item.questions.map(record) : [];
+    if (!turn || !id || !asked.length || room.asks.size + room.recoveredQuestions.size >= 4) return;
+    const input = { questions: asked.map((question) => ({
+      question: String(question.title ?? ""), header: "Codex", multiSelect: false,
+      options: (Array.isArray(question.options) ? question.options : []).map((label) => ({ label: String(label), description: "" })),
+    })) };
+    const held = heldQuestions(input, PENDING_REQUEST_BYTES);
+    if (!held) return;
+    const identity = this.requestIdentity(turn, id, room);
+    // The question's row has a plain label, not Claude's question tool's name.
+    room.timeline.toolRow(toolEntryId(id), "Question", undefined, "running", undefined, turn.id);
+    const ask: Ask = { ...identity, kind: "question", input, held, runtime, unbind: () => {}, resolve: (result) => {
+      if (!("text" in result) || room.runtime !== runtime || !runtime.codexTurn) return;
+      void runtime.server.request("turn/steer", { threadId: runtime.threadId, expectedTurnId: runtime.codexTurn,
+        input: [{ type: "text", text: result.text, text_elements: [] }] }, REQUEST_MS).catch(() => {});
+    } };
+    this.hold(room, ask, turn, new AbortController().signal);
+  }
+
+  protected endResult(ask: Ask, state: AskState): CodexAnswer {
+    return { decision: ask.kind === "approval" && state === "denied" ? "decline" : "cancel" };
+  }
+
+  protected viewSettings(room: Room, cwd: string, sessionId: string) {
+    this.listModels(room, cwd);
+    const settings: ChatView["settings"] = this.store.get("session", sessionId)?.chatSettings;
+    const selectedModel = this.models?.find(({ id }) => id === (settings?.model ?? "default"));
+    // A chat not resumed yet learns its thread's model before its next turn goes out.
+    const stillRuns = room.runtime && this.naming(room.runtime, settings?.model, settings?.effort).stillRuns;
+    const label = this.models?.find(({ id }) => id === stillRuns?.model)?.label;
+    return { models: this.models, selectedModel, settings, stillRuns: stillRuns && { ...stillRuns, ...(label && { model: label }) } };
+  }
+
+  // Model, effort or mode for the chat's next turns. A model must be in Codex's list; an effort must be one
+  // the chat's model takes.
+  configure(target: Configure): { receipt: Receipt; dispatch?: () => void } {
+    const space = this.workspace(target);
+    if (!space) return { receipt: reject("FORBIDDEN") };
+    const room = this.room(space.agent);
+    const session = this.store.get("session", target.sessionId);
+    if (this.closed || !session || !room || room.generation !== target.generation) return { receipt: reject("NOT_FOUND") };
+    const settings = { ...session.chatSettings };
+    const model = (id: string | undefined) => this.models?.find((entry) => entry.id === (id ?? "default"));
+    if ("model" in target) {
+      if (target.model !== "default" && !model(target.model)) return { receipt: reject("INVALID_COMMAND") };
+      settings.model = target.model;
+      if (settings.effort && !model(settings.model)?.effortLevels?.includes(settings.effort)) delete settings.effort;
+    } else if ("effort" in target) {
+      if (target.effort === "default") delete settings.effort;
+      else if (!model(settings.model)?.effortLevels?.includes(target.effort)) return { receipt: reject("INVALID_COMMAND") };
+      else settings.effort = target.effort;
+    } else {
+      // Full access is outside isolation and never a lane's, not even by the user's choice.
+      if (target.mode === "bypass" && this.isLane(space.agent.id)) return { receipt: reject("INVALID_COMMAND") };
+      settings.mode = target.mode;
+    }
+    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+    return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+  }
+
+  // The model and effort a new Codex lane starts with, checked against Codex's list once it has been read. Before
+  // that they go as given, and Codex itself refuses a model it does not know at the lane's first turn.
+  laneSettings(wanted: { model?: string; effort?: SentEffort }): { settings: ChatSettings; models?: undefined } | string {
+    const model = wanted.model === "default" ? undefined : wanted.model;
+    const effort = wanted.effort === "default" ? undefined : wanted.effort;
+    const listed = this.models;
+    const chosen = listed?.find((entry) => entry.id === (model ?? "default"));
+    if (model !== undefined && listed && !chosen) {
+      return `--model ${model} is not in Codex's model list (${listed.filter(({ id }) => id !== "default").map(({ id }) => id).join(", ") || "none listed"})`;
+    }
+    // With no model named, a default whose efforts the list does not say is left to Codex.
+    const known = chosen && (model !== undefined || chosen.effortLevels);
+    if (effort !== undefined && known && !chosen.effortLevels?.includes(effort)) {
+      return `${chosen.label} does not take --effort ${effort} (it takes ${chosen.effortLevels?.join(", ") || "no level"})`;
+    }
+    return { settings: { ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) } };
+  }
+
+  // Codex's model list as far as it is known now. The first browser that asks starts the read, so the Start a lane card
+  // lists the models before any Codex chat has run. Once per launch: a failed read waits for the next Codex chat.
+  listedModels() {
+    if (!this.modelsAsked && this.available()) {
+      this.modelsAsked = true;
+      this.readListedModels(this.store.directory);
+    }
+    return this.models;
+  }
+
+  // Codex's model list, read once from the first app server that starts.
+  // The list starts with Default, Codex's own default model, whose efforts the menu shows under it.
+  private async readModels(server: AppServer) {
+    if (this.models) return;
+    try {
+      const listed = record(await server.request("model/list", {}, REQUEST_MS));
+      const models: ChatModel[] = [];
+      let fallback: ChatModel | undefined;
+      for (const entry of (Array.isArray(listed.data) ? listed.data : []).map(record)) {
+        if (entry.hidden === true || typeof entry.id !== "string") continue;
+        const effort = word(entry.defaultReasoningEffort);
+        if (effort) this.defaults.efforts.set(entry.id, effort);
+        const levels = (Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
+          .map((level) => record(level).reasoningEffort).filter((level): level is EffortLevel => v.is(EffortLevelSchema, level));
+        const model: ChatModel = { id: entry.id, label: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName : entry.id,
+          supportsAutoMode: true, ...(levels.length && { effortLevels: [...new Set(levels)].slice(0, 5) }) };
+        // Every browser gets this list: one row its contract refuses would cut them all off.
+        if (!v.is(ChatModelSchema, model)) continue;
+        if (entry.isDefault === true) {
+          fallback = model;
+          this.defaults.model = entry.id;
+        }
+        models.push(model);
+      }
+      const defaults: ChatModel = { id: "default", label: "Default", supportsAutoMode: true,
+        ...(fallback?.effortLevels && { effortLevels: fallback.effortLevels }) };
+      this.models = [defaults, ...models].slice(0, CHAT_MODEL_LIMIT);
+    } catch {
+      // No list: the menus show no models, and a configured model is refused until one is read.
+    }
+  }
+
+  // A chat that has not started yet reads the list through the peek reader, once, so its menu lists Codex's
+  // models and efforts before the first message.
+  private listModels(room: Room, cwd: string) {
+    if (this.models || !this.available()) return;
+    void this.readListedModels(cwd)?.then(() => { room.revision++; });
+  }
+
+  private readListedModels(cwd: string) {
+    if (this.models || this.modelsReading) return this.modelsReading;
+    this.modelsReading = this.peekReader(cwd).then((server) => this.readModels(server)).catch(() => {})
+      .finally(() => { this.modelsReading = undefined; });
+    return this.modelsReading;
+  }
+
+  // Open terminal runs `codex resume <thread>` with the chat's mode, model and effort and its identity. The chat's
+  // app server is stopped first (prepareHandoff releases it), so the terminal is the thread's one writer.
+  protected terminalLaunch(nativeId: string) {
+    const room = [...this.rooms.values()].find((entry) => entry.binding.nativeId === nativeId);
+    const agent = room && this.store.get("agent", room.binding.agentId);
+    const saved = agent ? this.store.get("session", agent.sessionId)?.chatSettings : undefined;
+    // A lane's terminal never runs Full access either; it runs as Ask, as its turns do (mode()).
+    const mode = saved?.mode === "bypass" && agent && this.isLane(agent.id) ? undefined : saved?.mode;
+    // The model and effort a turn would name now. What the terminal leaves is read when the thread resumes.
+    const settings = { ...saved, ...(room?.runtime && this.naming(room.runtime, saved?.model, saved?.effort).named), mode };
+    return { argv: [this.codex.command, ...codexResumeArgs(settings, nativeId, this.trustedWorktree(agent?.id))],
+      env: this.codex.env(agent?.id) };
+  }
+
+  // The chat's worktree when Lanehouse made it, so Codex trusts it for this run only; no other folder is trusted.
+  private trustedWorktree(agentId: string | undefined) {
+    const agent = agentId ? this.store.get("agent", agentId) : undefined;
+    const worktree = agent && this.store.get("worktree", agent.worktreeId);
+    return worktree && worktree.origin === "lanehouse" ? worktree.root : undefined;
+  }
+
+  protected async release(room: Room, runtime: CodexRuntime, preserveGeneration = false) {
+    if (runtime.closing) return runtime.closing;
+    runtime.timeout?.();
+    runtime.closing = runtime.server.close().then(() => {
+      if (room.runtime !== runtime) return;
+      room.runtime = undefined;
+      if (!preserveGeneration) this.rotateGeneration(room);
+      room.revision++;
+    });
+    return runtime.closing;
+  }
+
+  // The room's app server, started on first use.
+  private async runtime(room: Room, cwd: string) {
+    if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime;
+    const timeline = room.timeline;
+    // Profiles with ids no project file can name, MCP off, no login shell and an env allowlist. A
+    // folder whose isolation cannot be read throws here, so the chat does not start without it.
+    const profiles = codexProfiles();
+    const isolation = codexIsolationArgs(this.codex.isolation(cwd), profiles);
+    const runtime: CodexRuntime = {
+      initialized: false, map: new CodexTimeline(timeline), requests: new Map(), changes: new Map(), cwd, profiles, thread: { left: false }, config: {},
+      server: new AppServer({
+        command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
+        args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...isolation],
+        onNotification: (method, params) => this.event(room, runtime, method, params),
+        onRequest: (method, params, id) => this.request(room, runtime, method, params, id),
+        onExit: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime); },
+      }),
+    };
+    room.runtime = runtime;
+    try {
+      await runtime.server.request("initialize", {
+        clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
+      }, REQUEST_MS);
+    } catch (error) {
+      // An app server that never initialized is not reused: the next message starts a fresh one.
+      if (room.runtime === runtime) room.runtime = undefined;
+      runtime.closing = runtime.server.close().then(() => {});
+      throw error;
+    }
+    runtime.initialized = true;
+    // Best effort: without it Codex's list gives the defaults.
+    const { config } = record(await runtime.server.request("config/read", { cwd }, REQUEST_MS).catch(() => undefined));
+    runtime.config = { model: word(record(config).model), effort: word(record(config).model_reasoning_effort) };
+    void this.readModels(runtime.server).then(() => { room.revision++; });
+    return runtime;
+  }
+
+  // Starts the chat's thread on its first prompt, or resumes it, once per process.
+  // The chat's role notice (a lane's, a lead's) goes in as the thread's developer instructions, at every start and
+  // resume, so Codex always has the current one; it counts as told once Codex took it.
+  private async thread(room: Room, runtime: CodexRuntime, cwd: string, turn?: Turn) {
+    if (runtime.threadId) return;
+    const notice = this.roles.due(room.binding.agentId, true);
+    const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
+    const fields = { cwd, permissions: this.mode(room, runtime, turn).permissions, ...(notice && { developerInstructions: notice.text }) };
+    if (room.binding.delivered) {
+      // After Return the terminal's codex may still be exiting and hold the thread: try again for a few seconds.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const resumed = record(await runtime.server.request("thread/resume", { threadId: room.binding.nativeId, excludeTurns: true, ...fields }, REQUEST_MS));
+          // Open terminal may have changed them, so what Codex says now counts.
+          runtime.thread = { model: word(resumed.model), effort: word(resumed.reasoningEffort), left: true };
+          break;
+        } catch (error) {
+          if (attempt >= RESUME_TRIES || !/active writer/u.test(error instanceof Error ? error.message : "")) throw error;
+          await Bun.sleep(RESUME_WAIT_MS);
+        }
+      }
+      runtime.threadId = room.binding.nativeId;
+      told();
+      return;
+    }
+    const started = record(await runtime.server.request("thread/start", fields, REQUEST_MS));
+    const threadId = record(started.thread).id;
+    if (typeof threadId !== "string" || !turn) throw new Error(`${ACTIVE} could not start its thread`);
+    if (!this.store.write(() => this.store.conversations.replaceEmptyNativeId(room.binding, threadId))) {
+      throw new Error(`${ACTIVE} changed while its thread started`);
+    }
+    room.binding.nativeId = threadId;
+    runtime.thread = { model: word(started.model), effort: word(started.reasoningEffort), left: false };
+    runtime.threadId = threadId;
+    told();
+  }
+
+  private event(room: Room, runtime: CodexRuntime, method: string, params: unknown) {
+    if (this.closed || room.runtime !== runtime) return;
+    const turn = room.turn;
+    const event = record(params);
+    if (event.threadId !== undefined && event.threadId !== runtime.threadId) return;
+    const turnId = turn?.id;
+    if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline);
+    switch (method) {
+      case "turn/started":
+        if (turn) {
+          // Set here too: the turn's first events can be read before the turn/start answer is.
+          if (typeof record(event.turn).id === "string") runtime.codexTurn = record(event.turn).id as string;
+          this.confirm(room, turn);
+        }
+        break;
+      case "item/agentMessage/delta":
+        runtime.map.delta(event.itemId, event.delta, turnId);
+        break;
+      case "item/started":
+      case "item/completed":
+        // A file change's patch, kept for its approval card.
+        if (record(event.item).type === "fileChange" && typeof record(event.item).id === "string") {
+          const changes = Array.isArray(record(event.item).changes) ? (record(event.item).changes as unknown[]).map(record) : [];
+          runtime.changes.set(record(event.item).id as string,
+            changes.map((change) => ({ path: String(change.path ?? ""), diff: String(change.diff ?? ""),
+              // Codex 0.177.4 sends the kind as { type }; a plain string is taken too.
+              kind: String(typeof change.kind === "string" ? change.kind : record(change.kind).type ?? ""),
+              // An update with a destination is a move: its card would name only the source.
+              moved: record(change.kind).move_path != null })));
+        }
+        if (turn && !turn.delivered) this.confirm(room, turn);
+        runtime.map.item(event.item, turnId);
+        if (method === "item/completed" && record(event.item).delivery === "async") this.question(room, runtime, record(event.item));
+        break;
+      // Codex answered a request itself (its automatic review): the card leaves at once.
+      case "serverRequest/resolved": {
+        const ask = room.asks.get(runtime.requests.get(String(event.requestId)) ?? "");
+        if (ask) this.settle(room, ask, "cancelled", { decision: "cancel" });
+        break;
+      }
+      case "item/autoApprovalReview/completed":
+        runtime.map.reviewed(params, turnId);
+        break;
+      case "model/rerouted":
+        runtime.map.rerouted(params, turnId);
+        break;
+      case "error":
+        runtime.map.error(params, turnId);
+        break;
+      case "thread/tokenUsage/updated":
+        this.contextUsage(room, runtime, record(event.tokenUsage), event.turnId === runtime.codexTurn ? turn : undefined);
+        break;
+      case "turn/completed": {
+        const ended = record(event.turn).status;
+        // A tool still running when Stop ends the turn was stopped: its row shows Failed, as a Claude row does.
+        if (ended === "interrupted" && turnId) {
+          for (const entry of room.timeline.rows) {
+            if (entry.turnId !== turnId || entry.tool?.status !== "running") continue;
+            room.timeline.toolRow(entry.id, entry.tool.name, entry.tool.inputSummary, "failed", undefined, turnId);
+          }
+        }
+        runtime.codexTurn = undefined;
+        runtime.interrupted = undefined;
+        this.finish(room, ended === "completed" ? "completed" : ended === "interrupted" ? "cancelled" : "failed",
+          uncertain(), "result");
+        this.advance(room);
+        break;
+      }
+      default:
+        return;
+    }
+    room.revision++;
+  }
+
+  // The context meter. `last` is what the context holds now (`total` adds up every request of the thread).
+  // A model whose window Codex does not know keeps the last reading.
+  private contextUsage(room: Room, runtime: CodexRuntime, usage: Record<string, unknown>, turn: Turn | undefined) {
+    const used = record(usage.last).totalTokens;
+    const window = usage.modelContextWindow;
+    if (!Number.isSafeInteger(used) || !Number.isSafeInteger(window) || (used as number) < 0 || (window as number) <= 0) return;
+    // The model choice the reading was taken on, so a change saved since shows as waiting for the next message. An event
+    // that is not this turn's (no `turn`) keeps the last reading's.
+    const model = turn ? runtime.turnModel : room.context?.model;
+    const context = { used: used as number, limit: window as number, window: window as number, ...(model && { model }) };
+    this.store.write(() => this.store.conversations.saveContext(room.binding.agentId, context));
+    room.context = context;
+  }
+
+  // The app server ended by itself: the running turn has failed and the next send starts a new one.
+  private lost(room: Room, runtime: CodexRuntime) {
+    if (room.turn) this.finish(room, "failed", room.turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+    void this.release(room, runtime);
+  }
+}

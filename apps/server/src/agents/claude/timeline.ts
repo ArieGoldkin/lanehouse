@@ -1,0 +1,667 @@
+import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { safeParse } from "valibot";
+import {
+  CHAT_ACTIVITY_TOOL_UNITS, CHAT_PEEK_REPLY_UNITS, COMMAND_NAME, IdSchema, TimestampSchema, type ChatEntry, type ChatEntryQuestion,
+  type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
+} from "../../../../../packages/contracts/src/index.ts";
+import { reportOf } from "../../lanes/report-prompt.ts";
+import { isWithinWorkspace } from "../../workspace.ts";
+import type { ApprovalOutcome, Binding } from "../conversation-state.ts";
+import {
+  agentToolDescription, approvalExcerpt, approvalRow, approvalToolName, isAgentTool, isReviewableApprovalTool,
+} from "./approvals.ts";
+import type { ClaudePort } from "./port.ts";
+
+const MAX_MESSAGES = 500;
+const MAX_ENTRY_CHARS = 16_000;
+// `text` is cut to 16k characters for display; `full` is the whole message, for reading a report at its end.
+export type LastReply = { text: string; full: string; at?: string; turnId?: string };
+const MAX_LIVE_ENTRIES = 100;
+const MAX_TOOL_PREVIEW = 1200;
+export const PEEK_HISTORY_FILE_BYTES = 16 * 1024 * 1024;
+const PEEK_HISTORY_MESSAGES = 4096;
+export const QUESTION_TOOL = "AskUserQuestion";
+const WAIT_ONLY_TOOLS = new Set([QUESTION_TOOL, "WaitForMcpServers"]);
+// The text Lanehouse returns to Claude when the user declines; a saved error result with it was a decline.
+export const DECLINED = "The user declined to answer these questions.";
+export type HistoryAnchor = { offset: number; uuid: string };
+type ApprovalHistory = (toolUseIds: string[]) => ReadonlyMap<string, ApprovalOutcome>;
+type LiveTools = { turnId: string; running: Map<string, string | undefined>; finished: Set<string> };
+
+function inactiveApproval(approval: ChatEntryApproval | undefined) {
+  return approval?.state === "denied" || approval?.state === "cancelled" || approval?.state === "ended";
+}
+
+function activityToolLabel(name: string | undefined) {
+  if (!name) return;
+  if (name === "Bash") return "Shell";
+  const display = name.startsWith("mcp__") ? /^mcp__(.*?)__/u.exec(name)?.[1] : name;
+  return label(display, CHAT_ACTIVITY_TOOL_UNITS);
+}
+
+export function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+export function textContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => record(block).type === "text" && typeof record(block).text === "string")
+    .map((block) => record(block).text as string).join("\n");
+}
+
+function claudePromptText(text: string): string {
+  if (!/^<command-(?:name|message)>/u.test(text)) return text;
+
+  const fields = new Map<string, string>();
+  let end = 0;
+  for (const match of text.matchAll(/<command-(name|message)>([^<>]*)<\/command-\1>\s*/guy)) {
+    const [, field, value] = match;
+    if (!field || value === undefined || fields.has(field)) return text;
+    fields.set(field, value.trim());
+    end = match.index + match[0].length;
+  }
+
+  const name = fields.get("name");
+  if (!name?.startsWith("/") || !COMMAND_NAME.test(name.slice(1))) return text;
+  const message = fields.get("message");
+  if (message !== undefined && message !== name.slice(1)) return text;
+  if (end === text.length) return name;
+
+  // Claude writes the arguments verbatim, so a closing tag can also appear inside them.
+  const args = /^<command-args>([\s\S]*)<\/command-args>\s*$/u.exec(text.slice(end))?.[1]?.trim();
+  return args === undefined ? text : args ? `${name} ${args}` : name;
+}
+
+export function providerTimestamp(value: unknown) {
+  const result = safeParse(TimestampSchema, value);
+  return result.success ? result.output : undefined;
+}
+
+export function isInterruptPlaceholder(message: unknown, followsInterrupt = false) {
+  const { model, content } = record(message);
+  return (followsInterrupt || model === "<synthetic>") && textContent(content).trim() === "No response requested.";
+}
+
+export function isPeekFinal(frame: unknown) {
+  const wrapper = record(frame);
+  const message = record(wrapper.message);
+  return wrapper.aborted !== true && wrapper.interruptedByShutdown !== true && !wrapper.error
+    && message.aborted !== true && message.model !== "<synthetic>";
+}
+
+function identifier(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length < 160;
+}
+
+function preview(value: unknown): string {
+  if (value === undefined) return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  return shorten(text, MAX_TOOL_PREVIEW);
+}
+
+function shorten(text: string, limit: number) {
+  return text.length > limit ? text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…" : text;
+}
+
+function toolSummary(name: string, fields: [string, unknown][]) {
+  if (isAgentTool(name)) return agentToolDescription(fields.find(([key]) => key === "description")?.[1]);
+  for (const key of ["command", "cmd", "script", "file_path", "notebook_path", "path", "filename", "fileName"]) {
+    const value = fields.find(([field]) => field === key)?.[1];
+    if (typeof value === "string" && value.trim()) return shorten(value.trim(), 400);
+  }
+  const items = fields.slice(0, 3).map(([key, value]) =>
+    `${shorten(key, 40)}: ${shorten(preview(value).replace(/\s+/gu, " "), 80)}`);
+  if (items.length) return items.join(" · ") + (fields.length > items.length ? " · …" : "");
+}
+
+export type KeptNotice = { entry: ChatEntry; after?: string };
+
+export class Timeline {
+  private readonly entries = new Map<string, ChatEntry>();
+  private liveTools?: LiveTools;
+  private readonly models = new Map<string, Map<number, { final: boolean; text?: string }>>();
+  private current?: string;
+  // The uncut text blocks of the last assistant message that had text: a lane's report line can sit past the 16k
+  // characters an entry keeps.
+  private fullText?: { id: string; blocks: Map<number, string> };
+  private readonly seen = new Set<string>();
+  private readonly sources = new Map<string, HistoryAnchor>();
+  historyHead?: HistoryAnchor;
+  historySource?: HistoryAnchor;
+  latestReply?: ChatPeekReply;
+  peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
+  truncated = false;
+  hasEarlierRows = false;
+  hasSavedHistory = false;
+  model?: string;
+  approvalTurn?: string;
+
+  constructor(private readonly now: () => number, private readonly approvals?: ReadonlyMap<string, ApprovalOutcome>) {}
+
+  get rows() { return [...this.entries.values()]; }
+  origin(id: string) { return this.sources.get(id); }
+
+  runningToolLabel(turnId: string) {
+    if (this.liveTools?.turnId !== turnId) return;
+    let latest: string | undefined;
+    for (const name of this.liveTools.running.values()) latest = name;
+    return latest;
+  }
+
+  private trackTool(id: string, name: string, turnId: string | undefined, finished: boolean) {
+    if (!turnId || this.historySource) return;
+    const cleanedName = label(name.replace(/[\p{Cf}\u3164]/gu, ""), name.length);
+    if (cleanedName && WAIT_ONLY_TOOLS.has(cleanedName)) return;
+    if (this.liveTools?.turnId !== turnId) {
+      this.liveTools = { turnId, running: new Map(), finished: new Set() };
+    }
+    const tools = this.liveTools;
+    if (finished) {
+      tools.running.delete(id);
+      tools.finished.add(id);
+    } else if (!tools.finished.has(id) && !tools.running.has(id)) {
+      tools.running.set(id, activityToolLabel(cleanedName));
+    }
+  }
+
+  user(id: string, text: string, turnId?: string, at?: string, streaming = false) {
+    if (!identifier(id) || !text) return;
+    const report = reportOf(id, text);
+    this.put({ id, role: "user", text, at, turnId, streaming, ...(report && { report }) });
+  }
+
+  providerUser(id: string, text: string, turnId?: string, at?: string) {
+    this.user(id, claudePromptText(text), turnId, at);
+  }
+
+  settlePrompt(id: string, delivered: boolean) {
+    const entry = this.entries.get(id);
+    if (entry?.role !== "user" || !entry.streaming) return;
+    if (delivered) this.put({ ...entry, streaming: false });
+    else this.entries.delete(id);
+  }
+
+  notice(text: string, turnId?: string): ChatEntry {
+    const entry: ChatEntry = { id: crypto.randomUUID(), role: "notice", text, turnId, at: this.timestamp(), streaming: false };
+    this.put(entry);
+    return entry;
+  }
+
+  // A notice that outlives a reading of the history, and the row it goes back under: the last reply or tool row, since
+  // Codex gives a prompt and a notice another id each time.
+  keptNotice(text: string): KeptNotice {
+    const after = this.rows.findLast(({ role }) => role === "assistant" || role === "tool")?.id;
+    return { entry: this.notice(text), after };
+  }
+
+  // Puts them back, in their order, once the history was read again. Not one whose row is not in the history read.
+  restore(kept: readonly KeptNotice[]) {
+    const missing = kept.filter(({ entry }) => !this.entries.has(entry.id));
+    if (!missing.length) return;
+    const rows = this.rows;
+    this.entries.clear();
+    for (const row of rows) {
+      this.entries.set(row.id, row);
+      for (const { entry, after } of missing) if (after === row.id) this.entries.set(entry.id, entry);
+    }
+  }
+
+  interrupted(turnId: string, placement: "after-prompt" | "standalone" = "after-prompt") {
+    const prefix = placement === "after-prompt" ? "interrupted" : "interrupted-without-prompt";
+    this.put({
+      id: `${prefix}:${turnId}`, role: "notice", turnId, streaming: false,
+      text: "This reply was interrupted. The assistant may have already taken actions.",
+    });
+  }
+
+  partial(frame: Record<string, unknown>, turnId: string) {
+    if (!this.once(frame.uuid)) return;
+    const event = record(frame.event);
+    const message = record(event.message);
+    const id = message.id;
+    if (event.type === "message_start" && identifier(id)) {
+      this.current = id;
+      this.blocks(id);
+      this.observeModel(message.model);
+      return;
+    }
+    const index = event.index;
+    if (!this.current || typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > 1024) return;
+    const blocks = this.blocks(this.current);
+    if (blocks.get(index)?.final) return;
+    if (event.type === "content_block_start") {
+      const block = record(event.content_block);
+      const text = block.type === "text" ? textContent(block.text) : undefined;
+      blocks.set(index, { final: false, text });
+      this.toolUse(block, turnId, undefined, this.timestamp());
+      if (text) this.assistant(this.current, index, text, true, turnId, undefined, this.timestamp());
+    } else if (event.type === "content_block_delta") {
+      const delta = record(event.delta);
+      if (delta.type !== "text_delta" || typeof delta.text !== "string") return;
+      const text = this.bound((blocks.get(index)?.text ?? "") + delta.text);
+      blocks.set(index, { final: false, text });
+      this.assistant(this.current, index, text, true, turnId, undefined, this.timestamp());
+    }
+  }
+
+  final(message: unknown, uuid?: unknown, turnId?: string, at?: string, receivedAt?: string, peekEligible = true) {
+    if (!this.once(uuid)) return;
+    const { id, content, model } = record(message);
+    if (!identifier(id) || !Array.isArray(content)) return;
+    this.observeModel(model);
+    const blocks = this.blocks(id);
+    const complete = content.length > 1 && [...blocks.keys()].every((index) => index < content.length);
+    let after = -1;
+    for (const [index, value] of content.entries()) {
+      const block = record(value);
+      const text = block.type === "text" && typeof block.text === "string" ? block.text : undefined;
+      const slot = complete ? index : this.finalSlot(blocks, text, after);
+      after = slot;
+      blocks.set(slot, { final: true, text: text === undefined ? undefined : this.bound(text) });
+      this.toolUse(block, turnId, at, receivedAt);
+      if (text !== undefined) {
+        if (this.fullText?.id !== id) this.fullText = { id, blocks: new Map() };
+        this.fullText.blocks.set(slot, text);
+        if (peekEligible) this.latestReply = peekReply(text, at) ?? this.latestReply;
+        this.assistant(id, slot, text, false, turnId, at, receivedAt);
+      }
+    }
+  }
+
+  results(content: unknown) {
+    if (!Array.isArray(content)) return;
+    for (const value of content) {
+      const block = record(value);
+      if (block.type !== "tool_result" || !identifier(block.tool_use_id)) continue;
+      const id = `tool:${block.tool_use_id}`;
+      const tools = this.liveTools;
+      // A result may arrive after its display row has been evicted.
+      if (tools?.running.delete(id)) tools.finished.add(id);
+      const prior = this.entries.get(id);
+      if (!prior?.tool) continue;
+      const output = textContent(block.content) || preview(block.content);
+      const failed = block.is_error === true;
+      this.put({
+        ...prior, streaming: false, tool: { ...prior.tool, output: preview(output),
+          status: failed ? "failed" : "succeeded" },
+        ...(prior.question && { question: { ...prior.question,
+          state: !failed ? "answered" : output.trim() === DECLINED ? "declined" : "cancelled" } }),
+      });
+    }
+  }
+
+  private toolUse(block: Record<string, unknown>, turnId?: string, at?: string, receivedAt?: string) {
+    if (block.type !== "tool_use" || !identifier(block.id) || typeof block.name !== "string" || !block.name) return;
+    const id = `tool:${block.id}`;
+    const prior = this.entries.get(id);
+    const input = block.input;
+    const fields: [string, unknown][] = input && typeof input === "object" && !Array.isArray(input)
+      ? Object.entries(input) : input == null || input === "" ? [] : [["input", input]];
+    const outcome = this.approvals?.get(block.id);
+    const optedIn = turnId !== undefined && this.approvalTurn === turnId && isReviewableApprovalTool(block.name);
+    const name = outcome || optedIn ? approvalToolName(block.name)
+      : label(block.name.replace(/[\p{Cf}\u3164]/gu, "")) ?? "Tool";
+    const tool: NonNullable<ChatEntry["tool"]> = prior?.tool ?? { name, status: "running" };
+    const items = block.name === QUESTION_TOOL && input !== undefined ? questionItems(input) : undefined;
+    const question = prior?.question;
+    const approval = prior?.approval ?? (outcome && approvalRow(tool.name, record(input), outcome === "pending" ? "ended" : outcome));
+    this.trackTool(id, block.name, turnId, tool.status !== "running" || inactiveApproval(approval));
+    const summaryOnly = approval || optedIn;
+    this.put({
+      id, role: "tool", turnId, at,
+      text: summaryOnly ? "" : input === undefined ? prior?.text ?? "" : fields.length ? preview(input) : "",
+      streaming: prior?.streaming ?? true,
+      tool: { ...tool, inputSummary: approval ? approval.summary : input === undefined ? tool.inputSummary
+        : summaryOnly ? approvalExcerpt(record(input)) : toolSummary(name, fields) },
+      approval,
+      question: items?.length && !question?.items.some(({ answer }) => answer !== undefined)
+        ? { state: "pending", ...question, items }
+        : question ?? (items && { state: "pending", items }),
+    }, receivedAt);
+  }
+
+  // An agent's reply as plain text rather than SDK frames: one assistant entry per message id.
+  reply(id: string, text: string, streaming: boolean, turnId?: string, at?: string) {
+    if (!identifier(id)) return;
+    if (!streaming) {
+      this.fullText = { id, blocks: new Map([[0, text]]) };
+      this.latestReply = peekReply(text, at) ?? this.latestReply;
+    }
+    this.assistant(id, 0, text, streaming, turnId, at, this.timestamp());
+  }
+
+  // A tool row as plain fields rather than SDK blocks. Its approval or question, if any, stays.
+  toolRow(id: string, name: string, inputSummary: string | undefined, status: NonNullable<ChatEntry["tool"]>["status"],
+    output?: string, turnId?: string, at?: string) {
+    if (!identifier(id)) return;
+    const prior = this.entries.get(id);
+    this.trackTool(id, name, turnId, status !== "running");
+    this.put({
+      ...prior, id, role: "tool", turnId: turnId ?? prior?.turnId, at: at ?? prior?.at, text: prior?.text ?? "",
+      streaming: status === "running",
+      tool: { ...prior?.tool, name, status, ...(inputSummary !== undefined && { inputSummary }),
+        ...(output !== undefined && { output: preview(output) }) },
+    }, this.timestamp());
+  }
+
+  approval(id: string, approval: ChatEntryApproval, turnId: string) {
+    const prior = this.entries.get(id);
+    this.trackTool(id, approval.tool, turnId, inactiveApproval(approval));
+    this.put({
+      id, role: "tool", turnId, text: "", at: prior?.at ?? this.timestamp(), streaming: prior?.streaming ?? true,
+      tool: { status: "running", ...prior?.tool, name: approval.tool, inputSummary: approval.summary },
+      approval,
+    });
+  }
+
+  // A live ask from Claude, linked to its tool row by the tool-use ID.
+  ask(id: string, question: ChatEntryQuestion, turnId: string) {
+    const prior = this.entries.get(id);
+    this.put({
+      id, role: "tool", turnId, text: prior?.text ?? "", at: prior?.at ?? this.timestamp(), streaming: prior?.streaming ?? true,
+      tool: prior?.tool ?? { name: QUESTION_TOOL, status: "running" },
+      question: { ...question, items: question.items.length ? question.items : prior?.question?.items ?? [] },
+    });
+  }
+
+  private observeModel(value: unknown) {
+    const model = label(value);
+    if (model && model !== "<synthetic>") this.model = model;
+  }
+
+  settle(turnId: string) {
+    if (this.liveTools?.turnId === turnId) this.liveTools = undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.turnId !== turnId || !entry.streaming) continue;
+      this.put({ ...entry, streaming: false, tool: entry.tool && { ...entry.tool, status: "unknown" },
+        // An ask that never got a result: unanswered when the turn ended, or its answer was not saved.
+        ...(entry.question?.state === "pending" && { question: { ...entry.question, state: "ended" } }) });
+    }
+    this.models.clear();
+    this.seen.clear();
+    this.current = undefined;
+  }
+
+  private finalSlot(blocks: Map<number, { final: boolean; text?: string }>, text: string | undefined, after: number) {
+    const pending = [...blocks].filter(([i, block]) => i > after && !block.final).sort(([a], [b]) => a - b);
+    const matching = pending.find(([, block]) => block.text !== undefined && text?.startsWith(block.text));
+    return (matching ?? pending.find(([, block]) => (text === undefined) === (block.text === undefined)))?.[0]
+      ?? Math.max(after, ...blocks.keys()) + 1;
+  }
+
+  private blocks(id: string) {
+    let blocks = this.models.get(id);
+    if (!blocks) {
+      if (this.models.size >= MAX_LIVE_ENTRIES) this.models.delete(this.models.keys().next().value!);
+      this.models.set(id, blocks = new Map());
+    }
+    return blocks;
+  }
+
+  private once(id: unknown) {
+    if (!identifier(id)) return true;
+    if (this.seen.has(id)) return false;
+    if (this.seen.size >= 2048) this.seen.delete(this.seen.values().next().value!);
+    this.seen.add(id);
+    return true;
+  }
+
+  private assistant(id: string, index: number, text: string, streaming: boolean, turnId?: string, at?: string, receivedAt?: string) {
+    this.put({ id: `${id}:${index}`, role: "assistant", text, streaming, turnId, at }, receivedAt);
+  }
+
+  private put(entry: ChatEntry, receivedAt?: string) {
+    const prior = this.entries.get(entry.id);
+    this.entries.set(entry.id, { ...entry, at: entry.at ?? prior?.at ?? receivedAt, text: this.bound(entry.text) });
+    if (!prior && this.historySource) this.sources.set(entry.id, this.historySource);
+    if (this.entries.size > MAX_LIVE_ENTRIES) {
+      const first = this.entries.keys().next().value!;
+      this.entries.delete(first);
+      this.sources.delete(first);
+      this.hasEarlierRows = this.truncated = true;
+    }
+  }
+
+  private bound(text: string) {
+    if (text.length > MAX_ENTRY_CHARS) this.truncated = true;
+    return text.slice(0, MAX_ENTRY_CHARS);
+  }
+
+  timestamp() { return new Date(this.now()).toISOString(); }
+
+  // The last assistant message after the last user message: its text blocks joined ("" when it has none), and the
+  // turn it belongs to, so a caller can tell a reply of the current turn from one of an earlier turn whose later
+  // history is missing. Undefined when neither is known.
+  lastReply(): LastReply | undefined {
+    const entries = [...this.entries.values()];
+    const parts: string[] = [];
+    let message: string | undefined;
+    let at: string | undefined;
+    let turnId: string | undefined;
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index]!;
+      if (entry.role === "user") {
+        turnId ??= entry.turnId;
+        break;
+      }
+      if (entry.role !== "assistant" || entry.streaming) continue;
+      const id = entry.id.slice(0, entry.id.lastIndexOf(":"));
+      if (message !== undefined && id !== message) break;
+      message = id;
+      at ??= entry.at;
+      turnId ??= entry.turnId;
+      parts.unshift(entry.text);
+    }
+    const text = parts.join("\n\n").trim();
+    const whole = message !== undefined && this.fullText?.id === message
+      ? [...this.fullText.blocks].sort(([a], [b]) => a - b).map(([, part]) => part).join("\n\n").trim() : text;
+    return text || turnId ? { text: text.slice(0, MAX_ENTRY_CHARS), full: whole, at, turnId } : undefined;
+  }
+}
+
+export async function readHistory(
+  port: ClaudePort, binding: Binding, cwd: string, now: () => number,
+  interrupted: (commandIds: string[]) => ReadonlyMap<string, string>,
+  approvals?: ApprovalHistory,
+) {
+  const saved = await readSavedMessages(port, binding, cwd);
+  const messages = Array.isArray(saved) ? saved : [];
+  const start = Math.max(0, messages.length - MAX_MESSAGES);
+  const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals);
+  const peek = savedPeek(messages, binding);
+  timeline.latestReply = peek.state === "ready" ? peek.reply : undefined;
+  if (peek.state === "unavailable") timeline.peekHistoryReason = "HISTORY_LIMIT";
+  if (saved === "missing" && binding.commandId) timeline.peekHistoryReason = "HISTORY_UNAVAILABLE";
+  timeline.hasSavedHistory = messages.some((item) => {
+    if (!belongsToHistory(item, binding.nativeId) || record(item).isSynthetic === true) return false;
+    const text = textContent(record(item.message).content).trim();
+    if (item.type === "user") return !!text && !interruptMarker(text);
+    return item.type === "assistant" && !!text && isPeekFinal(item) && !isInterruptPlaceholder(item.message);
+  });
+  timeline.hasEarlierRows ||= start > 0;
+  timeline.truncated ||= timeline.hasEarlierRows;
+  const head = messages.at(-1);
+  if (head) timeline.historyHead = { offset: messages.length - 1, uuid: head.uuid };
+  return timeline;
+}
+
+async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string, maxBytes = Infinity) {
+  const info = await locateHistory(port, binding, cwd);
+  if (!info) return "missing" as const;
+  if (maxBytes !== Infinity && (info.fileSize === undefined || info.fileSize > maxBytes)) return "limit" as const;
+  // The SDK reconstructs the full chain even for offset reads.
+  return port.history.messages(binding.nativeId, cwd);
+}
+
+export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: string): Promise<ChatPeekSummary> {
+  const messages = await readSavedMessages(port, binding, cwd, PEEK_HISTORY_FILE_BYTES);
+  if (messages === "limit") return { state: "unavailable", reason: "HISTORY_LIMIT" };
+  if (messages === "missing") return binding.commandId
+    ? { state: "unavailable", reason: "HISTORY_UNAVAILABLE" } : { state: "ready" };
+  return savedPeek(messages, binding);
+}
+
+function peekReply(text: string, at?: string): ChatPeekReply | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const excerpt = trimmed.length > CHAT_PEEK_REPLY_UNITS ? limit(trimmed, CHAT_PEEK_REPLY_UNITS) + "…" : trimmed;
+  return { text: excerpt, at };
+}
+
+function savedPeek(messages: SessionMessage[], binding: Binding): ChatPeekSummary {
+  const start = Math.max(0, messages.length - PEEK_HISTORY_MESSAGES);
+  let followsInterrupt = start > 0;
+  let reply: ChatPeekReply | undefined;
+  for (let index = start; index < messages.length; index++) {
+    const item = messages[index]!;
+    if (!belongsToHistory(item, binding.nativeId)) continue;
+    const message = record(item.message);
+    if (item.type === "user") {
+      const text = textContent(message.content);
+      if (item.uuid !== binding.commandId && interruptMarker(text)) followsInterrupt = true;
+      else if (text && record(item).isSynthetic !== true) followsInterrupt = false;
+      continue;
+    }
+    if (item.type !== "assistant" || isInterruptPlaceholder(message, followsInterrupt) || !isPeekFinal(item)) continue;
+    followsInterrupt = false;
+    if (!identifier(message.id) || !Array.isArray(message.content)) continue;
+    const at = providerTimestamp(record(item).timestamp);
+    for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
+      const block = record(message.content[blockIndex]);
+      if (block.type !== "text" || typeof block.text !== "string") continue;
+      const candidate = peekReply(block.text, at);
+      if (!candidate) continue;
+      reply = candidate;
+      break;
+    }
+  }
+  return start > 0 && !reply ? { state: "unavailable", reason: "HISTORY_LIMIT" } : { state: "ready", reply };
+}
+
+function interruptMarker(text: string) {
+  return /^\[Request interrupted by user(?: for tool use)?\]$/u.test(text.trim());
+}
+
+export function projectHistory(
+  messages: SessionMessage[], start: number, binding: Binding, now: () => number,
+  interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
+) {
+  const toolUseIds: string[] = [];
+  if (approvals) {
+    for (const item of messages) {
+      if (item.type !== "assistant" || !belongsToHistory(item, binding.nativeId)) continue;
+      const { content } = record(item.message);
+      if (!Array.isArray(content)) continue;
+      for (const value of content) {
+        const block = record(value);
+        if (block.type === "tool_use" && identifier(block.id)) toolUseIds.push(block.id);
+      }
+    }
+  }
+  const timeline = new Timeline(now, toolUseIds.length ? approvals?.(toolUseIds) : undefined);
+  const cancelled = interrupted(messages.filter((item) => item.type === "user").map((item) => item.uuid));
+  let matchedCurrent = false;
+  let historyTurn: string | undefined;
+  let needsInterruptNotice = false;
+  let followsInterrupt = false;
+  const endTurn = () => {
+    if (!historyTurn) return;
+    timeline.settle(historyTurn);
+    if (needsInterruptNotice) timeline.interrupted(historyTurn);
+  };
+  for (const [index, item] of messages.entries()) {
+    if (!belongsToHistory(item, binding.nativeId)) continue;
+    const source = { offset: start + index, uuid: item.uuid };
+    const message = record(item.message);
+    const at = providerTimestamp(record(item).timestamp);
+    if (item.type === "user") {
+      timeline.results(message.content);
+      const text = textContent(message.content);
+      const turnId = cancelled.get(item.uuid);
+      if (!turnId && item.uuid !== binding.commandId && interruptMarker(text)) {
+        timeline.historySource = source;
+        if (historyTurn) timeline.interrupted(historyTurn);
+        else if (safeParse(IdSchema, item.uuid).success) timeline.interrupted(item.uuid, "standalone");
+        needsInterruptNotice = false;
+        followsInterrupt = true;
+        continue;
+      }
+      if (!text || record(item).isSynthetic === true) continue;
+      endTurn();
+      timeline.historySource = source;
+      historyTurn = turnId ?? (item.uuid === binding.commandId ? binding.turnId ?? undefined
+        : safeParse(IdSchema, item.uuid).success ? item.uuid : undefined);
+      timeline.providerUser(item.uuid, text, historyTurn, at);
+      needsInterruptNotice = !!turnId;
+      matchedCurrent ||= !!turnId && turnId === binding.turnId;
+      followsInterrupt = false;
+    } else if (item.type === "assistant" && !isInterruptPlaceholder(message, followsInterrupt)) {
+      timeline.historySource = source;
+      timeline.final(message, item.uuid, historyTurn, at, undefined, isPeekFinal(item));
+      followsInterrupt = false;
+    }
+  }
+  endTurn();
+  timeline.historySource = undefined;
+  if (standalone && binding.outcome === "cancelled" && binding.turnId && !matchedCurrent) {
+    timeline.interrupted(binding.turnId, "standalone");
+  }
+  return timeline;
+}
+
+// The compact record of an ask for its tool row, from the tool input alone.
+export function questionItems(input: unknown): ChatEntryQuestion["items"] {
+  const list = record(input).questions;
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 4).flatMap((value) => {
+    const item = record(value);
+    const text = typeof item.question === "string" ? shorten(item.question.replace(/[^\P{Cc}\n\t]/gu, ""), 300) : "";
+    const header = label(item.header, 64);
+    return text.trim() ? [{ ...(header && { header }), text }] : [];
+  });
+}
+
+export function label(value: unknown, max = 128) {
+  if (typeof value !== "string") return;
+  return limit(value.replace(/[\x00-\x1f\x7f]/gu, "").trim(), max) || undefined;
+}
+
+export function limit(text: string, max: number, cut?: { value: boolean }) {
+  if (text.length <= max) return text;
+  if (cut) cut.value = true;
+  let out = "";
+  for (const char of text) {
+    if (out.length + char.length > max) break;
+    out += char;
+  }
+  return out;
+}
+
+export async function hasSavedEcho(port: ClaudePort, binding: Binding, cwd: string) {
+  if (!binding.commandId || !await locateHistory(port, binding, cwd)) return false;
+  const messages = await port.history.messages(binding.nativeId, cwd);
+  return messages.some((item) => item.uuid === binding.commandId && item.type === "user"
+    && belongsToHistory(item, binding.nativeId) && !!textContent(record(item.message).content));
+}
+
+function belongsToHistory(item: SessionMessage, nativeId: string) {
+  return item.session_id === nativeId && !item.parent_tool_use_id && !item.parent_agent_id;
+}
+
+export class MissingHistoryError extends Error {}
+
+export async function locateHistory(port: ClaudePort, binding: Binding, cwd: string) {
+  const info = await port.history.info(binding.nativeId, cwd);
+  if (!info) {
+    if (binding.delivered) throw new MissingHistoryError("Saved conversation unavailable.");
+    return;
+  }
+  if (info.sessionId !== binding.nativeId || !info.cwd || !isAbsolute(info.cwd) ||
+      !isWithinWorkspace(cwd, await realpath(info.cwd))) {
+    throw new Error("Saved conversation belongs to a different workspace.");
+  }
+  return info;
+}

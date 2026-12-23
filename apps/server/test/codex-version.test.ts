@@ -1,0 +1,96 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { codexSupport, parseVersion, type Run } from "../src/agents/codex/version.ts";
+
+const dirs: string[] = [];
+afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
+
+const CHAT_METHODS = ["initialize", "thread/start", "thread/resume", "thread/turns/list", "thread/items/list", "turn/start",
+  "turn/steer", "turn/interrupt", "model/list"];
+const REQUESTS = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"];
+const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
+  "serverRequest/resolved", "thread/tokenUsage/updated"];
+const FIELDS: Record<string, string[]> = {
+  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "permissions", "developerInstructions", "dynamicTools"],
+  ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "permissions"],
+  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "permissions"],
+  TurnSteerParams: ["threadId", "expectedTurnId", "input"],
+};
+
+// A fake `codex`: prints a version and writes a schema shaped like the generated one, without what `drop` names.
+function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4") {
+  const calls: string[][] = [];
+  const union = (names: string[]) => ({ oneOf: names.filter((name) => !drop.includes(name))
+    .map((name) => ({ properties: { method: { enum: [name] } } })) });
+  const exec: Run = async (_command, args) => {
+    calls.push(args);
+    if (args[0] === "--version") return { code: 0, stdout: version + "\n" };
+    const out = args.at(-1)!;
+    await mkdir(join(out, "v2"), { recursive: true });
+    await writeFile(join(out, "ClientRequest.json"), JSON.stringify(union([...CHAT_METHODS, "thread/inject_items"])));
+    await writeFile(join(out, "ServerRequest.json"), JSON.stringify(union([...REQUESTS, "item/tool/call"])));
+    await writeFile(join(out, "ServerNotification.json"), JSON.stringify(union(NOTIFICATIONS)));
+    for (const [type, fields] of Object.entries(FIELDS)) {
+      const properties = Object.fromEntries(fields.filter((field) => !drop.includes(`${type}.${field}`)).map((field) => [field, {}]));
+      await writeFile(join(out, "v2", `${type}.json`), JSON.stringify({ properties }));
+    }
+    return { code: 0, stdout: "" };
+  };
+  return { exec, calls };
+}
+
+async function stateDir() {
+  const dir = await mkdtemp(join(tmpdir(), "lanehouse-codex-version-"));
+  dirs.push(dir);
+  return dir;
+}
+
+test("parseVersion reads the version codex prints", () => {
+  expect(parseVersion("codex-cli 0.177.4\n")).toBe("0.177.4");
+  expect(parseVersion("codex-cli 1.2.3-beta.1")).toBe("1.2.3-beta.1");
+  expect(parseVersion("command not found")).toBeUndefined();
+});
+
+test("no codex on the PATH is missing", async () => {
+  expect(await codexSupport("codex", await stateDir(), async () => ({ code: null, stdout: "" }))).toEqual({ state: "missing" });
+});
+
+test("a full schema supports chats and a lead; the schema is kept per version, 0600 files in 0700 folders", async () => {
+  const state = await stateDir();
+  const { exec, calls } = fakeCodex();
+  expect(await codexSupport("codex", state, exec)).toEqual({ state: "supported", version: "0.177.4", lead: true, missingForLead: [] });
+  const dir = join(state, "codex-schema", "0.177.4");
+  expect((await stat(dir)).mode & 0o777).toBe(0o700);
+  expect((await stat(join(dir, "v2"))).mode & 0o777).toBe(0o700);
+  expect((await stat(join(dir, "ClientRequest.json"))).mode & 0o777).toBe(0o600);
+  // The second check reads the kept schema: only --version runs.
+  await codexSupport("codex", state, exec);
+  expect(calls.map((args) => args[0])).toEqual(["--version", "app-server", "--version"]);
+});
+
+test("a schema without a chat method or field is not supported, and names what is missing", async () => {
+  const { exec } = fakeCodex(["turn/steer", "TurnStartParams.effort"]);
+  expect(await codexSupport("codex", await stateDir(), exec))
+    .toEqual({ state: "unsupported", version: "0.177.4", missing: ["turn/steer", "TurnStartParams.effort"] });
+});
+
+test("a Codex whose threads and turns cannot name a permission profile runs no chat", async () => {
+  const { exec } = fakeCodex(["ThreadStartParams.permissions", "ThreadResumeParams.permissions", "TurnStartParams.permissions"]);
+  expect(await codexSupport("codex", await stateDir(), exec)).toEqual({ state: "unsupported", version: "0.177.4",
+    missing: ["ThreadStartParams.permissions", "ThreadResumeParams.permissions", "TurnStartParams.permissions"] });
+});
+
+test("a schema without dynamic tools still runs chats, but cannot lead", async () => {
+  const { exec } = fakeCodex(["ThreadStartParams.dynamicTools", "item/tool/call"]);
+  expect(await codexSupport("codex", await stateDir(), exec)).toEqual({
+    state: "supported", version: "0.177.4", lead: false, missingForLead: ["item/tool/call", "ThreadStartParams.dynamicTools"],
+  });
+});
+
+test("a failed schema generation is unsupported", async () => {
+  const exec: Run = async (_command, args) => args[0] === "--version" ? { code: 0, stdout: "codex-cli 0.200.0" } : { code: 2, stdout: "" };
+  expect(await codexSupport("codex", await stateDir(), exec))
+    .toEqual({ state: "unsupported", version: "0.200.0", missing: ["app-server schema"] });
+});

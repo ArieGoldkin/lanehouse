@@ -1,0 +1,201 @@
+<script setup lang="ts">
+import { computed, ref, useId, watch } from "vue";
+import { Shield } from "lucide-vue-next";
+import { CHAT_APPROVAL_REASON_UNITS, type ChatApprovalRequest } from "@lanehouse/contracts";
+import ApprovalText from "./ApprovalText.vue";
+import ConversationMarkdown from "./ConversationMarkdown.vue";
+import { approvalCause, approvalParts, type ApprovalField } from "./approvals.ts";
+import { renderMessage } from "./conversation.ts";
+
+const props = defineProps<{
+  request: ChatApprovalRequest;
+  disabled: boolean;
+  sending: boolean;
+  fileText: Partial<Record<ApprovalField, string>>;
+  fileComplete: boolean;
+  unitsRead: number;
+  readError: boolean;
+  error?: string;
+}>();
+const emit = defineEmits<{ decide: [decision: "allow_once" | "deny", reason?: string]; openTerminal: []; retry: [] }>();
+const card = ref<HTMLElement>();
+const body = ref<HTMLElement>();
+const clipped = ref(false);
+const feedback = ref("");
+const feedbackId = useId();
+const heading = useId();
+const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
+const isPlan = computed(() => summary.value?.kind === "plan");
+const planHtml = computed(() => props.fileComplete && props.fileText.plan !== undefined ? renderMessage(props.fileText.plan) : undefined);
+const parts = computed(() => approvalParts(props.request));
+const units = computed(() => parts.value.reduce((total, { part }) => total + part.units, 0));
+const fieldLabel = { content: "File content", oldText: "Current text", newText: "Replacement text", plan: "Plan" };
+const labels = computed(() => ({ allow_once: isPlan.value ? "Approve" : "Allow once",
+  deny: isPlan.value ? "Keep planning" : "Deny", open_terminal: "Open terminal" }));
+
+watch([body, parts, () => props.fileText, () => props.fileComplete], ([body, parts, , complete], _, cleanup) => {
+  if (!body || !parts.length || !complete || isPlan.value) {
+    clipped.value = false;
+    return;
+  }
+  const boxes = [...body.querySelectorAll<HTMLElement>("[data-approval-file]")];
+  const measure = () => { clipped.value = boxes.some((box) => box.scrollHeight > box.clientHeight); };
+  measure();
+  const observer = new ResizeObserver(measure);
+  for (const box of boxes) observer.observe(box);
+  cleanup(() => observer.disconnect());
+}, { flush: "post" });
+
+function act(action: keyof typeof labels.value) {
+  if (props.disabled || props.sending || (action === "allow_once" && !props.fileComplete)) return;
+  if (action === "open_terminal") emit("openTerminal");
+  else if (isPlan.value && action === "deny" && feedback.value.trim()) emit("decide", action, feedback.value);
+  else emit("decide", action);
+}
+
+function handleEnter(event: KeyboardEvent) {
+  if (isPlan.value && event.target instanceof Element && event.target.closest("button, textarea, a[href]")) return;
+  event.preventDefault();
+}
+
+function focus() { card.value?.focus({ preventScroll: true }); }
+function containsFocus() { return card.value?.contains(card.value.ownerDocument.activeElement); }
+defineExpose({ focus, containsFocus });
+</script>
+
+<template>
+  <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
+    <header class="approval-header">
+      <Shield :size="16" aria-hidden="true" />
+      <h3 v-if="isPlan" :id="heading">Proposed plan</h3>
+      <h3 v-else :id="heading">Approve <ApprovalText :text="request.tool" inline /></h3>
+    </header>
+    <div ref="body" class="approval-body" :class="{ 'approval-plan-body': isPlan }" tabindex="0"
+      :role="isPlan ? 'region' : undefined" :aria-label="isPlan ? 'Plan Markdown' : 'Approval details'">
+      <template v-if="summary?.kind === 'command'">
+        <ApprovalText :text="summary.command" label="Command" />
+        <ApprovalText v-if="summary.description" :text="summary.description" label="Description" inline />
+        <p v-if="summary.background">Run in background.</p>
+        <p v-if="summary.sandboxDisabled">Sandbox disabled.</p>
+        <p v-if="summary.timeoutMs !== undefined">Timeout {{ summary.timeoutMs }} ms</p>
+      </template>
+      <template v-else-if="summary?.kind === 'url'">
+        <label>URL</label>
+        <ApprovalText :text="summary.url" label="URL" />
+        <label>Prompt</label>
+        <ApprovalText :text="summary.prompt" label="Prompt" />
+        <p v-if="summary.offset !== undefined">Offset {{ summary.offset }}</p>
+      </template>
+      <template v-else-if="summary?.kind === 'plan'">
+        <ConversationMarkdown v-if="planHtml !== undefined" :html="planHtml" />
+      </template>
+      <template v-else-if="summary">
+        <label>Path</label>
+        <ApprovalText :text="summary.path" label="Path" />
+        <p v-if="summary.kind === 'file_edit' && summary.replaceAll">Replace all matches.</p>
+        <template v-for="{ field, part } in parts" :key="field">
+          <label>{{ fieldLabel[field] }}<span v-if="fileText[field] === undefined"> preview</span></label>
+          <ApprovalText data-approval-file :text="fileText[field] ?? part.excerpt" :label="fieldLabel[field]"
+            :file-body="fileText[field] !== undefined" />
+        </template>
+      </template>
+      <template v-else-if="!request.reviewable">
+        <p>{{ approvalCause(request.cause) }}</p>
+        <ApprovalText v-if="request.excerpt" :text="request.excerpt" label="Request preview" />
+      </template>
+      <template v-if="request.reason">
+        <label>Reason</label>
+        <ApprovalText :text="request.reason" label="Reason" inline />
+      </template>
+      <template v-if="request.blockedPath">
+        <label>Blocked path</label>
+        <ApprovalText :text="request.blockedPath" label="Blocked path" />
+      </template>
+      <p v-if="request.subagent">Requested by a subagent.</p>
+    </div>
+    <footer class="approval-footer">
+      <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.' : 'Could not read all file text.' }}</p>
+      <p v-else-if="isPlan && !fileComplete" role="status">Reading plan…</p>
+      <p v-else-if="!isPlan && parts.length" role="status">
+        {{ fileComplete ? 'All file text loaded.' + (clipped ? ' Scroll to review it.' : '') : 'Reading file text… ' + unitsRead + ' / ' + units }}
+      </p>
+      <p v-if="error" class="approval-error" role="status">{{ error }}</p>
+      <template v-if="isPlan">
+        <label :for="feedbackId">Feedback for Keep planning (optional)</label>
+        <textarea :id="feedbackId" v-model="feedback" class="approval-feedback" :maxlength="CHAT_APPROVAL_REASON_UNITS"
+          rows="2" :disabled="disabled || sending" />
+      </template>
+      <div class="approval-actions">
+        <button v-for="action in request.actions" :key="action" type="button"
+          :class="action === 'allow_once' ? 'solid' : 'chats-ghost'"
+          :disabled="disabled || sending || (action === 'allow_once' && !fileComplete)" @click="act(action)">
+          {{ labels[action] }}
+        </button>
+        <button v-if="readError" class="chats-ghost" type="button" :disabled="disabled || sending" @click="emit('retry')">
+          {{ isPlan ? 'Retry plan read' : 'Retry file read' }}
+        </button>
+      </div>
+      <p>Stop and Open terminal cancel this approval.</p>
+    </footer>
+  </section>
+</template>
+
+<style scoped>
+.approval-card {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: var(--chats-space-8);
+  min-width: 0;
+  max-height: min(53dvh, 480px);
+  padding: var(--chats-space-12);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: var(--chats-radius-bubble) var(--chats-radius-bubble) var(--chats-radius-surface) var(--chats-radius-surface);
+  background: var(--glass);
+  font-size: var(--chats-text-label);
+  overflow-wrap: anywhere;
+}
+.approval-card :focus-visible, .approval-card:focus-visible {
+  outline: 2px solid var(--accent-foreground);
+  outline-offset: -2px;
+}
+.approval-header, .approval-actions { display: flex; align-items: center; gap: var(--chats-space-8); }
+.approval-header { color: var(--accent-foreground); }
+.approval-header svg { flex: none; }
+.approval-header h3 { margin: 0; font: inherit; font-weight: 600; }
+.approval-body {
+  display: grid;
+  gap: var(--chats-space-4);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+}
+.approval-body label { color: var(--muted); font-weight: 500; }
+.approval-plan-body { display: block; }
+.approval-body p, .approval-footer p { margin: 0; }
+.approval-footer {
+  display: grid;
+  gap: var(--chats-space-4);
+  font-size: var(--chats-text-small);
+  color: var(--muted);
+}
+.approval-actions { flex-wrap: wrap; }
+.approval-feedback {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--chats-space-4) var(--chats-space-8);
+  border: 1px solid var(--input);
+  border-radius: var(--chats-radius-surface);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  resize: none;
+}
+.approval-error { color: var(--red); }
+@media (max-width: 700px) {
+  .approval-card { padding: var(--chats-space-8); }
+  .approval-actions button { min-width: 40px; min-height: 40px; }
+  .approval-feedback { font-size: 16px; }
+}
+</style>

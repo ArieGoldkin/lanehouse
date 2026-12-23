@@ -1,0 +1,116 @@
+import { expect, test } from "bun:test";
+import { safeParse } from "valibot";
+import { ChatCommandPageSchema, ChatModelSchema, ChatSettingsSchema, CommandSchema, PROTOCOL_VERSION, slashCommandTreatment } from "../src/index.ts";
+
+test("Close came in protocol 23", () => {
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(23);
+});
+
+test("project lead changes identify the project, new session, and expected current session", () => {
+  const projectId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const frame = { type: "command", op: "project.set_lead", requestId: "req", commandId: Bun.randomUUIDv7() };
+  for (const args of [
+    { projectId, sessionId, expectedSessionId: null },
+    { projectId, sessionId, expectedSessionId: crypto.randomUUID() },
+    { projectId, sessionId: null, expectedSessionId: sessionId },
+  ]) {
+    expect(safeParse(CommandSchema, { ...frame, args }).success).toBe(true);
+  }
+  for (const args of [
+    { projectId, sessionId },
+    { projectId, expectedSessionId: null },
+    { projectId, sessionId: "unknown", expectedSessionId: null },
+    { projectId, sessionId, expectedSessionId: "unknown" },
+    { projectId, sessionId, expectedSessionId: null, agentId: sessionId },
+  ]) {
+    expect(safeParse(CommandSchema, { ...frame, args }).success).toBe(false);
+  }
+});
+
+test("only the four chat permission modes cross the wire", () => {
+  const id = crypto.randomUUID();
+  const base = { type: "command", op: "chat.configure", requestId: id, commandId: id, serverLaunchId: id };
+  const target = { sessionId: id, agentId: id, generation: id };
+  for (const mode of ["default", "acceptEdits", "plan", "auto"]) {
+    expect(safeParse(CommandSchema, { ...base, args: { ...target, mode } }).success).toBe(true);
+  }
+  for (const mode of ["bypassPermissions", "dontAsk", "full-access", ""]) {
+    expect(safeParse(CommandSchema, { ...base, args: { ...target, mode } }).success).toBe(false);
+  }
+  expect(safeParse(CommandSchema, { ...base, args: { ...target, model: "opus" } }).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...base, args: { ...target, model: "opus", mode: "plan" } }).success).toBe(false);
+});
+
+test("command pages validate complete target metadata and bound fields in UTF-8", () => {
+  const id = crypto.randomUUID();
+  const page = { type: "chat.commands", watchId: id, agentId: id, sessionId: id, revision: 1,
+    page: 0, last: true, state: "ready", overflow: false, rows: [{ name: "kit:auto-research", description: "é".repeat(80) }] };
+  expect(safeParse(ChatCommandPageSchema, page).success).toBe(true);
+  expect(safeParse(ChatCommandPageSchema, { ...page, rows: [{ name: "x", description: "é".repeat(81) }] }).success).toBe(false);
+  expect(safeParse(ChatCommandPageSchema, { ...page, rows: [{ name: "x", argumentHint: "x".repeat(97) }] }).success).toBe(false);
+  expect(safeParse(ChatCommandPageSchema, { ...page, rows: [{ name: "a/b" }] }).success).toBe(false);
+  expect(safeParse(ChatCommandPageSchema, { ...page, rows: [{ name: "x", description: "a\nb" }] }).success).toBe(false);
+  expect(safeParse(ChatCommandPageSchema, { ...page, rows: Array.from({length: 513}, () => ({ name: "x" })) }).success).toBe(false);
+});
+
+test("only exact terminal-owned tokens and management forms are refused", () => {
+  for (const draft of ["/resume something", "/login", "/permissions", "/tui", "/mcp reconnect", "/rename title", " /plan"]) {
+    expect(slashCommandTreatment(draft)).toBe("terminal");
+  }
+  for (const draft of ["/resume/path", "/login.txt", "/kit:resume-session", "/mcp", "/context", "/model opus", "https://foo/plan", "/CLEAR"]) {
+    expect(slashCommandTreatment(draft)).toBeUndefined();
+  }
+  expect(slashCommandTreatment("/kit:resume")).toBeUndefined();
+  expect(slashCommandTreatment("/new")).toBe("reset");
+  expect(slashCommandTreatment("/help")).toBe("help");
+});
+
+test("validates fresh-context arm, token-bound cancellation and fresh sends", () => {
+  const id = crypto.randomUUID();
+  const target = { agentId: id, sessionId: id, generation: id };
+  const frame = { type: "command", requestId: id, commandId: id, serverLaunchId: id };
+  expect(safeParse(CommandSchema, { ...frame, op: "chat.fresh_context", args: { ...target, action: "arm" } }).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...frame, op: "chat.fresh_context", args: { ...target, action: "cancel" } }).success).toBe(false);
+  expect(safeParse(CommandSchema, { ...frame, op: "chat.fresh_context", args: { ...target, action: "cancel", freshIntentId: id } }).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...frame, op: "chat.send", args: { ...target, text: "hello", freshIntentId: id, effort: "default" } }).success).toBe(true);
+});
+
+test("effort crosses the wire as one of Claude Code's levels or default, alone", () => {
+  const id = crypto.randomUUID();
+  const base = { type: "command", op: "chat.configure", requestId: id, commandId: id, serverLaunchId: id };
+  const target = { sessionId: id, agentId: id, generation: id };
+  for (const effort of ["default", "low", "medium", "high", "xhigh", "max"]) {
+    expect(safeParse(CommandSchema, { ...base, args: { ...target, effort } }).success).toBe(true);
+  }
+  for (const effort of ["ultrathink", "auto", "", 3, null]) {
+    expect(safeParse(CommandSchema, { ...base, args: { ...target, effort } }).success).toBe(false);
+  }
+  expect(safeParse(CommandSchema, { ...base, args: { ...target, effort: "high", model: "opus" } }).success).toBe(false);
+  expect(safeParse(ChatSettingsSchema, { model: "opus", mode: "plan", effort: "max" }).success).toBe(true);
+  expect(safeParse(ChatSettingsSchema, { effort: "default" }).success).toBe(false);
+});
+
+test("a model's effort levels are known levels, listed once", () => {
+  const model = { id: "opus", label: "Opus 5.5" };
+  expect(safeParse(ChatModelSchema, { ...model, effortLevels: ["low", "medium", "high", "xhigh", "max"] }).success).toBe(true);
+  expect(safeParse(ChatModelSchema, model).success).toBe(true);
+  for (const effortLevels of [[], ["high", "high"], ["minimal"], ["low", "medium", "high", "xhigh", "max", "low"]]) {
+    expect(safeParse(ChatModelSchema, { ...model, effortLevels }).success).toBe(false);
+  }
+});
+
+test("a send carries the effort the chat showed: a level or default, never missing", () => {
+  const id = crypto.randomUUID();
+  const base = { type: "command", op: "chat.send", requestId: id, commandId: id, serverLaunchId: id };
+  const args = { sessionId: id, agentId: id, generation: id, text: "hello" };
+  for (const effort of ["default", "low", "medium", "high", "xhigh", "max"]) {
+    expect(safeParse(CommandSchema, { ...base, args: { ...args, effort } }).success).toBe(true);
+  }
+  expect(safeParse(CommandSchema, { ...base, args }).success).toBe(false);
+  expect(safeParse(CommandSchema, { ...base, args: { ...args, effort: "minimal" } }).success).toBe(false);
+  const answer = { ...base, op: "question.answer", args: { sessionId: id, agentId: id, generation: id, requestId: id,
+    revision: 1, reply: { kind: "decline" } } };
+  expect(safeParse(CommandSchema, answer).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...answer, args: { ...answer.args, effort: "high" } }).success).toBe(true);
+});

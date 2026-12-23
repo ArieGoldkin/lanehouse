@@ -1,0 +1,15 @@
+{
+  "name": "@lanehouse/contracts",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./holder": "./src/holder.ts"
+  },
+  "dependencies": {
+    "valibot": "1.4.2"
+  }
+}

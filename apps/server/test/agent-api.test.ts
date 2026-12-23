@@ -1,0 +1,171 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { PROTOCOL_VERSION } from "../../../packages/contracts/src/wire.ts";
+import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
+import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
+import { writeLaunchState } from "../src/state.ts";
+import { LaneWorld } from "./lane-fixture.ts";
+
+let world: LaneWorld;
+
+beforeEach(async () => {
+  world = new LaneWorld();
+  await world.setUp("lanehouse-agent-api-");
+});
+
+afterEach(async () => {
+  await world.tearDown();
+});
+
+function post(body: unknown, authorization?: string, extra: RequestInit = {}) {
+  return fetch(new URL("/api/agent/v1", world.launch.url), {
+    method: "POST", body: typeof body === "string" ? body : JSON.stringify(body),
+    headers: { "content-type": "application/json", [AGENT_PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+      ...(authorization && { authorization }) }, ...extra,
+  });
+}
+
+test("only an agent's own token is accepted: none, a wrong one and the launch token get 401", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  expect((await post({ verb: "role" })).status).toBe(401);
+  expect((await post({ verb: "role" }, `Bearer ${"x".repeat(43)}`)).status).toBe(401);
+  expect((await post({ verb: "role" }, `Bearer ${world.launch.token}`)).status).toBe(401);
+  const ok = await post({ verb: "role" }, `Bearer ${await world.token(chat)}`);
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toEqual({ ok: true, text: "chat" });
+});
+
+test("an oversize or malformed body is refused, and only POST is served", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  const bearer = `Bearer ${await world.token(chat)}`;
+  expect((await post(JSON.stringify({ verb: "role", pad: "x".repeat(40_000) }), bearer)).status).toBe(413);
+  expect((await post("{", bearer)).status).toBe(400);
+  expect((await post({ verb: "unknown" }, bearer)).status).toBe(400);
+  expect((await fetch(new URL("/api/agent/v1", world.launch.url), { headers: { authorization: bearer } })).status).toBe(405);
+});
+
+test("a lane message over 1 KB reaches the agent route; one over its 32 KiB limit is a size refusal, not exit 7", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  await world.setLead(chat, null);
+  let io = world.io(chat);
+  expect(await runAgentCli(["lane", "send", "abcdef12", "x".repeat(1500)], io)).toBe(EXIT.notFound);
+  expect(io.stderr.join("\n")).toContain("no lane abcdef12");
+
+  io = world.io(chat);
+  expect(await runAgentCli(["lane", "send", "abcdef12", "x".repeat(40_000)], io)).toBe(EXIT.usage);
+  expect(io.stderr.join("\n")).toContain("too large");
+  expect(io.stderr.join("\n")).not.toContain("unreachable");
+
+  // Every other route keeps the 1 KiB body limit.
+  const other = await fetch(new URL("/", world.launch.url), { method: "POST", body: "x".repeat(2048) });
+  expect(other.status).toBe(413);
+});
+
+test("lanehouse role says chat, then lead once the user makes the chat lead, and none with no identity", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  let io = world.io(chat);
+  expect(await runAgentCli(["role"], io)).toBe(EXIT.ok);
+  expect(io.stdout).toEqual(["chat"]);
+
+  await world.setLead(chat, null);
+  io = world.io(chat);
+  expect(await runAgentCli(["role"], io)).toBe(EXIT.ok);
+  expect(io.stdout).toEqual([`lead ${world.root.split("/").at(-1)}`]);
+
+  io = world.io(undefined);
+  expect(await runAgentCli(["role"], io)).toBe(EXIT.ok);
+  expect(io.stdout).toEqual(["none"]);
+});
+
+test("a closed chat's identity is gone: role says none", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  const io = world.io(chat);
+  await world.closeChat(chat);
+  expect(await runAgentCli(["role"], io)).toBe(EXIT.ok);
+  expect(io.stdout).toEqual(["none"]);
+});
+
+test("a stopped server gives exit 7", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  await world.launch.stop();
+  const io = world.io(chat);
+  expect(await runAgentCli(["role"], io)).toBe(EXIT.unreachable);
+  expect(io.stderr.join("\n")).toContain("unreachable");
+  await world.start();
+});
+
+test("the shim in the state folder runs lanehouse role end to end", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  const run = Bun.spawn([join(world.dir, "bin", "lanehouse"), "role"], {
+    env: { PATH: "/usr/bin:/bin", HOME: world.dir, LANEHOUSE_AGENT_TOKEN_FILE: world.tokenFile(chat) },
+    stdout: "pipe", stderr: "pipe",
+  });
+  expect(await run.exited).toBe(0);
+  expect(await new Response(run.stderr).text()).toBe("");
+  expect(await new Response(run.stdout).text()).toBe("chat\n");
+});
+
+// An agent's login shell can put another install's `lanehouse` first on PATH. Its CLI and this server must be the
+// same protocol, or the call is refused before it changes anything, naming this server's own shim.
+test("a call without the protocol marker, as a 31a5b47 CLI sends it, is refused before it acts and names the shim", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  await world.setLead(chat, null);
+  const bearer = `Bearer ${await world.token(chat)}`;
+  const shim = join(world.dir, "bin", "lanehouse");
+  const listed = async () => {
+    const io = world.io(chat);
+    expect(await runAgentCli(["lane", "list"], io)).toBe(EXIT.ok);
+    return io.stdout.join("\n");
+  };
+  const before = await listed();
+  const queries = world.fake.queries.length;
+  for (const marker of [undefined, String(PROTOCOL_VERSION - 1), "nonsense"]) {
+    const reply = await post({ verb: "start", role: "build", worktree: "here", message: "do it" }, bearer,
+      { headers: { "content-type": "application/json", authorization: bearer, ...(marker !== undefined && { [AGENT_PROTOCOL_HEADER]: marker }) } });
+    // 200 with ok:false: the body an old CLI prints as it is, with exit 1.
+    expect(reply.status).toBe(200);
+    const body = await reply.json() as { ok: boolean; code: string; text: string };
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("FAILED");
+    expect(body.text).toContain(`Run the server's own CLI with the same arguments instead: ${shim} lane`);
+    expect(body.text).toContain("Nothing was changed");
+  }
+  // Nothing started: the lane list and the Claude port are as they were, and the matching CLI still works.
+  expect(await listed()).toBe(before);
+  expect(world.fake.queries.length).toBe(queries);
+});
+
+test("this CLI refuses a server of another protocol before it sends anything, and names that server's shim", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "hi");
+  const shim = join(world.dir, "bin", "lanehouse");
+  let received = 0;
+  const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => { received += 1; return Response.json({ ok: true, text: "lead x" }); } });
+  try {
+    for (const protocol of [undefined, PROTOCOL_VERSION + 1]) {
+      // A launch record as a 31a5b47 server writes it (no protocol), or as a newer one does.
+      await writeLaunchState(world.dir, { url: other.url.href, token: world.launch.token, pid: process.pid, version: "0.1.0",
+        ...(protocol !== undefined && { protocol }) } as Parameters<typeof writeLaunchState>[1]);
+      for (const args of [["role"], ["lane", "list"], ["lane", "close", "abcdef12"]]) {
+        const io = world.io(chat);
+        expect(await runAgentCli(args, io)).toBe(EXIT.error);
+        const said = io.stderr.join("\n");
+        expect(said).toContain(`Run the server's own CLI instead: ${[shim, ...args].join(" ")}`);
+        expect(said).toContain("Nothing was sent");
+      }
+    }
+    expect(received).toBe(0);
+  } finally {
+    other.stop(true);
+    await writeLaunchState(world.dir, { url: world.launch.url, token: world.launch.token, pid: process.pid, version: "0.1.0",
+      protocol: PROTOCOL_VERSION } as Parameters<typeof writeLaunchState>[1]);
+  }
+});
