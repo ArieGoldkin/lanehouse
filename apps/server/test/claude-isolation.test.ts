@@ -564,10 +564,10 @@ async function installedArgv(options: Options, environment: NodeJS.ProcessEnv = 
 test("a Full access SDK launch preserves setting sources and leaves off Lanehouse isolation", async () => {
   await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ sandbox: { excludedCommands: ["git"] } }));
   const { argv, settings } = await installedArgv({
-    cwd: project, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true,
+    cwd: project, permissionMode: "default", allowDangerouslySkipPermissions: true,
     settingSources: ["user", "project", "local"], settings: { maxEffortLevel: "medium" },
   }, {}, true);
-  expect(argv).toContain("--permission-mode=bypassPermissions");
+  expect(argv).toContain("--permission-mode=default");
   expect(argv).toContain("--allow-dangerously-skip-permissions");
   expect(argv).toContain("--setting-sources=user,project,local");
   expect(argv.some((arg) => /^--(?:disallowedTools|strict-mcp-config|mcp-config)/u.test(arg))).toBe(false);
