@@ -103,10 +103,12 @@ function newChat(origin?: HTMLElement, where?: ChatWhere, profile?: string) {
 }
 
 // A + menu choice. A chat agent starts its chat at once in the current project; New worktree… opens the
-// dialog with New worktree picked; Terminal opens a terminal in the project folder. With no project yet, the dialog.
+// dialog with New worktree picked; Terminal opens a terminal in the project folder. With no project yet, the dialog,
+// or for Terminal the palette's form for a shell.
 function chooseNew(choice: NewChatChoice) {
   if ("action" in choice && choice.action === "lane") return openNewLane(choice.projectId);
   const root = currentFolder.value;
+  if (!root && "action" in choice && choice.action === "terminal") return void showForm("shell");
   // With no project yet, the dialog opens with the agent the menu picked.
   const worktree = "action" in choice && choice.action === "worktree";
   if (!root || worktree) {

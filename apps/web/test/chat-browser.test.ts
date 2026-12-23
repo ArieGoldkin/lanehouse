@@ -239,8 +239,11 @@ test("New chat stays open after text drags, works at phone width, and the palett
     await page.getByRole("button", { name: "Open Claude terminal", exact: true }).click();
     await page.locator(".terminal-view").waitFor();
     expect(await page.getByRole("button", { name: "Lanes", exact: true }).count()).toBe(0);
-    // The terminal room offers no chat menu (the inbox cards have their own ⋯).
-    expect(await page.locator(".main").getByRole("button", { name: /^Actions for / }).count()).toBe(0);
+    // The terminal room's menu offers Close… alone.
+    await page.locator(".main").getByRole("button", { name: /^Actions for / }).click();
+    await page.getByRole("menuitem").first().waitFor();
+    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Close…"]);
+    await page.keyboard.press("Escape");
     expect(holder.spawnSpecs).toHaveLength(1);
     expect(holder.spawnSpecs[0]).toMatchObject({ role: "lead", profile: "first-chat", cwd: project, argv: ["/test/claude"] });
   } finally {

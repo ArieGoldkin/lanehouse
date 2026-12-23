@@ -609,6 +609,22 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   expect(host.querySelector(".new-chat-dialog")).toBeNull();
 });
 
+test("Terminal in the + menu asks for the folder when no project is open, then opens a shell there", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, result: { sessionId: id, terminalId: terminal.value.id } }));
+  const { host } = chats("#/", "live", [project, worktree, session], (runtime) => { runtime.command = command; });
+  (await newMenuItems(host)).find((item) => item.textContent?.trim() === "Terminal")!.click();
+  await settleChatDialog();
+  expect(host.querySelector(".new-chat-dialog")).toBeNull();
+  const form = host.querySelector<HTMLFormElement>("form.new-session")!;
+  expect(form.querySelector("h2")?.textContent).toBe("New shell chat");
+  fill(form.querySelector<HTMLInputElement>("#project-root")!, project.value.root);
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(command.mock.calls.map(([request]) => request.op)).toEqual(["session.open", "terminal.open"]);
+  expect(command.mock.calls[0]![0].args).toEqual({ projectRoot: project.value.root, title: undefined });
+});
+
 test("the + menu greys Codex with its reason when it cannot start a chat", async () => {
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat" },
