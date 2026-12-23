@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { HookCallback, HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { startServer } from "../src/server.ts";
-import { LANEHOUSE_CONTRACT } from "../src/roles/texts.ts";
+import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../src/roles/texts.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
 import { reserveTestPorts, type PortLease } from "./ports.ts";
@@ -187,7 +187,7 @@ test("every chat opens with the Lanehouse contract, the default output style and
   const chat = await openChat("Plain");
   await message(chat, "First");
   const first = queries.get(chat.agentId)!;
-  expect(first.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT });
+  expect(first.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT + CLAUDE_LIMITS_TEXT });
   expect(first.options.settings).toMatchObject({ outputStyle: "default" });
   expect(first.options.sessionId).toBeTruthy();
 

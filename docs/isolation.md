@@ -27,7 +27,8 @@ settings. Claude chats have no Full access mode.
   there when the chat's agent last started; none, if `~/.config` could not be listed then). A link is refused at its
   target too. So a chat cannot read your `gh` or `glab` login in its usual place, the tool's default folder or, for
   `gh`, the macOS Keychain; a login you keep in another folder is not covered. `git push` over ssh does not work from a
-  chat: push from a terminal. Ports on 127.0.0.1 stay open, so tests and dev servers can bind them; Unix sockets are
+  chat: push from a terminal. Each Claude chat is told these limits when it starts, and to ask you for **Open terminal**
+  when it needs more. Ports on 127.0.0.1 stay open, so tests and dev servers can bind them; Unix sockets are
   closed.
 - Read, Grep, Glob and the edit tools stay inside the chat's folder. Outside it they read only Claude Code's plan
   files, skills and plugin files, and, for a lane in a worktree, the main checkout's `.git`. A worktree's Bash may

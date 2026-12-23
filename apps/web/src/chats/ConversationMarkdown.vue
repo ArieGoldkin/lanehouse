@@ -41,6 +41,17 @@ onBeforeUnmount(fade.stop);
   background: var(--code);
   font: 0.88em var(--mono);
 }
+/* A wide table scrolls on its own, never the page. */
+.conversation-markdown :deep(table) { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; line-height: 1.5; }
+.conversation-markdown :deep(:is(th, td)) {
+  padding: var(--chats-space-8) var(--chats-space-12);
+  border-block-end: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: normal;
+}
+.conversation-markdown :deep(th) { color: var(--text); font-weight: 600; }
+.conversation-markdown :deep(:is(th, td):first-child) { padding-inline-start: 0; }
 .conversation-markdown :deep(blockquote) {
   border-inline-start: 3px solid var(--line-strong);
   padding-inline-start: var(--chats-space-12);
