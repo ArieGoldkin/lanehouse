@@ -17,7 +17,10 @@ concurrency:
 jobs:
   tests:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.5
+    container:
+      image: oven/bun:1.4.5
+      # GitHub's first process in the container never reaps dead children, so a killed one would still look alive.
+      options: --init
     timeout-minutes: 15
     steps:
       # The worktrees suite drives real git, which the image does not ship. Installed before the checkout, so the
@@ -50,9 +53,17 @@ jobs:
           --path-ignore-patterns='apps/server/test/terminal-environment.test.ts'
           --path-ignore-patterns='apps/server/test/unix-holder.test.ts'
 
+  # In three parts: in one job these files take about 14 minutes.
   browser-tests:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.5
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    container:
+      image: oven/bun:1.4.5
+      # GitHub's first process in the container never reaps dead children, so a killed one would still look alive.
+      options: --init
     timeout-minutes: 15
     steps:
       # Debian's Chromium. Playwright finds it on PATH and runs it without the sandbox, so root works.
@@ -70,9 +81,11 @@ jobs:
       - run: >
           find ./apps/web/test -type f \( -name '*-browser.test.ts' -o -name '*.browser.ts' \)
           ! -path './apps/web/test/browser-port-isolation.browser.ts'
-          -exec bun --no-env-file test --isolate {} +
-      - run: bun --no-env-file ./apps/web/test/browser-port-isolation.browser.ts
-      - run: bun --no-env-file ./apps/web/test/browser-smoke.ts
+          -exec bun --no-env-file test --isolate --shard=${{ matrix.part }}/3 {} +
+      - if: matrix.part == 1
+        run: bun --no-env-file ./apps/web/test/browser-port-isolation.browser.ts
+      - if: matrix.part == 1
+        run: bun --no-env-file ./apps/web/test/browser-smoke.ts
       # real-browser.smoke.ts is left out: it drives the real holder, which needs macOS.
 
   # The files the tests job leaves out because they start the real holder.
