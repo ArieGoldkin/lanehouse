@@ -6,7 +6,7 @@ import type { HookInput, Options, SDKUserMessage } from "@anthropic-ai/claude-ag
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
 import { dueNotice, isUserPrompt, renderLane, renderLead, renderLeadEnded, type Role, type Told } from "../src/roles/notices.ts";
-import { LANE_TEXT, LANEHOUSE_CONTRACT, LEAD_ENDED_TEXT, LEAD_TEXT } from "../src/roles/texts.ts";
+import { CLAUDE_LIMITS_TEXT, LANE_TEXT, LANEHOUSE_CONTRACT, LEAD_ENDED_TEXT, LEAD_TEXT } from "../src/roles/texts.ts";
 import { FakeQuery } from "./fake-claude.ts";
 
 const none: Role = { kind: "none" };
@@ -68,7 +68,7 @@ test("a Codex lane is told not to run git commit, as Lanehouse commits on STATUS
 
 // Lanehouse says only what it alone knows. No person's name, no reply style, no house rules.
 test("no Lanehouse text names a person or sets a reply style", () => {
-  for (const text of [LANEHOUSE_CONTRACT, LEAD_TEXT, LEAD_ENDED_TEXT, LANE_TEXT]) {
+  for (const text of [LANEHOUSE_CONTRACT, CLAUDE_LIMITS_TEXT, LEAD_TEXT, LEAD_ENDED_TEXT, LANE_TEXT]) {
     expect(text).not.toMatch(/How you reply|flattery|Lead with the answer|Needs from you|bottom up/iu);
   }
 });
@@ -78,6 +78,13 @@ test("the lead-ended text says who leads now or that it was stopped in the app",
     .toContain("You no longer lead project \"demo-app\" (revision 2; it was stopped in the app).");
   expect(renderLeadEnded({ root: "/x/demo-app", revision: 3, newLead: "Plan \"the\"\nbatch" }))
     .toContain("(revision 3; \"Plan the batch\" leads it now)");
+});
+
+test("a Claude chat hears what its sandbox keeps from it, and the way out", () => {
+  const text = CLAUDE_LIMITS_TEXT.replace(/\s+/gu, " ");
+  for (const said of ["ssh keys", "code host logins", "you cannot push a branch", "exact commands to run", "press Open terminal in this chat"]) {
+    expect(text).toContain(said);
+  }
 });
 
 test("the contract says only that the chat is in Lanehouse, how roles arrive, and that the project wins", () => {

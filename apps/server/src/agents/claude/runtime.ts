@@ -23,7 +23,7 @@ import { APPROVAL_BYTES, APPROVAL_ENDED, TOOL_DECLINED, approvalExcerpt, approva
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
-import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
+import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
 import { hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
 
 const WARM_SLOTS = 4;
@@ -1013,7 +1013,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           ...(cliModel === undefined ? {} : { model: cliModel }), permissionMode, settingSources: [...CLAUDE_SETTING_SOURCES],
           // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
           // Lanehouse owns what its chats are told: its contract, and the default output style over a user one.
-          systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
+          systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT + CLAUDE_LIMITS_TEXT },
           settings: { outputStyle: "default", ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
             // The chosen level is a ceiling too, as live (applySettings); Default sends none.
             ...(effort !== undefined && { maxEffortLevel: effort }) },
