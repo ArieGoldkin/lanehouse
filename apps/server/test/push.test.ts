@@ -89,7 +89,7 @@ beforeEach(async () => {
     "  if (operation === 'push' && existsSync(fixture + '/branch-reappears'))\n" +
     "    if (Bun.spawnSync([git, '-C', path, 'branch', 'lane/notes', 'main']).exitCode !== 0) process.exit(93);\n" +
     "  if (operation === 'push' && existsSync(fixture + '/wait')) {\n" +
-    "    const child = spawn('/bin/sleep', ['60'], { detached: false });\n" +
+    "    const child = spawn('/bin/sh', ['-c', 'i=0; while [ $i -lt 400 ]; do echo x >> \"$0\"; i=$((i+1)); /bin/sleep 0.05; done', fixture + '/beat'], { detached: false });\n" +
     "    appendFileSync(fixture + '/child', String(child.pid));\n" +
     "    child.once('exit', (code) => process.exit(code ?? 1));\n" +
     "    await new Promise(() => {});\n" +
@@ -439,16 +439,21 @@ test("cancellation ends the spawned process group and the remote can be checked"
   const childFile = Bun.file(join(dir, "child"));
   try {
     while (!(await childFile.exists()) && performance.now() < limit) await Bun.sleep(25);
-    const pid = Number(await childFile.text());
+    // Its output, not its process entry: a killed grandchild can stay listed where nothing collects it.
+    const beat = join(dir, "beat");
+    while (!(await Bun.file(beat).exists()) && performance.now() < limit) await Bun.sleep(25);
+    expect(await Bun.file(beat).exists()).toBe(true);
     controller.abort();
     expect(await pending).toMatchObject({ state: "unknown" });
+    const size = async () => (await readFile(beat)).length;
+    let before = await size();
     const closed = performance.now() + 3_000;
-    const alive = () => {
-      const state = Bun.spawnSync(["/bin/ps", "-o", "state=", "-p", String(pid)]).stdout.toString().trim();
-      return state !== "" && !state.startsWith("Z");
-    };
-    while (alive() && performance.now() < closed) await Bun.sleep(25);
-    expect(alive()).toBe(false);
+    for (;;) {
+      await Bun.sleep(500);
+      const now = await size();
+      if (now === before || performance.now() > closed) { expect(now).toBe(before); break; }
+      before = now;
+    }
     expect(await runPush({ worktree, projectRoot: root, stateDirectory, expected, environment, form,
       signal: AbortSignal.timeout(10_000), checkOnly: true })).toMatchObject({ state: "not_pushed" });
   } finally {
