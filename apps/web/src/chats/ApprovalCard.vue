@@ -42,6 +42,20 @@ const facts = computed(() => {
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
 const isPlan = computed(() => summary.value?.kind === "plan");
 const isCommand = computed(() => summary.value?.kind === "command");
+const commandBlankLines = computed(() => {
+  if (summary.value?.kind !== "command") return 0;
+  const command = typeof summary.value.command === "string" ? summary.value.command : props.fileText.command;
+  if (command === undefined) return 0;
+  const lines = command.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  let run = 0;
+  let longest = 0;
+  for (const line of lines) {
+    run = line.trim() ? 0 : run + 1;
+    longest = Math.max(longest, run);
+  }
+  return longest;
+});
 const planHtml = computed(() => props.fileComplete && props.fileText.plan !== undefined ? renderMessage(props.fileText.plan) : undefined);
 const parts = computed(() => approvalParts(props.request));
 const units = computed(() => parts.value.reduce((total, { part }) => total + part.units, 0));
@@ -179,6 +193,7 @@ defineExpose({ focus, containsFocus });
           : (isCommand ? 'Reading command… ' : 'Reading file text… ') + unitsRead + ' / ' + units }}
       </p>
       <p v-else-if="clipped" role="status">Scroll to review it.</p>
+      <p v-if="commandBlankLines > 20" role="status">Contains {{ commandBlankLines }} blank lines in a row.</p>
       <p v-if="error" class="approval-error" role="status">{{ error }}</p>
       <div class="approval-actions">
         <button v-for="action in request.actions" :key="action" type="button"

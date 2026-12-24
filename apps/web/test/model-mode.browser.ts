@@ -226,7 +226,7 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
     }
   }
   await keepPlanning.click();
-  expect(await response).toMatchObject({ behavior: "deny", message: reason });
+  expect(await response).toMatchObject({ behavior: "deny", message: `The user declined this tool call. ${reason}` });
   await card.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Plan" }).waitFor();
 

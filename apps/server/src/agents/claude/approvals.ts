@@ -8,6 +8,7 @@ import {
 import type { PlanFile } from "./plan-file.ts";
 
 export const APPROVAL_BYTES = 8 * 1024;
+export const APPROVAL_QUEUE_FULL = "Tool declined because the approval queue is full.";
 const FILE_UNITS = 128 * 1024;
 const AGENT_DESCRIPTION_UNITS = 80;
 const TOOL_DECLINED = "The user declined this tool call.";
@@ -150,12 +151,14 @@ export function approvalForBudget(body: ApprovalBody, fits: (body: ApprovalBody)
   if (fits(minimal)) return minimal;
 }
 
-export function approvalDenial(body: ApprovalBody) {
-  if (body.reviewable) return TOOL_DECLINED;
+export function approvalDenial(body: ApprovalBody, planFeedback?: string) {
+  if (body.reviewable) return planFeedback ? `${TOOL_DECLINED} ${planFeedback}` : TOOL_DECLINED;
   const reason = body.cause === "too_large" ? "The request is too long to review."
     : body.cause === "unsafe_characters" ? "The request contains characters that cannot be shown."
     : "The tool or its input could not be reviewed.";
-  return `${reason} Use smaller steps or write the text to a file with your file tool.`;
+  const advice = body.tool === "Bash" && (body.cause === "too_large" || body.cause === "unsafe_characters")
+    ? " Use smaller steps or write the text to a file with your file tool." : "";
+  return `${TOOL_DECLINED} ${reason}${advice}`;
 }
 
 function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<string, unknown>,

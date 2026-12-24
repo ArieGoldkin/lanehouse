@@ -18,7 +18,7 @@ import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
 import { chatPermissionMode, sdkPermissionMode } from "./settings.ts";
-import { APPROVAL_BYTES, APPROVAL_ENDED, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
+import { APPROVAL_BYTES, APPROVAL_ENDED, APPROVAL_QUEUE_FULL, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
   fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
 import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName } from "./compatibility.ts";
@@ -437,7 +437,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       ? { behavior: "allow", updatedInput: ask.file?.command ? { ...ask.input, command: ask.file.command.toString("utf8") } : ask.input,
           toolUseID: ask.toolUseID,
           ...(applyPlanMode && { updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }] }) }
-      : { behavior: "deny", message: plan ? target.reason?.trim() || "The user chose to keep planning." : approvalDenial(ask.body),
+      : { behavior: "deny", message: approvalDenial(ask.body, plan ? target.reason?.trim() || "The user chose to keep planning." : undefined),
           toolUseID: ask.toolUseID });
     return { status: "applied" };
   }
@@ -1301,7 +1301,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return this.denyCallback(room, turn.id, "Tool declined because its approval ID is invalid.");
     }
     if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
-      return this.denyCallback(room, turn.id, "Tool declined because the approval queue is full.");
+      return this.denyCallback(room, turn.id, APPROVAL_QUEUE_FULL);
     }
 
     const identity = this.requestIdentity(turn, toolUseID, room);

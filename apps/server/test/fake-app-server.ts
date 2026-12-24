@@ -17,6 +17,9 @@ process.stdin.on("data", (chunk: string) => {
     if (message.method === undefined) {
       send({ method: "answered", params: { id: message.id, result: message.result, error: message.error } });
       if (message.id === "approve-1" && !withdrawn) approved(message.result as { decision?: string } | undefined);
+      if (typeof message.id === "string" && message.id.startsWith("approve-queue-")) {
+        record("approval-decision", { id: message.id, result: message.result });
+      }
       continue;
     }
     switch (message.method) {
@@ -39,7 +42,7 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -144,6 +147,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
           : text.includes("patch odd") ? { path: "a.ts", kind: { type: "update", move_path: null }, diff: "no hunk here" }
           : { path: "a.ts", kind: "update", diff: "@@ -1,2 +1,2 @@\n keep\n-old line\n+new line" }] } } });
       send({ id: "approve-1", method: "item/fileChange/requestApproval", params: { threadId, turnId, itemId: "patch-1" } });
+    } else if (text === "approve queue") {
+      for (let index = 1; index <= 5; index++) {
+        send({ id: `approve-queue-${index}`, method: "item/commandExecution/requestApproval",
+          params: { threadId, turnId, itemId: `exec-${index}`, command: `echo ${index}`, cwd: "/w",
+            availableDecisions: ["accept", "decline"] } });
+      }
     } else if (text.includes("approve")) {
       const requested = text.includes("approve long") ? "  # sample\n".repeat(1000) + "# ended\n" : "touch x";
       send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "exec-1",

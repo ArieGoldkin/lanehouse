@@ -2692,7 +2692,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     holdDetails = true;
     holdAfterOffset = 0;
     const steps = "# Verify each item in the release checklist before publishing.\n".repeat(165);
-    const longInput = { command: steps + "printf '%s\\n' 'All checks complete'", description: "Review two pages of command text" };
+    const longInput = { command: steps + "\n".repeat(24) + "printf '%s\\n' 'All checks complete'", description: "Review two pages of command text" };
     const long = fake.approve("Bash", longInput);
     await card.getByText(`Reading command… ${CHAT_APPROVAL_PAGE_UNITS} / ${longInput.command.length}`).waitFor();
     expect(await allow.isDisabled()).toBe(true);
@@ -2700,6 +2700,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     await capture("long-command-reading");
     releaseDetails!();
     await card.getByText("Full command loaded. Scroll to review it.").waitFor();
+    await card.getByText("Contains 24 blank lines in a row.", { exact: true }).waitFor();
     const fullCommand = card.getByLabel("Command", { exact: true });
     expect(await fullCommand.textContent()).toBe(longInput.command);
     await capture("long-command-complete");

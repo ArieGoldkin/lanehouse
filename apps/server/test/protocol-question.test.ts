@@ -1064,7 +1064,7 @@ test.each([undefined, "Keep the config format and add tests."])(
     expect(await chat.peer.command(decide(chat, frame, request, "deny", reason ? { reason } : {})))
       .toMatchObject({ status: "applied" });
     expect(await callback.answer).toMatchObject({ behavior: "deny", toolUseID: callback.toolUseID,
-      message: reason ?? "The user chose to keep planning." });
+      message: `The user declined this tool call. ${reason ?? "The user chose to keep planning."}` });
     await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === "plan");
   });
 
@@ -1157,7 +1157,7 @@ test("a denied edit of another plan is ignored; the named plan keeps planning wi
   expect(request).toMatchObject({ reviewable: true, summary: { kind: "plan", plan: { excerpt: "# Named plan" } } });
   expect(await chat.peer.command(decide(chat, frame, request, "deny", { reason: "Add tests first." })))
     .toMatchObject({ status: "applied" });
-  expect(await callback.answer).toMatchObject({ behavior: "deny", message: "Add tests first." });
+  expect(await callback.answer).toMatchObject({ behavior: "deny", message: "The user declined this tool call. Add tests first." });
   await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === "plan");
 });
 
@@ -2069,12 +2069,15 @@ test.each([
   }
   expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
   expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
-  expect(await callback.answer).toEqual({ behavior: "deny", message: expect.stringContaining("Use smaller steps"), toolUseID: callback.toolUseID });
+  const reason = cause === "too_large" ? "The request is too long to review." : "The tool or its input could not be reviewed.";
+  expect(await callback.answer).toEqual({ behavior: "deny", message: `The user declined this tool call. ${reason}`, toolUseID: callback.toolUseID });
 });
 
 test.each([
   ["4,097 characters", "#".padEnd(4097, "a")],
   ["6,011 characters", "#".padEnd(6011, "b")],
+  ["4,000 quotes", "# " + '"'.repeat(4000)],
+  ["4,000 CJK characters", "# " + "字".repeat(4000)],
   ["a hook-added line", "# checked by the pre-execution hook\n" + "#".padEnd(4086, "c")],
   ["the file size limit in ASCII", "#".padEnd(CHAT_APPROVAL_FILE_BYTES, "d")],
   ["the file size limit with a surrogate across a page boundary", "#".padEnd(8191, "e") + "😀" +
@@ -2108,9 +2111,9 @@ async function readCommandPages(peer: WireClient, frame: View, request: NonNulla
 }
 
 test.each([
-  ["multibyte text over the byte limit", "字".repeat(Math.floor(CHAT_APPROVAL_FILE_BYTES / 3) + 1), "too_large", "too long to review"],
-  ["a hidden character at the end", "#".padEnd(6010, "d") + "\u202e", "unsafe_characters", "contains characters that cannot be shown"],
-  ["a joiner at the end", "#".padEnd(6010, "d") + "👨‍👩‍👧", "unsafe_characters", "contains characters that cannot be shown"],
+  ["multibyte text over the byte limit", "字".repeat(Math.floor(CHAT_APPROVAL_FILE_BYTES / 3) + 1), "too_large", "The request is too long to review."],
+  ["a hidden character at the end", "#".padEnd(6010, "d") + "\u202e", "unsafe_characters", "The request contains characters that cannot be shown."],
+  ["a joiner at the end", "#".padEnd(6010, "d") + "👨‍👩‍👧", "unsafe_characters", "The request contains characters that cannot be shown."],
 ] as const)("a long command with %s is denied with a reason and the turn continues", async (_label, text, cause, reason) => {
   const chat = await running({ approvals: true });
   const callback = approveTool(chat.query, "Bash", { command: text });
@@ -2118,12 +2121,24 @@ test.each([
   expect(request).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
   expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
   expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
-  const denial = await callback.answer;
-  expect(denial).toEqual({ behavior: "deny", message: expect.stringContaining(reason), toolUseID: callback.toolUseID });
-  expect(denial).toMatchObject({ message: expect.stringContaining("Use smaller steps or write the text to a file with your file tool.") });
+  expect(await callback.answer).toEqual({ behavior: "deny", toolUseID: callback.toolUseID,
+    message: `The user declined this tool call. ${reason} ` +
+      "Use smaller steps or write the text to a file with your file tool." });
   expect(chat.query.closed).toBe(false);
   chat.query.final("after-denial", { type: "text", text: "Continuing in smaller steps" });
   await view(chat.peer, ({ entries }) => entries.some(({ text }) => text === "Continuing in smaller steps"));
+});
+
+test.each([8191, 8192, 17_000])("a hidden character at offset %i blocks approval of the full command", async (offset) => {
+  const chat = await running({ approvals: true });
+  const length = 17_001;
+  const commandText = "#".padEnd(offset, "x") + "\u202e" + "x".repeat(length - offset - 1);
+  const callback = approveTool(chat.query, "Bash", { command: commandText });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: false, cause: "unsafe_characters", actions: ["deny"] });
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
+  expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "deny" });
 });
 
 test("two long pending commands serve their own full text", async () => {

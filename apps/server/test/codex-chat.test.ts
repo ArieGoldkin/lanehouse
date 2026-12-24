@@ -338,6 +338,18 @@ test("a long Codex command approval pages the exact request text", async () => {
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
 });
 
+test("the fifth Codex approval is declined with a notice while four stay pending", async () => {
+  const { view } = await running("approve queue");
+  const decisions = () => fakeRecords(join(dir, "fake-state.json"), "approval-decision");
+  expect(await until(decisions, (items) => items.length !== 0)).toEqual([
+    { id: "approve-queue-5", result: { decision: "decline" } },
+  ]);
+  const shown = view();
+  expect(shown.approvals).toHaveLength(4);
+  expect(shown.entries).toContainEqual(expect.objectContaining({ role: "notice", turnId: shown.turn?.id,
+    text: "Tool declined because the approval queue is full." }));
+});
+
 test("a Codex question is a card, and the answer goes back into the same turn", async () => {
   const { target, chats, view } = await running("ask me");
   const asked = (await until(view, (shown) => !!shown.requests?.length)).requests![0]!;

@@ -13,7 +13,7 @@ import { CodexTimeline, toolEntryId } from "./timeline-map.ts";
 import { codexPermissions, codexTrustArgs } from "./permissions.ts";
 import { CODEX_FULL_ACCESS, codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
 import { RoleNotices } from "../../roles/notices.ts";
-import { approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { APPROVAL_QUEUE_FULL, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 
 // The Codex driver of the chat core: one app server per chat, its thread id kept as the chat's
@@ -354,7 +354,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const event = record(params);
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
-    if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) return { decision: "decline" };
+    if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
+      room.timeline.notice(APPROVAL_QUEUE_FULL, turn.id);
+      room.revision++;
+      return { decision: "decline" };
+    }
     const reason = typeof event.reason === "string" ? event.reason.slice(0, 512) : undefined;
     let body: ApprovalBody;
     let input: Record<string, unknown> = {};
