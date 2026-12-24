@@ -4,11 +4,23 @@ import type { ChatEntry, ChatPage, ChatView } from "@lanehouse/contracts";
 import type { ClientRuntime } from "../src/runtime.ts";
 import { useConversationHistory } from "../src/chats/use-conversation-history.ts";
 
-// Bun has no ResizeObserver: this one reports the size once, as a browser does on observe.
+// Bun has no ResizeObserver: report the initial viewport, then let a test deliver later layout changes.
+const resizeCallbacks = new WeakMap<Element, () => void>();
 globalThis.ResizeObserver ??= class {
+  private readonly targets = new Set<Element>();
   constructor(private readonly report: () => void) {}
-  observe() { this.report(); }
-  disconnect() {}
+  observe(target: Element) {
+    this.targets.add(target);
+    resizeCallbacks.set(target, this.report);
+    if (this.targets.size === 1) this.report();
+  }
+  unobserve(target: Element) {
+    this.targets.delete(target);
+    resizeCallbacks.delete(target);
+  }
+  disconnect() {
+    for (const target of this.targets) this.unobserve(target);
+  }
 } as unknown as typeof ResizeObserver;
 
 // Ids shown at mount and ids from Load older are settled; ids that arrive later enter once.
@@ -20,14 +32,14 @@ function view(entries: ChatEntry[], state: ChatView["state"] = "ready", revision
     state, status: { value: "idle" }, entries, truncated: false, history: { revision, before: "cursor" } } as unknown as ChatView;
 }
 
-function setup(first: ChatView | undefined, lanes: string[] = []) {
+function setup(first: ChatView | undefined, lanes: string[] = [], hold = () => false) {
   const current = ref<ChatView | undefined>(first);
   const pending = ref<ChatEntry>();
   const laneIds = ref(lanes);
   let page: ChatPage | undefined;
   const runtime = { readChatPage: async () => page! } as unknown as ClientRuntime;
   const scope = effectScope();
-  const history = scope.run(() => useConversationHistory(current, () => runtime, pending, () => laneIds.value))!;
+  const history = scope.run(() => useConversationHistory(current, () => runtime, pending, () => laneIds.value, hold))!;
   const fresh = () => [...history.fresh.value].sort();
   return { current, pending, laneIds, history, fresh, scope, setPage: (next: ChatPage) => { page = next; } };
 }
@@ -138,7 +150,7 @@ test("older rows that come back at the top of the view are not fresh", async () 
 
 function fakeThread(distance: number) {
   const list = { scrollTop: 0, scrollHeight: 1000 + distance, clientHeight: 1000, clientWidth: 600, glides: 0,
-    getClientRects: () => [{}], scrollTo() { list.glides++; } };
+    getClientRects: () => [{}], getBoundingClientRect: () => ({ height: list.clientHeight }), scrollTo() { list.glides++; } };
   return list;
 }
 
@@ -188,6 +200,53 @@ test("Jump at the end does not start a glide", async () => {
   list.scrollHeight = 3000;
   history.scroll();
   expect(history.following.value).toBe(false);
+  scope.stop();
+});
+
+test("an update held by Details pauses following and counts the unseen rows", async () => {
+  const held = ref(false);
+  const { current, history, scope } = setup(view([entry("a")]), [], () => held.value);
+  held.value = true;
+  current.value = view([entry("a"), entry("b"), entry("c", "notice")]);
+  await nextTick();
+  expect(history.following.value).toBe(false);
+  expect(history.newReplies.value).toBe(2);
+  held.value = false;
+  history.jump();
+  expect(history.following.value).toBe(true);
+  expect(history.newReplies.value).toBe(0);
+  scope.stop();
+});
+
+test("a revealed report stays in view through card and viewport resizes until the reader scrolls", async () => {
+  const { history, scope } = setup(view([entry("a")]));
+  const list = fakeThread(500);
+  const reveal: ScrollIntoViewOptions[] = [];
+  const row = { isConnected: true, height: 100, get offsetHeight() { return this.height; },
+    getBoundingClientRect: () => ({ height: row.height }),
+    scrollIntoView: (options: ScrollIntoViewOptions) => reveal.push(options) };
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  const report = row as unknown as HTMLElement;
+  history.reveal(report);
+  row.height = 130.5;
+  list.scrollTop = 475.5;
+  history.scroll();
+  resizeCallbacks.get(report)?.();
+  list.clientHeight = 940;
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(reveal.map(({ block }) => block)).toEqual(["nearest", "nearest", "nearest"]);
+  list.scrollTop = 30;
+  history.scroll();
+  list.scrollTop = list.scrollHeight;
+  history.scroll();
+  row.height += 20;
+  resizeCallbacks.get(report)?.();
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(reveal).toHaveLength(3);
+  row.height = list.clientHeight + 1;
+  history.reveal(report);
+  expect(reveal.at(-1)?.block).toBe("start");
   scope.stop();
 });
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, useId, watch, watchEffect } from "vue";
 import { ChevronLeft, FileDiff, List, Maximize, Minimize, PanelBottom, PanelRight, Rows3, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
-import type { Agent, ChatActivity, ChatProfile, ChatView, Terminal } from "@lanehouse/contracts";
+import type { Agent, ChatActivity, ChatProfile, ChatView, Lane, Terminal } from "@lanehouse/contracts";
 import TerminalView, { shellStartFailureMessage } from "../TerminalView.vue";
 import type { TerminalFeed } from "../terminal-feed.ts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
@@ -142,6 +142,10 @@ function toggleDetails() {
     void nextTick(() => { detailsOverlay.value = true; });
   } else if (detailsBeside.value) emit("update:detailsDocked", props.detailsDocked === false);
   else detailsOverlay.value = !detailsOverlay.value;
+}
+function openDetailsLane(lane: Lane) {
+  detailsOverlay.value = false;
+  if (!conversationPanel.value?.revealLaneReport(lane)) emit("openChat", lane.sessionId);
 }
 watchEffect((cleanup) => {
   if (!detailsOverlay.value || !detailsShown.value) return;
@@ -433,8 +437,9 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <div v-if="!showTerminal && !protocol" class="room-empty">
         <p role="status">{{ emptyMessage }}</p>
       </div>
-      <ChatDetails v-if="detailsShown" :id="detailsId" :folder="detailsFolder" :branch="chat.branch"
-        :worktree="chat.worktree ? worktreeWord(chat.worktreeRow) : undefined" :context="chatView?.context" />
+      <ChatDetails v-if="detailsShown" :key="chat.id" :id="detailsId" :folder="detailsFolder" :branch="chat.branch"
+        :worktree="chat.worktree ? worktreeWord(chat.worktreeRow) : undefined" :context="chatView?.context"
+        :lanes="leadRoom ? project.lanes : undefined" :activities="activities" :read-activity-now="readActivityNow" @open-lane="openDetailsLane" />
     </div>
   </template>
 </template>

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { compileScript, parse } from "@vue/compiler-sfc";
-import { BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, PROTOCOL_VERSION, SETUP_ROLE,
+import { BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, CHAT_PEEK_REPLY_UNITS, PROTOCOL_VERSION, SETUP_ROLE,
   type ChatApprovalPage, type ChatPage, type ChatPeekView, type ChatQuestionRequest, type ChatView,
   type ChatModel, type ChatPermissionMode, type ChatSettings, type ClientMessage, type EffortLevel, type Entity,
   type ErrorCode, type Lane, type ServerMessage, type Worktree, type WorktreeChanges } from "@lanehouse/contracts";
@@ -9,6 +9,7 @@ import type { TerminalBinding, TerminalViewState } from "../src/terminal-feed.ts
 import type { Surface } from "../src/terminal-surface.ts";
 import { ClientRuntime, type Socket } from "../src/runtime.ts";
 import type { Draft } from "../src/chats/conversation.ts";
+import type { Chat } from "../src/chats/model.ts";
 import { compactsAt, contextMeter } from "../src/chats/context-meter.ts";
 import type { RecognitionResult } from "../src/chats/dictation.ts";
 import { shortcutAvailable } from "../src/chats/keyboard.ts";
@@ -73,6 +74,7 @@ const { observeDraft, sendMessage } = await import("../src/chats/conversation.ts
 const { default: TerminalView } = await import("../src/TerminalView.vue");
 const { default: App } = await import("../src/App.vue");
 const { default: ConversationPanel } = await import("../src/chats/ConversationPanel.vue");
+const { default: ChatDetails } = await import("../src/chats/ChatDetails.vue");
 const { default: NewChatDialog } = await import("../src/chats/NewChatDialog.vue");
 const { default: ToolRow } = await import("../src/chats/ToolRow.vue");
 
@@ -1610,6 +1612,49 @@ test("typing Other after Skip makes it an answer instead of a skip", async () =>
   }) }));
 });
 
+test("Details leads with lane groups, keeps the focused lane through the fold and retains folder and context", async () => {
+  const lane = (title: string, state: Lane["state"], word?: string, queuePaused?: true) => ({
+    id: title, title, queuePaused, agents: [], status: "ready",
+    lane: { id: title, sessionId: title, title, state, startedAt: "2026-12-13T12:00:00Z",
+      ...(word && { report: { kind: word.startsWith("DONE") ? "DONE" : "CHECKPOINT", word, line: `STATUS: ${word} Check the bell` } }) },
+  }) as unknown as Chat;
+  const stopped = lane("Stopped lane", "stopped");
+  const unknown = lane("Review lane", "reported", "ODD_WORD");
+  const paused = lane("Paused lane", "reported", "DONE", true);
+  const working = lane("Working lane", "working");
+  const done = lane("Completed lane", "reported", "DONE");
+  const lanes = ref([done, stopped, unknown, working, paused]);
+  const now = ref(Date.parse(working.lane!.startedAt) + 1000);
+  const activities = new Map([[working.id, { agentId: working.lane!.id, turnId: id, startedAt: working.lane!.startedAt, tool: "Reading" }]]);
+  const host = mount(() => h(ChatDetails, { lanes: lanes.value, folder: "/tmp/garden", context: { used: 12, limit: 30 },
+    activities, readActivityNow: () => now.value }));
+  const card = host.querySelector("aside")!;
+  expect(card.firstElementChild?.textContent).toContain("Lanes");
+  expect(card.textContent).toContain("3 need you");
+  expect(card.textContent).toContain("odd word");
+  expect(card.textContent).toContain("queue paused");
+  const button = card.querySelector<HTMLButtonElement>('button[aria-label*="Working lane"]')!;
+  expect(button.getAttribute("aria-label")).toBe("Lane Working lane, working, Reading");
+  now.value += 1000;
+  await nextTick();
+  expect(button.textContent).toContain("2s");
+  expect(button.getAttribute("aria-label")).toBe("Lane Working lane, working, Reading");
+  button.focus();
+  lanes.value = [done, stopped, unknown, lane("Working lane", "reported", "DONE_WITH_CONCERNS"), paused];
+  await nextTick();
+  expect(document.activeElement).toBe(button);
+  expect(card.querySelector('button[aria-expanded="true"]')?.textContent).toContain("1 done · 1 done with concerns");
+  lanes.value = Array.from({ length: 30 }, (_, index) => lane(`Lane ${index}`, "working"));
+  await nextTick();
+  expect(card.querySelectorAll("button")).toHaveLength(30);
+  expect(card.textContent).toContain("30 working");
+  expect(card.textContent).toContain("garden");
+  expect(card.querySelector('[role="meter"]')).not.toBeNull();
+  lanes.value = [];
+  await nextTick();
+  expect(card.textContent).not.toContain("Lanes");
+});
+
 test("the lead's thread shows one live row per lane where it started; a closed lane is not a link", async () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });
@@ -1640,10 +1685,11 @@ test("the lead's thread shows one live row per lane where it started; a closed l
   lanes.value = [{ ...lanes.value[0]!, state: "reported", report: { kind: "CHECKPOINT", word: "NEEDS_CONTEXT",
     line: "STATUS: NEEDS_CONTEXT pick a plan" } }, lanes.value[1]!];
   await nextTick();
-  expect(row("aaaaaaaa").querySelector(".lane-stage")?.textContent).toBe("NEEDS_CONTEXT");
-  expect(row("aaaaaaaa").querySelector(".lane-line")?.textContent).toBe("STATUS: NEEDS_CONTEXT pick a plan");
+  expect(row("aaaaaaaa").querySelector(".lane-stage")?.textContent).toBe("needs context");
+  expect(row("aaaaaaaa").querySelector(".lane-line")?.textContent).toBe("pick a plan");
   // Stage and report are in the row button's description.
   expect(row("aaaaaaaa").querySelector("button")?.getAttribute("aria-description")).toBe("NEEDS_CONTEXT, build, Claude, STATUS: NEEDS_CONTEXT pick a plan");
+  expect(row("aaaaaaaa").querySelector("button")?.getAttribute("aria-label")).toContain("NEEDS_CONTEXT, pick a plan");
   // No lanes: the thread is only its entries.
   lanes.value = [];
   await nextTick();
@@ -1665,41 +1711,107 @@ test("lane rows show in the lead's chat when its transcript is empty, without th
   expect(draw([]).textContent).toContain("Write a message to start the conversation.");
 });
 
-test("a lane's report is a card that opens its lane while that is open; the same text with no report mark is a user message", () => {
+test("reports show the full STATUS line, but only the latest reads the lane's reply", async () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });
   const lane = { id: "cccccccc-0000-4000-8000-000000000003", sessionId: "s3", projectId: id, worktreeId: id, title: "Door test",
     role: "build", provider: "claude", state: "working", startedAt: "2026-12-13T12:00:00.000Z" } as Lane;
-  const text = "Automatic report from Lanehouse about lane cccccccc.";
+  const text = "Automatic report about lane cccccccc. Read /fixture/agent-note for the reply.";
   const report = { lane: "cccccccc", title: "Door test", word: "CHECKPOINT", line: "child started" };
   const view = { type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id, revision: 1, state: "ready",
     status: chatAgent("ready").value.status, truncated: false, requests: [], entries: [
       { id: "1", role: "user", text, streaming: false, report }, { id: "2", role: "user", text, streaming: false },
     ] } as unknown as ChatView;
   const opened: string[] = [];
-  const draw = (projectLanes: Lane[]) => mount(() => h(ConversationPanel, { view, runtime, draft: reactive<Draft>({ text: "" }), live: true,
-    readOnly: false, projectLanes, onOpenLane: (sessionId: string) => opened.push(sessionId) }));
+  let receive: ((text?: string) => void) | undefined;
+  runtime.readPeekReply = mock((_target, accept) => { receive = accept; return () => {}; });
+  const panel = ref<InstanceType<typeof ConversationPanel>>();
+  const projectLanes = ref<Lane[]>([]);
+  const draw = (lanes: Lane[]) => {
+    projectLanes.value = lanes;
+    return mount(() => h(ConversationPanel, { view, runtime, draft: reactive<Draft>({ text: "" }), live: true,
+      readOnly: false, projectLanes: projectLanes.value, ref: panel, onOpenLane: (sessionId: string) => opened.push(sessionId) }));
+  };
   const host = draw([lane]);
   const [card, typed] = [...host.querySelectorAll<HTMLElement>(".conversation-messages > li")];
   expect(card!.dataset.role).toBe("report");
   expect(card!.querySelector(".user-message")).toBeNull();
-  expect(card!.textContent!.replace(/\s+/gu, " ").trim()).toBe("Report from laneDoor testccccccccCHECKPOINTchild started");
-  card!.querySelector("button")!.click();
+  const trigger = card!.querySelector<HTMLButtonElement>("button")!;
+  expect(trigger.getAttribute("aria-label")).toContain("Door test, CHECKPOINT, child started");
+  expect(card!.querySelector(".lane-stage")?.textContent).toBe("checkpoint");
+  expect(card!.outerHTML).not.toMatch(/Automatic report|\/fixture\/agent-note/u);
+  expect(panel.value!.revealLaneReport({ ...lane, state: "reported",
+    report: { kind: "CHECKPOINT", word: "CHECKPOINT", line: "STATUS: CHECKPOINT newer note" } })).toBe(false);
+  for (const state of ["waiting_on_you", "stopped", "ended_without_status", "working"] as const) {
+    expect(panel.value!.revealLaneReport({ ...lane, state })).toBe(false);
+  }
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  trigger.click();
+  await nextTick();
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(card!.textContent).toContain("checkpoint child started");
+  expect(card!.outerHTML).not.toMatch(/Automatic report|\/fixture\/agent-note/u);
+  expect(runtime.readPeekReply).not.toHaveBeenCalled();
+  expect(card!.querySelector("strong")?.textContent).toBe("Door test");
+  named(card!, "Open lane").click();
   expect(opened).toEqual(["s3"]);
   expect(typed!.dataset.role).toBe("user");
   expect(typed!.querySelector(".user-message")?.textContent).toContain(text);
+  const matching: Lane = { ...lane, state: "reported",
+    report: { kind: "CHECKPOINT", word: report.word, line: "STATUS: CHECKPOINT child started" } };
+  projectLanes.value = [matching];
+  await nextTick();
+  expect(card!.textContent).toContain("Loading lane reply");
+  expect(runtime.readPeekReply).toHaveBeenCalledTimes(1);
+  const reply = "First line\n<strong>Second line</strong>";
+  receive?.(reply + "\nSTATUS: CHECKPOINT child started");
+  await nextTick();
+  expect(card!.querySelector(".conversation-lane-body")!.textContent).not.toMatch(/STATUS:|checkpoint child started/u);
+  expect(card!.textContent).toContain(reply);
+  expect(card!.outerHTML).not.toMatch(/Automatic report|\/fixture\/agent-note|<strong>Second line/u);
+  const cut = ("The first part of the reply.\n".repeat(20)).slice(0, CHAT_PEEK_REPLY_UNITS) + "…";
+  trigger.click();
+  await nextTick();
+  trigger.click();
+  await nextTick();
+  receive?.(cut);
+  await nextTick();
+  expect(card!.querySelector(".lane-reply")?.textContent).toBe(cut);
+  trigger.click();
+  await nextTick();
+  trigger.click();
+  await nextTick();
+  receive?.("STATUS: DONE another turn\n" + cut.slice(0, CHAT_PEEK_REPLY_UNITS - 26));
+  await nextTick();
+  expect(card!.textContent).toContain("Lane reply unavailable");
+  expect(card!.textContent).toContain("checkpoint child started");
+  trigger.click();
+  await nextTick();
+  trigger.click();
+  await nextTick();
+  projectLanes.value = [lane];
+  await nextTick();
+  receive?.(cut);
+  await nextTick();
+  expect(card!.querySelector(".lane-reply")).toBeNull();
   // The lane's own title wins over the report's, which has no quotes.
   expect(draw([{ ...lane, title: 'The "door" test' }]).querySelector('[data-role="report"]')!.textContent).toContain('The "door" test');
   const closed = draw([{ ...lane, title: 'The "door" test', state: "closed" }]).querySelector('[data-role="report"]')!;
   expect(closed.textContent).toContain('The "door" test');
-  expect(closed.querySelector("button")).toBeNull();
+  closed.querySelector("button")!.click();
+  await nextTick();
+  expect(closed.textContent).toContain("checkpoint child started");
+  expect(closed.querySelectorAll("button")).toHaveLength(1);
   // The browser no longer has its lane: the card stays, with the report's title, and opens nothing.
   const after = draw([]).querySelector<HTMLElement>('[data-role="report"]')!;
   expect(after.textContent).toContain("Door test");
-  expect(after.querySelector("button")).toBeNull();
+  after.querySelector("button")!.click();
+  await nextTick();
+  expect(after.textContent).toContain("checkpoint child started");
+  expect(after.querySelectorAll("button")).toHaveLength(1);
 });
 
-test("a lane's start card leaves its STATUS line to the report card once the chat has one", () => {
+test("a lane's start card says started once the chat has any report from that lane", () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });
   const lane = { id: "cccccccc-0000-4000-8000-000000000003", sessionId: "s3", projectId: id, worktreeId: id, title: "Bell check",
@@ -1711,7 +1823,7 @@ test("a lane's start card leaves its STATUS line to the report card once the cha
     .querySelector<HTMLElement>('[data-lane-row="cccccccc"]')!;
   const report = { id: "1", role: "user", text: "report", streaming: false, report: { lane: "cccccccc", title: "Bell check", word: "DONE", line: "bell rings" } };
   const under = draw([report]);
-  expect(under.querySelector(".lane-stage")?.textContent).toBe("DONE");
+  expect(under.querySelector(".lane-stage")?.textContent).toBe("started");
   expect(under.querySelector(".lane-line")).toBeNull();
   // The report message has single spaces; the lane's own line keeps what the lane wrote.
   lane.report!.line = "STATUS: DONE bell  rings";
@@ -1719,13 +1831,13 @@ test("a lane's start card leaves its STATUS line to the report card once the cha
   lane.report!.line = "STATUS: DONE bell rings";
   // The same word with other text is an older report too, also when the newest line ends with it or it has no text.
   for (const line of ["", "rings"]) {
-    expect(draw([{ ...report, report: { ...report.report, line } }]).querySelector(".lane-line")?.textContent).toBe("STATUS: DONE bell rings");
+    expect(draw([{ ...report, report: { ...report.report, line } }]).querySelector(".lane-stage")?.textContent).toBe("started");
   }
-  // An older report's card does not say the newest line, so the start card does.
+  // A historical report also keeps the start marker distinct.
   const older = { ...report, report: { ...report.report, word: "BLOCKED", line: "no bell" } };
-  expect(draw([older]).querySelector(".lane-line")?.textContent).toBe("STATUS: DONE bell rings");
+  expect(draw([older]).querySelector(".lane-stage")?.textContent).toBe("started");
   // A lead that read the report itself (lane wait, lane read) has no report card: the start card still says it.
-  expect(draw([]).querySelector(".lane-line")?.textContent).toBe("STATUS: DONE bell rings");
+  expect(draw([]).querySelector(".lane-line")?.textContent).toBe("bell rings");
 });
 
 test("the composer shows the context alone; a click shows the model, the sign-in and the token counts", async () => {

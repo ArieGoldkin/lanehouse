@@ -12,10 +12,13 @@ const GLIDE_QUIET_MS = 1000;
 const MOVE = { duration: 220, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" };
 
 export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>, runtime: () => ClientRuntime,
-  pendingPrompt: Readonly<Ref<ChatEntry | undefined>>, laneIds: () => readonly string[] = () => []) {
+  pendingPrompt: Readonly<Ref<ChatEntry | undefined>>, laneIds: () => readonly string[] = () => [],
+  holdPosition: () => boolean = () => false) {
   const thread = ref<HTMLElement>();
   const following = ref(true);
+  const autoFollow = () => following.value && !holdPosition();
   const newReplies = ref(0);
+  const unseen = new Set<string>();
   const older = shallowRef<ChatEntry[]>([]);
   const retained = shallowRef<ChatEntry[]>([]);
   const cursor = ref<string | null>();
@@ -43,6 +46,8 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   let measured = false;
   let moves: Animation[] = [];
   let moveCount = 0;
+  let revealed: { element: HTMLElement; top: number; cardHeight: number; threadHeight: number } | undefined;
+  let resizeObserver: ResizeObserver | undefined;
   // Where a message that is being sent starts its travel, by prompt command ID.
   const origins = new Map<string, Point>();
 
@@ -51,16 +56,25 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const observer = new ResizeObserver(() => {
       width = list.clientWidth;
       height = list.clientHeight;
-      if (following.value && height) jump();
+      if (revealed && !revealed.element.isConnected) stopReveal();
+      if (revealed && height && revealed.element.offsetHeight) placeReveal(list, revealed.element);
+      else if (!revealed && autoFollow() && height) jump();
     });
-    observer.observe(list);
-    cleanup(() => observer.disconnect());
+    resizeObserver = observer;
+    observer.observe(list, { box: "border-box" });
+    cleanup(() => {
+      observer.disconnect();
+      resizeObserver = undefined;
+      revealed = undefined;
+    });
   });
   watch(() => view.value?.generation, () => { gap.value = false; });
   watch(() => view.value?.history?.revision, () => {
+    stopReveal();
     cursor.value = undefined;
     older.value = [];
     retained.value = [];
+    clearNewReplies();
     settled.clear();
     baselined = false;
     fresh.value = new Set();
@@ -86,9 +100,16 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     if (added.length) moveRows();
   }, { immediate: true });
   watch([latest, () => view.value?.history?.revision], ([next, revision], [previous, oldRevision]) => {
-    if (revision !== oldRevision || following.value || !next.length || !previous.length) return;
-    const ids = new Set(previous.map(({ id }) => id));
-    newReplies.value += next.filter(({ role, id }) => role === "assistant" && !ids.has(id)).length;
+    const held = holdPosition();
+    if (revision !== oldRevision || (following.value && !held) || !next.length || !previous.length) return;
+    const prior = new Map(previous.map(({ id, text }) => [id, text]));
+    for (const { id, role, report, text } of next) {
+      if (role === "assistant" && (!prior.has(id) || (held && prior.get(id) !== text)) ||
+          held && (report || role === "notice") && !prior.has(id)) unseen.add(id);
+    }
+    newReplies.value = unseen.size;
+    if (held && unseen.size) following.value = false;
+    if (following.value) return;
     // Pending prompts belong to the live view until the provider confirms them.
     const confirmed = previous.filter(({ role, streaming }) => role !== "user" || !streaming);
     const tail = mergeEntries(retained.value, confirmed);
@@ -96,8 +117,8 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     retained.value = tail.slice(-MAX_RETAINED_ENTRIES);
   });
   watch(entries, () => {
-    if (following.value) {
-      void nextTick(jump);
+    if (autoFollow()) {
+      void nextTick(() => { if (autoFollow()) jump(); });
       return;
     }
     const list = thread.value;
@@ -115,14 +136,14 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // The scroll position itself changes at once, so following and the scroll anchor never see a move in progress.
   function moveRows() {
     const list = thread.value;
-    if (measured || !list || !baselined || !following.value || hidden() || reducedMotion()) return;
+    if (measured || !list || !baselined || !autoFollow() || hidden() || reducedMotion()) return;
     measured = true;
     // Sent from further up: the chat goes to its end at once, only the message itself travels.
     const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
     const before = new Map(atEnd ? rowElements(list).map((row) => [row, row.getBoundingClientRect().top]) : []);
     void nextTick(() => {
       measured = false;
-      if (!following.value) return;
+      if (!autoFollow()) return;
       endMoves();
       jump();
       const { top, bottom } = list.getBoundingClientRect();
@@ -164,8 +185,9 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
 
   // The user sent this message: show the end, and let it travel from where it was written. False when it will not.
   function travelFrom(id: string, { left, top }: Point) {
+    stopReveal();
     following.value = true;
-    newReplies.value = 0;
+    clearNewReplies();
     if (reducedMotion()) return false;
     origins.set(id, { left, top });
     return true;
@@ -174,6 +196,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // Changes how much of a row shows, with `element` staying where the reader sees it. The browser would keep a row
   // further down in place instead, and so move the reader.
   function changeInPlace(element: Element, change: () => void) {
+    stopReveal();
     const list = thread.value;
     const top = element.getBoundingClientRect().top;
     if (list) list.style.overflowAnchor = "none";
@@ -197,6 +220,12 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     if (!list) return;
     // Scroll anchoring can fire a scroll event before the observer handles a resize.
     if (list.clientWidth !== width || list.clientHeight !== height) return;
+    if (revealed) {
+      if (revealed.cardHeight !== revealed.element.getBoundingClientRect().height ||
+          revealed.threadHeight !== list.getBoundingClientRect().height) return;
+      if (list.scrollTop !== revealed.top) stopReveal();
+    }
+    if (holdPosition() && !following.value) return;
     const near = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
     if (gliding && !near) {
       armGlide();
@@ -204,9 +233,35 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
     stopGlide();
     following.value = near;
-    if (following.value) newReplies.value = 0;
+    if (following.value) clearNewReplies();
     // The reader is on the way to another row, which must be where it looks.
     else endMoves();
+  }
+
+  function reveal(element: HTMLElement) {
+    const list = thread.value;
+    if (!list) return;
+    stopGlide();
+    endMoves();
+    stopReveal();
+    following.value = false;
+    placeReveal(list, element);
+    resizeObserver?.observe(element, { box: "border-box" });
+  }
+
+  // Reply growth, font changes and composer resizing can change what fits after opening the row.
+  function placeReveal(list: HTMLElement, element: HTMLElement) {
+    const cardHeight = element.getBoundingClientRect().height;
+    const threadHeight = list.getBoundingClientRect().height;
+    const block = cardHeight > list.clientHeight ? "start" : "nearest";
+    element.scrollIntoView?.({ block, inline: "nearest", behavior: "instant" });
+    revealed = { element, top: list.scrollTop, cardHeight, threadHeight };
+    scroll();
+  }
+
+  function stopReveal() {
+    if (revealed) resizeObserver?.unobserve(revealed.element);
+    revealed = undefined;
   }
 
   // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
@@ -230,6 +285,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function jump(smooth = false) {
     const list = thread.value;
     stopGlide();
+    stopReveal();
     // At the end already, a smooth scroll sends no event that could end the glide.
     if (list && smooth === true && !reducedMotion() && list.scrollHeight - list.scrollTop - list.clientHeight > 1) {
       gliding = true;
@@ -237,6 +293,11 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
       list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
     } else if (list) list.scrollTop = list.scrollHeight;
     following.value = true;
+    clearNewReplies();
+  }
+
+  function clearNewReplies() {
+    unseen.clear();
     newReplies.value = 0;
   }
 
@@ -256,6 +317,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const current = view.value;
     const requested = before.value;
     if (!current || !requested || loadingOlder.value) return;
+    stopReveal();
     loadingOlder.value = true;
     try {
       const page = await runtime().readChatPage(current.watchId, requested);
@@ -279,7 +341,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
   }
 
-  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder,
+  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal,
     fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
 }
 
