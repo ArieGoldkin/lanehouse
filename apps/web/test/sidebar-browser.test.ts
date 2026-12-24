@@ -168,6 +168,8 @@ test("a folded project shows its most urgent chat, and Escape in the Close dialo
     expect(await name.locator('[data-summary="needs"]').innerText()).toBe("2");
     await shots(page, "folded-app-1440");
     await fold.click();
+    await chooseRowAction(page, "Release notes", "Open terminal");
+    await page.getByText("You have control", { exact: true }).waitFor();
     await chooseRowAction(page, "Release notes", "Close…");
     await page.getByRole("alertdialog").waitFor();
     await page.keyboard.press("Escape");

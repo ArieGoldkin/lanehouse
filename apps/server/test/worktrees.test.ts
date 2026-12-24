@@ -751,7 +751,7 @@ test("nothing new starts in the chat while Remove worktree is deleting its folde
   const { receipt, worktree } = await worktreeChat("racing");
   const removing = service.run(remove(worktree.id), allowed);
   const started = await service.run({ type: "command", op: "terminal.open", requestId: "t", commandId: Bun.randomUUIDv7(),
-    args: { sessionId: receipt.result!.sessionId!, grid: { cols: 80, rows: 24 } } }, allowed);
+    args: { sessionId: receipt.result!.sessionId!, grid: { cols: 80, rows: 24 } } }, { ...allowed, signedInPage: true });
   expect(started).toEqual({ status: "rejected", code: "SESSION_BUSY" });
   expect((await removing).status).toBe("applied");
   // A second Remove while the first runs is refused too.

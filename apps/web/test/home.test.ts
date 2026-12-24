@@ -378,7 +378,7 @@ test("on a phone a closed chat leaves for the list, as before; on a wide screen 
     const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: plain.id, requestId: plain.id }));
     const host = await open("#/chat/" + plain.id, [plain], (runtime) => { runtime.command = command; });
     await choose(host, "Close…", "Close Plain");
-    [...document.querySelectorAll<HTMLElement>("[data-close-chat-confirm] button")].find((node) => node.textContent?.trim() === "Close")!.click();
+    expect(document.querySelector("[data-close-chat-confirm]")).toBeNull();
     await settle();
     expect(command.mock.calls.map(([request]) => request.op)).toEqual(["session.close"]);
     expect(browser.location.hash).toBe(small ? "#/chats" : "#/");

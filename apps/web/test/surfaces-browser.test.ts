@@ -130,7 +130,10 @@ async function surfaces(reduced: boolean) {
 
     // The confirm AlertDialog (lead-confirm) scales in with its backdrop; Escape closes it at once and focus returns.
     await page.getByRole("button", { name: "Close Peek", exact: true }).click();
-    await chooseRowAction(page, (await page.locator("[data-chat-row] .row-title").innerText()).trim(), "Close…");
+    const title = (await page.locator("[data-chat-row] .row-title").innerText()).trim();
+    await chooseRowAction(page, title, "Open terminal");
+    await page.getByText("You have control", { exact: true }).waitFor();
+    await chooseRowAction(page, title, "Close…");
     const confirm = page.getByRole("alertdialog");
     await confirm.waitFor();
     expect(await waitForMotion(page, ({ className }) => className.includes("lead-confirm") && !className.includes("backdrop")))
