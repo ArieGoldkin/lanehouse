@@ -145,10 +145,9 @@ A Stop still
 under way when Lanehouse restarts counts as the restart. A chat whose last turn was
 stopped or failed gets its reports after a later turn there completes. One lane can send a chat 10 reports in a row;
 after that, its reports only show on screen until you write in that chat, and then the newest one follows. The chat
-shows each report as a row with the lane, state and summary. Open the row to read the full STATUS line. The latest
-report also shows the lane's reply excerpt when available. Choose **Open lane** to go to its chat. Reports saved by
-older versions and messages from failed or cut turns stay
-ordinary messages.
+shows each report as a row with the lane, state and summary. Open the row to read the full STATUS line or, for the
+latest report when available, the start of its reply. Choose **Open lane** to read the rest in the lane's chat.
+Reports saved by older versions and messages from failed or cut turns stay ordinary messages.
 
 A page left open from an older build reloads. A closed lane stays listed while Lanehouse could still remove its worktree
 (at most 16).

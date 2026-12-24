@@ -20,14 +20,14 @@ function view(entries: ChatEntry[], state: ChatView["state"] = "ready", revision
     state, status: { value: "idle" }, entries, truncated: false, history: { revision, before: "cursor" } } as unknown as ChatView;
 }
 
-function setup(first: ChatView | undefined, lanes: string[] = []) {
+function setup(first: ChatView | undefined, lanes: string[] = [], hold = () => false) {
   const current = ref<ChatView | undefined>(first);
   const pending = ref<ChatEntry>();
   const laneIds = ref(lanes);
   let page: ChatPage | undefined;
   const runtime = { readChatPage: async () => page! } as unknown as ClientRuntime;
   const scope = effectScope();
-  const history = scope.run(() => useConversationHistory(current, () => runtime, pending, () => laneIds.value))!;
+  const history = scope.run(() => useConversationHistory(current, () => runtime, pending, () => laneIds.value, hold))!;
   const fresh = () => [...history.fresh.value].sort();
   return { current, pending, laneIds, history, fresh, scope, setPage: (next: ChatPage) => { page = next; } };
 }
@@ -188,6 +188,46 @@ test("Jump at the end does not start a glide", async () => {
   list.scrollHeight = 3000;
   history.scroll();
   expect(history.following.value).toBe(false);
+  scope.stop();
+});
+
+test("an update held by Details pauses following and counts the unseen rows", async () => {
+  const held = ref(false);
+  const { current, history, scope } = setup(view([entry("a")]), [], () => held.value);
+  held.value = true;
+  current.value = view([entry("a"), entry("b"), entry("c", "notice")]);
+  await nextTick();
+  expect(history.following.value).toBe(false);
+  expect(history.newReplies.value).toBe(2);
+  held.value = false;
+  history.jump();
+  expect(history.following.value).toBe(true);
+  expect(history.newReplies.value).toBe(0);
+  scope.stop();
+});
+
+test("revealed report growth scrolls into view until the reader scrolls elsewhere", async () => {
+  const { history, scope } = setup(view([entry("a")]));
+  const list = fakeThread(500);
+  const reveal: ScrollIntoViewOptions[] = [];
+  const row = { offsetHeight: 100, isConnected: true, scrollIntoView: (options: ScrollIntoViewOptions) => reveal.push(options) };
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  const report = row as unknown as HTMLElement;
+  history.reveal(report);
+  history.revealGrowth(report);
+  await nextTick();
+  expect(reveal.map(({ block }) => block)).toEqual(["nearest", "nearest"]);
+  list.scrollTop = 30;
+  history.scroll();
+  list.scrollTop = list.scrollHeight;
+  history.scroll();
+  history.revealGrowth(report);
+  await nextTick();
+  expect(reveal).toHaveLength(2);
+  row.offsetHeight = list.clientHeight + 1;
+  history.reveal(report);
+  expect(reveal.at(-1)?.block).toBe("start");
   scope.stop();
 });
 

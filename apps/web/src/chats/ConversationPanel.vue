@@ -440,7 +440,7 @@ const activityPhase = computed<TurnActivityPhase | undefined>(() => {
 const activityShowsAnswerSend = computed(() => activityPhase.value === "sending" && answerFeedback.value === "sending");
 // A report can arrive in the thread while the user is operating the lane controls beside it.
 const readingDetails = () => conversation.value?.parentElement?.contains(document.activeElement?.closest(".chat-details") ?? null) ?? false;
-const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, reveal } =
+const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, reveal, revealGrowth } =
   useConversationHistory(view, () => props.runtime, pendingPrompt, () => (props.lanes ?? []).map((lane) => laneRowId(lane)), readingDetails);
 watch(entries, (rows) => {
   const last = rows.findLastIndex(({ role, report }) => role === "user" && !report);
@@ -492,27 +492,32 @@ const latestReports = computed(() => new Map(entries.value.flatMap(({ id, report
 function replyLane(entry: ChatEntry) {
   const card = entry.report;
   const lane = card && reportLane(card.lane);
-  return card && lane?.state !== "closed" && lane?.report && latestReports.value.get(card.lane) === entry.id && sameReport(lane.report, card) ? lane : undefined;
+  return card && lane?.state === "reported" && lane.report && latestReports.value.get(card.lane) === entry.id && sameReport(lane.report, card) ? lane : undefined;
 }
 function startMark(lane: Lane) {
   if (latestReports.value.has(lane.id.slice(0, 8))) return { stage: "started", state: "started" as const };
-  return { stage: laneStage(lane), state: lane.state, line: lane.state === "reported" ? lane.report?.line : undefined,
+  return { stage: laneStage(lane), state: lane.state, line: lane.state === "reported" ? statusDescription(lane.report?.line) || undefined : undefined,
     description: lane.state === "closed" ? undefined : laneDescription(lane) };
 }
 function toggleReport(id: string, origin: HTMLElement) {
-  changeInPlace(origin, () => openReports.value.has(id) ? openReports.value.delete(id) : openReports.value.add(id));
+  if (openReports.value.has(id)) changeInPlace(origin, () => openReports.value.delete(id));
+  else openReport(id, origin);
+}
+function openReport(id: string, button: HTMLElement, focus = false) {
+  openReports.value.add(id);
+  void nextTick(() => {
+    if (!button.isConnected || !openReports.value.has(id)) return;
+    if (button.parentElement) reveal(button.parentElement);
+    if (focus) button.focus({ preventScroll: true });
+  });
 }
 function revealLaneReport(lane: Lane) {
+  if (lane.state !== "reported" || !lane.report) return false;
   const entry = entries.value.findLast(({ report }) => report && lane.id.startsWith(report.lane));
-  if (!entry?.report || (lane.report && !sameReport(lane.report, entry.report))) return false;
+  if (!entry?.report || !sameReport(lane.report, entry.report)) return false;
   const button = thread.value?.querySelector<HTMLButtonElement>(`[data-entry-id="${CSS.escape(entry.id)}"] button[aria-expanded]`);
   if (!button) return false;
-  openReports.value.add(entry.id);
-  void nextTick(() => {
-    if (!button.isConnected) return;
-    reveal(button);
-    button.focus({ preventScroll: true });
-  });
+  openReport(entry.id, button, true);
   return true;
 }
 const shownRows = computed(() => placeLaneRows(rows.value, props.lanes ?? []));
@@ -1171,7 +1176,8 @@ const commandStatus = computed(() => {
               :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" @output="openStepOutput" />
             <ConversationLane v-else-if="row.entry.report" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
-              report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)" @toggle="toggleReport(row.id, $event)"
+              report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)"
+              @toggle="toggleReport(row.id, $event)" @reveal-reply="revealGrowth"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
             <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
               :entry="row.entry" :time-label="timeLabel(row.entry.at)"

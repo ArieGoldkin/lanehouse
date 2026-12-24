@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import type { ChatView } from "@lanehouse/contracts";
+import { CHAT_PEEK_REPLY_UNITS, type ChatView } from "@lanehouse/contracts";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
@@ -150,7 +150,13 @@ test("on a phone the child takes the same step in and nothing runs past the scre
 
 // The lanes have short names, models and reports.
 const LONG = "Door test with a name that is far too long for one row of the list";
-const REPLY = "The door opens without resistance.\nThe latch still needs a second check.";
+const REPLY = [
+  "The door opens without resistance and closes without scraping the frame.",
+  "The latch still needs a second check. I marked the parts that move under load.",
+  "The hinge-side gap is even from top to bottom. The handle returns to the same position each time.",
+  "The final check is to close the door slowly with the latch fully extended, then repeat with the handle held down.",
+].join("\n");
+const EXCERPT = REPLY.slice(0, CHAT_PEEK_REPLY_UNITS) + "…";
 async function named(finalWord = "DONE") {
   const models = [{ value: "default", displayName: "Default", resolvedModel: "claude-opus-5-5", description: "" },
     ...[["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"]].map(([value, displayName]) => ({ value: value!, displayName: displayName!,
@@ -267,6 +273,7 @@ test("Details opens the latest report by keyboard, keeps a finishing lane focuse
   const toggle = page.getByRole("button", { name: "Chat details", exact: true });
   const report = page.getByRole("button", { name: `Report from lane ${LONG}, NEEDS_CONTEXT, red`, exact: true });
   const workingButton = card.getByRole("button", { name: /^Lane Cover the edge, working/u });
+  const thread = page.locator(".conversation-thread");
   const shots = process.env.LANEHOUSE_FRAME_SHOTS;
   const capture = async (name: string) => {
     if (!shots) return;
@@ -287,14 +294,22 @@ test("Details opens the latest report by keyboard, keeps a finishing lane focuse
     await card.getByRole("button", { name: `Lane ${LONG}, NEEDS_CONTEXT, red`, exact: true }).press("Enter");
     await report.and(page.locator(":focus")).waitFor();
     expect(await report.getAttribute("aria-expanded")).toBe("true");
-    await page.getByText(REPLY, { exact: false }).waitFor();
-    expect(await report.locator("..").innerHTML()).not.toMatch(/Automatic report|lanehouse lane read/u);
+    const expanded = report.locator("..");
+    await expanded.getByText(EXCERPT, { exact: true }).waitFor();
+    expect(await expanded.locator(".lane-reply").textContent()).toBe(EXCERPT);
+    expect(await expanded.locator(".conversation-lane-body").textContent()).not.toMatch(/Automatic report|lanehouse lane read|needs context red/u);
+    const openLane = (await expanded.getByRole("button", { name: "Open lane", exact: true }).boundingBox())!;
+    const viewport = (await thread.boundingBox())!;
+    expect(openLane.y + openLane.height).toBeLessThanOrEqual(viewport.y + viewport.height + 1);
     if (width === 390) expect(await card.isVisible()).toBe(false);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await capture(`${width}-report`);
     await report.press("Enter");
   }
-  await toggle.click();
+  await page.setViewportSize({ width: 1280, height: 844 });
+  await card.waitFor();
+  await thread.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await page.getByRole("button", { name: /Jump to latest/u }).waitFor({ state: "hidden" });
   await workingButton.focus();
   const reportTop = async () => (await report.boundingBox())!.y;
   const anchor = await reportTop();
@@ -302,9 +317,10 @@ test("Details opens the latest report by keyboard, keeps a finishing lane focuse
   query.result();
   const finished = card.getByRole("button", { name: /^Lane Cover the edge, DONE_WITH_CONCERNS/u });
   await finished.and(page.locator(":focus")).waitFor();
+  await page.getByRole("button", { name: "Jump to latest · 1 new", exact: true }).waitFor();
   expect(await reportTop()).toBeCloseTo(anchor, 0);
   await card.getByRole("button", { name: "2 done · 1 done with concerns", expanded: true }).waitFor();
   await finished.press("Enter");
   await page.locator(".room-title h2").getByText("Cover the edge", { exact: true }).waitFor();
-  expect(await page.locator(".room-title h2").getAttribute("aria-description")).toBe(`Lane ${working.id}`);
+  expect(await page.locator(".room-title h2").getByText(working.id, { exact: true }).isVisible()).toBe(true);
 }, 60_000);

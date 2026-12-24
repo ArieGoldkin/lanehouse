@@ -18,6 +18,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   const following = ref(true);
   const autoFollow = () => following.value && !holdPosition();
   const newReplies = ref(0);
+  const unseen = new Set<string>();
   const older = shallowRef<ChatEntry[]>([]);
   const retained = shallowRef<ChatEntry[]>([]);
   const cursor = ref<string | null>();
@@ -45,6 +46,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   let measured = false;
   let moves: Animation[] = [];
   let moveCount = 0;
+  let revealed: { element: HTMLElement; top: number } | undefined;
   // Where a message that is being sent starts its travel, by prompt command ID.
   const origins = new Map<string, Point>();
 
@@ -63,6 +65,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     cursor.value = undefined;
     older.value = [];
     retained.value = [];
+    clearNewReplies();
     settled.clear();
     baselined = false;
     fresh.value = new Set();
@@ -88,9 +91,16 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     if (added.length) moveRows();
   }, { immediate: true });
   watch([latest, () => view.value?.history?.revision], ([next, revision], [previous, oldRevision]) => {
-    if (revision !== oldRevision || following.value || !next.length || !previous.length) return;
-    const ids = new Set(previous.map(({ id }) => id));
-    newReplies.value += next.filter(({ role, id }) => role === "assistant" && !ids.has(id)).length;
+    const held = holdPosition();
+    if (revision !== oldRevision || (following.value && !held) || !next.length || !previous.length) return;
+    const prior = new Map(previous.map(({ id, text }) => [id, text]));
+    for (const { id, role, report, text } of next) {
+      if (role === "assistant" && (!prior.has(id) || (held && prior.get(id) !== text)) ||
+          held && (report || role === "notice") && !prior.has(id)) unseen.add(id);
+    }
+    newReplies.value = unseen.size;
+    if (held && unseen.size) following.value = false;
+    if (following.value) return;
     // Pending prompts belong to the live view until the provider confirms them.
     const confirmed = previous.filter(({ role, streaming }) => role !== "user" || !streaming);
     const tail = mergeEntries(retained.value, confirmed);
@@ -167,7 +177,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // The user sent this message: show the end, and let it travel from where it was written. False when it will not.
   function travelFrom(id: string, { left, top }: Point) {
     following.value = true;
-    newReplies.value = 0;
+    clearNewReplies();
     if (reducedMotion()) return false;
     origins.set(id, { left, top });
     return true;
@@ -197,8 +207,9 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function scroll() {
     const list = thread.value;
     if (!list) return;
+    if (revealed && list.scrollTop !== revealed.top) revealed = undefined;
     // Scroll anchoring can fire a scroll event before the observer handles a resize.
-    if (list.clientWidth !== width || list.clientHeight !== height) return;
+    if (list.clientWidth !== width || list.clientHeight !== height || (holdPosition() && !following.value)) return;
     const near = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
     if (gliding && !near) {
       armGlide();
@@ -206,17 +217,30 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
     stopGlide();
     following.value = near;
-    if (following.value) newReplies.value = 0;
+    if (following.value) clearNewReplies();
     // The reader is on the way to another row, which must be where it looks.
     else endMoves();
   }
 
   function reveal(element: HTMLElement) {
+    const list = thread.value;
+    if (!list) return;
     stopGlide();
     endMoves();
     following.value = false;
-    element.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const block = element.offsetHeight > list.clientHeight ? "start" : "nearest";
+    element.scrollIntoView?.({ block, inline: "nearest", behavior: "instant" });
     scroll();
+    revealed = { element, top: list.scrollTop };
+  }
+
+  // A reply can expand the row again. Only follow that expansion while the reader stays at the reveal position.
+  function revealGrowth(element: HTMLElement) {
+    const pending = revealed;
+    if (pending?.element !== element || thread.value?.scrollTop !== pending.top) return;
+    void nextTick(() => {
+      if (revealed === pending && element.isConnected) reveal(element);
+    });
   }
 
   // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
@@ -240,6 +264,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function jump(smooth = false) {
     const list = thread.value;
     stopGlide();
+    revealed = undefined;
     // At the end already, a smooth scroll sends no event that could end the glide.
     if (list && smooth === true && !reducedMotion() && list.scrollHeight - list.scrollTop - list.clientHeight > 1) {
       gliding = true;
@@ -247,6 +272,11 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
       list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
     } else if (list) list.scrollTop = list.scrollHeight;
     following.value = true;
+    clearNewReplies();
+  }
+
+  function clearNewReplies() {
+    unseen.clear();
     newReplies.value = 0;
   }
 
@@ -289,7 +319,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
   }
 
-  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal,
+  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal, revealGrowth,
     fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
 }
 

@@ -39,7 +39,7 @@ const rows = computed(() => {
     const activity = lane.state === "working" ? props.activities?.get(chat.id) : undefined;
     const line = (lane.report && statusDescription(lane.report.line)) || activity?.tool;
     const time = activity && props.readActivityNow && workingTime(activity.startedAt, props.readActivityNow(), true);
-    return { lane, folded, label: [`Lane ${lane.title}`, word, word !== stage && stage, line, time].filter(Boolean).join(", "),
+    return { lane, folded, label: [`Lane ${lane.title}`, word, word !== stage && stage, line].filter(Boolean).join(", "),
       stage, text: time || laneWord(word), mark: laneMark(word, lane.state), line };
   };
   const fold = finished.length > 1;
