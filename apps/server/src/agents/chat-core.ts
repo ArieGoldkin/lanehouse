@@ -217,7 +217,7 @@ export type Room<R, Res> = {
 };
 type AnyRoom = Room<CoreRuntime, unknown>;
 // Why a turn ended with no reply of its own when nobody chose that: it failed, or a restart cut it.
-export type UnexpectedEnd = "failed" | "restart";
+export type UnexpectedEnd = "failed" | "restart" | { detail: string };
 
 export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected readonly rooms = new Map<string, Room<R, Res>>();
@@ -1279,7 +1279,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const prior = turn.own && !pending && !report?.line && !room.binding.stopped
       ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined;
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
-      this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id, cause: "failed" });
+      this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id,
+        cause: fallback.detail ? { detail: fallback.detail } : "failed" });
     }
     // A queued message that never reached the model goes back to the head of the paused queue, as a new message.
     // With no clear refusal it may have reached Claude after all, and the strip says so. The mark stays through later

@@ -134,7 +134,7 @@ export class CommandService {
     if (options.claude) this.conversations = new ClaudeChats(store, options.claude, options.chatClock ?? chatClock,
       (target) => this.chatWorkspace(target), async (root) => (await options.chatWorkspaceGate?.(root) ?? true) &&
         (await canonicalDirectory(root).catch(() => undefined)) === root,
-      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId), () => this.laneCards?.settle());
     const codex = options.codexChat;
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
@@ -358,6 +358,10 @@ export class CommandService {
   // Whether this chat's turn ended for a cause nobody chose (a failure, or a restart cut), as far as this launch knows.
   chatUnexpectedEnd(agentId: string, turnId: string) {
     return this.chats(agentId)?.unexpectedEnd(agentId, turnId);
+  }
+
+  claudeLaneCapacity() {
+    return this.conversations?.laneCapacity();
   }
 
   laneSettings(leadAgentId: string, wanted: Parameters<ClaudeChats["laneSettings"]>[1], agent: "claude" | "codex" = "claude") {

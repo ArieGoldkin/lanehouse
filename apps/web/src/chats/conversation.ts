@@ -154,6 +154,7 @@ export type Draft = {
   turnId?: string;
   feedback?: "sending" | "sent" | "failed" | "stopped" | "unconfirmed";
   rejection?: "CAPACITY" | "SIGN_IN_REQUIRED" | "STALE_FRESH_INTENT";
+  rejectionDetail?: string;
   awaiting?: PendingSend;
   composing?: boolean;
   deferredRestore?: string;
@@ -302,6 +303,7 @@ async function trackSend(runtime: ClientRuntime, draft: Draft, pending: PendingS
   draft.awaiting = pending;
   draft.feedback = "sending";
   draft.rejection = undefined;
+  draft.rejectionDetail = undefined;
   try {
     const outcome = await settle(runtime, await receipt, id, draft);
     if (draft.awaiting?.id !== id) return;
@@ -329,6 +331,7 @@ function recordReceipt(draft: Draft, pending: PendingSend, receipt: CommandAck) 
   draft.feedback = receipt.code === "UNAVAILABLE" && pending.stopRequested && pending.text ? "stopped" : "failed";
   if (receipt.code === "CAPACITY" || receipt.code === "SIGN_IN_REQUIRED" || receipt.code === "STALE_FRESH_INTENT") {
     draft.rejection = receipt.code;
+    if (receipt.code === "CAPACITY") draft.rejectionDetail = receipt.detail;
   }
   draft.awaiting = undefined;
 }

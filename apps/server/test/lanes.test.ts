@@ -53,6 +53,76 @@ async function startLane(lead: Chat, reply: string | undefined, ...args: string[
   return { id, lane, before };
 }
 
+const full = "12 chats are working. Try again when one is done.";
+
+async function workingChats(count: number) {
+  for (let index = 0; index < count; index++) {
+    const chat = await world.openChat(`Working ${index}`);
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation } = await world.view(peer, chat);
+      const before = world.fake.queries.length;
+      const sent = command("chat.send", { ...chat, generation, text: "Keep working", effort: "default", approvals: true });
+      expect(await peer.command({ ...sent, serverLaunchId })).toMatchObject({ status: "accepted" });
+      const delivered = settle(peer, sent.commandId);
+      void world.fake.liveQuery(before).then(async (query) => {
+        query.init();
+        query.echo((await query.nextPrompt())!);
+      });
+      expect(await delivered).toMatchObject({ status: "applied" });
+    });
+  }
+}
+
+test("a lane started at working capacity leaves no session or worktree", async () => {
+  const lead = await leadChat();
+  await workingChats(12);
+  await Bun.$`git -C ${world.root} init -q -b main && git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init`;
+  const sessionIds = () => world.wire(async (_peer, _launchId, rows) =>
+    rows.flatMap((row) => row.entity === "session" ? [row.value.id] : []).sort());
+  const before = await sessionIds();
+  expect(await lanehouse(lead, "lane", "start", "--role", "build", "--message", "Work here"))
+    .toEqual({ code: EXIT.busy, out: "", err: full });
+  expect(await sessionIds()).toEqual(before);
+  expect((await Bun.$`git -C ${world.root} worktree list --porcelain`.text()).match(/^worktree /gmu)).toHaveLength(1);
+  expect((await lanehouse(lead, "lane", "list")).out).toBe("no open lanes");
+}, 15_000);
+
+test("four simultaneous lane starts with three places left report the fourth refusal in both chats", async () => {
+  const lead = await leadChat();
+  await workingChats(9);
+  const open = CommandService.prototype.run;
+  const ready = Promise.withResolvers<void>();
+  let openings = 0;
+  CommandService.prototype.run = async function (this: CommandService, ...args) {
+    if (args[0].op === "session.open") {
+      if (++openings === 4) ready.resolve();
+      await ready.promise;
+    }
+    return open.apply(this, args);
+  };
+  try {
+    const starts = await Promise.all(Array.from({ length: 4 }, (_, i) =>
+      lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", `Concurrent task ${i}`)));
+    expect(starts.map(({ code }) => code)).toEqual(Array(4).fill(EXIT.ok));
+    const lanes = await Promise.all(starts.map(({ out }) => laneChat(/^lane ([0-9a-f]{8}) started/u.exec(out)![1]!)));
+    for (let i = 0; i < 100 && !lanes.some((lane) => outcome(lane) === "failed"); i++) await Bun.sleep(10);
+    const stoppedLane = lanes.filter((lane) => outcome(lane) === "failed");
+    expect(stoppedLane).toHaveLength(1);
+    const stopped = await world.wire((peer) => world.view(peer, stoppedLane[0]!));
+    expect(stopped.entries).toContainEqual(expect.objectContaining({ role: "notice", text: full }));
+    expect(world.fake.queries.filter(({ closed }) => !closed)).toHaveLength(13);
+    const leadQuery = world.queries.get(lead.agentId)!;
+    // Free a place for the report to the lead. Its earlier turn was already idle.
+    world.fake.queries[1]!.result();
+    const report = await leadQuery.nextPrompt();
+    expect(report?.message.content).toContain(stopped.agentId.slice(0, 8));
+    expect(report?.message.content).toContain(full);
+  } finally {
+    ready.resolve();
+    CommandService.prototype.run = open;
+  }
+}, 15_000);
+
 test("acceptance: the lead opens a lane, says hey, and the reply comes back to the lead", async () => {
   const lead = await leadChat();
   const { id, lane } = await startLane(lead, "Hey! What should I work on?", "--message", "hey");

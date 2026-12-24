@@ -537,7 +537,7 @@ const failedUnexplained = computed(() => {
   if (current?.state === "error" && current.message) return false;
   const last = current?.entries.at(-1);
   return !(last?.role === "notice" && last.turnId === turn.id &&
-    /^(Not sent|Claude acknowledged|Claude did not confirm|Claude chat stopped)/.test(last.text));
+    /^(Not sent|Claude acknowledged|Claude did not confirm|Claude chat stopped|\d+ chats? (?:is|are) working\.|The chat process (?:exited|did not become ready)|Sign in before starting the lane|The lane's workspace is unavailable)/.test(last.text));
 });
 const usage = computed(() => {
   const usage = view.value?.turn?.usage;
@@ -949,6 +949,7 @@ async function changeFreshContext(action: "arm" | "cancel", clearDraft = false) 
         if (draft.feedback !== "unconfirmed") {
           draft.feedback = undefined;
           draft.rejection = undefined;
+          draft.rejectionDetail = undefined;
         }
       }
     } else if (receipt.code === "SESSION_BUSY") {
@@ -1301,7 +1302,7 @@ const commandStatus = computed(() => {
       </div>
       <div class="composer-actions">
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
-          {{ answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback] }}
+          {{ answerDelivery.rejectionDetail || (answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback]) }}
         </span>
         <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
@@ -1312,7 +1313,7 @@ const commandStatus = computed(() => {
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
           class="composer-message" role="status" :data-feedback="draft.feedback">
-          {{ draft.rejection ? rejectedSend[draft.rejection] : feedback[draft.feedback] }}
+          {{ draft.rejectionDetail || (draft.rejection ? rejectedSend[draft.rejection] : feedback[draft.feedback]) }}
         </span>
         <span v-else-if="!live" class="composer-message" role="status">Waiting for the server…</span>
         <span v-else-if="!answerFeedback && !activityPhase && !stopped" class="composer-message composer-hint">Shift+Enter for a new line</span>

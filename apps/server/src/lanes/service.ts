@@ -37,7 +37,7 @@ function sameFolder(folder: string, other: string | undefined) {
 // Whose lanes a caller controls. The lead: every lane of its project. A lane (`parent` set): only the ones it started.
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
-type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
+type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" | "claudeLaneCapacity" |
   "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "runningChatMode">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
@@ -267,6 +267,8 @@ export class LaneService implements AgentVerbs {
     const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
       : undefined;
     if (typeof checked === "string") return { reply: fail("USAGE", checked) };
+    const capacity = !codex && this.commands.claudeLaneCapacity();
+    if (capacity && capacity.detail) return { reply: fail("BUSY", capacity.detail), refused: capacity };
     const workspace = await this.workspace(project.root, worktreeRoot, args.worktree);
     if ("error" in workspace) return { reply: fail("USAGE", workspace.error) };
     const first = args.task ? fileTask(args.task) : args.message!;
@@ -919,7 +921,8 @@ export class LaneService implements AgentVerbs {
       const { outcome } = this.store.conversations.get(to) ?? {};
       // A Codex report also waits for the note from any commit in progress.
       if (this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
-          outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed()) {
+          outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed() ||
+          (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) {
         this.tellWaiting(target, laneId, reportTurnId);
         continue;
       }
@@ -1062,7 +1065,7 @@ function refusedOpen(receipt: Receipt | undefined): string | undefined {
   switch (receipt?.code) {
     case "WORKTREE_FAILED": return `the worktree could not be made${receipt.detail ? ` (${receipt.detail})` : ""}`;
     case "NOT_FOUND": case "FORBIDDEN": return "that worktree is not available";
-    case "CAPACITY": return "too many chats are open";
+    case "CAPACITY": return receipt.detail ?? "too many chats are open";
     case "UNAVAILABLE": return "the agent is not available";
   }
 }

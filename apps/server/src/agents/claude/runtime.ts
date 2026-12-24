@@ -28,9 +28,13 @@ import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
 import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
+// Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
+// admitted turns leave room for tools. Held requests use the place they already have.
+// The provider can wake its own idle children above twelve. The ceiling includes
+// those children, catalogue probes, and processes whose exit is unconfirmed.
 const WARM_SLOTS = 4;
-// Chats waiting on a question leave the warm slots; this ceiling bounds all live children.
-const PROCESS_CEILING = 8;
+const WORKING_SLOTS = 12;
+const PROCESS_CEILING = 16;
 const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
 // Give background jobs time to report back without holding a warm slot indefinitely.
@@ -177,9 +181,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     recoveryBlocked?: () => boolean,
     // A chat whose worktree Remove is deleting: nothing new starts there, queued messages included.
     sessionBlocked?: (sessionId: string) => boolean,
+    private readonly capacityFreed?: () => void,
   ) {
     super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
-    this.catalogs = new WorkspaceCommandCatalog(port, clock, (reserved) => this.hasSpace("probe", reserved));
+    this.catalogs = new WorkspaceCommandCatalog(port, clock, (reserved) => this.hasSpace(reserved));
     this.roles = new RoleNotices(store);
   }
 
@@ -808,6 +813,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   protected reserveFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
+    const capacity = this.workingCapacity(room);
+    if (capacity) return { receipt: capacity };
     const { commandId } = turn;
     turn.preparingFresh = true;
     turn.freshAdmissionGeneration = room.generation;
@@ -932,6 +939,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     room.loading ??= this.load(room, cwd);
     await room.loading;
     if (!this.active(room, turn)) return;
+    const capacity = this.workingCapacity(room);
+    if (capacity) return this.finish(room, "failed", capacity);
     // A send built on the default before the list showed it missing goes on Claude Code's own settings.
     const sent = turn.settings;
     if (sent?.model === CLAUDE_CHAT_DEFAULT.model) {
@@ -1013,7 +1022,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             break;
           }
           // Another Send can claim the slot while this turn waits for a shared close.
-          if (!foundSpace) return this.finish(room, "failed", reject("CAPACITY"));
+          if (!foundSpace) return this.finish(room, "failed", this.processCapacity(room));
         }
       } finally {
         // Keep discovery paused through the fresh workspace check and the synchronous open below.
@@ -1115,7 +1124,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       // init. An older CLI that sends neither has only the ten-minute turn idle limit for a warm prompt it drops.
       if (runtime.lifecycle) this.watchDelivery(room, runtime, turn);
     } else {
-      runtime.timeout = this.clock.after(STARTUP_MS, () => this.lost(room, runtime));
+      runtime.timeout = this.clock.after(STARTUP_MS, () =>
+        this.lost(room, runtime, false, "The chat process did not become ready in time."));
     }
     runtime.input.push({
       type: "user", uuid: turn.commandId as SDKUserMessage["uuid"], session_id: room.binding.nativeId,
@@ -1604,6 +1614,17 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected finish(room: Room, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
     source?: "lost" | "result", pending?: Turn) {
     const { runtime, turn } = room;
+    const queuedAtCapacity = turn && fallback.code === "CAPACITY" && room.queue?.items.some((item) => item.turnId === turn.id);
+    if (outcome === "failed" && turn && !turn.own && !turn.interrupt && !turn.delivered &&
+        (queuedAtCapacity || this.store.lanes.link(room.binding.agentId))) {
+      const detail = fallback.detail ?? (fallback.code === "SIGN_IN_REQUIRED" ? "Sign in before starting the lane."
+        : fallback.code === "FORBIDDEN" ? "The lane's workspace is unavailable."
+        : !room.binding.delivered && !runtime?.initialized ? "The chat process exited before it was ready." : undefined);
+      if (detail) {
+        if (room.timeline.rows.at(-1)?.text !== detail) room.timeline.notice(detail, turn.id);
+        fallback = { ...fallback, detail };
+      }
+    }
     if (!pending && runtime?.wake && !runtime.closing && source !== "lost" && !room.binding.stopped &&
         turn && !turn.own && !turn.delivered && !turn.interrupt) {
       // Settle only the refused send. The provider's wake and its held requests still own the chat.
@@ -1724,7 +1745,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (frame.type === "system" && frame.subtype === "session_state_changed") {
       if (frame.state === "requires_action" && turn) this.observe(room, "waiting");
       else if (frame.state === "running" && turn) this.observe(room, "working");
-      else if (frame.state === "idle" && !turn) this.observe(room, "ready");
+      else if (frame.state === "idle" && !turn) {
+        this.observe(room, "ready");
+        // The result can publish Ready before the child is idle. Recheck waiting reports even if Ready did not change.
+        this.capacityFreed?.();
+        queueMicrotask(() => this.trimWarm());
+      }
       return;
     }
     if (!turn || (!turn.submitted && !turn.waking)) return;
@@ -1845,6 +1871,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       void this.release(room, runtime);
     };
     runtime.timeout = this.clock.after(Math.max(0, runtime.quietSince + IDLE_MS - now), check);
+    // Let a queued prompt reuse this child before trimming the warm pool.
+    queueMicrotask(() => this.trimWarm());
   }
 
   // A lifecycle frame for the turn's own prompt, before or after init.
@@ -1962,7 +1990,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   private refuseTurn(room: Room, turn: Turn, reason: string, source?: "lost") {
     room.timeline.notice(reason, turn.id);
-    this.finish(room, "failed", reject("UNAVAILABLE"), source);
+    const fallback = reject("UNAVAILABLE");
+    if (!room.binding.delivered && this.store.lanes.link(room.binding.agentId)) {
+      fallback.detail = reason.replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 240).toWellFormed();
+    }
+    this.finish(room, "failed", fallback, source);
   }
 
   private compactWindowChanged(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
@@ -2080,27 +2112,63 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return [...this.rooms.values()].filter((room) => room.runtime);
   }
 
-  private hasSpace(kind: "chat" | "probe" = "chat", probeReserved = false) {
-    const live = this.liveRooms();
-    const probes = this.catalogs.active - Number(probeReserved);
-    return live.length + probes < PROCESS_CEILING
-      && (kind === "probe" || live.filter((room) => !room.asks.size).length < WARM_SLOTS);
+  private workingCount(except?: Room) {
+    return [...this.rooms.values()].filter((room) => room !== except &&
+      (room.turn || (room.runtime && !room.runtime.closing && ownTurn(room.runtime)))).length;
+  }
+
+  private workingCapacity(except?: Room): Receipt | undefined {
+    const count = this.workingCount(except);
+    if (count >= WORKING_SLOTS) {
+      return { ...reject("CAPACITY"), detail: `${count} chats are working. Try again when one is done.` };
+    }
+  }
+
+  private processCapacity(except?: Room): Receipt {
+    const count = this.workingCount(except);
+    const active = count === 1 ? "1 chat is working." : `${count} chats are working.`;
+    return { ...reject("CAPACITY"), detail: `${active} All chat processes are in use. Try again when a place is free.` };
+  }
+
+  laneCapacity() {
+    return this.workingCapacity() ?? (!this.hasSpace() && !this.catalogs.canPreempt && !this.idleRooms().length
+      ? this.processCapacity() : undefined);
+  }
+
+  private hasSpace(probeReserved = false) {
+    return this.liveRooms().length + this.catalogs.active - Number(probeReserved) < PROCESS_CEILING;
+  }
+
+  private idleRooms() {
+    return this.liveRooms().filter((room) => !room.turn && !room.modeChange &&
+      !room.runtime!.closing && !ownTurn(room.runtime!))
+      .sort((a, b) => Number(backgroundWork(a.runtime!)) - Number(backgroundWork(b.runtime!)) ||
+        a.runtime!.lastUsed - b.runtime!.lastUsed);
+  }
+
+  private trimWarm() {
+    if (this.closed) return;
+    const quiet = this.idleRooms().filter((room) => !backgroundWork(room.runtime!));
+    for (const room of quiet.slice(0, Math.max(0, quiet.length - WARM_SLOTS))) void this.release(room, room.runtime!);
   }
 
   private async makeSpace(room: Room, turn: Turn) {
     const resumeCatalogs = this.catalogs.pause();
     try {
       while (this.active(room, turn) && !this.hasSpace()) {
-        const warmFull = this.liveRooms().filter((live) => !live.asks.size).length >= WARM_SLOTS;
-        const preempted = !warmFull && !this.hasSpace("probe") && this.catalogs.preempt();
+        const idle = this.idleRooms()[0];
+        const preempted = (!idle || backgroundWork(idle.runtime!)) && this.catalogs.preempt();
         if (preempted) {
           await preempted;
           continue;
         }
-        const idle = this.liveRooms().filter((room) => !room.turn && !room.modeChange && !room.runtime!.closing)
-          .sort((a, b) => Number(busy(a.runtime!)) - Number(busy(b.runtime!)) || a.runtime!.lastUsed - b.runtime!.lastUsed)[0];
         if (!idle) return false;
+        const background = backgroundWork(idle.runtime!);
         await this.release(idle, idle.runtime!);
+        if (background && !idle.runtime && !this.closed) {
+          idle.timeline.notice("Background work ended when this chat was closed to free a place.");
+          idle.revision++;
+        }
       }
       return this.active(room, turn);
     } finally {
@@ -2109,7 +2177,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
   }
 
-  private lost(room: Room, runtime: Runtime, providerExited = false) {
+  private lost(room: Room, runtime: Runtime, providerExited = false, detail?: string) {
     if (!this.closed && room.turn?.interrupt) {
       void this.closeInterrupted(room, runtime, room.turn);
       return;
@@ -2121,7 +2189,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         void this.release(room, runtime, true);
         return;
       }
-      this.finish(room, "failed", room.turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+      const fallback = room.turn.submitted ? uncertain() : reject("UNAVAILABLE");
+      this.finish(room, "failed", detail ? { ...fallback, detail } : fallback, "lost");
     }
     void this.release(room, runtime);
   }
@@ -2150,6 +2219,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             room.status = this.status("ready", "lifecycle");
             this.store.write(() => this.putStatus(room.binding.agentId, room.status));
           }
+          this.capacityFreed?.();
         }
       } catch {
         // A process whose close is unconfirmed keeps its room and capacity slot occupied.

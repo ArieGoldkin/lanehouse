@@ -252,6 +252,7 @@ export class WorkspaceCommandCatalog {
     private readonly hasSpace: (reserved?: boolean) => boolean) {}
 
   get active() { return Number(!!this.probe); }
+  get canPreempt() { return !!this.probe && !this.probe.unconfirmed; }
 
   get(cwd: string) {
     const catalog = this.cache.get(cwd)?.catalog;
