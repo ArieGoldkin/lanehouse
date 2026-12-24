@@ -1639,7 +1639,7 @@ test("readable steps keep their reason and page saved output after reload at des
     peer.send({ type: "chat.watch", watchId, ...target });
     const shown = await peer.find((value): value is ChatView =>
       !(value instanceof Uint8Array) && value.type === "chat.view" && value.watchId === watchId && value.state === "ready");
-    await peer.command({ ...command("chat.send", { ...target, generation: shown.generation, effort: "default",
+    await peer.command({ ...command("chat.send", { ...target, generation: shown.generation, effort: "default", approvals: true,
       text: "Update the setup guide and check its links." }), serverLaunchId: welcome.serverLaunchId });
     const query = await fake.liveQuery(0);
     const prompt = (await query.nextPrompt())!;
@@ -1659,13 +1659,24 @@ test("readable steps keep their reason and page saved output after reload at des
     const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
     const start = new Date(clock.now()).toISOString();
     const tools = { ...base, uuid: crypto.randomUUID(), type: "assistant" as const,
-      timestamp: start, message: { id: "steps", content: [read, call, protectedRead] } };
+      timestamp: start, message: { id: "steps", content: [read, protectedRead, call] } };
     const results = { ...base, uuid: crypto.randomUUID(), type: "user" as const, message: { content: [
       { type: "tool_result", tool_use_id: read.id, content: "Setup instructions" }, after,
       { type: "tool_result", tool_use_id: protectedRead.id, is_error: true,
         content: "PreToolUse:Read hook error: BLOCKED: Local settings are protected." },
     ] } };
     query.emit(tools);
+    const approval = query.options.canUseTool!("Bash", call.input, {
+      signal: new AbortController().signal, toolUseID: call.id, requestId: crypto.randomUUID(),
+    });
+    const pending = await peer.find((value): value is ChatView => !(value instanceof Uint8Array) &&
+      value.type === "chat.view" && !!value.approvals?.length);
+    expect(pending.entries.find(({ id }) => id === "tool:links")?.tool?.command).toBe(call.input.command);
+    const card = pending.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...target, generation: pending.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId: welcome.serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+    expect(await approval).toMatchObject({ behavior: "allow" });
     query.emit(results);
     clock.advance(42_000);
     const reply = { ...base, uuid: crypto.randomUUID(), type: "assistant" as const,
@@ -1688,7 +1699,7 @@ test("readable steps keep their reason and page saved output after reload at des
         await page.goto(pairing.href);
         await visible(page, "Live");
         await page.reload();
-        const group = page.locator(".work-summary").filter({ hasText: "3 steps · 1 failed, 1 refused" });
+        const group = page.locator(".work-summary").filter({ hasText: "2 steps · 1 refused" });
         await group.waitFor();
         expect(await group.getAttribute("aria-expanded")).toBe("false");
         await group.press("Enter");

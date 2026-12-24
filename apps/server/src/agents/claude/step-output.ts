@@ -48,7 +48,7 @@ export async function readSpilledStep(config: string, identity: ResultIdentity):
     const saved = safe ? await readRange(root, [...folder, sessionId, "tool-results", name], CHAT_STEP_OUTPUT_BYTES, true) : undefined;
     if (!saved) return preview?.excerpt
       ? { text: preview.excerpt, partial: "missing", totalBytes: preview.totalBytes } : undefined;
-    const totalBytes = Math.max(preview?.totalBytes ?? 0, saved.totalBytes);
+    const totalBytes = Math.max(preview?.exactBytes ?? 0, saved.totalBytes);
     return { ...saved, totalBytes, partial: saved.partial ?? (totalBytes > saved.totalBytes ? "provider" : undefined) };
   } catch {
     return;

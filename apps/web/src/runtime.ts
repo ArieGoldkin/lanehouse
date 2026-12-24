@@ -67,7 +67,8 @@ type ChatListener = {
 };
 type ApprovalDetail = Omit<Extract<ClientMessage, { type: "chat.approval.detail" }>, "type">;
 type ApprovalRead = { args: ApprovalDetail; finish: (page?: ChatApprovalPage) => void };
-type StepOutputRead = { request: Extract<ClientMessage, { type: "chat.step.output" }>; finish: (page?: ChatStepOutputPage) => void };
+type StepOutputRead = { request: Extract<ClientMessage, { type: "chat.step.output" }>;
+  finish: (page?: ChatStepOutputPage) => void; settled: Promise<void> };
 type ChatPreview = { watch: ChatWatch; active: boolean; finish: (view?: ChatView) => void };
 type PeekWatch = Extract<ClientMessage, { type: "chat.peek.watch" }>;
 type PeekTarget = Pick<PeekWatch, "agentId" | "sessionId">;
@@ -374,22 +375,26 @@ export class ClientRuntime {
     });
   }
 
-  readStepOutput(watchId: string, entryId: string, offset?: number): Promise<ChatStepOutputPage> {
-    if (this.state.connection !== "live" || this.chat?.watch.watchId !== watchId || this.stepOutputRead) {
-      return Promise.reject(new Error("Saved output is unavailable."));
+  async readStepOutput(watchId: string, entryId: string, offset?: number, signal?: AbortSignal): Promise<ChatStepOutputPage> {
+    // The server handles one read on this page at a time. A replacement panel waits for the retired request.
+    if (this.stepOutputRead) await this.stepOutputRead.settled;
+    if (signal?.aborted || this.state.connection !== "live" || this.chat?.watch.watchId !== watchId || this.stepOutputRead) {
+      throw new Error("Saved output is unavailable.");
     }
     this.pauseChatPreview();
     return new Promise((resolve, reject) => {
       const request = { type: "chat.step.output" as const, watchId, entryId, offset, requestId: crypto.randomUUID() };
+      const settled = Promise.withResolvers<void>();
       const finish = (page?: ChatStepOutputPage) => {
         cancel();
         this.stepOutputRead = undefined;
+        settled.resolve();
         if (page) resolve(page);
         else reject(new Error("Saved output is unavailable."));
         queueMicrotask(() => this.resumeChatPreview());
       };
       const cancel = this.schedule(finish, 10_000);
-      this.stepOutputRead = { request, finish };
+      this.stepOutputRead = { request, finish, settled: settled.promise };
       this.send(request);
     });
   }

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, useId } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, useId } from "vue";
 import { FileText, X } from "lucide-vue-next";
 import type { ChatStepOutputPage } from "@lanehouse/contracts";
 
-const props = defineProps<{ title: string; read: (offset?: number) => Promise<ChatStepOutputPage> }>();
+const props = defineProps<{ title: string; read: (offset?: number, signal?: AbortSignal) => Promise<ChatStepOutputPage> }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const body = ref<HTMLElement>();
@@ -16,6 +16,8 @@ const totalBytes = ref<number>();
 const loading = ref(false);
 const failed = ref(false);
 const received = ref(false);
+const lifetime = new AbortController();
+onUnmounted(() => lifetime.abort());
 const description = computed(() => {
   if (partial.value === "limit") return "Part of the output · Last 256 KiB";
   if (partial.value) return (partial.value === "missing" ? "Part of the output · Saved output unavailable" : "Part of the output")
@@ -28,7 +30,8 @@ async function read(offset?: number) {
   loading.value = true;
   failed.value = false;
   try {
-    const page = await props.read(offset);
+    const page = await props.read(offset, lifetime.signal);
+    if (lifetime.signal.aborted) return;
     if (page.state !== "ready") throw new Error("Output unavailable");
     text.value = page.text + text.value;
     partial.value = page.partial;
@@ -36,7 +39,7 @@ async function read(offset?: number) {
     previous.value = page.previous;
     received.value = true;
   } catch {
-    failed.value = true;
+    if (!lifetime.signal.aborted) failed.value = true;
   } finally {
     loading.value = false;
   }

@@ -674,9 +674,9 @@ function openStepOutput(entry: ChatEntry, origin: HTMLElement) {
   stepOutput.value = { entryId: entry.id, title: entry.tool?.description ?? entry.tool?.inputSummary ?? entry.tool?.name ?? "Step output",
     watchId, origin };
 }
-function readStepOutput(offset?: number) {
+function readStepOutput(offset?: number, signal?: AbortSignal) {
   const output = stepOutput.value;
-  return output ? props.runtime.readStepOutput(output.watchId, output.entryId, offset)
+  return output ? props.runtime.readStepOutput(output.watchId, output.entryId, offset, signal)
     : Promise.reject(new Error("Saved output is unavailable."));
 }
 async function closeStepOutput() {
@@ -1140,6 +1140,7 @@ const commandStatus = computed(() => {
               {{ row.entry.text }}
             </div>
             <ToolRow v-else-if="row.entry.role === 'tool'" :entry="row.entry" :time-label="timeLabel(row.entry.at)"
+              :open="openTools.has(row.entry.id)" @toggle="toggleTool(row.entry.id)"
               :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" @output="openStepOutput" />
             <ConversationLane v-else-if="row.entry.report" kind="Report from lane" :id="row.entry.report.lane" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"

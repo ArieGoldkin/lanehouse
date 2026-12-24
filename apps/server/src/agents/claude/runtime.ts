@@ -375,7 +375,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const page = projectHistory(saved, start, binding, this.clock.now,
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
         (ids) => this.store.conversations.approvals(binding, ids),
-        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key));
+        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding));
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);
@@ -879,7 +879,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private readSegment(binding: Binding, cwd: string) {
     return readHistory(this.port, binding, cwd, this.clock.now,
       (ids) => this.store.conversations.interrupted(binding.agentId, ids),
-      (ids) => this.store.conversations.approvals(binding, ids));
+      (ids) => this.store.conversations.approvals(binding, ids), this.plainStop(binding));
+  }
+
+  private plainStop(binding: Binding) {
+    const lane = !!this.store.lanes.link(binding.agentId);
+    return (turnId: string) => lane || this.unexpectedEnd(binding.agentId, turnId) === "restart";
   }
 
   protected async load(room: Room, cwd: string) {

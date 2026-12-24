@@ -283,10 +283,12 @@ not known yet. A crash, or a stop by force, loses the text of a reply that was s
 
 Open the quiet work summary to see what the chat did between replies. The final summary shows how long the turn worked
 and how many steps it took. Steps put their descriptions first, including while they run. Open a step to see its
-command and output. A failed, refused or stopped step shows its reason on the row.
+command and output. Long commands show a bounded excerpt, including while an approval is pending. A failed, refused
+or stopped step shows its reason on the row.
 
-Long results keep their end in the step. **Open full output** reads saved output a page at a time. The output panel
-labels incomplete or unavailable results and shows when only the last 256 KiB are available.
+Long results keep their end in the step. **Open full output** reads saved output a page at a time. A result the
+provider already cut is marked **Part of the output** and opens with **Open saved output**. The panel also shows when
+saved output is unavailable or only the last 256 KiB are available.
 
 The newest long reply stays open. Older replies open folded, with **Read full reply**.
 

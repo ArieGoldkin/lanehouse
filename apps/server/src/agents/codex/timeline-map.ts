@@ -1,5 +1,5 @@
 import type { ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import { exitFailure, stepFailure, stepTitle, stepText, type Timeline } from "../claude/timeline.ts";
+import { exitFailure, stepCommand, stepFailure, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -54,7 +54,7 @@ function commandStep(item: Item, command: string, output: string): Partial<NonNu
     : action.type === "search" && query ? stepTitle("Search for " + query)
     : action.type === "listFiles" && path ? stepTitle("List files in " + path) : stepTitle(command);
   return { action: action.type === "read" ? "read" : action.type === "search" ? "search" : "run",
-    description, command: stepText(command).slice(0, 1200).replace(/[\uD800-\uDBFF]$/u, "") || undefined,
+    description, command: stepCommand(command, 1200),
     ...(savedCommandPartial(output) && { partial: true }),
   };
 }

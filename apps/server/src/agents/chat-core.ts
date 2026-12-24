@@ -649,8 +649,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return jsonSize(page) <= CHAT_APPROVAL_PAGE_BYTES ? page : unavailable("UNAVAILABLE");
   }
 
-  private stepOutputReads = 0;
-
   async stepOutput(target: Target & StepOutputRequest, preview?: ChatEntry["tool"]): Promise<ChatStepOutputPage> {
     const { sessionId, agentId, watchId, requestId, entryId, offset } = target;
     const response = { type: "chat.step.output.page" as const, sessionId, agentId, watchId, requestId, entryId, offset };
@@ -658,13 +656,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const space = this.workspace(target);
     const room = space && this.rooms.get(agentId);
     const row = /^(?:(\d+):)?tool:([a-zA-Z0-9_-]{1,159})$/u.exec(entryId);
-    if (!row || !space || !room || !room.watchIds?.has(watchId) || this.closed || this.stepOutputReads >= 2) return unavailable;
+    if (!row || !space || !room || !room.watchIds?.has(watchId) || this.closed) return unavailable;
     const ordinal = Number(row[1] ?? 0);
     if (!Number.isSafeInteger(ordinal) || this.store.conversations.handoff(agentId)) return unavailable;
     const binding = ordinal === room.binding.ordinal ? room.binding : this.store.conversations.segment(agentId, ordinal);
     if (!binding) return unavailable;
     const history = room.history;
-    this.stepOutputReads++;
     try {
       if (!await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return unavailable;
       const saved = await this.savedStepOutput(binding, space.cwd, row[2]!);
@@ -679,8 +676,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       return jsonSize(page) <= CHAT_APPROVAL_PAGE_BYTES ? page : unavailable;
     } catch {
       return unavailable;
-    } finally {
-      this.stepOutputReads--;
     }
   }
 
@@ -1333,7 +1328,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (keepWake) room.binding = { ...room.binding, turnId: pending.id, commandId: null, outcome: "running" };
     else if (!pending) room.binding.outcome = outcome;
     room.timeline.settlePrompt(turn.commandId, false);
-    if (turn.interrupt && outcome === "cancelled") room.timeline.stopTools(turn.id, nativeStop?.unfinishedSteps);
+    if (turn.interrupt && outcome === "cancelled") {
+      // Lane closure sends the same interrupt command as the page. The turn carries no actor.
+      const userStop = this.profile !== "conversation" || !this.store.lanes.link(room.binding.agentId);
+      room.timeline.stopTools(turn.id, nativeStop?.unfinishedSteps, userStop);
+    }
     if (!keepWake) room.timeline.settle(turn.id);
     if (outcome === "cancelled") room.timeline.interrupted(turn.id,
       room.timeline.rows.some(({ id }) => id === turn.commandId) ? "after-prompt" : "standalone");

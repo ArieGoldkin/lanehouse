@@ -99,6 +99,14 @@ test("commandText falls back to the raw command and keeps ordinary comments", ()
   expect(commandText({ command: "echo hi # not a marker" })).toBe("echo hi # not a marker");
 });
 
+test("a long Codex command marks the end of its bounded excerpt", () => {
+  const { timeline, codex } = fresh();
+  codex.item({ type: "commandExecution", id: "long", command: "echo " + "x".repeat(2000), status: "completed" });
+  const command = timeline.rows.at(-1)?.tool?.command;
+  expect(command).toHaveLength(1200);
+  expect(command?.endsWith("…")).toBe(true);
+});
+
 test("a parsed command keeps the provider target, exit and output tail in live and saved steps", () => {
   const { timeline, codex } = fresh();
   const replay = fresh();

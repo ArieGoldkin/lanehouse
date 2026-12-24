@@ -42,6 +42,7 @@ type LiveTools = { turnId: string; running: Map<string, string | undefined>; fin
 type Tool = NonNullable<ChatEntry["tool"]>;
 type Failure = NonNullable<Tool["failure"]>;
 const USER_DENIAL_OR_STOP = "The user doesn't want to proceed with this tool use.";
+const COMMAND_ABORTED = "Command was aborted before completion";
 
 function inactiveApproval(approval: ChatEntryApproval | undefined) {
   return approval?.state === "denied" || approval?.state === "cancelled" || approval?.state === "ended";
@@ -123,7 +124,10 @@ function toolSummary(name: string, fields: [string, unknown][]) {
   if (isAgentTool(name)) return agentToolDescription(fields.find(([key]) => key === "description")?.[1]);
   for (const key of ["command", "cmd", "script", "file_path", "notebook_path", "path", "filename", "fileName"]) {
     const value = fields.find(([field]) => field === key)?.[1];
-    if (typeof value === "string" && value.trim()) return shorten(value.trim(), 400);
+    if (typeof value === "string" && value.trim()) {
+      const shown = name === "Bash" || name === "Shell" ? stepText(value) : value;
+      return shorten(shown.trim(), 400) || undefined;
+    }
   }
   const items = fields.slice(0, 3).map(([key, value]) =>
     `${shorten(key, 40)}: ${shorten(preview(value).replace(/\s+/gu, " "), 80)}`);
@@ -138,13 +142,19 @@ export function stepTitle(value: unknown) {
   if (typeof value === "string") return label(stepText(value).replace(/\s+/gu, " "), 400);
 }
 
-function describeTool(name: string, input: Record<string, unknown>, summaryOnly: boolean): Partial<Tool> {
+export function stepCommand(value: unknown, max: number, shortened = false) {
+  if (typeof value !== "string") return;
+  const text = stepText(value);
+  return (shortened && text.length <= max ? shorten(text + "…", max) : shorten(text, max)) || undefined;
+}
+
+function describeTool(name: string, input: Record<string, unknown>): Partial<Tool> {
   const path = stepTitle(input.file_path ?? input.notebook_path ?? input.path ?? input.filename ?? input.fileName);
   const query = stepTitle(input.pattern ?? input.query);
   const description = stepTitle(input.description);
   switch (name) {
-    case "Bash": case "Shell": return { action: "run", description, command: summaryOnly || typeof input.command !== "string"
-      ? undefined : shorten(stepText(input.command), MAX_TOOL_PREVIEW) || undefined };
+    case "Bash": case "Shell": return { action: "run", description: description ?? stepTitle(input.command),
+      command: stepCommand(input.command, 400) };
     case "Read": return { action: "read", description: description ?? (path && stepTitle("Read " + path)) };
     case "Edit": case "MultiEdit": case "Write": case "NotebookEdit":
       return { action: "edit", description: description ?? (path && stepTitle((name === "Write" ? "Write " : "Edit ") + path)) };
@@ -186,8 +196,19 @@ export function exitFailure(code: number, output: string) {
 function hookMessage(text: string, name: string) {
   const header = "PreToolUse:" + name + " hook error: ";
   if (!text.startsWith(header)) return;
-  const body = text.slice(header.length).trim();
-  return (body.startsWith("[") ? /^\[[^\r\n]*?\]:[ \t]*(.*)$/u.exec(body.split("\n", 1)[0]!)?.[1] : body) || "The hook blocked this step.";
+  const limit = 4096;
+  const body = text.slice(header.length, header.length + limit + 1);
+  const newline = body.search(/[\r\n]/u);
+  const line = body.slice(0, newline < 0 ? limit : newline).trim();
+  if (!line.startsWith("[")) return line || "The hook blocked this step.";
+  const end = newline < 0 && body.length > limit ? -1 : line.lastIndexOf("]: ");
+  return (end < 0 ? "" : line.slice(end + 3).trim()) || "The hook blocked this step.";
+}
+
+const outputTruncated = (text: string) => /\[\d+ (?:characters|lines) truncated\]/u.test(text);
+
+function interruptedResult(text: string | undefined) {
+  return [USER_DENIAL_OR_STOP, COMMAND_ABORTED, APPROVAL_REFUSAL.ended].find((prefix) => text?.startsWith(prefix));
 }
 
 // The wrapper belongs to the provider; it is not command output. Only a marked tail is presented as the end.
@@ -197,14 +218,14 @@ export function spilledOutput(content: string, result: Record<string, unknown> =
   const header = content.split("\n").find((line) => line.includes("Output too large ("));
   const amount = header && /Output too large \(([\d.]+)\s*([KMGT]?B)\)/u.exec(header);
   const reported = amount ? Math.round(Number(amount[1]) * 1024 ** ["B", "KB", "MB", "GB", "TB"].indexOf(amount[2]!)) : undefined;
-  const totalBytes = typeof size === "number" && Number.isSafeInteger(size) && size > 0 ? size
-    : Number.isSafeInteger(reported) ? reported : undefined;
+  const exactBytes = typeof size === "number" && Number.isSafeInteger(size) && size > 0 ? size : undefined;
+  const totalBytes = exactBytes ?? (Number.isSafeInteger(reported) ? reported : undefined);
   const excerpt = /(?:^|\n)Preview \((?:first [^)\n]+|start and end)\):[ \t]*\n([\s\S]*?)(?:\n<\/persisted-output>|$)/u.exec(content)?.[1];
   const stdout = typeof result.stdout === "string" ? result.stdout : undefined;
   const tail = stdout && result.stdoutHoldsOutputEnd === true
-    ? stdout.split("\n[… the full output was saved to a file …]\n").at(1)
+    ? stdout.split("\n[… output cut here; the full output was saved to a file …]\n").at(-1)
     : excerpt?.split(/\n\[… [\d.]+ [KMGT]?B omitted …\]\n/u).at(1);
-  return { totalBytes, excerpt: stdout ?? excerpt, tail };
+  return { totalBytes, exactBytes, excerpt: stdout ?? excerpt, tail };
 }
 
 function toolError(tool: Tool, text: string, hook: string | undefined, meta: Record<string, unknown>) {
@@ -212,6 +233,8 @@ function toolError(tool: Tool, text: string, hook: string | undefined, meta: Rec
   if (hook !== undefined || meta.refused_by === "hook") {
     return stepFailure("hook", "Your own hook refused this: " + (hook ?? diagnostic(text) ?? "The hook blocked this step."));
   }
+  const interrupted = interruptedResult(text);
+  if (interrupted) return stepFailure("failed", interrupted);
   if (Object.values(APPROVAL_REFUSAL).includes(text.trim())) {
     return stepFailure("lanehouse", "Lanehouse refused this: " + text.trim());
   }
@@ -430,15 +453,16 @@ export class Timeline {
       const meta = metadata.find(({ id }) => id === block.tool_use_id) ?? {};
       const hook = failed ? hookMessage(output, prior.tool.name)
         ?? (meta.refused_by === "hook" ? "The hook blocked this step." : undefined) : undefined;
-      const spill = spilledOutput(output, detail);
+      const spill = hook === undefined ? spilledOutput(output, detail) : undefined;
       const legacy = isAgentTool(prior.tool.name) || !!prior.question;
+      const partial = !legacy && (!!spill || outputTruncated(hook ?? output));
       const presented = legacy ? { output: preview(output) }
         : spill ? { output: spill.tail && stepPreview(spill.tail).output, omittedLines: undefined }
         : stepPreview(hook ?? output);
       const failure = failed && !legacy ? toolError(prior.tool, spill ? "" : output, hook, meta) : prior.tool.failure;
       this.put({
         ...prior, streaming: false, tool: { ...prior.tool, ...presented, failure,
-          ...(!legacy && spill && { partial: true, totalBytes: spill.totalBytes }), status: failed ? "failed" : "succeeded" },
+          ...(partial && { partial: true, omittedLines: undefined, totalBytes: spill?.totalBytes }), status: failed ? "failed" : "succeeded" },
         ...(prior.question && { question: { ...prior.question,
           state: !failed ? "answered" : output.trim() === DECLINED ? "declined" : "cancelled" } }),
       });
@@ -466,7 +490,7 @@ export class Timeline {
       id, role: "tool", turnId, at,
       text: summaryOnly ? "" : input === undefined ? prior?.text ?? "" : fields.length ? preview(input) : "",
       streaming: prior?.streaming ?? true,
-      tool: { ...tool, ...(input !== undefined && !isAgentTool(name) && describeTool(block.name, record(input), !!summaryOnly)),
+      tool: { ...tool, ...(input !== undefined && !isAgentTool(name) && describeTool(block.name, record(input))),
         ...(approval?.state === "denied" && !isAgentTool(name) && { failure: stepFailure("denied", "You denied this on the approval card.") }),
         inputSummary: approval ? approval.summary : input === undefined ? tool.inputSummary
         : summaryOnly ? approvalExcerpt(record(input)) : toolSummary(name, fields) },
@@ -508,7 +532,8 @@ export class Timeline {
     this.trackTool(id, approval.tool, turnId, inactiveApproval(approval));
     this.put({
       id, role: "tool", turnId, text: "", at: prior?.at ?? this.timestamp(), streaming: prior?.streaming ?? true,
-      tool: { status: "running", ...prior?.tool, name: approval.tool, inputSummary: approval.summary, command: undefined,
+      tool: { status: "running", ...prior?.tool, name: approval.tool, inputSummary: approval.summary,
+        command: approval.tool === "Bash" ? prior?.tool?.command ?? stepCommand(approval.summary, 400, approval.shortened) : undefined,
         ...(approval.state === "denied" && !isAgentTool(approval.tool) && { failure: approval.automatic ? stepFailure("refused", "The agent's review refused this.")
           : stepFailure("denied", "You denied this on the approval card.") }) },
       approval,
@@ -524,15 +549,15 @@ export class Timeline {
     this.trackTool(id, row.tool.name, row.turnId, true);
   }
 
-  stopTools(turnId: string, unfinishedSteps?: ReadonlySet<string>) {
+  stopTools(turnId: string, unfinishedSteps?: ReadonlySet<string>, userStop = true) {
     for (const row of this.entries.values()) {
       if (row.turnId !== turnId || !row.tool || row.question || isAgentTool(row.tool.name)) continue;
       const unfinished = unfinishedSteps?.has(row.id)
-        ?? (row.tool.status === "running" || row.tool.failure?.reason === USER_DENIAL_OR_STOP);
-      if (!unfinished) continue;
+        ?? (row.tool.status === "running" || !!interruptedResult(row.tool.failure?.reason));
+      if (!unfinished || row.tool.status === "succeeded") continue;
       if (row.tool.failure && row.tool.failure.kind !== "failed") continue;
       this.put({ ...row, streaming: false, tool: { ...row.tool, status: "failed",
-        failure: stepFailure("stopped", "You stopped this step.") } });
+        failure: stepFailure("stopped", userStop ? "You stopped this step." : "The step was interrupted.") } });
     }
   }
 
@@ -646,12 +671,12 @@ export class Timeline {
 export async function readHistory(
   port: ClaudePort, binding: Binding, cwd: string, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>,
-  approvals?: ApprovalHistory,
+  approvals?: ApprovalHistory, plainStop?: (turnId: string) => boolean,
 ) {
   const saved = await readSavedMessages(port, binding, cwd);
   const messages = Array.isArray(saved) ? saved : [];
   const start = Math.max(0, messages.length - MAX_MESSAGES);
-  const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals);
+  const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals, undefined, plainStop);
   const peek = savedPeek(messages, binding);
   timeline.latestReply = peek.state === "ready" ? peek.reply : undefined;
   if (peek.state === "unavailable") timeline.peekHistoryReason = "HISTORY_LIMIT";
@@ -690,26 +715,33 @@ export async function readStepResult(port: ClaudePort, binding: Binding, cwd: st
   const info = await locateHistory(port, binding, cwd);
   if (!info?.cwd || !info.fileSize || info.fileSize > PEEK_HISTORY_FILE_BYTES) return;
   const messages = await port.history.messages(binding.nativeId, cwd);
+  let toolName: string | undefined;
   for (const item of messages) {
-    if (item.type !== "user" || !belongsToHistory(item, binding.nativeId)) continue;
+    if (!belongsToHistory(item, binding.nativeId)) continue;
     const { content } = record(item.message);
     if (!Array.isArray(content)) continue;
+    if (item.type === "assistant") {
+      const call = content.map(record).find((block) => block.type === "tool_use" && block.id === toolUseId);
+      if (typeof call?.name === "string") toolName = call.name;
+      continue;
+    }
+    if (item.type !== "user") continue;
     const result = content.map(record).find((block) => block.type === "tool_result" && block.tool_use_id === toolUseId);
     if (!result) continue;
     const text = textContent(result.content);
+    if (result.is_error === true) {
+      const hook = toolName ? hookMessage(text, toolName) : undefined;
+      if (hook !== undefined) return { text: hook, ...(outputTruncated(hook) && { partial: "provider" as const }) };
+      if (!toolName && text.startsWith("PreToolUse:")) return;
+    }
     const spill = spilledOutput(text);
     if (spill) {
       const saved = await port.history.spilledStep?.({ sessionId: binding.nativeId, cwd: await realpath(info.cwd), messageId: item.uuid, toolUseId });
-      if (saved) return { ...saved, totalBytes: Math.max(saved.totalBytes ?? 0, spill.totalBytes ?? 0) };
+      if (saved) return saved;
       if (spill.excerpt !== undefined) return { text: spill.excerpt, partial: "missing", totalBytes: spill.totalBytes };
       return;
     }
-    if (result.is_error === true) {
-      const name = /^PreToolUse:([a-zA-Z][a-zA-Z0-9_]*) hook error: /u.exec(text)?.[1];
-      // A hook command is private even if it was too long to fit in the visible reason.
-      if (name) return { text: hookMessage(text, name) ?? "" };
-    }
-    return text ? { text } : undefined;
+    return text ? { text, ...(outputTruncated(text) && { partial: "provider" as const }) } : undefined;
   }
 }
 
@@ -757,7 +789,7 @@ function interruptMarker(text: string) {
 export function projectHistory(
   messages: SessionMessage[], start: number, binding: Binding, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
-  wakeAlias?: (key: string) => string | undefined,
+  wakeAlias?: (key: string) => string | undefined, plainStop?: (turnId: string) => boolean,
 ) {
   const toolUseIds: string[] = [];
   if (approvals) {
@@ -782,7 +814,7 @@ export function projectHistory(
     ? messages.findLastIndex((item) => wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
   const endTurn = () => {
     if (!historyTurn) return;
-    if (needsInterruptNotice) timeline.stopTools(historyTurn);
+    if (needsInterruptNotice) timeline.stopTools(historyTurn, undefined, false);
     timeline.settle(historyTurn);
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
@@ -816,7 +848,7 @@ export function projectHistory(
       if (!turnId && item.uuid !== binding.commandId && interruptMarker(text)) {
         timeline.historySource = source;
         if (historyTurn) {
-          timeline.stopTools(historyTurn);
+          timeline.stopTools(historyTurn, undefined, !plainStop?.(historyTurn));
           timeline.interrupted(historyTurn);
         }
         else if (safeParse(IdSchema, item.uuid).success) timeline.interrupted(item.uuid, "standalone");
