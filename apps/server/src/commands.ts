@@ -293,8 +293,8 @@ export class CommandService {
     return this.chats(target.agentId)?.view(target);
   }
 
-  runningChatMode(agentId: string) {
-    return this.chats(agentId)?.runningMode(agentId);
+  runningChatMode(agentId: string, atLaneStart = false) {
+    return this.chats(agentId)?.runningMode(agentId, atLaneStart);
   }
 
   canInheritFullAccess(agentId: string) {

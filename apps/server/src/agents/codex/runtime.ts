@@ -451,7 +451,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       else if (!model(settings.model)?.effortLevels?.includes(target.effort)) return { receipt: reject("INVALID_COMMAND") };
       else settings.effort = target.effort;
     } else {
-      if (room.turn && (target.mode === "bypass") !== (settings.mode === "bypass")) {
+      if (room.turn && target.mode !== (settings.mode ?? "default")) {
         return { receipt: reject("SESSION_BUSY") };
       }
       settings.mode = target.mode;

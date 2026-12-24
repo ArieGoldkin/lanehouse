@@ -57,6 +57,53 @@ function overlaps(menu: Locator, target: string) {
   }, target);
 }
 
+test("a running Codex chat explains a refused mode change and keeps its selection", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-codex-mode-")));
+  const ports = await reserveTestPorts();
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  try {
+    const projectRoot = join(dir, "Standalone");
+    await mkdir(projectRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+      claude: new FakeClaude(), codexChat: { command: process.execPath,
+        args: ["--no-env-file", fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
+        unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex-state.json") }),
+      },
+    } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage({ viewport: { width: 1280, height } });
+    page.setDefaultTimeout(8_000);
+    await page.goto(await pairingLink(dir));
+    await visible(page, "Live");
+    await openNewChatDialog(page);
+    const dialog = page.getByRole("dialog", { name: "New chat" });
+    await dialog.getByLabel("Folder", { exact: true }).fill(projectRoot);
+    await dialog.getByRole("radio", { name: "Codex", exact: true }).check();
+    await dialog.getByLabel("Mode", { exact: true }).selectOption("auto");
+    await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
+
+    const picker = page.getByRole("button", { name: /^Model and mode: .* · Auto$/ });
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await picker.waitFor();
+    await editor.fill("approve this");
+    await editor.press("Enter");
+    await page.getByRole("button", { name: "Allow once", exact: true }).waitFor();
+    await picker.click();
+    const menu = page.getByRole("menu", { name: "Model and mode" });
+    await menu.getByRole("menuitemradio", { name: /^Ask/ }).click();
+    await page.getByText("Wait for the chat to finish before changing access.", { exact: true }).waitFor();
+    await menu.getByRole("menuitemradio", { name: /^Auto/, checked: true }).waitFor();
+    expect(await picker.isVisible()).toBe(true);
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 35_000);
+
 test("standalone chat shortlists live models, gates Auto and reviews a Claude plan", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-mm-browser-")));
   const ports = await reserveTestPorts();

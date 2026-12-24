@@ -214,7 +214,8 @@ message, or the task file's name.
 choose another mode. Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user
 setting turns off bypass, Claude reviews risky steps in Auto and the chat tells you why.
 
-Codex **Ask permissions** uses its built-in read-only mode with approvals on request. **Plan** is read-only.
+Codex **Ask** uses its built-in read-only mode with approvals on request. The menu describes it as
+“Reads this worktree; asks you before anything else.” **Plan** is read-only.
 **Auto** uses workspace write and Codex's automatic review. These built-in limits include restricted network access
 and writes to `.git`. **Full access** uses Codex's unrestricted mode. Lanehouse commits a restricted Codex lane's work
 when it reports DONE.

@@ -7863,7 +7863,7 @@ test("a Codex chat's mode menu offers its saved mode choices", async () => {
   await settle();
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim());
-  expect(modes).toEqual(["AskEdits this worktree; asks you before anything else.",
+  expect(modes).toEqual(["AskReads this worktree; asks you before anything else.",
     "Accept editsEdits this worktree; asks you before anything else.", "PlanReads this worktree.",
     "AutoEdits this worktree; Codex's own review answers its asks.",
     "Full accessRuns as you: your logins, tools and network. Does not ask first."]);

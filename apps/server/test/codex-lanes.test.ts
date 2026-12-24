@@ -292,7 +292,7 @@ test("a Codex lane takes the lead's mode at admission: a switch to Plan while th
   }
 });
 
-test("a lane inherits the effective mode while a background lead's mode change is pending", async () => {
+test("Claude saves a wider mode before applying it while lanes still inherit the narrower mode", async () => {
   const lead = await leadChat();
   const configure = (mode: "plan" | "acceptEdits") => world.wire(async (peer, serverLaunchId) => {
     const shown = await world.view(peer, lead);
@@ -309,7 +309,7 @@ test("a lane inherits the effective mode while a background lead's mode change i
     expect(await Promise.race([entered.promise.then(() => "applying"), changing.then(() => "accepted")])).toBe("applying");
     const send = await world.wire(async (peer, serverLaunchId) => {
       const shown = await world.view(peer, lead);
-      expect(shown.settings?.mode).toBe("plan");
+      expect(shown.settings?.mode).toBe("acceptEdits");
       return peer.command({ ...command("chat.send", { ...lead, generation: shown.generation, text: "Next", effort: "default" }), serverLaunchId });
     });
     expect(send).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });

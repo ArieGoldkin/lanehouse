@@ -260,7 +260,8 @@ export class LaneService implements AgentVerbs {
     // Checked before anything opens, so a refusal leaves nothing behind. No flag: no settings, as before.
     const chosen = args.model !== undefined || args.effort !== undefined;
     const codex = args.agent === "codex";
-    const atRequest = this.chatMode(agentId);
+    const modeForStart = () => this.chatMode(agentId, true);
+    const atRequest = modeForStart();
     if (atRequest === null && page?.mode === undefined) return { reply: cannotInheritMode() };
     let mode: ChatPermissionMode | undefined;
     const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
@@ -280,7 +281,7 @@ export class LaneService implements AgentVerbs {
       admit: () => {
         const now = this.scope(agentId);
         if (!now.ok || now.scope.projectId !== projectId || page?.isActive?.() === false || isCurrent?.() === false) return "FORBIDDEN";
-        const current = this.chatMode(agentId);
+        const current = modeForStart();
         if (page?.mode === undefined) {
           if (current === null) return "FORBIDDEN";
           if (page?.draftMode !== undefined && page.draftMode !== current) return "STALE_REQUEST";
@@ -313,7 +314,7 @@ export class LaneService implements AgentVerbs {
     }
     const lane = this.lane(laneId)!;
     const sent = await this.send_(lane, first, page?.mode !== undefined ? page.isActive
-      : () => page?.isActive?.() !== false && isCurrent?.() !== false && this.chatMode(agentId) === mode);
+      : () => page?.isActive?.() !== false && isCurrent?.() !== false && modeForStart() === mode);
     const where = `worktree: ${lane.worktreeRoot}`;
     if (sent.status !== "accepted" && sent.status !== "applied") {
       // No lane may stay in `starting` with no turn: a lane whose first message is refused is closed again.
@@ -605,10 +606,10 @@ export class LaneService implements AgentVerbs {
   }
 
   // A pending selection cannot grant a caller more access than its current process or turn.
-  private chatMode(agentId: string): ChatPermissionMode | null | undefined {
+  private chatMode(agentId: string, atLaneStart = false): ChatPermissionMode | null | undefined {
     const agent = this.store.get("agent", agentId);
     if (!agent) return;
-    const running = this.commands.runningChatMode(agentId);
+    const running = this.commands.runningChatMode(agentId, atLaneStart);
     if (running === null) return null;
     const mode = running ??
       this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode ?? "default";

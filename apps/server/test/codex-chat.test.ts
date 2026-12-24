@@ -294,7 +294,7 @@ test("the next Default turn restores the default model after another writer chan
   expect(await turn()).toEqual({ model: "sol", effort: "medium" });
 });
 
-async function running(text: string, mode?: "bypass" | "default") {
+async function running(text: string, mode?: "bypass" | "default" | "acceptEdits" | "auto") {
   const { target, driver } = await chat();
   const chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
@@ -303,6 +303,15 @@ async function running(text: string, mode?: "bypass" | "default") {
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
   return { target, chats, view };
 }
+
+test.each([["acceptEdits", "plan"], ["auto", "default"]] as const)("a running Codex turn keeps %s when %s is requested", async (mode, next) => {
+  const { target, chats, view } = await running("approve this", mode);
+  const { generation } = await until(view, (shown) => !!shown.approvals?.length);
+  const setMode = (value: typeof mode | typeof next) => store.write(() => chats.configure({ ...target, generation, mode: value }));
+  expect(setMode(mode).receipt.status).toBe("applied");
+  expect(setMode(next).receipt).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  expect(view().settings?.mode).toBe(mode);
+});
 
 test("closing Codex ends its process group, including a child that outlived its turn", async () => {
   const { target, chats } = await running("start group child", "bypass");

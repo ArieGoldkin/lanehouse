@@ -51,6 +51,7 @@ const REASON_CHARS = 300;
 const NOT_SENT = "Not sent: Claude's prompt check stopped this message before it reached the model. Your draft was kept.";
 const NEVER_STARTED = "Claude acknowledged this message but never started a turn for it. It may not have been sent. Send it again to retry.";
 const CONFIGURE_MS = 10_000;
+const MODE_ACCESS = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypass: 4 } as const;
 const HISTORY_MESSAGES = 24;
 const EXIT_UNCONFIRMED = "Claude's exit could not be confirmed. Restart Lanehouse before sending again.";
 const ACCESS_BUSY = "Wait for Claude to finish before changing access.";
@@ -703,8 +704,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     let saved = false;
     try {
       let widening: SendAttempt | undefined;
-      if (mode === "bypass" && runtime.bypassEnabled) {
-        // The provider can start work as soon as it accepts bypass. Commit the page's choice first.
+      if (previous == null || MODE_ACCESS[mode] > MODE_ACCESS[previous]) {
+        // The provider can start work as soon as it accepts a wider mode. Save the choice first.
         widening = save();
         if (widening.receipt.status !== "applied") return widening;
         saved = true;
@@ -771,7 +772,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     await this.release(room, runtime, true);
   }
 
-  runningMode(agentId: string): ChatSettings["mode"] | null {
+  runningMode(agentId: string, atLaneStart = false): ChatSettings["mode"] | null {
     const mode = super.runningMode(agentId);
     const room = this.rooms.get(agentId);
     const runtime = room?.runtime;
@@ -782,6 +783,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (effective === "plan" || pending.from === "plan" || pending.to === "plan") return "plan";
       if (pending.to === "bypass") return effective && effective !== "bypass" ? effective : pending.from;
       if ((effective ?? pending.from) === "bypass") return pending.to;
+    }
+    if (atLaneStart && effective) {
+      const agent = this.store.get("agent", agentId);
+      const saved = (agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode) ?? "default";
+      return MODE_ACCESS[saved] < MODE_ACCESS[effective] ? saved : effective;
     }
     if (!mode && runtime?.fullAccessMode === "auto") {
       const agent = this.store.get("agent", agentId);

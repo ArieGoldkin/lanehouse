@@ -108,6 +108,27 @@ test.each([["chosen before the wake", true], ["reported by the wake", false]] as
   });
 });
 
+test.each([["plan", "acceptEdits"], ["acceptEdits", "plan"]] as const)("a Claude lane inherits Plan when the saved mode is %s and Claude reports %s", async (saved, reported) => {
+  const lead = await world.openChat("Lead");
+  const query = await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode: saved }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+    expect(await peer.command({ ...command("chat.send", { ...lead, generation: shown.generation, text: "Work", effort: "default" }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+    query.echo((await query.nextPrompt())!);
+    query.emit({ type: "system", subtype: "status", status: null, permissionMode: reported });
+    query.final("reported-mode", { type: "text", text: "Working in the reported mode" });
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === shown.watchId && frame.turn?.outcome === "running" && frame.entries.some(({ text }) => text === "Working in the reported mode"));
+  });
+  const next = world.fake.queries.length;
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--message", "Plan work"], world.io(lead))).toBe(EXIT.ok);
+  expect((await world.fake.liveQuery(next)).options.permissionMode).toBe("plan");
+});
+
 test("a Claude wake in a mode Lanehouse cannot inherit refuses an implicit lane start", async () => {
   const lead = await world.openChat("Lead");
   const query = await world.say(lead, "Ready");

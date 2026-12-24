@@ -20,7 +20,7 @@ const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: 
 const open = ref(false);
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
-  ["default", "Ask", "Edits this worktree; asks you before anything else."],
+  ["default", "Ask", "Reads this worktree; asks you before anything else."],
   ["acceptEdits", "Accept edits", "Edits this worktree; asks you before anything else."],
   ["plan", "Plan", "Reads this worktree."],
   ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
