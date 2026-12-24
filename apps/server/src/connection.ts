@@ -1,7 +1,7 @@
 import { safeParse } from "valibot";
 import {
   CHAT_PEEK_VIEW_BYTES, ClientMessageSchema, CommandCorrelationSchema, CONTROL_FRAME_BYTES, PROTOCOL_VERSION,
-  type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView,
+  type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ChatEntry, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView,
   type PushRequest, type PushResponse, type Receipt, type ServerMessage,
 } from "../../../packages/contracts/src/index.ts";
 import { commandPages, FAILED_COMMANDS, LOADING_COMMANDS } from "./agents/claude/command-catalog.ts";
@@ -140,6 +140,9 @@ class Peer {
   private catalogPages: ChatCommandPage[] = [];
   private pagePending = false;
   private approvalPagePending = false;
+  private stepOutputPending = false;
+  private stepOutputRevision?: string;
+  private readonly stepOutputs = new Map<string, NonNullable<ChatEntry["tool"]>>();
   private page?: ChatPage;
   private peek?: PeekSlot;
   private probing = false;
@@ -261,6 +264,8 @@ class Peer {
         return this.readChatPage(frame.watchId, frame.before);
       case "chat.approval.detail":
         return this.readApprovalPage(frame);
+      case "chat.step.output":
+        return this.readStepOutput(frame);
       case "git.probe":
         if (!this.state.ready) return this.error("NOT_READY");
         return this.probeFolder(frame);
@@ -346,12 +351,16 @@ class Peer {
 
   private pumpChat() {
     if (!this.chat || this.closed) return;
-    if (this.page && this.send(this.page)) this.page = undefined;
+    if (this.page && this.send(this.page)) {
+      this.rememberStepOutputs(this.page);
+      this.page = undefined;
+    }
     const view = this.commands.chatView(this.chat);
     if (!view) return;
     if (view.revision === this.lastChat?.revision && view.generation === this.lastChat.generation) return;
     if (this.send(view)) {
       this.lastChat = { revision: view.revision, generation: view.generation };
+      this.rememberStepOutputs(view);
     }
   }
 
@@ -362,6 +371,8 @@ class Peer {
     }
     this.chat = undefined;
     this.lastChat = undefined;
+    this.stepOutputs.clear();
+    this.stepOutputRevision = undefined;
     this.page = undefined;
     this.catalog = undefined;
     this.catalogAccess = false;
@@ -527,6 +538,38 @@ class Peer {
     }).catch(() => {
       if (this.authorized() && this.chat === watch) this.error("UNAVAILABLE");
     }).finally(() => { this.approvalPagePending = false; });
+  }
+
+  private rememberStepOutputs(frame: ChatView | ChatPage) {
+    if (!this.session) return;
+    if (this.stepOutputRevision !== frame.history?.revision) {
+      this.stepOutputs.clear();
+      this.stepOutputRevision = frame.history?.revision;
+    }
+    for (const { id, role, tool } of frame.entries) {
+      if (role !== "tool" || !tool || (!tool.omittedLines && !tool.partial)) continue;
+      this.stepOutputs.set(id, tool);
+      if (this.stepOutputs.size > 512) this.stepOutputs.delete(this.stepOutputs.keys().next().value!);
+    }
+  }
+
+  private readStepOutput(frame: Extract<ClientMessage, { type: "chat.step.output" }>) {
+    if (!this.session) return this.error("FORBIDDEN");
+    const watch = this.chat;
+    if (!this.state.ready || watch?.watchId !== frame.watchId) return this.error("NOT_READY");
+    const { sessionId, agentId } = watch;
+    const unavailable = { ...frame, type: "chat.step.output.page" as const, sessionId, agentId, state: "unavailable" as const };
+    const tool = this.stepOutputs.get(frame.entryId);
+    if (!tool || this.stepOutputPending) return this.required(unavailable);
+    const revision = this.stepOutputRevision;
+    this.stepOutputPending = true;
+    void Promise.resolve(this.commands.chatStepOutput({ ...frame, sessionId, agentId }, tool)).then((page) => {
+      if (this.authorized() && this.state.ready && this.chat === watch && this.stepOutputRevision === revision) {
+        this.required(page ?? unavailable);
+      }
+    }).catch(() => {
+      if (this.authorized() && this.chat === watch && this.stepOutputRevision === revision) this.required(unavailable);
+    }).finally(() => { this.stepOutputPending = false; });
   }
 
   private ack({ requestId, commandId }: { requestId: string; commandId: string }, receipt: Receipt) {

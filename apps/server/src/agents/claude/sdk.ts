@@ -7,6 +7,7 @@ import type { AuthStatus, ClaudePort, QueryClose, QueryHandle } from "./port.ts"
 import type { ClaudeProcesses } from "./process.ts";
 import { settingsSetCompactWindow } from "./compact-settings.ts";
 import { serverUrlEnvironment, TOKEN_FILE_ENV } from "../../lanes/identity.ts";
+import { readSpilledStep } from "./step-output.ts";
 
 const AUTH_DEADLINE_MS = 2500;
 const AUTH_BYTES = 8192;
@@ -27,6 +28,10 @@ export class InstalledClaude implements ClaudePort {
   readonly history: ClaudePort["history"] = {
     info: (id, dir) => this.requireSdk().getSessionInfo(id, { dir }),
     messages: (id, dir, range) => this.requireSdk().getSessionMessages(id, { dir, ...range }),
+    spilledStep: async (identity) => {
+      const config = claudeHome(this.environment);
+      if (config) return readSpilledStep(config, identity);
+    },
   };
 
   constructor(

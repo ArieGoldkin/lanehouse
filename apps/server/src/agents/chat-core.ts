@@ -1,9 +1,9 @@
 import type {
   Agent, ChatActivity, ChatApprovalPage, ChatApprovalRequest, ChatAuth, ChatEntry, ChatEntryApproval, ChatEntryQuestion,
   ChatPage, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
-  ChatModel, ChatSettings, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
+  ChatModel, ChatSettings, ChatStepOutputPage, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
 } from "../../../../packages/contracts/src/index.ts";
-import { CHAT_APPROVAL_PAGE_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
+import { CHAT_APPROVAL_PAGE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_STEP_OUTPUT_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
   LABEL_MAX_LENGTH, slashCommandTreatment } from "../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../lanes/report-prompt.ts";
 import { parseReport } from "../lanes/report.ts";
@@ -14,7 +14,7 @@ import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
 import { approvalPageText, type approvalReview, type ApprovalBody } from "./claude/approvals.ts";
 import { roleReceiptMarker, type Told } from "../roles/notices.ts";
-import { questionItems, limit, Timeline, type HistoryAnchor, type KeptNotice, type LastReply } from "./claude/timeline.ts";
+import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply } from "./claude/timeline.ts";
 
 // The chat core: a room per chat, its turn, the queue, asks (approvals and questions), Stop, the view and its
 // history pages, and recovery after a restart. A driver subclass runs one kind of agent behind the calls declared
@@ -29,6 +29,20 @@ const DRAFTS_OVER_BYTES = 4 * 1024;
 export const PENDING_REQUEST_BYTES = 40 * 1024; // Leave at least 8 KiB of the view budget for entries.
 const HISTORY_CURSORS = 64;
 const PEEK_READ_SLOTS = 2;
+
+function stepOutputText(output: SavedStepOutput, offset?: number) {
+  const bytes = Buffer.from(stepText(output.text));
+  const bound = Math.max(0, bytes.length - CHAT_STEP_OUTPUT_BYTES);
+  let first = bound;
+  while (first < bytes.length && (bytes[first]! & 0xc0) === 0x80) first++;
+  const text = bytes.subarray(first).toString("utf8");
+  const end = offset ?? text.length;
+  if (end > text.length || /^[\uDC00-\uDFFF]/u.test(text[end] ?? "")) return;
+  let start = Math.max(0, end - CHAT_APPROVAL_PAGE_UNITS);
+  if (/^[\uDC00-\uDFFF]/u.test(text[start] ?? "")) start++;
+  return { text: text.slice(start, end), previous: start || undefined, partial: bound > 0 ? "limit" as const : output.partial,
+    totalBytes: output.totalBytes ?? (bound > 0 ? bytes.length : undefined) };
+}
 const PEEK_ABANDONED_LIMIT = 4;
 const PEEK_READ_MS = 750;
 const BINDING_STOP_REASONS = {
@@ -61,6 +75,8 @@ type SegmentPreview = { binding: CurrentBinding; timeline?: Timeline };
 export type Answer = Extract<Command, { op: "question.answer" }>["args"];
 export type Decide = Extract<Extract<Command, { op: "approval.decide" }>["args"], { sessionId: string }>;
 export type ApprovalDetail = Extract<ClientMessage, { type: "chat.approval.detail" }>;
+export type StepOutputRequest = Extract<ClientMessage, { type: "chat.step.output" }>;
+export type SavedStepOutput = { text: string; partial?: "provider" | "limit" | "missing"; totalBytes?: number };
 export type RequestIdentity = Pick<ChatQuestionRequest, "id" | "revision" | "turnId" | "entryId" | "askedAt">;
 // What the core reads of a driver's live process.
 export type CoreRuntime = { closing?: Promise<void>; initialized: boolean; timeout?: () => void; interrupted?: boolean };
@@ -86,6 +102,8 @@ export type Ask<R, Res> = Pending<R, Res> & ({
   toolUseID: string;
 });
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
+type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
+
 export type Turn = {
   id: string;
   commandId: string;
@@ -255,7 +273,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       if (!binding.stopped && !priorWake) this.unexpectedEnds.set(agent.id, { turnId, cause: "restart" });
       this.store.write(() => {
         if (priorWake) this.store.conversations.restoreTurn(priorWake, turnId);
-        else this.store.conversations.finish(agent.id, turnId, "cancelled");
+        else this.store.conversations.finish(agent.id, turnId, "cancelled", this.profile === "codex-chat" ? null : turnId);
         if (confirmed && commandId) {
           this.confirmDelivery(binding, this.store.receipt(commandId)?.chatTitle);
           if (!binding.delivered) this.store.recordNativeMode(agent.id);
@@ -631,6 +649,41 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return jsonSize(page) <= CHAT_APPROVAL_PAGE_BYTES ? page : unavailable("UNAVAILABLE");
   }
 
+  private stepOutputReads = 0;
+
+  async stepOutput(target: Target & StepOutputRequest, preview?: ChatEntry["tool"]): Promise<ChatStepOutputPage> {
+    const { sessionId, agentId, watchId, requestId, entryId, offset } = target;
+    const response = { type: "chat.step.output.page" as const, sessionId, agentId, watchId, requestId, entryId, offset };
+    const unavailable = { ...response, state: "unavailable" as const };
+    const space = this.workspace(target);
+    const room = space && this.rooms.get(agentId);
+    const row = /^(?:(\d+):)?tool:([a-zA-Z0-9_-]{1,159})$/u.exec(entryId);
+    if (!row || !space || !room || !room.watchIds?.has(watchId) || this.closed || this.stepOutputReads >= 2) return unavailable;
+    const ordinal = Number(row[1] ?? 0);
+    if (!Number.isSafeInteger(ordinal) || this.store.conversations.handoff(agentId)) return unavailable;
+    const binding = ordinal === room.binding.ordinal ? room.binding : this.store.conversations.segment(agentId, ordinal);
+    if (!binding) return unavailable;
+    const history = room.history;
+    this.stepOutputReads++;
+    try {
+      if (!await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return unavailable;
+      const saved = await this.savedStepOutput(binding, space.cwd, row[2]!);
+      if (!await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd ||
+          this.closed || room.history !== history || !room.watchIds?.has(watchId)) return unavailable;
+      const output = saved ?? (preview?.output !== undefined
+        ? { text: preview.output, partial: "missing" as const, totalBytes: preview.totalBytes } : undefined);
+      if (!output) return unavailable;
+      const detail = stepOutputText(output, offset);
+      if (!detail) return unavailable;
+      const page = { ...response, state: "ready" as const, ...detail };
+      return jsonSize(page) <= CHAT_APPROVAL_PAGE_BYTES ? page : unavailable;
+    } catch {
+      return unavailable;
+    } finally {
+      this.stepOutputReads--;
+    }
+  }
+
   protected liveApproval(room: Room<R, Res>, target: Pick<Decide, "requestId" | "generation" | "revision">) {
     const ask = room.asks.get(target.requestId);
     if (ask?.kind === "approval" && room.generation === target.generation && ask.revision === target.revision &&
@@ -712,11 +765,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     room.revision++;
   }
 
-  protected async closeInterrupted(room: Room<R, Res>, runtime: R, turn: Turn) {
+  protected async closeInterrupted(room: Room<R, Res>, runtime: R, turn: Turn, nativeStop?: NativeStop) {
     await this.release(room, runtime, turn.preparingFresh);
     if (!this.active(room, turn)) return;
     if (room.runtime === runtime) return this.unconfirmedInterrupt(room, turn);
-    this.finish(room, "cancelled", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
+    this.finish(room, "cancelled", turn.submitted ? uncertain() : reject("UNAVAILABLE"), undefined, undefined, nativeStop);
   }
 
   protected recoverable(binding: CurrentBinding) {
@@ -1204,7 +1257,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   }
 
   protected finish(room: Room<R, Res>, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
-    source?: "lost" | "result", pending?: Turn) {
+    source?: "lost" | "result", pending?: Turn, nativeStop?: NativeStop) {
     const turn = room.turn;
     if (!turn) return;
     const keepWake = pending?.own === true;
@@ -1244,7 +1297,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       else if (keepWake) this.store.conversations.start(room.binding.agentId, pending.id, null);
       else {
         if (prior) this.store.conversations.restoreTurn(prior, turn.id);
-        else if (!pending) this.store.conversations.finish(room.binding.agentId, turn.id, outcome);
+        else if (!pending) this.store.conversations.finish(room.binding.agentId, turn.id, outcome,
+          this.profile === "codex-chat" ? nativeStop?.turnId ?? null : turn.id);
         if ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted)) {
           this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
             report, !!turn.waking);
@@ -1279,6 +1333,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (keepWake) room.binding = { ...room.binding, turnId: pending.id, commandId: null, outcome: "running" };
     else if (!pending) room.binding.outcome = outcome;
     room.timeline.settlePrompt(turn.commandId, false);
+    if (turn.interrupt && outcome === "cancelled") room.timeline.stopTools(turn.id, nativeStop?.unfinishedSteps);
     if (!keepWake) room.timeline.settle(turn.id);
     if (outcome === "cancelled") room.timeline.interrupted(turn.id,
       room.timeline.rows.some(({ id }) => id === turn.commandId) ? "after-prompt" : "standalone");
@@ -1340,6 +1395,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected abstract segmentPage(binding: CurrentBinding, cut: HistoryCut, cwd: string):
     Promise<{ entries: ChatEntry[]; before: HistoryCut | undefined } | undefined>;
   protected abstract verifiedPeekHistory(binding: Binding, cwd: string): Promise<ChatPeekSummary>;
+  protected abstract savedStepOutput(binding: Binding, cwd: string, toolUseId: string): Promise<SavedStepOutput | undefined>;
   protected abstract hasSavedPrompt(binding: Binding, cwd: string): Promise<boolean>;
   // Open or resume the agent and start the reserved turn with this text.
   protected abstract send(room: Room<R, Res>, target: Target & { text: string }, cwd: string, turn: Turn): Promise<void>;

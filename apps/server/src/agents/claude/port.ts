@@ -1,4 +1,5 @@
 import type { GetSessionMessagesOptions, Options, Query, SDKUserMessage, SessionMessage, SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { SavedStepOutput } from "../chat-core.ts";
 
 export type AuthStatus = {
   state: "signed_in" | "signed_out" | "unavailable"; label: string; hint?: string;
@@ -39,6 +40,7 @@ export interface ClaudePort {
   history: {
     info(id: string, dir: string): Promise<SDKSessionInfo | undefined>;
     messages(id: string, dir: string, range?: HistoryRange): Promise<SessionMessage[]>;
+    spilledStep?(identity: { sessionId: string; cwd: string; messageId: string; toolUseId: string }): Promise<SavedStepOutput | undefined>;
   };
 }
 

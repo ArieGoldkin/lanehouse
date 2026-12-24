@@ -3,17 +3,17 @@ import * as v from "valibot";
 import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
-import type { Binding, CurrentBinding } from "../conversation-state.ts";
+import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
 import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
 import { AppServer } from "./app-server.ts";
-import { CodexTimeline, toolEntryId } from "./timeline-map.ts";
+import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
-import { APPROVAL_QUEUE_FULL, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { APPROVAL_REFUSAL, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 
 // The Codex driver of the chat core: one app server per chat, its thread id kept as the chat's
@@ -83,16 +83,27 @@ export function diffSide(diff: string, side: "-" | "+") {
 // A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
 // oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
-function replayPage(timeline: Timeline, listed: Record<string, unknown>, page: string | null, after = -1) {
+function replayPage(timeline: Timeline, listed: Record<string, unknown>, page: string | null, after = -1,
+  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string> }) {
   const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
   const more = typeof listed.nextCursor === "string" ? 1 : 0;
   const replay = new CodexTimeline(timeline);
+  const outcomes = saved?.approvals(items.map(({ item }) => record(item).id).filter((id): id is string => typeof id === "string"));
+  const stopped = saved?.interrupted(items.map(({ turnId }) => turnId).filter((id): id is string => typeof id === "string"));
   let count = 0;
   for (let index = items.length - 1; index > after; index--) {
     const entry = items[index]!;
     timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
-    replay.item({ ...record(entry.item), completedAtMs: record(entry.item).completedAtMs ?? entry.completedAtMs },
-      typeof entry.turnId === "string" ? entry.turnId : undefined, true);
+    const item = record(entry.item);
+    const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
+    const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
+    replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs }, turnId, true,
+      !!(turnId && stopped?.has(turnId) && outcome !== "denied"));
+    if (outcome === "denied" && turnId) {
+      const id = toolEntryId(String(item.id));
+      const tool = timeline.rows.find((row) => row.id === id)?.tool;
+      if (tool) timeline.approval(id, { tool: tool.name, state: "denied", summary: tool.inputSummary }, turnId);
+    }
     count++;
   }
   timeline.historySource = undefined;
@@ -115,6 +126,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private readonly roles = new RoleNotices(this.store);
   // The app server that reads closed chats' threads for the peek.
   private reader?: { server: AppServer; ready: Promise<void>; idle?: ReturnType<typeof setTimeout> };
+  private readonly outputAnchors = new Map<string, string>();
 
   constructor(
     store: StateStore,
@@ -146,7 +158,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
-        timeline.hasSavedHistory = replayPage(timeline, listed, null) > 0;
+        timeline.hasSavedHistory = replayPage(timeline, listed, null, -1, this.savedDecisions(room.binding)) > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -164,7 +176,37 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
   }
 
+  private savedDecisions(binding: Binding) {
+    return {
+      approvals: (ids: string[]) => this.store.conversations.approvals(binding, ids),
+      interrupted: (ids: string[]) => this.store.conversations.interruptedTurns(binding.agentId, ids),
+    };
+  }
+
   // An older page of the thread's items, from the cursor the page after it gave; a closed chat shows a gap.
+  protected async savedStepOutput(binding: Binding, cwd: string, toolUseId: string) {
+    const room = this.rooms.get(binding.agentId);
+    const server = room?.runtime?.closing || !room?.runtime?.server.running ? await this.peekReader(cwd) : room.runtime.server;
+    const origin = room?.binding.nativeId === binding.nativeId ? room.timeline.origin(toolEntryId(toolUseId)) : undefined;
+    const anchor: unknown = origin && JSON.parse(origin.uuid);
+    let cursor = Array.isArray(anchor) && typeof anchor[0] === "string" ? anchor[0]
+      : this.outputAnchors.get(binding.nativeId + ":" + toolUseId);
+    const deadline = performance.now() + 3500;
+    for (let page = 0; page < 8 && performance.now() < deadline; page++) {
+      const listed = record(await server.request("thread/items/list", { threadId: binding.nativeId, sortDirection: "desc",
+        limit: HISTORY_ITEMS, ...(cursor && { cursor }) }, Math.max(1, deadline - performance.now())));
+      const item = Array.isArray(listed.data) && listed.data.map(record).map((row) => record(row.item)).find(({ id }) => id === toolUseId);
+      if (item && item.type === "commandExecution" && typeof item.aggregatedOutput === "string") {
+        return { text: item.aggregatedOutput, ...(savedCommandPartial(item.aggregatedOutput) && { partial: "provider" as const }) };
+      }
+      if (item && item.type === "fileChange" && Array.isArray(item.changes)) {
+        return { text: item.changes.map((change) => record(change).diff).filter((diff) => typeof diff === "string").join("\n") };
+      }
+      if (item || typeof listed.nextCursor !== "string" || cursor === listed.nextCursor) return;
+      cursor = listed.nextCursor;
+    }
+  }
+
   protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, _cwd: string) {
     const runtime = this.rooms.get(binding.agentId)?.runtime;
     let anchor: unknown;
@@ -176,8 +218,18 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
     const listed = await list(page);
-    if (!replayPage(timeline, listed, page, index) && typeof listed.nextCursor === "string") {
-      replayPage(timeline, await list(listed.nextCursor), listed.nextCursor);
+    const saved = this.savedDecisions(binding);
+    let outputPage = page;
+    if (!replayPage(timeline, listed, page, index, saved) && typeof listed.nextCursor === "string") {
+      outputPage = listed.nextCursor;
+      replayPage(timeline, await list(outputPage), outputPage, -1, saved);
+    }
+    if (outputPage) {
+      for (const row of timeline.rows) {
+        if (!row.tool?.omittedLines && !row.tool?.partial) continue;
+        this.outputAnchors.set(binding.nativeId + ":" + row.id.slice("tool:".length), outputPage);
+        if (this.outputAnchors.size > 512) this.outputAnchors.delete(this.outputAnchors.keys().next().value!);
+      }
     }
     return segmentTail(timeline, binding, VIEW_BYTES);
   }
@@ -270,7 +322,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return;
     }
     if (force) {
-      void this.closeInterrupted(room, runtime, turn);
+      void this.closeInterrupted(room, runtime, turn, { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps });
       return;
     }
     runtime.interrupted = true;
@@ -350,7 +402,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
     if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
-      room.timeline.notice(APPROVAL_QUEUE_FULL, turn.id);
+      room.timeline.notice(APPROVAL_REFUSAL.queueFull, turn.id);
+      room.timeline.refuseTool(toolEntryId(itemId), APPROVAL_REFUSAL.queueFull, turn.id,
+        method === "item/commandExecution/requestApproval" ? "Shell" : "Tool");
       room.revision++;
       return { decision: "decline" };
     }
@@ -389,7 +443,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID: itemId, body, resolve: answer.resolve,
       unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
       file: body.reviewable ? file : undefined };
-    if (this.hold(room, ask, turn, new AbortController().signal) !== "held") return { decision: "decline" };
+    if (this.hold(room, ask, turn, new AbortController().signal) !== "held") {
+      room.timeline.refuseTool(toolEntryId(itemId), APPROVAL_REFUSAL.unrecorded);
+      return { decision: "decline" };
+    }
     runtime.requests.set(String(requestId), ask.id);
     const result = await answer.promise.finally(() => runtime.requests.delete(String(requestId)));
     return { decision: "decision" in result ? result.decision : "decline" };
@@ -635,6 +692,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     switch (method) {
       case "turn/started":
         if (turn) {
+          runtime.map.unfinishedSteps.clear();
           // Set here too: the turn's first events can be read before the turn/start answer is.
           if (typeof record(event.turn).id === "string") runtime.codexTurn = record(event.turn).id as string;
           this.confirm(room, turn);
@@ -678,18 +736,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         this.contextUsage(room, runtime, record(event.tokenUsage), event.turnId === runtime.codexTurn ? turn : undefined);
         break;
       case "turn/completed": {
-        const ended = record(event.turn).status;
-        // A tool still running when Stop ends the turn was stopped: its row shows Failed, as a Claude row does.
-        if (ended === "interrupted" && turnId) {
-          for (const entry of room.timeline.rows) {
-            if (entry.turnId !== turnId || entry.tool?.status !== "running") continue;
-            room.timeline.toolRow(entry.id, entry.tool.name, entry.tool.inputSummary, "failed", undefined, turnId);
-          }
-        }
+        const { status: ended, id } = record(event.turn);
+        const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
+          ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
         runtime.codexTurn = undefined;
         runtime.interrupted = undefined;
         this.finish(room, ended === "completed" ? "completed" : ended === "interrupted" ? "cancelled" : "failed",
-          uncertain(), "result");
+          uncertain(), "result", undefined, stopped);
         this.advance(room);
         break;
       }

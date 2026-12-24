@@ -125,12 +125,12 @@ export class ConversationState {
       [binding.turnId, binding.commandId, binding.outcome, binding.agentId, wakeId]);
   }
 
-  finish(agentId: string, turnId: string, outcome: Exclude<ChatTurnOutcome, "running">) {
+  finish(agentId: string, turnId: string, outcome: Exclude<ChatTurnOutcome, "running">, interruptedTurnId: string | null = turnId) {
     this.db.run("UPDATE protocol_chats SET outcome = ? WHERE agent_id = ? AND turn_id = ?", [outcome, agentId, turnId]);
-    if (outcome === "cancelled") {
+    if (outcome === "cancelled" && interruptedTurnId !== null) {
       this.db.run(`INSERT OR IGNORE INTO protocol_interrupted_turns (agent_id, command_id, turn_id)
-        SELECT agent_id, command_id, turn_id FROM protocol_chats
-        WHERE agent_id = ? AND turn_id = ? AND command_id IS NOT NULL`, [agentId, turnId]);
+        SELECT agent_id, command_id, ? FROM protocol_chats
+        WHERE agent_id = ? AND turn_id = ? AND command_id IS NOT NULL`, [interruptedTurnId, agentId, turnId]);
     }
   }
 
@@ -140,6 +140,14 @@ export class ConversationState {
        WHERE agent_id = ? AND command_id IN (SELECT value FROM json_each(?))`,
     ).all(agentId, JSON.stringify(commandIds));
     return new Map(rows.map(({ commandId, turnId }) => [commandId, turnId]));
+  }
+
+  interruptedTurns(agentId: string, turnIds: string[]) {
+    const rows = this.db.query<{ turn_id: string }, [string, string]>(
+      `SELECT turn_id FROM protocol_interrupted_turns
+       WHERE agent_id = ? AND turn_id IN (SELECT value FROM json_each(?))`,
+    ).all(agentId, JSON.stringify(turnIds));
+    return new Set(rows.map(({ turn_id }) => turn_id));
   }
 
   removeRequest(id: string) {

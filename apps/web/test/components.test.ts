@@ -3909,11 +3909,11 @@ test("a finished group of steps says how long it worked", async () => {
   const done = { turn: { id, outcome: "completed" as const } };
 
   await update({ turn: { id, outcome: "running" }, entries: [step("Read", 0), step("Edit", 5, "running")] });
-  expect(label()).toBe("2 steps · Working…");
+  expect(label()).toBe("2 steps");
   await update({ ...done, entries: [step("Read", 0), step("Edit", 5), reply(42)] });
   expect(label()).toBe("Worked for 42 s · 2 steps");
   await update({ ...done, entries: [step("Read", 0), step("Edit", 5, "failed"), reply(140)] });
-  expect(label()).toBe("Worked for 2 min · 2 steps · Failed");
+  expect(label()).toBe("Worked for 2 min · 2 steps · 1 failed");
   await update({ ...done, entries: [step("Read", 0), reply(3_900)] });
   expect(label()).toBe("Worked for 1 h 5 min · 1 step");
   // The next message of the user can come much later, so it does not count.
@@ -3921,6 +3921,33 @@ test("a finished group of steps says how long it worked", async () => {
   expect(label()).toBe("Worked for 5 s · 2 steps");
   await update({ ...done, entries: [step("Read"), reply(42)] });
   expect(label()).toBe("1 step");
+});
+
+test("intermediate steps show a quiet action summary and closed details show the failure reason", async () => {
+  const { host, update } = protocolRoom();
+  const entries: ChatView["entries"] = [
+    { id: "command", turnId: id, role: "tool", text: "", streaming: false, at: stamp,
+      tool: { name: "Bash", action: "run", description: "Check the calculation", command: "check totals", status: "failed",
+        failure: { kind: "exit", reason: "Exit code 1: Different totals" }, output: "Different totals" } },
+    { id: "edit", turnId: id, role: "tool", text: "", streaming: false, at: stamp,
+      tool: { name: "Edit", action: "edit", description: "Update the calculation", status: "succeeded", fileCount: 3 } },
+    { id: "reply", turnId: id, role: "assistant", text: "Keep going.", streaming: false, at: stamp },
+  ];
+  await update({ turn: { id, outcome: "running" }, entries });
+  const group = host.querySelector<HTMLDetailsElement>(".conversation-work")!;
+  const groupSummary = group.querySelector<HTMLElement>(".work-summary")!;
+  expect(groupSummary.textContent?.replace(/\s+/gu, " ").trim()).toBe("Ran 1 command, edited 3 files · 1 failed");
+  expect(group.open).toBe(false);
+  groupSummary.click();
+  await nextTick();
+  const row = group.querySelector<HTMLDetailsElement>(".conversation-tool")!;
+  expect(row.open).toBe(false);
+  expect(row.querySelector("summary")?.textContent).toContain("Exit code 1: Different totals");
+  expect(row.querySelector("summary")?.textContent).not.toContain("check totals");
+  row.querySelector("summary")!.click();
+  await nextTick();
+  expect(row.open).toBe(true);
+  expect(row.textContent).toContain("check totals");
 });
 
 test("untouched tool groups follow the streaming default", async () => {

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, toRef, watch } from "vue";
-import { ChevronRight, Mic, MicOff, TriangleAlert } from "lucide-vue-next";
+import { ChevronRight, FileText, Globe, Mic, MicOff, Pencil, Search, Terminal, TriangleAlert } from "lucide-vue-next";
 import { CHAT_QUEUE_LIMIT, chatPromptCommandId, slashCommandTreatment, statusDescription, type ChatActivity, type ChatEntry, type ChatPermissionMode, type EffortLevel,
   type ChatQuestionReply, type ChatQuestionRequest, type ChatView, type Lane, type Session } from "@lanehouse/contracts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
 import {
   MAX_DRAFT, answerDeliveryFor, editWait, finishComposition, messageQueued, observeDraft, pendingChatPrompt, createMarkdownCache, longReply, sendMessage, shownText, takeBackText, threadRows, trackChatSend, trackRestoredEdit,
-  unconfirmedRestore, workedFor, type Draft, type DraftEdit, type ThreadRow,
+  unconfirmedRestore, workActionsLabel, workedFor, workOutcomesLabel, type Draft, type DraftEdit, type ThreadRow,
 } from "./conversation.ts";
 import { compactsAt, contextMeter } from "./context-meter.ts";
 import ContextRing from "./ContextRing.vue";
@@ -26,6 +26,7 @@ import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
 import QuestionDeck from "./QuestionDeck.vue";
 import ToolRow from "./ToolRow.vue";
+import StepOutputPanel from "./StepOutputPanel.vue";
 import UserMessage from "./UserMessage.vue";
 import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
 import { laneDescription, laneStage } from "./model.ts";
@@ -623,18 +624,30 @@ function workLive(tools: readonly ChatEntry[]) {
   return tools.some((tool) => tool.streaming || (!!turnId && (tool.turnId === turnId || !!seen?.has(tool.id))));
 }
 
-const workLabels = computed(() => new Map(rows.value.flatMap((row, index) => {
-  if (row.kind !== "work") return [];
-  const next = rows.value[index + 1];
-  const time = workLive(row.entries) ? undefined : workedFor(row.entries, next?.kind === "work" ? next.entries[0] : next?.entry);
-  const steps = row.entries.length === 1 ? "1 step" : `${row.entries.length} steps`;
-  return [[row.id, time ? `Worked for ${time} · ${steps}` : steps] as const];
-})));
+const workIcons = { run: Terminal, read: FileText, edit: Pencil, search: Search, web: Globe };
+const workLabels = computed(() => {
+  const last = new Map<string | undefined, string>();
+  for (const row of rows.value) if (row.kind === "work") last.set(row.turnId, row.id);
+  return new Map(rows.value.flatMap((row, index) => {
+    if (row.kind !== "work") return [];
+    const next = rows.value[index + 1];
+    const intermediate = workLive(row.entries) || last.get(row.turnId) !== row.id;
+    const time = intermediate ? undefined : workedFor(row.entries, next?.kind === "work" ? next.entries[0] : next?.entry);
+    const steps = row.entries.length === 1 ? "1 step" : row.entries.length + " steps";
+    const action = intermediate && workActionsLabel(row.entries);
+    const label = time ? "Worked for " + time + " · " + steps : action || steps;
+    const outcomes = workOutcomesLabel(row.entries);
+    const category = row.entries.find(({ tool }) => tool?.action)?.tool?.action;
+    const beforeReply = next?.kind === "entry" && next.entry.role === "assistant" && !row.entries.some(({ streaming }) => streaming);
+    return [[row.id, { label, outcomes, icon: action && category ? workIcons[category] : undefined,
+      timed: !!time, beforeReply }] as const];
+  }));
+});
 // The steps fold away when the turn ends; what is above and below them moves together.
 watch(liveTurnId, (turnId) => { if (!turnId) moveRows(); });
 
 function workOpen(tools: readonly ChatEntry[]) {
-  return workChoice(tools)?.open ?? workLive(tools);
+  return workChoice(tools)?.open ?? (workLive(tools) && !workLabels.value.get(tools[0]?.id ?? "")?.beforeReply);
 }
 
 function toggleWork(tools: readonly ChatEntry[]) {
@@ -653,6 +666,26 @@ function toggleTool(id: string) {
   if (openTools.value.has(id)) openTools.value.delete(id);
   else openTools.value.add(id);
 }
+
+const stepOutput = ref<{ entryId: string; title: string; watchId: string; origin: HTMLElement }>();
+function openStepOutput(entry: ChatEntry, origin: HTMLElement) {
+  const watchId = props.watchId;
+  if (!watchId || !props.live) return;
+  stepOutput.value = { entryId: entry.id, title: entry.tool?.description ?? entry.tool?.inputSummary ?? entry.tool?.name ?? "Step output",
+    watchId, origin };
+}
+function readStepOutput(offset?: number) {
+  const output = stepOutput.value;
+  return output ? props.runtime.readStepOutput(output.watchId, output.entryId, offset)
+    : Promise.reject(new Error("Saved output is unavailable."));
+}
+async function closeStepOutput() {
+  const origin = stepOutput.value?.origin;
+  stepOutput.value = undefined;
+  await nextTick();
+  (origin?.isConnected ? origin : conversation.value)?.focus({ preventScroll: true });
+}
+watch(() => props.watchId, () => { if (stepOutput.value) void closeStepOutput(); });
 
 async function copy(entry: ChatEntry) {
   try {
@@ -1087,19 +1120,19 @@ const commandStatus = computed(() => {
               :line="startLine(row.lane)" :open="row.lane.state !== 'closed'"
               :description="row.lane.state === 'closed' ? undefined : laneDescription(row.lane)" @open="emit('openLane', row.lane.sessionId)" />
           </template>
-          <details v-else-if="row.kind === 'work'" class="conversation-work" :open="workOpen(row.entries)">
+          <details v-else-if="row.kind === 'work'" class="conversation-work" :class="{ 'work-timed': workLabels.get(row.id)?.timed }"
+            :open="workOpen(row.entries)">
             <summary class="work-summary" :aria-expanded="workOpen(row.entries)" @click.prevent="toggleWork(row.entries)">
+              <component :is="workLabels.get(row.id)?.icon" v-if="workLabels.get(row.id)?.icon" :size="16" :stroke-width="1.75" aria-hidden="true" />
               <span>
-                {{ workLabels.get(row.id) }}
-                <span v-if="row.entries.some((entry) => entry.tool?.status === 'failed')" class="work-failed"> · Failed</span>
-                <span v-if="row.entries.some((entry) => entry.tool?.status === 'running')" class="work-running"> · Working…</span>
+                {{ workLabels.get(row.id)?.label }}<span v-if="workLabels.get(row.id)?.outcomes"> · {{ workLabels.get(row.id)?.outcomes }}</span>
               </span>
               <ChevronRight class="work-chevron" :size="14" :stroke-width="1.75" aria-hidden="true" />
             </summary>
             <div class="work-steps">
               <ToolRow v-for="entry in row.entries" :key="entry.id" :entry="entry" :time-label="timeLabel(entry.at)"
                 v-bind="entry.id !== row.id && fresh.has(entry.id) ? { class: 'chats-enter', 'data-enter': 'fade', 'data-fresh-id': entry.id } : {}"
-                :open="openTools.has(entry.id)" @toggle="toggleTool(entry.id)" />
+                :open="openTools.has(entry.id)" @toggle="toggleTool(entry.id)" @output="openStepOutput" />
             </div>
           </details>
           <template v-else>
@@ -1107,7 +1140,7 @@ const commandStatus = computed(() => {
               {{ row.entry.text }}
             </div>
             <ToolRow v-else-if="row.entry.role === 'tool'" :entry="row.entry" :time-label="timeLabel(row.entry.at)"
-              :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" />
+              :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" @output="openStepOutput" />
             <ConversationLane v-else-if="row.entry.report" kind="Report from lane" :id="row.entry.report.lane" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
               :description="[row.entry.report.word, row.entry.report.line].filter(Boolean).join(', ')"
@@ -1132,6 +1165,7 @@ const commandStatus = computed(() => {
         The last reply could not finish.
       </p>
     </div>
+    <StepOutputPanel v-if="stepOutput" :title="stepOutput.title" :read="readStepOutput" @close="closeStepOutput" />
     <div class="sr-only question-announcement" role="status" aria-live="polite">
       <span v-if="pendingQuestion" :key="pendingQuestion.key">{{ codex ? "Codex" : "Claude" }} asked a question.</span>
       <span v-else-if="replied" :key="replied.key">{{ replied.text }}</span>
@@ -1309,22 +1343,24 @@ const commandStatus = computed(() => {
 .conversation-entry { min-width: 0; }
 .conversation-entry[data-role="user"] { align-self: flex-end; max-width: 80%; }
 .conversation-entry:is([data-role="user"]:not(:first-child), [data-role="tool"]) { margin-block-start: var(--chats-space-12); }
-.conversation-work { min-width: 0; color: var(--muted); font-size: var(--chats-text-label); }
+.conversation-work { min-width: 0; color: var(--muted); font-size: var(--chats-text-base); }
+.work-timed { padding-block-end: 6px; border-block-end: 1px solid var(--line); }
 .work-summary {
   display: flex;
   align-items: center;
   gap: var(--chats-space-8);
-  padding-bottom: var(--chats-space-4);
-  border-bottom: 1px solid var(--line);
+  min-height: 24px;
   cursor: pointer;
 }
 .work-summary::-webkit-details-marker { display: none; }
+.work-summary > svg { flex: none; }
+.work-summary > span { min-width: 0; overflow-wrap: anywhere; }
 .work-summary:is(:hover, :focus-visible) { color: var(--text); }
 .work-chevron { transition: transform var(--d-s) var(--ease); }
 .conversation-work[open] > .work-summary .work-chevron { transform: rotate(90deg); }
-.work-steps { padding-block-start: var(--chats-space-8); }
-.work-failed { color: var(--red); }
-.work-running { color: var(--blue); }
+.work-steps { display: grid; gap: 2px; padding-block-start: 4px; }
+@media (min-width: 701px) { .conversation:has(> .step-output-panel[open]) { margin-inline-end: min(410px, 38vw); } }
+@media (max-width: 700px) { .work-summary { min-height: 40px; } }
 .conversation-empty { margin: auto; color: var(--muted); text-align: center; }
 .conversation-banner {
   display: flex;

@@ -333,6 +333,10 @@ export class CommandService {
     return this.chats(target.agentId)?.approvalDetail(target);
   }
 
+  chatStepOutput(...args: Parameters<ClaudeChats["stepOutput"]>) {
+    return this.chats(args[0].agentId)?.stepOutput(...args);
+  }
+
   chatPeek(target: { sessionId: string; agentId: string }) {
     return this.chats(target.agentId)?.peek(target);
   }

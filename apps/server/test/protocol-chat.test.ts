@@ -1751,6 +1751,118 @@ test.each(["denied", "cancelled", "ended"] as const)("a %s approval drops its to
   expect(timeline.runningToolLabel(turn)).toBe("Read");
 });
 
+test("a running step uses its description and other tools use their grounded targets", () => {
+  const timeline = new Timeline(Date.now);
+  const turn = crypto.randomUUID();
+  timeline.final({ id: "tool-message", content: [
+    { type: "tool_use", id: "shell", name: "Bash", input: { command: "check", description: "Check the totals" } },
+    { type: "tool_use", id: "read", name: "Read", input: { file_path: "src/total.ts" } },
+    { type: "tool_use", id: "grep", name: "Grep", input: { pattern: "cartTotal" } },
+  ] }, undefined, turn);
+  expect(timeline.rows.map(({ tool }) => [tool?.description, tool?.action, tool?.status])).toEqual([
+    ["Check the totals", "run", "running"], ["Read src/total.ts", "read", "running"],
+    ["Search for cartTotal", "search", "running"],
+  ]);
+});
+
+test.each([
+  ["PreToolUse:Bash hook error: [run-check /fixture/internal]: BLOCKED: protected input", "hook", "Your own hook refused this: BLOCKED: protected input"],
+  ["PreToolUse:Bash hook error: BLOCKED: protected input", "hook", "Your own hook refused this: BLOCKED: protected input"],
+  ["Exit code 1\nPreToolUse:Bash hook error: just a line in a log\nError: failed assertion\n2 tests checked", "exit", "Exit code 1: Error: failed assertion"],
+  ["PreToolUse:Read hook error: another call", "failed", "PreToolUse:Read hook error: another call"],
+  ["[Tool call interrupted: the session ended early]", "failed", "[Tool call interrupted: the session ended early]"],
+] as const)("a tool failure from %s shows a grounded reason", (content, kind, reason) => {
+  const timeline = new Timeline(Date.now);
+  timeline.final({ id: "tool-message", content: [{ type: "tool_use", id: "shell", name: "Bash" }] });
+  timeline.results([{ type: "tool_result", tool_use_id: "shell", content, is_error: true }]);
+  const tool = timeline.rows.at(-1)?.tool;
+  expect(tool?.failure).toEqual({ kind, reason });
+  expect(tool?.output).not.toContain("/fixture/internal");
+});
+
+test("only a signed-in watch can page a delivered tool result", async () => {
+  const { peer, send, target, ready } = await create();
+  const sent = send("Check a long result");
+  await peer.command(sent);
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const call = { type: "tool_use", id: "output-page", name: "Bash", input: { command: "check" } };
+  const output = "result line with café\n".repeat(900) + "End of result.";
+  const result = { type: "tool_result", tool_use_id: call.id, content: output };
+  const nativeId = query.options.sessionId!;
+  const toolMessage = { type: "assistant" as const, uuid: crypto.randomUUID(), session_id: nativeId,
+    parent_tool_use_id: null, parent_agent_id: null, message: { id: "result-call", content: [call] } };
+  const resultMessage = { ...toolMessage, uuid: crypto.randomUUID(), type: "user" as const, message: { content: [result] } };
+  query.final("result-call", call);
+  query.emit(resultMessage);
+  fake.save(nativeId, root, [
+    { ...resultMessage, uuid: prompt.uuid!, message: { content: "Check a long result" } }, toolMessage, resultMessage,
+  ]);
+  query.result();
+  const entryId = "tool:" + call.id;
+  await view(peer, (frame) => frame.entries.some((entry) => entry.id === entryId && entry.tool?.omittedLines !== undefined));
+  const ask = { type: "chat.step.output" as const, watchId: ready.watchId, requestId: crypto.randomUUID(), entryId };
+  peer.send(ask);
+  expect(await peer.take("error")).toMatchObject({ code: "FORBIDDEN" });
+
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  await page.open();
+  await page.snapshot();
+  const shown = await watch(page, target);
+  page.send(ask);
+  expect(await page.take("error")).toMatchObject({ code: "NOT_READY" });
+  page.send({ ...ask, watchId: shown.watchId, entryId: "tool:unpublished" });
+  expect(await page.take("chat.step.output.page")).toMatchObject({ state: "unavailable" });
+  let offset: number | undefined;
+  let reconstructed = "";
+  do {
+    page.send({ ...ask, watchId: shown.watchId, requestId: crypto.randomUUID(), offset });
+    const reply = await page.take("chat.step.output.page");
+    expect(reply.state).toBe("ready");
+    if (reply.state !== "ready") throw new Error("Saved output was unavailable");
+    expect(reply.text.length).toBeLessThanOrEqual(8192);
+    reconstructed = reply.text + reconstructed;
+    offset = reply.previous;
+  } while (offset !== undefined);
+  expect(reconstructed).toBe(output);
+});
+
+test("reads the last 256 KiB only from a regular file inside the matching session", async () => {
+  const { readSpilledStep } = await import("../src/agents/claude/step-output.ts");
+  const config = join(dir, "provider-config");
+  const project = join(config, "projects", root.replace(/[^a-zA-Z0-9]/gu, "-"));
+  const sessionId = crypto.randomUUID();
+  const messageId = crypto.randomUUID();
+  const toolUseId = "test-output";
+  const spill = join(project, sessionId, "tool-results");
+  await mkdir(spill, { recursive: true, mode: 0o700 });
+  const content = "Start\n" + "middle line\n".repeat(25_000) + "Last line\n";
+  const transcript = { uuid: messageId, type: "user", sessionId, cwd: root,
+    message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Preview" }] },
+    toolUseResult: { persistedOutputPath: "/elsewhere/saved.txt", persistedOutputSize: content.length, stdout: "Only the start" } };
+  await writeFile(join(project, sessionId + ".jsonl"), JSON.stringify(transcript) + "\n", { mode: 0o600 });
+  const filename = join(spill, "saved.txt");
+  await writeFile(filename, content, { mode: 0o600 });
+  const identity = { sessionId, cwd: root, messageId, toolUseId };
+  expect(await readSpilledStep(config, identity)).toMatchObject({
+    text: content.slice(-256 * 1024), partial: "limit", totalBytes: content.length,
+  });
+  expect(await readSpilledStep(config, { ...identity, toolUseId: "another" })).toBeUndefined();
+  const elsewhere = join(dir, "outside.txt");
+  await rename(filename, elsewhere);
+  await symlink(elsewhere, filename);
+  const partial = { text: "Only the start", partial: "missing", totalBytes: content.length } as const;
+  expect(await readSpilledStep(config, identity)).toEqual(partial);
+  await rm(filename);
+  await rename(spill, join(dir, "moved-results"));
+  await rename(elsewhere, join(dir, "moved-results", "saved.txt"));
+  await symlink(join(dir, "moved-results"), spill);
+  expect(await readSpilledStep(config, identity)).toEqual(partial);
+});
+
 test("a running tool remains visible after timeline eviction and clears on result or turn end", () => {
   const timeline = new Timeline(Date.now);
   const turn = crypto.randomUUID();
@@ -3525,7 +3637,8 @@ test("reports tool summaries, model and usage on the active chat", async () => {
   expect(done.turn?.usage).toEqual({ input: 20, output: 11, cacheRead: 5, cacheWrite: 3 });
   expect(done.entries.filter((entry) => entry.role === "tool")).toEqual([
     expect.objectContaining({ id: "tool:tool-1", text: '{"file_path":"<fake>"}', streaming: false,
-      tool: { name: "Read", status: "failed", inputSummary: "<fake>", output: "<script>output</script>" } }),
+      tool: { name: "Read", action: "read", description: "Read <fake>", status: "failed", inputSummary: "<fake>",
+        output: "<script>output</script>", failure: { kind: "failed", reason: "<script>output</script>" } } }),
   ]);
 });
 
