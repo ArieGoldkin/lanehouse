@@ -1,11 +1,27 @@
 import { expect, test } from "bun:test";
 import { safeParse } from "valibot";
 import {
-  AgentSchema, ClientMessageSchema, PROTOCOL_VERSION, ProjectSchema, ServerMessageSchema,
+  AgentSchema, ChatEntrySchema, ClientMessageSchema, PROTOCOL_VERSION, ProjectSchema, ServerMessageSchema,
   decodeTerminalOutput, encodeTerminalOutput,
 } from "../src/index.ts";
 
 const id = "3a63b6b7-972f-4651-a454-e007e3bfb1f0";
+
+test("step data and saved output pages accept only bounded values and no paths", () => {
+  const tool = { name: "Shell", description: "Check totals", action: "run", status: "failed",
+    failure: { kind: "exit", reason: "Exit code 1: Totals differ" }, output: "Totals differ", omittedLines: 12 };
+  const entry = { id: "tool:call", role: "tool", text: "", streaming: false, tool };
+  expect(safeParse(ChatEntrySchema, entry).success).toBe(true);
+  expect(safeParse(ChatEntrySchema, { ...entry, tool: { ...tool, description: "x".repeat(401) } }).success).toBe(false);
+  expect(safeParse(ChatEntrySchema, { ...entry, tool: { ...tool, omittedLines: -1 } }).success).toBe(false);
+  const request = { type: "chat.step.output", watchId: id, requestId: id, entryId: entry.id, offset: 8192 };
+  expect(safeParse(ClientMessageSchema, request).success).toBe(true);
+  expect(safeParse(ClientMessageSchema, { ...request, path: "outside.txt" }).success).toBe(false);
+  expect(safeParse(ClientMessageSchema, { ...request, offset: 256 * 1024 + 1 }).success).toBe(false);
+  const response = { ...request, type: "chat.step.output.page", sessionId: id, agentId: id, state: "ready", text: "Totals differ" };
+  expect(safeParse(ServerMessageSchema, response).success).toBe(true);
+  expect(safeParse(ServerMessageSchema, { ...response, text: "x".repeat(8193) }).success).toBe(false);
+});
 const agent = {
   id, sessionId: id, worktreeId: id, role: "lead", profile: "default",
   status: { value: "ready", source: "lifecycle", observedAt: "2026-12-02T12:00:00.000Z" },

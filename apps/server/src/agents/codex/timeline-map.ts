@@ -1,12 +1,11 @@
 import type { ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import type { Timeline } from "../claude/timeline.ts";
+import { exitFailure, stepCommand, stepFailure, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
 
 type ToolStatus = NonNullable<ChatEntry["tool"]>["status"];
 type Item = Record<string, unknown> & { type?: unknown; id?: unknown };
-const OUTPUT_TAIL = 4000;
 
 const text = (value: unknown) => typeof value === "string" ? value : "";
 const record = (value: unknown): Record<string, unknown> =>
@@ -23,10 +22,42 @@ export function commandText(item: Item) {
 function status(value: unknown, exitCode?: unknown): ToolStatus {
   if (value === "inProgress") return "running";
   if (value === "completed") return exitCode === undefined || exitCode === null || exitCode === 0 ? "succeeded" : "failed";
-  return value === "failed" || value === "declined" ? "failed" : "unknown";
+  return value === "failed" || value === "declined" || value === "interrupted" ? "failed" : "unknown";
 }
 
-const tail = (value: unknown) => { const all = text(value); return all.length > OUTPUT_TAIL ? "…" + all.slice(-OUTPUT_TAIL) : all; };
+export function savedCommandPartial(output: string) {
+  return /(?:^|\n)\.\.\. command output truncated for persistence \.\.\.(?=\n|$)/u.test(output)
+    || /(?:^|\n)\.\.\. \d+ bytes omitted \.\.\.(?=\n|$)/u.test(output);
+}
+
+function itemOutcome(item: Item) {
+  return typeof item.exitCode === "number" || item.status === "completed" || item.status === "declined"
+    || !!text(record(item.error).message).trim() || typeof item.success === "boolean"
+    || (item.type === "webSearch" && item.completedAtMs != null);
+}
+
+function itemFailure(item: Item, stopped: boolean, output = "") {
+  const code = item.exitCode;
+  if (typeof code === "number" && Number.isSafeInteger(code) && code !== 0) return exitFailure(code, output);
+  if (item.status === "declined") return stepFailure("refused", "The step was refused.");
+  const error = text(record(item.error).message).trim();
+  if (stopped && !itemOutcome(item)) return stepFailure("stopped", "You stopped this step.");
+  if (item.status === "interrupted") return stepFailure("failed", "The step was interrupted.");
+  if (item.status === "failed") return stepFailure("failed", error || output.trim().split(/\r?\n/u).at(-1) || "The step failed.");
+}
+
+function commandStep(item: Item, command: string, output: string): Partial<NonNullable<ChatEntry["tool"]>> {
+  const action = Array.isArray(item.commandActions) ? record(item.commandActions[0]) : {};
+  const path = stepTitle(action.path) ?? stepTitle(action.name);
+  const query = stepTitle(action.query) ?? stepTitle(action.path);
+  const description = action.type === "read" && path ? stepTitle("Read " + path)
+    : action.type === "search" && query ? stepTitle("Search for " + query)
+    : action.type === "listFiles" && path ? stepTitle("List files in " + path) : stepTitle(command);
+  return { action: action.type === "read" ? "read" : action.type === "search" ? "search" : "run",
+    description, command: stepCommand(command, 1200),
+    ...(savedCommandPartial(output) && { partial: true }),
+  };
+}
 
 // The row id of a tool item; approvals and questions link to it as their entryId.
 export const toolEntryId = (itemId: string) => `tool:${itemId}`;
@@ -34,6 +65,8 @@ export const toolEntryId = (itemId: string) => `tool:${itemId}`;
 export class CodexTimeline {
   // Message text streamed so far, by item id.
   private readonly streams = new Map<string, string>();
+  // Live steps with no provider outcome of their own, for a confirmed Stop at turn completion.
+  readonly unfinishedSteps = new Set<string>();
 
   constructor(readonly timeline: Timeline) {}
 
@@ -45,10 +78,15 @@ export class CodexTimeline {
   }
 
   // An item started or completed. `replay` items come from saved history, where user messages are shown too.
-  item(value: unknown, turnId?: string, replay = false) {
+  item(value: unknown, turnId?: string, replay = false, stopped = false) {
     const item = record(value) as Item;
     const id = typeof item.id === "string" ? item.id : undefined;
     if (!id) return;
+    if (!replay && turnId && ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(String(item.type))) {
+      const entry = toolEntryId(id);
+      if (itemOutcome(item)) this.unfinishedSteps.delete(entry);
+      else this.unfinishedSteps.add(entry);
+    }
     const at = typeof item.startedAtMs === "number" ? new Date(item.startedAtMs).toISOString() : undefined;
     switch (item.type) {
       case "userMessage": {
@@ -63,27 +101,38 @@ export class CodexTimeline {
         this.timeline.reply(id, text(item.text), false, turnId, at);
         return;
       }
-      case "commandExecution":
-        this.timeline.toolRow(toolEntryId(id), "Shell", commandText(item), status(item.status, item.exitCode),
-          item.aggregatedOutput === null || item.aggregatedOutput === undefined ? undefined : tail(item.aggregatedOutput), turnId, at);
+      case "commandExecution": {
+        const command = commandText(item);
+        const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : undefined;
+        const failure = itemFailure(item, stopped, output);
+        this.timeline.toolRow(toolEntryId(id), "Shell", command, failure ? "failed" : status(item.status, item.exitCode),
+          output, turnId, at, { ...commandStep(item, command, output ?? ""), failure });
         return;
+      }
       case "fileChange": {
         const changes = Array.isArray(item.changes) ? item.changes.map(record) : [];
-        this.timeline.toolRow(toolEntryId(id), "Edit", changes.map((change) => text(change.path)).join(", "),
-          status(item.status), changes.length ? tail(changes.map((change) => text(change.diff)).join("\n")) : undefined, turnId, at);
+        const files = [...new Set(changes.map((change) => text(change.path)).filter(Boolean))];
+        const paths = files.join(", ");
+        const failure = itemFailure(item, stopped);
+        this.timeline.toolRow(toolEntryId(id), "Edit", paths, failure ? "failed" : status(item.status),
+          changes.length ? changes.map((change) => text(change.diff)).join("\n") : undefined, turnId, at,
+          { action: "edit", description: paths ? stepTitle("Edit " + paths) : undefined, fileCount: files.length || undefined, failure });
         return;
       }
       case "mcpToolCall":
-        this.timeline.toolRow(toolEntryId(id), `${text(item.server)}.${text(item.tool)}`, undefined, status(item.status),
-          undefined, turnId, at);
+      case "dynamicToolCall": {
+        const dynamic = item.type === "dynamicToolCall";
+        const failure = itemFailure(item, stopped);
+        this.timeline.toolRow(toolEntryId(id), dynamic ? "Lanehouse" : `${text(item.server)}.${text(item.tool)}`,
+          dynamic ? text(item.tool) : undefined, failure ? "failed" : status(item.status), undefined, turnId, at, { failure });
         return;
-      case "dynamicToolCall":
-        this.timeline.toolRow(toolEntryId(id), "Lanehouse", text(item.tool), status(item.status), undefined, turnId, at);
+      }
+      case "webSearch": {
+        const failure = itemFailure(item, stopped);
+        this.timeline.toolRow(toolEntryId(id), "Web search", text(item.query), failure ? "failed" : item.completedAtMs ? "succeeded" : "running",
+          undefined, turnId, at, { action: "web", description: item.query ? stepTitle("Search for " + text(item.query)) : undefined, failure });
         return;
-      case "webSearch":
-        this.timeline.toolRow(toolEntryId(id), "Web search", text(item.query), item.completedAtMs ? "succeeded" : "running",
-          undefined, turnId, at);
-        return;
+      }
       case "contextCompaction":
         if (item.completedAtMs) this.timeline.notice("Codex compacted the conversation's context.", turnId);
         return;

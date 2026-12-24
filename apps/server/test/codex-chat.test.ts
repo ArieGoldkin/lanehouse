@@ -301,7 +301,7 @@ async function running(text: string, mode?: "bypass" | "default" | "acceptEdits"
   const { generation } = await until(view, (shown) => shown.state === "ready");
   if (mode) expect(store.write(() => chats.configure({ ...target, generation, mode })).receipt.status).toBe("applied");
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
-  return { target, chats, view };
+  return { target, chats, view, driver };
 }
 
 test.each([["acceptEdits", "plan"], ["auto", "default"]] as const)("a running Codex turn keeps %s when %s is requested", async (mode, next) => {
@@ -343,7 +343,7 @@ test("both directions of an idle Codex mode change use the same app server", asy
 
 test.each([["allow_once", "succeeded", "Made x"], ["deny", "failed", "Not allowed"]] as const)(
   "a command approval is a card; %s gives Codex its decision", async (decision, rowStatus, reply) => {
-    const { target, chats, view } = await running("approve this");
+    const { target, chats, view, driver } = await running("approve this");
     const card = (await until(view, (shown) => !!shown.approvals?.length)).approvals![0]!;
     expect(card).toMatchObject({ reviewable: true, tool: "Shell", summary: { kind: "command" } });
     expect(store.get("agent", target.agentId)?.status.value).toBe("waiting_approval");
@@ -354,6 +354,19 @@ test.each([["allow_once", "succeeded", "Made x"], ["deny", "failed", "Not allowe
     const rows = view().entries;
     expect(rows.find((row) => row.id === "tool:exec-1")?.tool).toMatchObject({ name: "Shell", inputSummary: "touch x", status: rowStatus });
     expect(rows.at(-1)?.text).toBe(reply);
+    if (decision === "deny") {
+      await chats.close();
+      // The fake sends a completion event but only writes replies to its history by default.
+      const history = Bun.file(join(dir, "fake-state.json"));
+      const recorded = await history.json() as { items: { turnId: string; item: unknown }[] };
+      recorded.items.splice(-1, 0, { turnId: recorded.items.at(-1)!.turnId, item: {
+        type: "commandExecution", id: "exec-1", command: "touch x", status: "declined",
+      } });
+      await Bun.write(history, JSON.stringify(recorded));
+      const reopened = driver();
+      const saved = await until(() => reopened.view({ ...target, watchId: "reload" }), (value) => value.state === "ready");
+      expect(saved.entries.find((row) => row.id === "tool:exec-1")?.tool?.failure?.kind).toBe("denied");
+    }
   });
 
 test("a long Codex command approval pages the exact request text", async () => {
@@ -467,6 +480,25 @@ test("older history pages follow on from the oldest entry shown, with nothing sk
   expect(texts).toEqual(items.map(({ item }) => item.text));
 });
 
+test("a saved command page identifies output cut by the app server", async () => {
+  const { target, driver } = await chat();
+  const first = driver();
+  const { generation } = await until(() => first.view({ ...target, watchId: "first" }), (value) => value.state === "ready");
+  store.write(() => first.reserve({ ...target, generation, text: "start", effort: "default" }, crypto.randomUUID())).dispatch?.();
+  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+  await first.close();
+  const output = "Beginning\n... command output truncated for persistence ...\nEnd";
+  await Bun.write(join(dir, "fake-state.json"), JSON.stringify({ turns: 1, items: [{
+    turnId: "fixture", item: { type: "commandExecution", id: "saved", command: "check", status: "completed",
+      aggregatedOutput: output },
+  }] }));
+  const chats = driver();
+  const watchId = "output";
+  await until(() => chats.view({ ...target, watchId }), (value) => value.state === "ready");
+  expect(await chats.stepOutput({ ...target, type: "chat.step.output", watchId, requestId: crypto.randomUUID(),
+    entryId: "tool:saved" })).toMatchObject({ state: "ready", partial: "provider", text: output });
+});
+
 test("the peek of a closed Codex chat reads its last reply without opening the chat", async () => {
   const { target, driver } = await chat();
   const first = driver();
@@ -513,12 +545,42 @@ test("the first message of a new Codex chat stays in its timeline when the chat 
   ]);
 });
 
-test("a command still running when Stop ends the turn shows as failed, as a Claude row does", async () => {
-  const { target, chats, view } = await running("hang sleep");
+test("a confirmed Stop is replayed only on steps without their own outcome in that turn", async () => {
+  const { target, chats, view, driver } = await running("hang sleep");
   await until(view, (shown) => shown.entries.some((entry) => entry.id === "tool:exec-sleep"));
   const turnId = store.conversations.get(target.agentId)!.turnId!;
   expect((await chats.interrupt({ ...target, generation: view().generation, turnId })).status).toBe("applied");
-  expect(view().entries.find((entry) => entry.id === "tool:exec-sleep")?.tool?.status).toBe("failed");
+  expect(view().entries.find((entry) => entry.id === "tool:exec-sleep")?.tool).toMatchObject({
+    status: "failed", failure: { kind: "stopped", reason: "You stopped this step." },
+  });
+  await chats.close();
+
+  const history = Bun.file(join(dir, "fake-state.json"));
+  const recorded = await history.json() as { items: { turnId: string; item: unknown }[] };
+  const savedTurn = recorded.items.at(-1)!.turnId;
+  const command = { type: "commandExecution", command: "sleep 60", status: "failed" };
+  recorded.items.push(
+    { turnId: savedTurn, item: { ...command, id: "exec-sleep" } },
+    { turnId: savedTurn, item: { ...command, id: "exec-exit", exitCode: 1 } },
+    { turnId: savedTurn, item: { ...command, id: "exec-done", status: "completed" } },
+    { turnId: savedTurn, item: { ...command, id: "exec-denied" } },
+    { turnId: crypto.randomUUID(), item: { ...command, id: "exec-other", status: "interrupted" } },
+  );
+  await Bun.write(history, JSON.stringify(recorded));
+  const binding = store.conversations.get(target.agentId)!;
+  expect(store.conversations.interrupted(target.agentId, [binding.commandId!]).get(binding.commandId!)).toBe(savedTurn);
+  store.write(() => {
+    store.conversations.registerApproval(binding, "exec-denied");
+    store.conversations.settleApproval(binding, "exec-denied", "denied");
+  });
+  const reopened = driver();
+  const saved = await until(() => reopened.view({ ...target, watchId: "reload" }), (value) => value.state === "ready");
+  const tool = (id: string) => saved.entries.find((row) => row.id === `tool:${id}`)?.tool;
+  expect(tool("exec-sleep")?.failure).toEqual({ kind: "stopped", reason: "You stopped this step." });
+  expect(tool("exec-exit")?.failure?.kind).toBe("exit");
+  expect(tool("exec-done")).toMatchObject({ status: "succeeded", failure: undefined });
+  expect(tool("exec-denied")?.failure?.kind).toBe("denied");
+  expect(tool("exec-other")?.failure).toEqual({ kind: "failed", reason: "The step was interrupted." });
 });
 
 test("a send keeps the mode it was accepted in, though the mode changes while the workspace check runs", async () => {

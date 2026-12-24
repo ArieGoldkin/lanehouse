@@ -48,6 +48,36 @@ test("file changes, MCP calls, web searches and Lanehouse tools are rows; reason
   ]);
 });
 
+test("failed edits and tool calls retain a visible reason and edits count their files", () => {
+  const { timeline, codex } = fresh();
+  codex.item({ type: "fileChange", id: "edit", status: "failed", changes: [
+    { path: "a.ts" }, { path: "b.ts" }, { path: "a.ts" }, { path: "c.ts" },
+  ] });
+  codex.item({ type: "mcpToolCall", id: "connector", server: "docs", tool: "search", status: "failed",
+    error: { message: "Connection lost" } });
+  codex.item({ type: "dynamicToolCall", id: "dynamic", tool: "lane_read", status: "failed" });
+  expect(timeline.rows.map(({ tool }) => tool?.failure)).toEqual([
+    { kind: "failed", reason: "The step failed." },
+    { kind: "failed", reason: "Connection lost" },
+    { kind: "failed", reason: "The step failed." },
+  ]);
+  expect(timeline.rows[0]?.tool).toMatchObject({ action: "edit", fileCount: 3 });
+});
+
+test("live Stop replaces a bare failure only after confirmation and preserves completed outcomes", () => {
+  const { timeline, codex } = fresh();
+  const turnId = "turn-1";
+  const item = { type: "commandExecution", command: "sleep 60" };
+  codex.item({ ...item, id: "sleep", status: "inProgress" }, turnId);
+  codex.item({ ...item, id: "sleep", status: "failed" }, turnId);
+  codex.item({ ...item, id: "exit", status: "failed", exitCode: 1 }, turnId);
+  codex.item({ ...item, id: "done", status: "completed" }, turnId);
+  codex.item({ type: "mcpToolCall", id: "connector", status: "failed", error: { message: "Connection lost" } }, turnId);
+  expect(timeline.rows[0]?.tool?.failure?.kind).toBe("failed");
+  timeline.stopTools(turnId, codex.unfinishedSteps);
+  expect(timeline.rows.map(({ tool }) => tool?.failure?.kind)).toEqual(["stopped", "exit", undefined, "failed"]);
+});
+
 test("user messages show only in a replay; reroutes, errors and compaction are notices", () => {
   const { timeline, codex } = fresh();
   const user = { type: "userMessage", id: "u1", content: [{ type: "text", text: "hello", text_elements: [] }] };
@@ -67,6 +97,39 @@ test("user messages show only in a replay; reroutes, errors and compaction are n
 
 test("commandText falls back to the raw command and keeps ordinary comments", () => {
   expect(commandText({ command: "echo hi # not a marker" })).toBe("echo hi # not a marker");
+});
+
+test("a long Codex command marks the end of its bounded excerpt", () => {
+  const { timeline, codex } = fresh();
+  codex.item({ type: "commandExecution", id: "long", command: "echo " + "x".repeat(2000), status: "completed" });
+  const command = timeline.rows.at(-1)?.tool?.command;
+  expect(command).toHaveLength(1200);
+  expect(command?.endsWith("…")).toBe(true);
+});
+
+test("a parsed command keeps the provider target, exit and output tail in live and saved steps", () => {
+  const { timeline, codex } = fresh();
+  const replay = fresh();
+  const item = { type: "commandExecution", id: "exec-step", command: "cat src/total.ts",
+    commandActions: [{ type: "read", command: "cat src/total.ts", name: "total.ts", path: "src/total.ts" }] };
+  codex.item({ ...item, status: "inProgress" }, "turn-1");
+  expect(timeline.rows.at(-1)?.tool).toMatchObject({ description: "Read src/total.ts", action: "read", status: "running" });
+  const result = { ...item, status: "completed", exitCode: 1,
+    aggregatedOutput: "Unimportant heading\n".repeat(150) + "Error: File moved\n" };
+  codex.item(result, "turn-1");
+  replay.codex.item(result, "turn-1", true);
+  const tool = timeline.rows.at(-1)?.tool;
+  expect(tool).toMatchObject({ command: item.command, failure: { kind: "exit", reason: "Exit code 1: Error: File moved" } });
+  expect(tool?.omittedLines).toBeGreaterThan(0);
+  expect(tool?.output?.endsWith("Error: File moved\n")).toBe(true);
+  expect(replay.timeline.rows.at(-1)?.tool).toEqual(tool);
+});
+
+test("a provider omission is recorded even when the remaining Codex text fits inline", () => {
+  const { timeline, codex } = fresh();
+  codex.item({ type: "commandExecution", id: "clipped", command: "check", status: "completed",
+    aggregatedOutput: "begin\n... command output truncated for persistence ...\nend" }, "turn-1", true);
+  expect(timeline.rows.at(-1)?.tool).toMatchObject({ partial: true, output: expect.stringContaining("end") });
 });
 
 test("a request Codex's own review decided marks its row as reviewed automatically", () => {

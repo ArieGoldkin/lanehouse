@@ -1089,6 +1089,44 @@ test("scopes detail responses to the exact approval page, separately from histor
   runtime.stop();
 });
 
+test("step output accepts only its matching page and discards a retired watch", async () => {
+  const { runtime, open } = harness();
+  const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };
+  const unwatch = runtime.watchChat(target, () => {});
+  await runtime.start("pair-code");
+  const socket = open([{ id: "conversation", label: "Chat" }]);
+  snapshot(socket, 0);
+  for (let index = 0; index < 12; index++) await Promise.resolve();
+  const watch = socket.sent.find((frame) => frame.type === "chat.watch")!;
+  const result = runtime.readStepOutput(watch.watchId, "tool:step");
+  const request = socket.sent.at(-1);
+  if (request?.type !== "chat.step.output") throw new Error("No output request");
+  const page = { ...target, ...request, type: "chat.step.output.page", state: "ready", text: "Saved output" } as const;
+  socket.push({ ...page, requestId: crypto.randomUUID(), text: "Wrong request" }, page);
+  expect(await result).toEqual(page);
+  const first = runtime.readStepOutput(watch.watchId, "tool:first");
+  const firstRequest = socket.sent.at(-1);
+  if (firstRequest?.type !== "chat.step.output") throw new Error("No first request");
+  const lifetime = new AbortController();
+  const abandoned = runtime.readStepOutput(watch.watchId, "tool:abandoned", undefined, lifetime.signal);
+  void abandoned.catch(() => undefined);
+  lifetime.abort();
+  const second = runtime.readStepOutput(watch.watchId, "tool:second");
+  void second.catch(() => undefined);
+  expect(socket.sent.at(-1)).toEqual(firstRequest);
+  socket.push({ ...page, ...firstRequest, type: "chat.step.output.page" });
+  await first;
+  await expect(abandoned).rejects.toThrow();
+  const secondRequest = socket.sent.at(-1);
+  expect(secondRequest).toMatchObject({ entryId: "tool:second" });
+  socket.push({ ...page, ...secondRequest, type: "chat.step.output.page" });
+  expect(await second).toMatchObject({ entryId: "tool:second", state: "ready" });
+  const retired = runtime.readStepOutput(watch.watchId, "tool:step", 8);
+  unwatch();
+  await expect(retired).rejects.toThrow();
+  runtime.stop();
+});
+
 test("approval decision commands carry the current launch, and retired watches drop detail reads", async () => {
   const { runtime, open } = harness();
   const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };

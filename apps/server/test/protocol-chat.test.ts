@@ -11,7 +11,7 @@ import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { SDKResultError } from "@anthropic-ai/claude-agent-sdk";
 import { CHAT_MODEL_LIMIT, PROTOCOL_VERSION, type ChatSettings, type ClientMessage, type ServerMessage } from "../../../packages/contracts/src/index.ts";
-import { projectHistory, Timeline } from "../src/agents/claude/timeline.ts";
+import { projectHistory, readStepResult, spilledOutput, Timeline } from "../src/agents/claude/timeline.ts";
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 import { providerModels, selectedProviderModel, WorkspaceCommandCatalog } from "../src/agents/claude/command-catalog.ts";
 import { projectChats } from "../../web/src/chats/model.ts";
@@ -1751,6 +1751,255 @@ test.each(["denied", "cancelled", "ended"] as const)("a %s approval drops its to
   expect(timeline.runningToolLabel(turn)).toBe("Read");
 });
 
+test("a running step uses its description and other tools use their grounded targets", () => {
+  const timeline = new Timeline(Date.now);
+  const turn = crypto.randomUUID();
+  timeline.final({ id: "tool-message", content: [
+    { type: "tool_use", id: "shell", name: "Bash", input: { command: "check", description: "Check the totals" } },
+    { type: "tool_use", id: "read", name: "Read", input: { file_path: "src/total.ts" } },
+    { type: "tool_use", id: "grep", name: "Grep", input: { pattern: "cartTotal" } },
+  ] }, undefined, turn);
+  expect(timeline.rows.map(({ tool }) => [tool?.description, tool?.action, tool?.status])).toEqual([
+    ["Check the totals", "run", "running"], ["Read src/total.ts", "read", "running"],
+    ["Search for cartTotal", "search", "running"],
+  ]);
+});
+
+test("approval-enabled Bash steps retain a bounded command before, during and after approval", () => {
+  const timeline = new Timeline(Date.now);
+  const turn = crypto.randomUUID();
+  timeline.approvalTurn = turn;
+  const input = { command: "echo " + "x".repeat(800), description: "Check a long command" };
+  const call = { type: "tool_use", id: "shell", name: "Bash", input };
+  timeline.final({ id: "tool-message", content: [call] }, undefined, turn);
+  const excerpt = input.command.slice(0, 399) + "…";
+  expect(timeline.rows.at(-1)?.tool).toMatchObject({ description: input.description, command: excerpt });
+  for (const state of ["pending", "allowed"] as const) {
+    timeline.approval("tool:shell", { tool: "Bash", state, summary: input.command.slice(0, 400), shortened: true }, turn);
+    expect(timeline.rows.at(-1)?.tool?.command).toBe(excerpt);
+  }
+  timeline.final({ id: "unlabelled", content: [{ ...call, id: "title", input: { command: "echo \u202etext" } }] }, undefined, turn);
+  expect(timeline.rows.at(-1)?.tool?.description).toBe("echo text");
+});
+
+const legacyModeRefusal = "This mode cannot approve the tool. Ask the user to switch this chat to Full access.";
+test.each([
+  ["PreToolUse:Bash hook error: [run-check /fixture/internal]: BLOCKED: protected input", "hook", "Your own hook refused this: BLOCKED: protected input"],
+  ["PreToolUse:Bash hook error: [run-check ]: /fixture/internal]: BLOCKED: protected input", "hook", "Your own hook refused this: BLOCKED: protected input"],
+  ["PreToolUse:Bash hook error: BLOCKED: protected input", "hook", "Your own hook refused this: BLOCKED: protected input"],
+  ["Exit code 1\nPreToolUse:Bash hook error: just a line in a log\nError: failed assertion\n2 tests checked", "exit", "Exit code 1: Error: failed assertion"],
+  ["PreToolUse:Read hook error: another call", "failed", "PreToolUse:Read hook error: another call"],
+  ["[Tool call interrupted: the session ended early]", "failed", "[Tool call interrupted: the session ended early]"],
+  [legacyModeRefusal, "failed", legacyModeRefusal],
+] as const)("a tool failure from %s shows a grounded reason", (content, kind, reason) => {
+  const timeline = new Timeline(Date.now);
+  timeline.final({ id: "tool-message", content: [{ type: "tool_use", id: "shell", name: "Bash" }] });
+  timeline.results([{ type: "tool_result", tool_use_id: "shell", content, is_error: true }]);
+  const tool = timeline.rows.at(-1)?.tool;
+  expect(tool?.failure).toEqual({ kind, reason });
+  expect(tool?.output).not.toContain("/fixture/internal");
+});
+
+test.each([
+  ["characters", "", "Checked refere", "Exit code 3"],
+  ["lines", "Error: could not read notes.md\n", "Checked refere", "Exit code 3: Error: could not read notes.md"],
+  ["characters", "", "Error: Checked refere", "Exit code 3"],
+] as const)("a cut Claude exit does not use the last line (%s, %s, %s)", (unit, early, tail, reason) => {
+  const timeline = new Timeline(Date.now);
+  timeline.final({ id: "tool-message", content: [{ type: "tool_use", id: "shell", name: "Bash" }] });
+  const body = "Checked reference\n".repeat(280);
+  timeline.results([{ type: "tool_result", tool_use_id: "shell", is_error: true,
+    content: `Exit code 3\n${early}${body}\n\n... [20012 ${unit} truncated] ...\n\n${body}${tail}` }]);
+  expect(timeline.rows.at(-1)?.tool).toMatchObject({ partial: true, failure: { kind: "exit", reason } });
+});
+
+test("Claude file steps use chat-relative titles live and after reload and keep useful read arguments", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send("Inspect files"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const outside = root + "-other/notes.md";
+  const nativeId = query.options.sessionId!;
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const tools = { ...base, type: "assistant" as const, uuid: crypto.randomUUID(), message: { id: "files", content: [
+    { type: "tool_use", id: "notes", name: "Read", input: { file_path: join(root, "notes.md") } },
+    { type: "tool_use", id: "limited", name: "Read", input: { file_path: join(root, "sub/file.md"), offset: 2 } },
+    { type: "tool_use", id: "write", name: "Write", input: { file_path: join(root, "sub/new.md"), content: "new" } },
+    { type: "tool_use", id: "edit", name: "Edit", input: { file_path: join(root, "sub/file.md") } },
+    { type: "tool_use", id: "outside", name: "Read", input: { file_path: outside } },
+  ] } };
+  const results = { ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: [
+    { type: "tool_result", tool_use_id: "notes", content: "Original file output" },
+  ] } };
+  query.emit(tools);
+  query.emit(results);
+  query.result();
+  const live = await view(peer, (frame) => frame.turn?.outcome === "completed");
+  fake.save(nativeId, root, [{ ...results, uuid: prompt.uuid!, message: prompt.message }, tools, results]);
+  await launch.stop();
+  await start();
+  const reopened = await watch((await connect()).peer, target);
+  for (const frame of [live, reopened]) {
+    const step = (id: string) => frame.entries.find((entry) => entry.id === "tool:" + id);
+    expect(step("notes")).toMatchObject({ text: "", tool: { description: "Read notes.md", output: "Original file output" } });
+    expect(step("limited")).toMatchObject({ text: '{"offset":2}', tool: { description: "Read sub/file.md" } });
+    expect(step("write")?.tool?.description).toBe("Write sub/new.md");
+    expect(step("edit")?.tool?.description).toBe("Edit sub/file.md");
+    expect(step("outside")).toMatchObject({ text: "", tool: { description: "Read " + outside } });
+  }
+});
+
+test("a long hook command is discarded without exposing a partial first line", () => {
+  const timeline = new Timeline(Date.now);
+  timeline.final({ id: "tool-message", content: [{ type: "tool_use", id: "call", name: "mcp__my-server__run" }] });
+  timeline.results([{ type: "tool_result", tool_use_id: "call", is_error: true,
+    content: "PreToolUse:mcp__my-server__run hook error: [" + "]: /fixture/internal ".repeat(4_000) + "]: BLOCKED" }]);
+  expect(timeline.rows.at(-1)?.tool).toMatchObject({ output: "The hook blocked this step.", failure: { kind: "hook" } });
+});
+
+test("saved hook output uses the actual tool name to discard the command before the last delimiter", async () => {
+  const nativeId = crypto.randomUUID();
+  const name = "mcp__my-server__run";
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const printed = "Blocked: " + "a".repeat(1500);
+  fake.save(nativeId, root, [
+    { ...base, type: "assistant", uuid: crypto.randomUUID(), message: { id: "call", content: [{ type: "tool_use", id: "hook", name }] } },
+    { ...base, type: "user", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_result", tool_use_id: "hook",
+      is_error: true, content: `PreToolUse:${name} hook error: [run ]: /fixture/internal]: ${printed}` }] } },
+  ]);
+  expect(await readStepResult(fake, { agentId: crypto.randomUUID(), nativeId, delivered: 1, stopped: 0, stopReason: null,
+    commandId: null, turnId: null, outcome: null }, root, "hook")).toEqual({ text: printed });
+});
+
+test("Claude's marked spill tail uses the installed marker", () => {
+  expect(spilledOutput("Preview", { persistedOutputPath: "saved.txt", stdoutHoldsOutputEnd: true,
+    stdout: "Start\n[… output cut here; the full output was saved to a file …]\nEnd" })?.tail).toBe("End");
+});
+
+test("only a signed-in watch can page a delivered tool result", async () => {
+  const { peer, send, target, ready } = await create();
+  const sent = send("Check a long result");
+  await peer.command(sent);
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const call = { type: "tool_use", id: "output-page", name: "Bash", input: { command: "check" } };
+  const output = "result line with café\n".repeat(900) + "End of result.";
+  const result = { type: "tool_result", tool_use_id: call.id, content: output };
+  const nativeId = query.options.sessionId!;
+  const toolMessage = { type: "assistant" as const, uuid: crypto.randomUUID(), session_id: nativeId,
+    parent_tool_use_id: null, parent_agent_id: null, message: { id: "result-call", content: [call] } };
+  const resultMessage = { ...toolMessage, uuid: crypto.randomUUID(), type: "user" as const, message: { content: [result] } };
+  query.final("result-call", call);
+  query.emit(resultMessage);
+  fake.save(nativeId, root, [
+    { ...resultMessage, uuid: prompt.uuid!, message: { content: "Check a long result" } }, toolMessage, resultMessage,
+  ]);
+  query.result();
+  const entryId = "tool:" + call.id;
+  await view(peer, (frame) => frame.entries.some((entry) => entry.id === entryId && entry.tool?.omittedLines !== undefined));
+  const ask = { type: "chat.step.output" as const, watchId: ready.watchId, requestId: crypto.randomUUID(), entryId };
+  peer.send(ask);
+  expect(await peer.take("error")).toMatchObject({ code: "FORBIDDEN" });
+
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  await page.open();
+  await page.snapshot();
+  const shown = await watch(page, target);
+  page.send(ask);
+  expect(await page.take("error")).toMatchObject({ code: "NOT_READY" });
+  page.send({ ...ask, watchId: shown.watchId, entryId: "tool:unpublished" });
+  expect(await page.take("chat.step.output.page")).toMatchObject({ state: "unavailable" });
+  let offset: number | undefined;
+  let reconstructed = "";
+  do {
+    page.send({ ...ask, watchId: shown.watchId, requestId: crypto.randomUUID(), offset });
+    const reply = await page.take("chat.step.output.page");
+    expect(reply.state).toBe("ready");
+    if (reply.state !== "ready") throw new Error("Saved output was unavailable");
+    expect(reply.text.length).toBeLessThanOrEqual(8192);
+    reconstructed = reply.text + reconstructed;
+    offset = reply.previous;
+  } while (offset !== undefined);
+  expect(reconstructed).toBe(output);
+});
+
+test.each(["characters", "lines"])("Claude output with a %s truncation marker remains partial in the row and panel", async (unit) => {
+  const { peer, send, target } = await create();
+  await peer.command(send("Check retained output"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const call = { type: "tool_use", id: "partial-output", name: "Bash", input: { command: "check" } };
+  const output = `First line\n[2000 ${unit} truncated]\nmore\noutput\nLast line`;
+  const result = { type: "tool_result", tool_use_id: call.id, is_error: unit === "characters", content: output };
+  const nativeId = query.options.sessionId!;
+  const toolMessage = { type: "assistant" as const, uuid: crypto.randomUUID(), session_id: nativeId,
+    parent_tool_use_id: null, parent_agent_id: null, message: { id: "call", content: [call] } };
+  const resultMessage = { ...toolMessage, uuid: crypto.randomUUID(), type: "user" as const, message: { content: [result] } };
+  query.emit(toolMessage);
+  query.emit(resultMessage);
+  fake.save(nativeId, root, [{ ...resultMessage, uuid: prompt.uuid!, message: prompt.message }, toolMessage, resultMessage]);
+  query.result();
+  const entryId = "tool:" + call.id;
+  const finished = await view(peer, (frame) => frame.turn?.outcome === "completed");
+  const tool = finished.entries.find(({ id }) => id === entryId)?.tool;
+  expect(tool?.partial).toBe(true);
+  expect(tool?.omittedLines).toBeUndefined();
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  await page.open();
+  await page.snapshot();
+  const shown = await watch(page, target);
+  page.send({ type: "chat.step.output", watchId: shown.watchId, requestId: crypto.randomUUID(), entryId });
+  expect(await page.take("chat.step.output.page")).toMatchObject({ state: "ready", text: output, partial: "provider" });
+});
+
+test("reads the last 256 KiB only from a regular file inside the matching session", async () => {
+  const { readSpilledStep } = await import("../src/agents/claude/step-output.ts");
+  const config = join(dir, "provider-config");
+  const project = join(config, "projects", root.replace(/[^a-zA-Z0-9]/gu, "-"));
+  const sessionId = crypto.randomUUID();
+  const messageId = crypto.randomUUID();
+  const toolUseId = "test-output";
+  const spill = join(project, sessionId, "tool-results");
+  await mkdir(spill, { recursive: true, mode: 0o700 });
+  const content = "Start\n" + "middle line\n".repeat(25_000) + "Last line\n";
+  const transcript = { uuid: messageId, type: "user", sessionId, cwd: root,
+    message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Preview" }] },
+    toolUseResult: { persistedOutputPath: "/elsewhere/saved.txt", persistedOutputSize: content.length, stdout: "Only the start" } };
+  await writeFile(join(project, sessionId + ".jsonl"), JSON.stringify(transcript) + "\n", { mode: 0o600 });
+  const filename = join(spill, "saved.txt");
+  await writeFile(filename, content, { mode: 0o600 });
+  const identity = { sessionId, cwd: root, messageId, toolUseId };
+  expect(await readSpilledStep(config, identity)).toMatchObject({
+    text: content.slice(-256 * 1024), partial: "limit", totalBytes: content.length,
+  });
+  expect(await readSpilledStep(config, { ...identity, toolUseId: "another" })).toBeUndefined();
+  const full = "a".repeat(34_080);
+  const wrapper = "<persisted-output>\nOutput too large (33.3 KB)\nFull output saved to: /elsewhere/saved.txt\n</persisted-output>";
+  await writeFile(filename, full, { mode: 0o600 });
+  await writeFile(join(project, sessionId + ".jsonl"), JSON.stringify({ ...transcript,
+    message: { content: [{ ...transcript.message.content[0], content: wrapper }] }, toolUseResult: {} }) + "\n");
+  expect(await readSpilledStep(config, identity)).toMatchObject({ text: full, totalBytes: full.length, partial: undefined });
+  await writeFile(join(project, sessionId + ".jsonl"), JSON.stringify(transcript) + "\n");
+  const elsewhere = join(dir, "outside.txt");
+  await rename(filename, elsewhere);
+  await symlink(elsewhere, filename);
+  const partial = { text: "Only the start", partial: "missing", totalBytes: content.length } as const;
+  expect(await readSpilledStep(config, identity)).toEqual(partial);
+  await rm(filename);
+  await rename(spill, join(dir, "moved-results"));
+  await rename(elsewhere, join(dir, "moved-results", "saved.txt"));
+  await symlink(join(dir, "moved-results"), spill);
+  expect(await readSpilledStep(config, identity)).toEqual(partial);
+});
+
 test("a running tool remains visible after timeline eviction and clears on result or turn end", () => {
   const timeline = new Timeline(Date.now);
   const turn = crypto.randomUUID();
@@ -2042,7 +2291,7 @@ test("pending and settled approvals keep input out of state, roster, receipts an
       text: "", tool: { name: "Write", inputSummary: allowedWrite.file_path },
     });
     expect(previews.entries.find(({ id }) => id === readId)).toMatchObject({
-      text: JSON.stringify(read), tool: { name: "Read", inputSummary: read.file_path },
+      text: '{"offset":3}', tool: { name: "Read", inputSummary: read.file_path },
     });
     const calls = [["Write", allowedWrite, "allow_once"], ["Write", deniedWrite, "deny"], ["Bash", bash, "deny"]] as const;
     const requestTool = (tool: string, input: Record<string, unknown>, toolUseID: string, signal = new AbortController().signal) => {
@@ -3524,8 +3773,9 @@ test("reports tool summaries, model and usage on the active chat", async () => {
   expect(query.contextRequests).toEqual([{ detail: "summary" }]);
   expect(done.turn?.usage).toEqual({ input: 20, output: 11, cacheRead: 5, cacheWrite: 3 });
   expect(done.entries.filter((entry) => entry.role === "tool")).toEqual([
-    expect.objectContaining({ id: "tool:tool-1", text: '{"file_path":"<fake>"}', streaming: false,
-      tool: { name: "Read", status: "failed", inputSummary: "<fake>", output: "<script>output</script>" } }),
+    expect.objectContaining({ id: "tool:tool-1", text: "", streaming: false,
+      tool: { name: "Read", action: "read", description: "Read <fake>", status: "failed", inputSummary: "<fake>",
+        output: "<script>output</script>", failure: { kind: "failed", reason: "<script>output</script>" } } }),
   ]);
 });
 
@@ -3749,6 +3999,77 @@ test("projects a terminal-side tool interrupt once and keeps an ordinary reply w
     ["user", "Quote the placeholder"],
     ["assistant", "No response requested."],
   ]);
+});
+
+test("Claude Stop labels aborted and unanswered steps live and after reload, and keeps successes", async () => {
+  const { peer, send, target, welcome } = await create();
+  const draft = send("Run the checks");
+  const sent = await peer.command({ ...draft, args: { ...draft.args, approvals: true } });
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const nativeId = query.options.sessionId!;
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const tool = (id: string) => ({ type: "tool_use", name: "Bash", id, input: { command: "check " + id } });
+  const tools = { ...base, type: "assistant" as const, uuid: crypto.randomUUID(),
+    message: { id: "calls", content: ["done", "denial-text", "aborted", "waiting", "card", "denied-card"].map(tool) } };
+  const result = (id: string, content: string, failed = true) => ({ type: "tool_result", tool_use_id: id, content, is_error: failed });
+  const results = { ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: [
+    result("done", "Command was aborted before completion", false),
+    result("denial-text", "The user doesn't want to proceed with this tool use. The tool use was Bash\nSTOP what you are doing"),
+    result("aborted", "Command was aborted before completion"),
+    result("card", "The tool approval ended before the user answered."),
+    result("denied-card", "The user declined this tool call."),
+  ] } };
+  query.emit(tools);
+  const approval = query.options.canUseTool!("Bash", tool("card").input, {
+    signal: new AbortController().signal, toolUseID: "card", requestId: crypto.randomUUID(),
+  });
+  const deny = query.options.canUseTool!("Bash", tool("denied-card").input, {
+    signal: new AbortController().signal, toolUseID: "denied-card", requestId: crypto.randomUUID(),
+  });
+  const pending = await view(peer, (frame) => frame.approvals?.length === 2);
+  const denied = pending.approvals!.find(({ entryId }) => entryId === "tool:denied-card")!;
+  expect(await peer.command({ ...command("approval.decide", { ...target, generation: pending.generation,
+    requestId: denied.id, revision: denied.revision, decision: "deny" }), serverLaunchId: welcome.serverLaunchId }))
+    .toMatchObject({ status: "applied" });
+  expect(await deny).toMatchObject({ behavior: "deny" });
+  const stop = peer.command({ ...command("chat.interrupt", { ...target, generation: draft.args.generation,
+    turnId: sent.result!.turnId! }), serverLaunchId: welcome.serverLaunchId });
+  await view(peer, (frame) => frame.interrupt === "stopping");
+  expect(await approval).toMatchObject({ behavior: "deny" });
+  query.emit(results);
+  query.emit({ type: "result", subtype: "success", terminal_reason: "aborted_tools" });
+  expect(await stop).toMatchObject({ status: "applied" });
+  const live = await view(peer, (frame) => frame.turn?.outcome === "cancelled");
+  const promptFrame = { ...results, uuid: prompt.uuid!, message: prompt.message };
+  const marker = { ...results, uuid: crypto.randomUUID(), message: { content: "[Request interrupted by user for tool use]" } };
+  fake.save(nativeId, root, [promptFrame, tools, results, marker]);
+  await launch.stop();
+  await start();
+  const reloaded = await watch((await connect()).peer, target);
+  for (const frame of [live, reloaded]) {
+    const step = (id: string) => frame.entries.find((entry) => entry.id === "tool:" + id)?.tool;
+    expect(step("done")).toMatchObject({ status: "succeeded", output: "Command was aborted before completion" });
+    for (const id of ["denial-text", "aborted", "waiting", "card"]) {
+      expect(step(id)?.failure).toEqual({ kind: "stopped", reason: "You stopped this step." });
+      expect(step(id)?.output).toBeUndefined();
+    }
+    expect(step("denied-card")?.failure?.kind).toBe("denied");
+    expect(step("denied-card")?.output).toBeUndefined();
+    expect(step("card")?.command).toBe("check card");
+  }
+  const binding = { agentId: target.agentId, nativeId, stopped: 0, stopReason: null, delivered: 1,
+    commandId: prompt.uuid!, turnId: sent.result!.turnId!, outcome: "cancelled" as const };
+  for (const id of ["denial-text", "aborted", "denied-card"]) {
+    expect(await readStepResult(fake, binding, root, id)).toBeUndefined();
+  }
+  const withoutMarker = projectHistory([promptFrame, tools, results], 0, binding,
+    Date.now, () => new Map([[prompt.uuid!, sent.result!.turnId!]]));
+  const plain = withoutMarker.rows.find(({ id }) => id === "tool:denial-text")?.tool;
+  expect(plain?.failure?.reason).toBe("The step was interrupted.");
+  expect(plain?.output).toBeUndefined();
 });
 
 test("pages behind a stable saved anchor and reports a gap if that anchor changed", async () => {

@@ -19,14 +19,14 @@ import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
 import { chatPermissionMode, sdkPermissionMode } from "./settings.ts";
-import { APPROVAL_BYTES, APPROVAL_ENDED, APPROVAL_QUEUE_FULL, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
+import { APPROVAL_BYTES, APPROVAL_REFUSAL, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent, approvalToolName,
   fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
 import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName } from "./compatibility.ts";
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
-import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
+import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
 const WARM_SLOTS = 4;
 // Chats waiting on a question leave the warm slots; this ceiling bounds all live children.
@@ -87,7 +87,6 @@ const effortUnlisted = (level: EffortLevel) => `Claude's model list has not load
 const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
 const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
 const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
-const APPROVAL_TOO_LARGE = "This tool request is too large to approve here.";
 const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Ask the user to switch this chat to Full access if the task can continue there.";
 const ASK_ENDED = "The question was withdrawn before the user answered.";
 type CommandWatch = Target & { watchId: string };
@@ -252,7 +251,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   protected endResult(ask: Ask, state: AskState): PermissionResult {
     return state === "declined" ? { behavior: "deny", message: DECLINED }
-      : ask.kind === "approval" ? { behavior: "deny", message: APPROVAL_ENDED, toolUseID: ask.toolUseID, interrupt: true }
+      : ask.kind === "approval" ? { behavior: "deny", message: APPROVAL_REFUSAL.ended, toolUseID: ask.toolUseID, interrupt: true }
       : { behavior: "deny", message: ASK_ENDED, interrupt: true };
   }
 
@@ -350,6 +349,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return { state: "unavailable", reason: "HISTORY_UNAVAILABLE" };
   }
 
+  protected savedStepOutput(binding: Binding, cwd: string, toolUseId: string) {
+    return readStepResult(this.port, binding, cwd, toolUseId);
+  }
+
   protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, cwd: string) {
     if (cut.boundary) {
       const boundary = segmentBoundary(binding);
@@ -372,7 +375,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const page = projectHistory(saved, start, binding, this.clock.now,
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
         (ids) => this.store.conversations.approvals(binding, ids),
-        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key));
+        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding), cwd);
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);
@@ -867,7 +870,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       room.state = "ready";
       room.loading = Promise.resolve();
       if (archive) room.previous = { binding: old, timeline: saved?.hasSavedHistory ? saved : undefined };
-      room.timeline = new Timeline(this.clock.now);
+      room.timeline = new Timeline(this.clock.now, undefined, cwd);
       room.timeline.user(turn.commandId, target.text, turn.id, turn.startedAt, true);
       room.revision++;
     });
@@ -876,7 +879,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private readSegment(binding: Binding, cwd: string) {
     return readHistory(this.port, binding, cwd, this.clock.now,
       (ids) => this.store.conversations.interrupted(binding.agentId, ids),
-      (ids) => this.store.conversations.approvals(binding, ids));
+      (ids) => this.store.conversations.approvals(binding, ids), this.plainStop(binding));
+  }
+
+  private plainStop(binding: Binding) {
+    const lane = !!this.store.lanes.link(binding.agentId);
+    return (turnId: string) => lane || this.unexpectedEnd(binding.agentId, turnId) === "restart";
   }
 
   protected async load(room: Room, cwd: string) {
@@ -893,7 +901,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const timeline = await this.readSegment(room.binding, cwd).catch((error) => {
         // A saved question can render on its own. Its answer uses the usual delivery checks.
         if (!room.recoveredQuestions.size) throw error;
-        return new Timeline(this.clock.now);
+        return new Timeline(this.clock.now, undefined, cwd);
       });
       const previous = room.binding.ordinal > 0
         ? this.store.conversations.segment(room.binding.agentId, room.binding.ordinal - 1) : undefined;
@@ -1411,6 +1419,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private approve(room: Room, runtime: Runtime, tool: string, input: Record<string, unknown>, options: Callback) {
     const { signal, toolUseID } = options;
     const turn = this.liveCallback(room, runtime, signal);
+    const deny = (message: string) => {
+      if (turn && typeof toolUseID === "string" && /^[a-zA-Z0-9_-]{1,159}$/u.test(toolUseID) && !approvalSubagent(options.agentID)) {
+        room.timeline.refuseTool("tool:" + toolUseID, message, turn.id, approvalToolName(tool));
+      }
+      return this.denyCallback(room, turn?.id, message);
+    };
     // A warm init can precede actual wake work. A subagent callback in that gap still belongs to the ended turn.
     const endedTurn = runtime.wake && !runtime.wake.notice && (turn?.own || !turn?.delivered) ? runtime.wake.previous.turnId
       : !room.turn ? room.binding.turnId : undefined;
@@ -1418,16 +1432,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         !runtime.closing && !signal.aborted && approvalSubagent(options.agentID)) {
       return this.denyCallback(room, endedTurn, SUBAGENT_ENDED);
     }
-    if (!turn) return { behavior: "deny", message: "Tool declined because this turn cannot take an approval." } as const;
+    if (!turn) return { behavior: "deny", message: APPROVAL_REFUSAL.turn } as const;
     if ((!turn.submitted && !turn.waking) || room.binding.stopped || this.recoveryBlocked?.() ||
         this.store.conversations.handoff(room.binding.agentId)) {
-      return this.denyCallback(room, turn.id, "Tool declined because this turn cannot take an approval.");
+      return deny(APPROVAL_REFUSAL.turn);
     }
     if (typeof toolUseID !== "string" || !/^[a-zA-Z0-9_-]{1,159}$/u.test(toolUseID)) {
-      return this.denyCallback(room, turn.id, "Tool declined because its approval ID is invalid.");
+      return deny(APPROVAL_REFUSAL.invalidId);
     }
     if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
-      return this.denyCallback(room, turn.id, APPROVAL_QUEUE_FULL);
+      return deny(APPROVAL_REFUSAL.queueFull);
     }
 
     const identity = this.requestIdentity(turn, toolUseID, room);
@@ -1447,7 +1461,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return jsonSize(request) <= APPROVAL_BYTES && jsonSize(publicRequests(room, undefined, request)) <= PENDING_REQUEST_BYTES;
     };
     const body = approvalForBudget(review.body, fits, approvalExcerpt(input, review.body.tool));
-    if (!body) return this.denyCallback(room, turn.id, APPROVAL_TOO_LARGE);
+    if (!body) return deny(APPROVAL_REFUSAL.tooLarge);
 
     const answer = Promise.withResolvers<PermissionResult>();
     // Plan approval authorizes only the reviewed plan: suggested permission updates are never applied,
@@ -1467,15 +1481,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const held = this.hold(room, ask, turn, signal);
     if (held === "held") {
       if (!body.reviewable && body.cause === "too_large") {
-        room.timeline.notice(APPROVAL_TOO_LARGE, turn.id);
+        room.timeline.notice(APPROVAL_REFUSAL.tooLarge, turn.id);
         room.revision++;
       }
       return answer.promise;
     }
     if (held === "duplicate") {
-      return this.denyCallback(room, turn.id, "Tool declined because this approval was already requested.");
+      return deny(APPROVAL_REFUSAL.duplicate);
     }
-    return this.denyCallback(room, turn.id, "Tool declined because its approval could not be recorded.");
+    return deny(APPROVAL_REFUSAL.unrecorded);
   }
 
   private noteUnknownApprovalFields(runtime: Runtime, body: ApprovalBody) {
@@ -1723,7 +1737,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         frame.uuid !== turn.commandId && !namesPrompt(frame, turn)) return;
     if (frame.type === "user") {
       const content = record(frame.message).content;
-      room.timeline.results(content);
+      room.timeline.results(content, frame);
       this.notePlanResults(turn, content);
       const text = frame.uuid === turn.commandId && !turn.own && !frame.isSynthetic && record(frame.origin).kind !== "task-notification"
         ? textContent(content) : "";

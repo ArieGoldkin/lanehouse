@@ -8,11 +8,18 @@ import {
 import type { PlanFile } from "./plan-file.ts";
 
 export const APPROVAL_BYTES = 8 * 1024;
-export const APPROVAL_QUEUE_FULL = "Tool declined because the approval queue is full.";
+export const APPROVAL_REFUSAL = {
+  queueFull: "Tool declined because the approval queue is full.",
+  turn: "Tool declined because this turn cannot take an approval.",
+  invalidId: "Tool declined because its approval ID is invalid.",
+  tooLarge: "This tool request is too large to approve here.",
+  duplicate: "Tool declined because this approval was already requested.",
+  unrecorded: "Tool declined because its approval could not be recorded.",
+  ended: "The tool approval ended before the user answered.",
+};
 const FILE_UNITS = 128 * 1024;
 const AGENT_DESCRIPTION_UNITS = 80;
-const TOOL_DECLINED = "The user declined this tool call.";
-export const APPROVAL_ENDED = "The tool approval ended before the user answered.";
+export const TOOL_DECLINED = "The user declined this tool call.";
 export const PLAN_EXIT_TOOL = "ExitPlanMode";
 const NETWORK_TOOL = "SandboxNetworkAccess";
 

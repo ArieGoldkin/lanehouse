@@ -4,6 +4,7 @@ import { ChatPermissionModeSchema, ChatSettingsSchema, CursorNumberSchema, Effor
 export const CHAT_APPROVAL_FILE_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_PAGE_UNITS = 8192;
 export const CHAT_APPROVAL_PAGE_BYTES = 26 * 1024;
+export const CHAT_STEP_OUTPUT_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_REASON_UNITS = 2000;
 export const CHAT_APPROVAL_UNKNOWN_FIELDS = 5;
 export const CHAT_APPROVAL_UNKNOWN_UNITS = 512;
@@ -152,6 +153,17 @@ export const ChatApprovalPageSchema = v.variant("state", [
   v.strictObject({ ...approvalDetailFields, state: v.literal("unavailable"),
     code: v.picklist(["STALE_REQUEST", "INVALID_COMMAND", "FORBIDDEN", "UNAVAILABLE"]) }),
 ]);
+const stepOutputOffset = v.pipe(CursorNumberSchema, v.maxValue(CHAT_STEP_OUTPUT_BYTES));
+export const ChatStepOutputFields = {
+  watchId: IdSchema, requestId: IdSchema, entryId: EntryIdSchema, offset: v.optional(stepOutputOffset),
+};
+const stepOutputPageFields = { type: v.literal("chat.step.output.page"), ...ChatTargetFields, ...ChatStepOutputFields };
+export const ChatStepOutputPageSchema = v.variant("state", [
+  v.strictObject({ ...stepOutputPageFields, state: v.literal("ready"), text: bounded(CHAT_APPROVAL_PAGE_UNITS),
+    previous: v.optional(stepOutputOffset), partial: v.optional(v.picklist(["provider", "limit", "missing"])),
+    totalBytes: v.optional(CursorNumberSchema) }),
+  v.strictObject({ ...stepOutputPageFields, state: v.literal("unavailable") }),
+]);
 export const ChatEntrySchema = v.strictObject({
   id: EntryIdSchema,
   role: v.picklist(["user", "assistant", "notice", "tool", "session_boundary"]),
@@ -164,6 +176,16 @@ export const ChatEntrySchema = v.strictObject({
     status: v.picklist(["running", "succeeded", "failed", "unknown"]),
     inputSummary: v.optional(v.pipe(v.string(), v.maxLength(400))),
     output: v.optional(toolPreview),
+    description: v.optional(filled(400)),
+    command: v.optional(filled(1200)),
+    action: v.optional(v.picklist(["run", "read", "edit", "search", "web"])),
+    fileCount: v.optional(v.pipe(CursorNumberSchema, v.minValue(1))),
+    failure: v.optional(v.strictObject({
+      kind: v.picklist(["exit", "hook", "lanehouse", "denied", "refused", "stopped", "failed"]), reason: filled(320),
+    })),
+    omittedLines: v.optional(CursorNumberSchema),
+    partial: v.optional(v.literal(true)),
+    totalBytes: v.optional(CursorNumberSchema),
   })),
   question: v.optional(ChatEntryQuestionSchema),
   approval: v.optional(ChatEntryApprovalSchema),
@@ -309,6 +331,7 @@ export type ChatAuth = v.InferOutput<typeof ChatAuthSchema>;
 export type ChatTurnOutcome = v.InferOutput<typeof ChatTurnOutcomeSchema>;
 export type ChatUsage = v.InferOutput<typeof ChatUsageSchema>;
 export type ChatPage = v.InferOutput<typeof ChatPageSchema>;
+export type ChatStepOutputPage = v.InferOutput<typeof ChatStepOutputPageSchema>;
 export type ChatQuestion = v.InferOutput<typeof ChatQuestionSchema>;
 export type ChatQuestionRequest = v.InferOutput<typeof ChatQuestionRequestSchema>;
 export type ChatEntryQuestion = v.InferOutput<typeof ChatEntryQuestionSchema>;

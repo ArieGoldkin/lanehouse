@@ -113,6 +113,40 @@ export function workedFor(steps: readonly ChatEntry[], next?: ChatEntry) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+const workActions = [
+  ["run", "ran", "command", "commands"],
+  ["edit", "edited", "file", "files"],
+  ["read", "read", "file", "files"],
+  ["search", "searched", "time", "times"],
+  ["web", "read", "page", "pages"],
+] as const;
+
+export function workActionsLabel(steps: readonly ChatEntry[]) {
+  const completed = steps.filter(({ tool }) => tool?.status === "succeeded" || workOutcome(tool) === "failed");
+  const words = workActions.flatMap(([action, verb, one, many]) => {
+    const count = completed.reduce((total, { tool }) =>
+      total + (tool?.action === action ? (action === "edit" ? tool.fileCount ?? 1 : 1) : 0), 0);
+    return count ? [verb + " " + count + " " + (count === 1 ? one : many)] : [];
+  }).join(", ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function workOutcome(tool: ChatEntry["tool"]) {
+  switch (tool?.failure?.kind) {
+    case "hook": case "lanehouse": case "denied": case "refused": return "refused";
+    case "stopped": return "stopped";
+    case "exit": case "failed": return "failed";
+    default: return tool?.status === "failed" ? "failed" : undefined;
+  }
+}
+
+export function workOutcomesLabel(steps: readonly ChatEntry[]) {
+  return (["failed", "refused"] as const).flatMap((outcome) => {
+    const count = steps.filter(({ tool }) => workOutcome(tool) === outcome).length;
+    return count ? [count + " " + outcome] : [];
+  }).join(", ");
+}
+
 export type Draft = {
   text: string;
   receiptOnly?: true;

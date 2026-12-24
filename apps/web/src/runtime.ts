@@ -3,7 +3,7 @@ import {
   CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, CommandSchema, PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
-  type ChatPeekView, type ChatProfile, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
+  type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
   type PushRequest, type PushResponse, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { safeParse } from "valibot";
@@ -67,6 +67,8 @@ type ChatListener = {
 };
 type ApprovalDetail = Omit<Extract<ClientMessage, { type: "chat.approval.detail" }>, "type">;
 type ApprovalRead = { args: ApprovalDetail; finish: (page?: ChatApprovalPage) => void };
+type StepOutputRead = { request: Extract<ClientMessage, { type: "chat.step.output" }>;
+  finish: (page?: ChatStepOutputPage) => void; settled: Promise<void> };
 type ChatPreview = { watch: ChatWatch; active: boolean; finish: (view?: ChatView) => void };
 type PeekWatch = Extract<ClientMessage, { type: "chat.peek.watch" }>;
 type PeekTarget = Pick<PeekWatch, "agentId" | "sessionId">;
@@ -99,6 +101,7 @@ export class ClientRuntime {
   private chat?: ChatListener;
   private chatPreview?: ChatPreview;
   private approvalRead?: ApprovalRead;
+  private stepOutputRead?: StepOutputRead;
   private readonly gitProbes = new Map<string, (result?: GitProbe) => void>();
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
@@ -157,6 +160,7 @@ export class ClientRuntime {
     const watch: ChatWatch = { type: "chat.watch", watchId: crypto.randomUUID(), ...target };
     const listener: ChatListener = { watch, receive, onWatch, commands };
     this.approvalRead?.finish();
+    this.stepOutputRead?.finish();
     this.pauseChatPreview();
     this.chat = listener;
     listener.onWatch?.(watch.watchId);
@@ -165,6 +169,7 @@ export class ClientRuntime {
     return () => {
       if (this.chat !== listener) return;
       this.approvalRead?.finish();
+      this.stepOutputRead?.finish();
       this.chat = undefined;
       if (this.state.connection === "live" && this.chatProfiles && !this.chatPreview?.active) {
         this.send({ type: "chat.unwatch", watchId: listener.watch.watchId });
@@ -210,7 +215,7 @@ export class ClientRuntime {
 
   private resumeChatPreview() {
     const preview = this.chatPreview;
-    if (!preview || preview.active || this.chat?.page || this.approvalRead || this.state.connection !== "live") return;
+    if (!preview || preview.active || this.chat?.page || this.approvalRead || this.stepOutputRead || this.state.connection !== "live") return;
     preview.active = true;
     this.send(preview.watch);
   }
@@ -367,6 +372,30 @@ export class ClientRuntime {
       const cancel = this.schedule(finish, 10_000);
       this.approvalRead = { args, finish };
       this.send({ type: "chat.approval.detail", ...args });
+    });
+  }
+
+  async readStepOutput(watchId: string, entryId: string, offset?: number, signal?: AbortSignal): Promise<ChatStepOutputPage> {
+    // The server handles one read on this page at a time. A replacement panel waits for the retired request.
+    if (this.stepOutputRead) await this.stepOutputRead.settled;
+    if (signal?.aborted || this.state.connection !== "live" || this.chat?.watch.watchId !== watchId || this.stepOutputRead) {
+      throw new Error("Saved output is unavailable.");
+    }
+    this.pauseChatPreview();
+    return new Promise((resolve, reject) => {
+      const request = { type: "chat.step.output" as const, watchId, entryId, offset, requestId: crypto.randomUUID() };
+      const settled = Promise.withResolvers<void>();
+      const finish = (page?: ChatStepOutputPage) => {
+        cancel();
+        this.stepOutputRead = undefined;
+        settled.resolve();
+        if (page) resolve(page);
+        else reject(new Error("Saved output is unavailable."));
+        queueMicrotask(() => this.resumeChatPreview());
+      };
+      const cancel = this.schedule(finish, 10_000);
+      this.stepOutputRead = { request, finish, settled: settled.promise };
+      this.send(request);
     });
   }
 
@@ -694,6 +723,13 @@ export class ClientRuntime {
       }
       case "chat.commands":
         return this.receiveCommands(frame, new TextEncoder().encode(data).length);
+      case "chat.step.output.page": {
+        const read = this.stepOutputRead;
+        if (read && this.chat && matchesChatWatch(this.chat.watch, frame) &&
+            frame.requestId === read.request.requestId && frame.entryId === read.request.entryId &&
+            frame.watchId === read.request.watchId && frame.offset === read.request.offset) read.finish(frame);
+        return;
+      }
       case "chat.peek.view":
         return this.receivePeek(frame);
       case "git.probe.result": {
@@ -818,6 +854,7 @@ export class ClientRuntime {
   private resetChatWatch() {
     this.chatPreview?.finish();
     this.approvalRead?.finish();
+    this.stepOutputRead?.finish();
     if (this.chat) {
       const watchId = crypto.randomUUID();
       this.chat.watch = { ...this.chat.watch, watchId };

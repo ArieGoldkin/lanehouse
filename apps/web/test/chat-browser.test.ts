@@ -638,19 +638,19 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     await visible(page, "Input 25 · Output 10");
     await page.keyboard.press("Escape");
     expect(await groupSummary.getAttribute("aria-expanded")).toBe("false");
-    await tools.locator(":scope > summary").filter({ hasText: "4 steps · Failed" }).click();
-    const commandTool = tools.locator(".conversation-tool").filter({ hasText: "Shell" });
+    await tools.locator(":scope > summary").filter({ hasText: "4 steps · 1 failed" }).click();
+    const commandTool = tools.locator(".conversation-tool").filter({ hasText: "List the folder" });
     const fileTool = tools.locator(".conversation-tool").filter({ hasText: "Read" });
     const otherTool = tools.locator(".conversation-tool").filter({ hasText: "Custom" });
-    expect(await commandTool.locator("summary").innerText()).toContain("ls -la <folder>");
-    expect(await commandTool.locator("summary").innerText()).not.toContain("description");
+    expect(await commandTool.locator("summary").innerText()).toContain("List the folder");
+    expect(await commandTool.locator("summary").innerText()).not.toContain("ls -la <folder>");
     expect(await fileTool.locator("summary").innerText()).toContain("<img src=x>");
     expect(await otherTool.locator("summary").innerText()).toContain("query: <script>query</script> · limit: 2");
     expect(await tools.locator("pre:visible").count()).toBe(0);
     await fileTool.locator("summary").click();
-    expect(await fileTool.locator("pre:visible").allTextContents()).toEqual([
-      '{"file_path":"<img src=x>"}', "<script>tool result</script>",
-    ]);
+    expect(await fileTool.locator("pre:visible").allTextContents()).toEqual(["<script>tool result</script>"]);
+    await commandTool.locator("summary").click();
+    expect(await commandTool.locator("code:visible").allTextContents()).toContainEqual(expect.stringContaining("ls -la <folder>"));
     expect(await tools.locator("img, script").count()).toBe(0);
     expect(fake.queries).toHaveLength(1);
     await composer.fill("One more with the shell open");
@@ -1609,6 +1609,159 @@ test("shipped notices include the bundled positioning and ARIA libraries", async
   expect(notices).toContain("Floating UI contributors");
   expect(notices).toContain("Anton Korzunov");
 });
+
+test("readable steps keep their reason and page saved output after reload at desktop and touch widths", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-steps-browser-")));
+  const root = join(dir, "Handbook");
+  await mkdir(root);
+  const ports = await reserveTestPorts();
+  const fake = new FakeClaude();
+  const clock = new FakeClock();
+  const webRoot = join(dir, "web");
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let peer: WireClient | undefined;
+  try {
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      commands: { claude: fake, chatClock: clock } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    peer = new WireClient(server, true, 4000);
+    const welcome = await peer.open();
+    await peer.snapshot();
+    const opened = await peer.command(command("session.open", { projectRoot: root, profile: welcome.chatProfiles![0]!.id,
+      title: "Setup guide" }));
+    const target = { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+    const watchId = crypto.randomUUID();
+    peer.send({ type: "chat.watch", watchId, ...target });
+    const shown = await peer.find((value): value is ChatView =>
+      !(value instanceof Uint8Array) && value.type === "chat.view" && value.watchId === watchId && value.state === "ready");
+    await peer.command({ ...command("chat.send", { ...target, generation: shown.generation, effort: "default", approvals: true,
+      text: "Update the setup guide and check its links." }), serverLaunchId: welcome.serverLaunchId });
+    const query = await fake.liveQuery(0);
+    const prompt = (await query.nextPrompt())!;
+    query.initializationResult = async () => ({ commands: [], agents: [], output_style: "default",
+      available_output_styles: [], account: {}, models: [{ value: "default", displayName: "Default", description: "" }],
+    });
+    query.emit({ type: "system", subtype: "init", cwd: root, claude_code_version: "2.1.358", slash_commands: [] });
+    query.echo(prompt);
+    const call = { type: "tool_use", id: "links", name: "Bash", input: { command: "bun run docs:links", description: "Check the links in the docs" } };
+    const read = { type: "tool_use", id: "read-guides", name: "Read", input: { file_path: join(root, "docs/setup.md") } };
+    const output = "Exit code 1\n" + Array.from({ length: 500 }, (_, i) => "Checked reference " + (i + 1) + "\n").join("")
+      + "docs/setup.md:44 → guide moved\n docs/faq.md:12 → link no longer available\nError: Two links need updating.";
+    const after = { type: "tool_result", tool_use_id: call.id, is_error: true, content: output };
+    const protectedRead = { type: "tool_use", id: "protected-read", name: "Read",
+      input: { description: "Look up the local example settings", file_path: "local-settings.txt" } };
+    const nativeId = query.options.sessionId!;
+    const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+    const start = new Date(clock.now()).toISOString();
+    const tools = { ...base, uuid: crypto.randomUUID(), type: "assistant" as const,
+      timestamp: start, message: { id: "steps", content: [read, protectedRead, call] } };
+    const results = { ...base, uuid: crypto.randomUUID(), type: "user" as const, message: { content: [
+      { type: "tool_result", tool_use_id: read.id, content: "Setup instructions" }, after,
+      { type: "tool_result", tool_use_id: protectedRead.id, is_error: true,
+        content: "PreToolUse:Read hook error: BLOCKED: Local settings are protected." },
+    ] } };
+    query.emit(tools);
+    const approval = query.options.canUseTool!("Bash", call.input, {
+      signal: new AbortController().signal, toolUseID: call.id, requestId: crypto.randomUUID(),
+    });
+    const pending = await peer.find((value): value is ChatView => !(value instanceof Uint8Array) &&
+      value.type === "chat.view" && !!value.approvals?.length);
+    expect(pending.entries.find(({ id }) => id === "tool:links")?.tool?.command).toBe(call.input.command);
+    const card = pending.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...target, generation: pending.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId: welcome.serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+    expect(await approval).toMatchObject({ behavior: "allow" });
+    query.emit(results);
+    clock.advance(42_000);
+    const reply = { ...base, uuid: crypto.randomUUID(), type: "assistant" as const,
+      timestamp: new Date(clock.now()).toISOString(),
+      message: { id: "reply", content: [{ type: "text", text: "The guide is updated. Two links still need attention." }] } };
+    fake.save(nativeId, root, [{ ...results, uuid: prompt.uuid!, message: { content: prompt.message.content } }, tools, results, reply]);
+    query.emit(reply);
+    query.result();
+    await peer.find((value): value is ChatView => !(value instanceof Uint8Array) &&
+      value.type === "chat.view" && value.turn?.outcome === "completed");
+
+    const shots = process.env.LANEHOUSE_STEP_SHOTS;
+    if (shots) await mkdir(shots, { recursive: true, mode: 0o700 });
+    for (const width of [1280, 390]) for (const colorScheme of ["light", "dark"] as const) {
+      const context = await browser.newContext({ viewport: { width, height: 880 }, colorScheme, hasTouch: width === 390, reducedMotion: "reduce" });
+      try {
+        const page = await context.newPage();
+        const pairing = new URL(await pairingLink(dir));
+        pairing.hash = "/chat/" + target.sessionId;
+        await page.goto(pairing.href);
+        await waitForLive(page);
+        await page.reload();
+        const group = page.locator(".work-summary").filter({ hasText: "2 steps · 1 refused" });
+        await group.waitFor();
+        expect(await group.getAttribute("aria-expanded")).toBe("false");
+        await group.press("Enter");
+        const readStep = page.locator(".tool-summary").filter({ hasText: /^Read docs\/setup\.md/u });
+        await readStep.press("Enter");
+        await visible(page, "Setup instructions");
+        expect(await page.locator(".step-details pre:visible").allTextContents()).toEqual(["Setup instructions"]);
+        await readStep.press("Enter");
+        const step = page.locator(".tool-summary").filter({ hasText: "Check the links in the docs" });
+        await step.getByText("Exit code 1: Error: Two links need updating.", { exact: true }).waitFor();
+        expect(await step.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThanOrEqual(width === 390 ? 40 : 24);
+        expect(await step.getAttribute("aria-expanded")).toBe("false");
+        await step.press("Enter");
+        await visible(page, "$ bun run docs:links");
+        const open = page.getByRole("button", { name: /Open full output/u });
+        await page.getByText("Your own hook refused this: BLOCKED: Local settings are protected.", { exact: true }).waitFor();
+        expect(await page.locator(".step-details pre:visible").innerText()).toBe(
+          "docs/setup.md:44 → guide moved\n docs/faq.md:12 → link no longer available\nError: Two links need updating.");
+        if (width === 390) await expectNoPhoneOverflow(page, page.locator(".conversation-thread"));
+        const docked = page.locator(".room-content.with-details > .chat-details");
+        if (width === 1280) await docked.waitFor();
+        if (shots) await page.screenshot({ path: join(shots, "steps-" + width + "-" + colorScheme + ".png") });
+        await open.press("Enter");
+        const panel = page.getByRole("dialog", { name: "Check the links in the docs" });
+        await panel.getByText("Error: Two links need updating.", { exact: false }).waitFor();
+        const box = (await panel.boundingBox())!;
+        const frame = (await page.locator(".room-header").boundingBox())!;
+        const pane = await page.locator(".conversation").evaluate((node) => ({
+          right: node.getBoundingClientRect().right,
+          reserved: Number.parseFloat(getComputedStyle(node).marginRight) || 0,
+        }));
+        expect(box.y).toBeGreaterThanOrEqual(frame.y + frame.height - 1);
+        expect(Math.abs(box.x + box.width - pane.right - pane.reserved)).toBeLessThan(1);
+        if (width === 1280) {
+          const details = (await docked.boundingBox())!;
+          expect(box.x).toBeGreaterThanOrEqual(pane.right - 1);
+          expect(box.x + box.width).toBeLessThanOrEqual(details.x + 1);
+        }
+        const centered = await panel.getByRole("button", { name: "Close output" }).evaluate((button) => {
+          const box = button.getBoundingClientRect();
+          const icon = button.querySelector("svg")!.getBoundingClientRect();
+          return Math.abs(box.left + box.width / 2 - icon.left - icon.width / 2) < 1
+            && Math.abs(box.top + box.height / 2 - icon.top - icon.height / 2) < 1;
+        });
+        expect(centered).toBe(true);
+        if (shots) await page.screenshot({ path: join(shots, "output-" + width + "-" + colorScheme + ".png") });
+        const older = panel.getByRole("button", { name: "Load earlier output" });
+        await older.click();
+        await panel.locator("pre").filter({ hasText: "Exit code 1" }).waitFor();
+        await page.keyboard.press("Escape");
+        await panel.waitFor({ state: "hidden" });
+        expect(await open.evaluate((el) => document.activeElement === el)).toBe(true);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    peer?.socket.close();
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 90_000);
 
 test("shipped notices include the installed VueUse and ohash credits", async () => {
   const notices = await Bun.file(new URL("../../../THIRD_PARTY_NOTICES.md", import.meta.url)).text();
