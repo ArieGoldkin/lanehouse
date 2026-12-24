@@ -51,6 +51,8 @@ type LiveReceipt = { fingerprint: string; expiresAt: number; pending: Promise<Re
 export type CommandContext = {
   canControl(target: TerminalTarget, subscriptionId: number): boolean; isActive?(): boolean;
   signedInPage?: boolean;
+  // Set by the lane service when it delivers a report.
+  laneReport?: true;
   // For a lane start (lanes/service.ts): `admit` is checked in the transaction that admits the command, after any
   // await, and `opened` writes the lane's link in the transaction that opens its chat, so no stop leaves one
   // without the other.
@@ -134,7 +136,7 @@ export class CommandService {
     if (options.claude) this.conversations = new ClaudeChats(store, options.claude, options.chatClock ?? chatClock,
       (target) => this.chatWorkspace(target), async (root) => (await options.chatWorkspaceGate?.(root) ?? true) &&
         (await canonicalDirectory(root).catch(() => undefined)) === root,
-      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId), () => this.laneCards?.settle());
     const codex = options.codexChat;
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
@@ -360,6 +362,21 @@ export class CommandService {
     return this.chats(agentId)?.unexpectedEnd(agentId, turnId);
   }
 
+  claudeLaneCapacity() {
+    return this.conversations?.laneCapacity();
+  }
+
+  async discardLaneWorktree(worktreeId: string) {
+    const worktree = this.store.get("worktree", worktreeId);
+    const project = worktree && this.store.get("project", worktree.projectId);
+    if (!worktree || !project || !await rollbackWorktree(this.store, worktree, project.root, { claimFolder: this.claimFolder }).catch(() => false)) {
+      return false;
+    }
+    const row = this.store.get("worktree", worktreeId);
+    if (row) this.store.write(() => this.store.put({ entity: "worktree", value: { ...row, state: "removed" } }));
+    return true;
+  }
+
   laneSettings(leadAgentId: string, wanted: Parameters<ClaudeChats["laneSettings"]>[1], agent: "claude" | "codex" = "claude") {
     if (agent === "codex") return this.codexChats?.laneSettings(wanted) ?? "Codex chats are not available here";
     return this.conversations?.laneSettings(leadAgentId, wanted, this.claudeChatDefaults())
@@ -503,7 +520,7 @@ export class CommandService {
       const attempt: Attempt = command.op === "question.answer"
         ? this.chats(command.args.agentId)?.reserveRecoveredAnswer(command.args, id, recoveredAnswer) ?? { receipt: reject("UNSUPPORTED_OPERATION") }
         : made && !("worktree" in made) ? { receipt: made }
-        : this.reserve(command, prepared, terminal, fresh, context.signedInPage);
+        : this.reserve(command, prepared, terminal, fresh, context);
       // A terminal session (Claude Code, a Codex lane) is opened when its spawn is accepted.
       const opened = attempt.receipt.status === "applied" ||
         (command.op === "session.open" && attempt.receipt.status === "accepted" && !!attempt.receipt.result?.sessionId);
@@ -843,7 +860,8 @@ export class CommandService {
   }
 
   private reserve(command: Durable, workspace: Workspace | ErrorCode | undefined, terminal?: ClaudeTerminal,
-    fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>, signedInPage?: boolean): Attempt {
+    fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>,
+    { signedInPage, laneReport }: Pick<CommandContext, "signedInPage" | "laneReport"> = {}): Attempt {
     switch (command.op) {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
@@ -859,7 +877,7 @@ export class CommandService {
         return this.claudeChats(command.args.agentId)?.freshContext(command.args, fresh) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
       case "chat.send":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
-        return this.chats(command.args.agentId)?.reserve(command.args, command.commandId.toLowerCase()) ??
+        return this.chats(command.args.agentId)?.reserve({ ...command.args, laneReport }, command.commandId.toLowerCase()) ??
           { receipt: reject("UNSUPPORTED_OPERATION") };
       case "chat.configure":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };

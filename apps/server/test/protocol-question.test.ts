@@ -101,7 +101,7 @@ async function nextQuery(index = 0) {
   return fake.queries[index]!;
 }
 
-async function beginSend(approvals?: true, mode?: "plan") {
+async function beginSend(approvals?: true, mode?: "plan", status: "accepted" | "rejected" = "accepted") {
   const { peer, welcome } = await connect();
   const ack = await peer.command(command("session.open", { projectRoot: root, profile: welcome.chatProfiles![0]!.id }));
   const target = { agentId: ack.result!.agentId!, sessionId: ack.result!.sessionId! };
@@ -111,7 +111,7 @@ async function beginSend(approvals?: true, mode?: "plan") {
       serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
   }
   const send = { ...command("chat.send", { effort: "default", ...target, generation: ready.generation, text: "Ask me", approvals }), serverLaunchId: welcome.serverLaunchId };
-  expect(await peer.command(send)).toMatchObject({ status: "accepted" });
+  expect(await peer.command(send)).toMatchObject({ status });
   return { peer, welcome, target, ready, send };
 }
 
@@ -464,7 +464,7 @@ test.each([
   expect(await decision).toMatchObject({ behavior: "deny", message: shown.entries.find(({ role }) => role === "notice")!.text });
 });
 
-test("chats waiting on a question leave the four warm slots", async () => {
+test("four held questions leave room for more turns and all four asks stay live", async () => {
   const waiting = [];
   for (let index = 0; index < 4; index++) {
     const chat = await running({ index });
@@ -477,21 +477,36 @@ test("chats waiting on a question leave the four warm slots", async () => {
   expect(waiting.every(({ query }) => !query.closed)).toBe(true);
 });
 
-test("eight waiting children reach the process ceiling even with empty warm slots", async () => {
-  for (let index = 0; index < 8; index++) {
+test("held questions and approvals fill admission capacity and can still be answered", async () => {
+  const waiting = [];
+  for (let index = 0; index < 11; index++) {
     const chat = await running({ index });
     ask(chat.query, [color]);
-    await pending(chat.peer);
+    waiting.push({ chat, ...await pending(chat.peer) });
   }
-  const ninth = await beginSend();
-  const result = await view(ninth.peer, (item) => item.turn?.outcome === "failed");
-  expect(await settle(ninth.peer, ninth.send.commandId)).toMatchObject({ status: "rejected", code: "CAPACITY" });
+  const approval = await running({ index: 11, approvals: true });
+  const asked = approveTool(approval.query);
+  const heldApproval = await approvalPending(approval.peer);
+  const next = await beginSend(undefined, undefined, "rejected");
+  const result = await watch(next.peer, next.target);
+  expect(await settle(next.peer, next.send.commandId)).toMatchObject({ status: "rejected", code: "CAPACITY",
+    detail: "12 chats are working or waiting for you. Try again when one is done." });
   expect(result.requests).toBeUndefined();
-  expect(fake.queries).toHaveLength(8);
+  expect(result.turn).toBeUndefined();
+  expect(fake.queries).toHaveLength(12);
   expect(fake.queries.every(({ closed }) => !closed)).toBe(true);
+  const { chat, frame, request } = waiting[0]!;
+  expect(await chat.peer.command(answer(chat.target, frame.generation, chat.welcome.serverLaunchId, request.id, { kind: "decline" })))
+    .toMatchObject({ status: "applied" });
+  await view(chat.peer, (item) => !item.requests?.length);
+  expect(await approval.peer.command(decide(approval, heldApproval.frame, heldApproval.request, "allow_once")))
+    .toMatchObject({ status: "applied" });
+  expect(await asked.answer).toMatchObject({ behavior: "allow" });
 });
 
-async function eightIdleChildren() {
+async function idleChildrenAtCeiling() {
+  fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd,
+    slash_commands: ["help"] });
   const waiting = [];
   for (let index = 0; index < 4; index++) {
     const chat = await running({ index });
@@ -508,31 +523,37 @@ async function eightIdleChildren() {
   for (const { chat, frame, request } of waiting) {
     expect(await chat.peer.command(answer(chat.target, frame.generation, chat.welcome.serverLaunchId, request.id, { kind: "decline" })))
       .toMatchObject({ status: "applied" });
+    chat.query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "watch" }] });
     chat.query.result();
     await view(chat.peer, (item) => item.turn?.outcome === "completed");
     clock.advance(1);
   }
-  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(8);
-  return { warm, waiting };
+  for (let index = 8; index < 16; index++) {
+    const chat = await running({ index });
+    chat.query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "watch" }] });
+    chat.query.result();
+    await view(chat.peer, (item) => item.turn?.outcome === "completed");
+  }
+  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(16);
+  return warm;
 }
 
-test("a ninth chat can start when all eight live children have gone idle", async () => {
-  const { warm, waiting } = await eightIdleChildren();
-  const ninth = await beginSend();
-  const receipt = settle(ninth.peer, ninth.send.commandId);
-  const started = await Promise.race([nextQuery(8), receipt]);
+test("at the process ceiling a new turn evicts one quiet child and keeps all background work", async () => {
+  const warm = await idleChildrenAtCeiling();
+  const next = await beginSend();
+  const receipt = settle(next.peer, next.send.commandId);
+  const started = await Promise.race([nextQuery(16), receipt]);
   if ("nextPrompt" in started) {
     started.init();
     started.echo((await started.nextPrompt())!);
   }
   expect(await receipt).toMatchObject({ status: "applied" });
-  expect(warm.every(({ query }) => query.closed)).toBe(true);
-  expect(waiting[0]!.chat.query.closed).toBe(true);
-  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(4);
+  expect(warm.map(({ query }) => query.closed)).toEqual([true, false, false, false]);
+  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(16);
 });
 
-test("stopping a ninth send during eviction leaves the other idle children alone", async () => {
-  const { warm } = await eightIdleChildren();
+test("stopping a send during eviction leaves the other idle children alone", async () => {
+  const warm = await idleChildrenAtCeiling();
   const first = warm[0]!;
   const closing = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -544,20 +565,20 @@ test("stopping a ninth send during eviction leaves the other idle children alone
   };
 
   try {
-    const ninth = await beginSend();
+    const next = await beginSend();
     await closing.promise;
-    const pending = await view(ninth.peer, (item) => item.turn?.outcome === "running");
-    expect(await ninth.peer.command({
-      ...command("chat.interrupt", { ...ninth.target, generation: pending.generation, turnId: pending.turn!.id }),
-      serverLaunchId: ninth.welcome.serverLaunchId,
+    const pending = await view(next.peer, (item) => item.turn?.outcome === "running");
+    expect(await next.peer.command({
+      ...command("chat.interrupt", { ...next.target, generation: pending.generation, turnId: pending.turn!.id }),
+      serverLaunchId: next.welcome.serverLaunchId,
     })).toMatchObject({ status: "applied" });
-    await view(ninth.peer, (item) => item.turn?.outcome === "cancelled");
+    await view(next.peer, (item) => item.turn?.outcome === "cancelled");
   } finally {
     release.resolve();
   }
   await view(first.peer, (item) => item.generation !== first.ready.generation);
   expect(first.query.closed).toBe(true);
-  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(7);
+  expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(15);
 });
 
 async function restartWithQuestion(questions: unknown[] = [color]) {

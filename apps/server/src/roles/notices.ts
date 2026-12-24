@@ -1,6 +1,7 @@
 import { basename, join } from "node:path";
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { StateStore } from "../store.ts";
+import type { UnexpectedEnd } from "../agents/chat-core.ts";
 import { CODEX_COMMITS_TEXT, CUT_CAUSE_TEXT, CUT_WAKE_TEXT, FULL_ACCESS_LANE_TEXT, LANE_TEXT, LAST_WAKE_TEXT, LEAD_ENDED_TEXT, LEAD_TEXT, MAY_START_LANES_TEXT, NO_LANES_TEXT, REPORTS_TEXT, WAKE_TEXT } from "./texts.ts";
 
 // A chat's role is Lanehouse data. A chat starts with none; a lane is a chat a lead started (lanes/).
@@ -72,10 +73,11 @@ export function renderLane(input: { role: string; root: string; lead?: string; w
 // A lane's report as the next message of the chat that hears it. What the lane wrote stays on one line each.
 // A turn with no STATUS line that failed or a restart cut (`cause`) says so instead.
 export function renderWake(input: { id: string; title: string; line: string; resultPath: string | null; last: boolean }
-  | { id: string; title: string; cause: keyof typeof CUT_CAUSE_TEXT; last: boolean }, stateDir: string) {
+  | { id: string; title: string; cause: UnexpectedEnd; last: boolean }, stateDir: string) {
   const plain = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
   const text = "cause" in input
-    ? fill(CUT_WAKE_TEXT, { id: input.id, title: singleLine(input.title), cause: CUT_CAUSE_TEXT[input.cause],
+    ? fill(CUT_WAKE_TEXT, { id: input.id, title: singleLine(input.title),
+      cause: typeof input.cause === "string" ? CUT_CAUSE_TEXT[input.cause] : plain(input.cause.detail).replace(/\.$/u, ""),
       lanehouse: shimWord(stateDir) })
     : fill(WAKE_TEXT, { id: input.id, title: singleLine(input.title), line: plain(input.line),
       result: input.resultPath ? `\nResult: ${plain(input.resultPath)}` : "", lanehouse: shimWord(stateDir) });

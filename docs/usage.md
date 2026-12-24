@@ -260,6 +260,12 @@ the first message after a switch to a model with another window restarts Claude,
 compaction point. Until that message, the context ring in the composer still shows the old model's reading and says "new
 model applies from your next message". Click the ring for the model, the sign-in and the token counts.
 
+Lanehouse admits up to 12 turns at once across these chats. A turn waiting on a question or approval keeps its place,
+so you can answer it while the other chats work. Up to four quiet processes without background work stay ready for reuse.
+The total of 16 includes chats with background work and command discovery. A background wake can run on its existing process
+while all 12 places are occupied. If Lanehouse ends idle background work to free a process, the chat says so. At capacity,
+the message or lane form keeps what you typed and asks you to try again after a turn finishes.
+
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
 it would open the keyboard. Type **/** in the message box for commands. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.

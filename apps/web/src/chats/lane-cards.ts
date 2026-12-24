@@ -109,6 +109,10 @@ export async function startCard(runtime: ClientRuntime, card: LaneCard): Promise
     return;
   }
   if (projectId) keepTyped(projectId, card);
+  if (outcome.code === "CAPACITY" && outcome.detail) {
+    card.problem = outcome.detail;
+    return;
+  }
   card.problem = outcome.code === "COMMAND_NOT_FOUND" || outcome.status === "outcome_unknown"
     ? "It is not known whether the lane started. Check the Lanes view before you press Start lane again."
     : `Could not start the lane: ${outcome.detail || "Lanehouse refused it"}. Your fields are kept; fix it and press Start lane again.`;

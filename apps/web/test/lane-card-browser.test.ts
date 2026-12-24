@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
-import { command } from "../../server/test/wire-client.ts";
+import { command, settle } from "../../server/test/wire-client.ts";
 import { openNewLaneDialog, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -91,6 +91,40 @@ test("the user edits the lead's Codex card; a failed start keeps it; then it giv
 }, 60_000);
 
 const newLane = (page: Page) => page.getByRole("dialog", { name: /^New lane in / });
+
+test("capacity refusal keeps the chat message and New lane fields with the same retry advice", async () => {
+  await leadChat();
+  for (let index = 0; index < 12; index++) {
+    const chat = await world.openChat(`Working ${index}`);
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation } = await world.view(peer, chat);
+      const before = world.fake.queries.length;
+      const send = command("chat.send", { ...chat, generation, text: "Keep working", effort: "default", approvals: true });
+      expect(await peer.command({ ...send, serverLaunchId })).toMatchObject({ status: "accepted" });
+      const query = await world.fake.liveQuery(before);
+      query.init();
+      query.echo((await query.nextPrompt())!);
+      expect(await settle(peer, send.commandId)).toMatchObject({ status: "applied" });
+    });
+  }
+  const page = await open("Lead");
+  const words = "12 chats are working or waiting for you. Try again when one is done.";
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill("Keep this message");
+  await composer.press("Enter");
+  await page.locator(".composer-actions").getByText(words, { exact: true }).waitFor();
+  expect(await composer.inputValue()).toBe("Keep this message");
+
+  await openNewLaneDialog(page);
+  const dialog = newLane(page);
+  const task = dialog.getByRole("textbox", { name: "Task" });
+  await task.fill("Keep this lane task");
+  await dialog.getByRole("button", { name: "Start lane" }).click();
+  await dialog.getByRole("alert").getByText(words, { exact: true }).waitFor();
+  expect(await task.inputValue()).toBe("Keep this lane task");
+  expect(await lanes()).toEqual([]);
+}, 60_000);
+
 async function fromPalette(page: Page) {
   await page.getByRole("button", { name: "Command palette" }).click();
   await page.getByRole("combobox", { name: "Search commands" }).fill("New lane");
