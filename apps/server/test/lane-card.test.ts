@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { safeParse } from "valibot";
-import { type LaneDraft, type ServerMessage, ServerMessageSchema } from "../../../packages/contracts/src/index.ts";
+import { FULL_ACCESS_REVIEW_DESCRIPTION, type LaneDraft, type ServerMessage, ServerMessageSchema } from "../../../packages/contracts/src/index.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { gitHooksForTests } from "../src/worktrees.ts";
+import { fakeRecords } from "./fake-app-server-log.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command } from "./wire-client.ts";
 
@@ -105,6 +106,66 @@ const run = (op: "lane.start" | "lane.draft_discard", args: Record<string, unkno
   peer.command({ ...command(op, args as never), serverLaunchId }));
 const lanes = () => world.wire(async (_peer, _launchId, rows) => rows.flatMap((row) => row.entity === "lane" ? [row.value] : []));
 const card = (lead: Chat, { id, ...fields }: LaneDraft) => ({ leadSessionId: lead.sessionId, draftId: id, ...fields, mode: undefined });
+
+test.each([
+  ["claude", "command"], ["codex", "command"],
+  ["claude", "draft"], ["codex", "draft"],
+  ["claude", "New lane"], ["codex", "New lane"],
+] as const)("managed Full access starts a %s lane from %s", async (agent, entry) => {
+  const settings = { permissions: { disableBypassPermissionsMode: "disable" } };
+  world.fake.onQuery = (query) => {
+    query.getSettings = async () => ({ effective: settings, sources: [{ source: "policySettings", settings }] });
+  };
+  const lead = await world.openChat("Lead");
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation, mode: "bypass" }), serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+  }, true);
+  const leadQuery = await world.say(lead, "Ready");
+  expect(leadQuery.modeChanges).toEqual(["auto"]);
+  await world.setLead(lead, null);
+  const leadView = await view(lead);
+  expect(leadView).toMatchObject({ settings: { mode: "bypass" }, accessReview: "policy" });
+
+  const args = ["--role", "build", "--agent", agent, "--here", "--message", "Do the work"];
+  const before = world.fake.queries.length;
+  if (entry === "command") {
+    expect(await lanehouse(lead, "lane", "start", ...args)).toMatchObject({ code: EXIT.ok });
+  } else {
+    if (entry === "draft") {
+      expect(await lanehouse(lead, "lane", "draft", ...args)).toMatchObject({ code: EXIT.ok });
+    }
+    const [draft] = await drafts(lead);
+    if (entry === "draft") expect(draft?.mode).toBe("bypass");
+    const fields = { leadSessionId: lead.sessionId, role: "build", agent, worktree: "here", task: "Do the work" } as const;
+    expect(await world.wire((peer, serverLaunchId) => peer.command({
+      ...command("lane.start", draft ? { ...fields, draftId: draft.id } : { ...fields, mode: "bypass" }), serverLaunchId,
+    }), true)).toMatchObject({ status: "applied" });
+  }
+
+  const [lane] = await lanes();
+  expect(lane).toMatchObject({ parentAgentId: lead.agentId });
+  await world.wire(async (_peer, _launchId, rows) => {
+    expect(rows.find((row) => row.entity === "session" && row.value.id === lane!.sessionId))
+      .toMatchObject({ value: { chatSettings: { mode: "bypass" } } });
+  });
+  if (agent === "claude") {
+    const chat = { agentId: lane!.id, sessionId: lane!.sessionId };
+    const query = await world.reply(chat, "Done", before);
+    expect(query.modeChanges).toEqual(["auto"]);
+    const shown = await view(chat);
+    const notice = FULL_ACCESS_REVIEW_DESCRIPTION.policy;
+    expect(shown).toMatchObject({ settings: { mode: "bypass" }, accessReview: leadView.accessReview });
+    expect(leadView.entries).toContainEqual(expect.objectContaining({ role: "notice", text: notice }));
+    expect(shown.entries).toContainEqual(expect.objectContaining({ role: "notice", text: notice }));
+  } else {
+    expect(await lanehouse(lead, "lane", "wait", lane!.id, "--timeout", "10")).toMatchObject({ code: EXIT.ok });
+    const starts = () => fakeRecords(join(world.dir, "fake-codex-state.json"), "start");
+    for (let i = 0; i < 300 && !starts().length; i++) await Bun.sleep(10);
+    expect(starts()).toEqual([{ approvalPolicy: "never", approvalsReviewer: "user", sandboxPolicy: { type: "dangerFullAccess" } }]);
+  }
+});
 
 test("the launch client inherits Full access from a Full access lead, but an older draft cannot after narrowing", async () => {
   const lead = await world.openChat("Lead");
