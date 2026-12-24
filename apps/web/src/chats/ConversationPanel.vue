@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, toRef, watch } from "vue";
-import { ChevronRight, Mic, MicOff, Slash, TriangleAlert } from "lucide-vue-next";
+import { ChevronRight, Mic, MicOff, TriangleAlert } from "lucide-vue-next";
 import { CHAT_QUEUE_LIMIT, chatPromptCommandId, slashCommandTreatment, statusDescription, type ChatActivity, type ChatEntry, type ChatPermissionMode, type EffortLevel,
   type ChatQuestionReply, type ChatQuestionRequest, type ChatView, type Lane, type Session } from "@lanehouse/contracts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
@@ -1217,12 +1217,12 @@ const commandStatus = computed(() => {
         @keyup.left="commands.fromInput" @keyup.right="commands.fromInput"
         @compositionstart="commands.startComposition" @compositionend="commands.commitComposition" />
       <textarea v-show="!trigger" :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
-        placeholder="Write a message…" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
+        placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
         @keyup.left="commands.fromTextarea" @keyup.right="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">
-        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Use Commands for available chat commands.' : 'This command is available in the command-line app. Your draft was kept.' }}
+        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Type / to see available chat commands.' : 'This command is available in the command-line app. Your draft was kept.' }}
       </p>
       <p v-if="voiceMessage" class="composer-message" :role="voice.active.value ? undefined : 'status'">{{ voiceMessage }}</p>
       <p v-if="voice.preview.value" class="composer-message conversation-voice-preview">{{ voice.preview.value }}</p>
@@ -1232,9 +1232,6 @@ const commandStatus = computed(() => {
         <button class="chats-ghost" type="button" @click="submit(true)">Send again</button>
       </div>
       <div class="composer-actions">
-        <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
-          :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
-          @effort="configureChat({ effort: $event })" />
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
           {{ answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback] }}
         </span>
@@ -1256,10 +1253,9 @@ const commandStatus = computed(() => {
         <span v-if="modelWaits" class="composer-message context-note">New model applies from your next message</span>
         <div class="composer-controls">
           <ContextRing v-if="view?.context || details.length" :context="view?.context" :details="details" />
-          <button class="chats-ghost composer-commands" type="button" aria-label="Commands" title="Commands"
-            :disabled="!commandEnabled || !commands.canOpen.value" @click="commands.open">
-            <Slash :size="16" :stroke-width="1.75" aria-hidden="true" />
-          </button>
+          <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
+            :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
+            @effort="configureChat({ effort: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
             :disabled="!canDictate || ['checking', 'installing', 'stopping'].includes(voice.status.value)" @click="voice.activate">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
@@ -1446,7 +1442,6 @@ const commandStatus = computed(() => {
 .composer-refusal { font-size: var(--chats-text-small); margin: 0; }
 @media (max-width: 700px) {
   .command-menu li { grid-template-columns: minmax(0, 1fr); min-height: 44px; }
-  .composer-controls .composer-commands { min-width: 40px; min-height: 40px; }
 }
 .conversation-composer textarea:focus-visible { outline: none; }
 .conversation-composer textarea::placeholder { color: var(--muted); }
@@ -1461,7 +1456,8 @@ const commandStatus = computed(() => {
   align-items: center;
   gap: var(--chats-space-8);
 }
-.composer-controls { flex: none; margin-inline-start: auto; }
+.composer-controls { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; max-width: 100%; margin-inline-start: auto; }
+.composer-controls > :deep(:not(.model-mode-trigger)) { flex: none; }
 .composer-actions .composer-message { flex: 1 1 90px; }
 .composer-message, .composer-count { color: var(--muted); font-size: var(--chats-text-small); }
 .composer-count { font-variant-numeric: tabular-nums; }

@@ -5,6 +5,7 @@ import NewChatMenu, { type NewChatChoice } from "./NewChatMenu.vue";
 import { ChevronLeft, ChevronRight, Command, House, Search } from "lucide-vue-next";
 import { routeHref, sessionsRoute } from "../routes.ts";
 import AgentMark from "./AgentMark.vue";
+import BrandMark from "./BrandMark.vue";
 import ChatRow from "./ChatRow.vue";
 import { arrangeChats, chatAge, chatStatus, describeChatCounts, lanePhrase, matchesChat, sameChat, sameFields, type Chat, type ChatGroup, type ListedProject } from "./model.ts";
 import { laneRowActions, type ChatAction, type ChatActionId, type ChatActionMenu } from "./chat-actions.ts";
@@ -228,7 +229,7 @@ function rowProps(chat: Chat, lanes: readonly Chat[] = []) {
 <template>
   <aside ref="panel" class="list" :class="{ 'list-flyout': flyout }" aria-label="Projects and chats" @keydown="onKey" @click.capture="guardClick(guard, $event)">
     <div class="brand">
-      <h1 class="brand-name">Projects</h1>
+      <a class="wordmark" :href="routeHref(sessionsRoute)" @click="goHome"><BrandMark />Lanehouse</a>
       <NewChatMenu ref="newChatMenu" :project="project" :lane-projects="laneProjects" :profiles="profiles" :disabled="!canCreate || openingChat"
         @choose="(choice) => emit('create', choice)" />
       <button ref="paletteButton" class="icon-button palette-trigger" type="button" aria-label="Command palette"
@@ -308,9 +309,10 @@ function rowProps(chat: Chat, lanes: readonly Chat[] = []) {
 }
 .brand {
   display: flex; flex: none; align-items: center; gap: var(--chats-space-4);
-  padding: 0 var(--chats-space-4) var(--chats-space-8) var(--chats-space-12);
+  height: var(--chats-room-header-height); margin-block-start: calc(-1 * var(--chats-space-12));
+  padding: 0 0 0 var(--chats-space-8);
 }
-.brand-name { flex: 1; min-width: 0; font-size: var(--chats-text-base); font-weight: 600; }
+.brand .wordmark { flex: 1; min-width: 0; }
 .brand :deep(.icon-button) { display: grid; place-items: center; flex: none; }
 .brand :deep(.icon-button):disabled { opacity: 0.55; cursor: default; }
 .home-link {
@@ -360,13 +362,9 @@ ul[hidden] { display: none; }
 [data-summary="working"] { color: var(--blue); }
 [data-summary="finished"] { color: var(--green); }
 .settings {
-  position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: var(--chats-space-4); flex: none;
-  margin-block-start: auto; padding-block-start: var(--chats-space-12);
-  border-block-start: 1px solid var(--line); background: var(--sidebar);
+  position: sticky; bottom: calc(-1 * var(--chats-space-12)); display: flex; flex: none;
+  align-items: center; margin-block-start: auto; background: var(--sidebar);
 }
-.settings :deep(.chat-settings-controls) { display: flex; align-items: center; gap: var(--chats-space-4); width: 100%; }
-.settings :deep(.theme-picker) { min-width: 0; }
-.settings :deep(.notification-setting) { flex: none; margin-inline-start: auto; }
 .loading-rows { display: grid; gap: 6px; margin: var(--chats-space-8) 0; }
 .loading-rows i { height: 38px; border-radius: var(--chats-radius-surface); background: var(--hover); }
 @media (max-width: 900px) {
@@ -374,7 +372,7 @@ ul[hidden] { display: none; }
   .brand .collapse-rail { display: none; }
 }
 @media (max-width: 700px) {
-  .brand :deep(.icon-button), .home-link, .project-fold, .project-link, .chats-fold, .chat-search input,
-  .settings :deep(.theme-toggle), .settings :deep(.notification-setting) { min-width: 40px; min-height: 40px; }
+  .brand :deep(.icon-button), .brand .wordmark, .home-link, .project-fold, .project-link, .chats-fold, .chat-search input,
+  .settings :deep(.settings-gear) { min-width: 40px; min-height: 40px; }
 }
 </style>

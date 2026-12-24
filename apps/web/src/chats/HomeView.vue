@@ -95,7 +95,7 @@ li {
 .home-mark { justify-self: center; color: var(--amber); }
 .home-mark[data-lamp-status="working"] { width: 14px; height: 14px; }
 [data-home-group="finished"] .home-mark.lucide-check { color: var(--green); }
-.home-open { display: grid; min-width: 0; border-radius: var(--chats-radius-code); }
+.home-open { display: grid; min-width: 0; border-radius: var(--chats-radius-control); }
 .home-title { font-weight: 500; overflow-wrap: anywhere; }
 .home-open:hover .home-title { text-decoration: underline; text-underline-offset: 3px; }
 .home-line { font-size: var(--chats-text-label); overflow-wrap: anywhere; }

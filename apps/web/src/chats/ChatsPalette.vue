@@ -159,7 +159,7 @@ function moveResult(event: KeyboardEvent, entry: PaletteEntry) {
 </template>
 
 <style scoped>
-.command-palette { position: fixed; z-index: 31; outline: none; inset: 12vh 0 auto; width: 620px; max-width: calc(100% - 2em - 6px); max-height: 78vh; margin: 0 auto; padding: 0; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
+.command-palette { position: fixed; z-index: 31; outline: none; inset: 12vh 0 auto; width: 620px; max-width: calc(100% - 2em - 6px); max-height: 78vh; margin: 0 auto; padding: 0; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
 .command-backdrop { position: fixed; inset: 0; z-index: 30; background: rgb(0 0 0 / 45%); }
 .surface { position: relative; display: flex; flex-direction: column; max-height: 76vh; }
 .command-search { display: flex; align-items: center; gap: 10px; padding: 12px 46px 12px 16px; border-bottom: 1px solid var(--line); color: var(--muted); }
@@ -168,18 +168,18 @@ function moveResult(event: KeyboardEvent, entry: PaletteEntry) {
 .command-search input::placeholder { color: var(--muted); }
 .command-results { overflow-y: auto; padding: 6px 8px; }
 .command-section + .command-section { margin-block-start: 4px; }
-.command-option { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+.command-option { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px; border-radius: var(--chats-radius-surface); cursor: pointer; }
 .command-option[data-highlighted], .command-option:hover { background: var(--active); }
 .command-option[data-disabled] { cursor: default; color: var(--muted); background: transparent; flex-wrap: wrap; }
 .command-reason { flex-basis: 100%; font-size: var(--chats-text-meta); }
 .command-option:focus-visible, .command-close:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
-.command-dot { align-self: center; flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--blue); }
+.command-dot { align-self: center; flex: none; width: 8px; height: 8px; border-radius: var(--chats-radius-swatch); background: var(--blue); }
 .command-label, .command-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-label { font-size: 13px; font-weight: 500; }
 .command-detail { flex: 1; color: var(--muted); font-size: 12px; }
-.command-close { position: absolute; inset: 10px 10px auto auto; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.command-close { position: absolute; inset: 10px 10px auto auto; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: var(--chats-radius-control); background: none; color: var(--muted); cursor: pointer; }
 .command-close:hover { background: var(--hover); color: var(--text); }
 .no-results { margin: 8px 16px 16px; color: var(--muted); font-size: 13px; }
 .command-keys { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
-kbd { padding: 1px 4px; border: 1px solid var(--line-strong); border-radius: 4px; font: inherit; }
+kbd { padding: 1px 4px; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-code); font: inherit; }
 </style>

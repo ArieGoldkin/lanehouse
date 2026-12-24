@@ -7,7 +7,7 @@ import type { Browser, Page } from "playwright-core";
 import { startServer } from "../../server/src/server.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts, reserveWebBuild } from "../../server/test/ports.ts";
-import { assertCleanAddress, assertRecovery, createSession, pairingLink, rendered, visible } from "./browser-fixture.ts";
+import { assertCleanAddress, assertRecovery, createSession, openSettings, pairingLink, rendered, visible, waitForLive } from "./browser-fixture.ts";
 import { buildWeb } from "../build.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -75,7 +75,7 @@ async function verifyPairing(page: Page, link: string) {
     releaseStylesheet();
   }
   await loading;
-  await visible(page, "Live");
+  await waitForLive(page);
   return () => {
     assert([...assets].some((name) => name.endsWith(".js")));
     assert([...assets].some((name) => name.endsWith(".css")));
@@ -133,11 +133,13 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
 
   const terminalRows = first.locator(".xterm-rows");
   assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 24, 27)");
-  await first.getByRole("button", { name: /^Theme and palette:/ }).click();
-  await first.getByRole("menuitemradio", { name: "Dark" }).click();
+  const darkSettings = await openSettings(first);
+  await darkSettings.getByRole("radio", { name: "Dark", exact: true }).check();
+  await darkSettings.getByRole("button", { name: "Close Settings" }).click();
   assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(245, 245, 245)");
-  await first.getByRole("button", { name: /^Theme and palette:/ }).click();
-  await first.getByRole("menuitemradio", { name: "Light" }).click();
+  const lightSettings = await openSettings(first);
+  await lightSettings.getByRole("radio", { name: "Light", exact: true }).check();
+  await lightSettings.getByRole("button", { name: "Close Settings" }).click();
   assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 24, 27)");
   assert.equal(await first.locator("html").getAttribute("data-theme-observers"), "1");
 
@@ -192,8 +194,8 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
   await second.keyboard.type("blocked");
   assert.equal(holder.inputs.length, beforeReplay, "A viewer without the lease sent input");
   await second.reload();
-  await visible(second, "Live");
-  await second.getByRole("button", { name: "Sign out", exact: true }).click();
+  await waitForLive(second);
+  await (await openSettings(second)).getByRole("button", { name: "Sign out", exact: true }).click();
   await visible(second, "Signed out");
   await second.reload();
   await assertRecovery(second);
@@ -241,7 +243,7 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
   console.log("PASS: second viewer was read-only, received control, fit to 375 px, typed, and stopped the terminal");
 
   await second.reload();
-  await visible(second, "Live");
+  await waitForLive(second);
   await visible(second, "The shell has ended.");
   await assertCleanAddress(second);
 }
@@ -282,7 +284,7 @@ async function exercisePairingRejections(browser: Browser, stateDir: string) {
 
   const healthy = await browser.newPage();
   await healthy.goto(link);
-  await visible(healthy, "Live");
+  await waitForLive(healthy);
   console.log("PASS: malformed paths and failed stylesheets leave the pairing link unspent");
   const reuse = await browser.newPage();
   await reuse.goto(link);
@@ -298,7 +300,7 @@ async function exerciseReconnectRecovery(browser: Browser, stateDir: string, sto
   const page = await browser.newPage();
   await page.clock.install();
   await page.goto(await pairingLink(stateDir));
-  await visible(page, "Live");
+  await waitForLive(page);
   await stop();
   await visible(page, "Reconnecting");
   await page.clock.fastForward(30_001);
@@ -327,10 +329,10 @@ async function exerciseSignedOutHelp(browser: Browser, stateDir: string, origin:
 
     const pairing = await context.newPage();
     await pairing.goto(await pairingLink(stateDir));
-    await visible(pairing, "Live");
+    await waitForLive(pairing);
     assert.equal(signedOut.url(), recovery);
     await signedOut.getByRole("link", { name: "Reload" }).click();
-    await visible(signedOut, "Live");
+    await waitForLive(signedOut);
     const reloaded = new URL(signedOut.url());
     assert.equal(reloaded.origin + reloaded.pathname, app);
     console.log("PASS: Copy works under the signed-out policy and Reload signs in after pairing in another tab");
@@ -349,14 +351,14 @@ async function exercisePreviewRecovery(browser: Browser) {
       const page = await browser.newPage();
       try {
         await page.goto(await pairingLink(stateDir));
-        await visible(page, "Live");
-        await page.getByRole("button", { name: "Sign out", exact: true }).click();
+        await waitForLive(page);
+        await (await openSettings(page)).getByRole("button", { name: "Sign out", exact: true }).click();
         await assertRecovery(page, "preview");
         assert.equal(new URL(page.url()).pathname, "/lanehouse/signed-out");
 
         // A remembered cookie can still load the app shell after its local proof disappears.
         await page.goto(await pairingLink(stateDir));
-        await visible(page, "Live");
+        await waitForLive(page);
         await page.evaluate(() => localStorage.removeItem("lanehouse.page-proof"));
         assert.equal((await page.reload())?.status(), 200);
         await assertRecovery(page, "preview");

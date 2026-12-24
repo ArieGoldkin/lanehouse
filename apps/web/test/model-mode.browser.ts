@@ -8,7 +8,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, type FakeQuery } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { pairingLink, visible , openNewChatDialog } from "./browser-fixture.ts";
+import { pairingLink, visible , openNewChatDialog, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 const models = [
@@ -125,7 +125,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     const page = await browser.newPage({ viewport: { width: 1280, height }, colorScheme: "light" });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await visible(page, "Open a new chat to get started.");
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
@@ -168,8 +168,8 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     const readyPicker = page.getByRole("button", { name: "Model and mode: Claude Code's setting · Full access" })
       .and(page.locator(":enabled"));
     await readyPicker.waitFor();
-    const themeTrigger = page.getByRole("button", { name: /^Theme and palette:/ });
-    const themeMenu = page.getByRole("menu", { name: "Theme and palette" });
+    const themeTrigger = page.getByRole("button", { name: "Settings", exact: true });
+    const themeMenu = page.getByRole("dialog", { name: "Settings", exact: true });
     const themeAlphas: number[] = [];
     const composerAlphas: number[] = [];
     await page.setViewportSize({ width: 1280, height: 480 });
@@ -177,7 +177,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
       await page.emulateMedia({ colorScheme: theme });
       await themeTrigger.press("Enter");
       await themeMenu.waitFor();
-      expect(await overlaps(themeMenu, "[data-chat-row]")).toBe(true);
+      expect(await overlaps(themeMenu, ".conversation")).toBe(true);
       themeAlphas.push(await backgroundAlpha(themeMenu));
       await page.keyboard.press("Escape");
       await themeMenu.waitFor({ state: "hidden" });
@@ -209,6 +209,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
         await menu.waitFor();
         // The menu scales in; measure it once it has landed.
         await menu.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         await page.getByText("Shift+Enter for a new line", { exact: true }).waitFor({ state: width === 1280 ? "visible" : "hidden" });
         expect((await menu.boundingBox())?.width).toBe(260);
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -341,7 +342,7 @@ test("standalone chat sets Claude's effort from a row under the chosen model", a
     const page = await browser.newPage({ viewport: { width: 1280, height }, colorScheme: "light" });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
     await page.getByLabel("Mode", { exact: true }).selectOption("default");
@@ -414,6 +415,7 @@ test("standalone chat sets Claude's effort from a row under the chosen model", a
         await menu.waitFor();
         // The menu scales in; measure it once it has landed.
         await menu.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         expect((await menu.boundingBox())?.width).toBe(340);
         const rowBox = (await row("Opus 5.5").boundingBox())!;
         const menuBox = (await menu.boundingBox())!;
@@ -484,7 +486,7 @@ test("one visit to the model menu sets model, effort and mode; a click outside c
     const page = await browser.newPage({ viewport: { width: 1280, height }, colorScheme: "light" });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
     await page.getByLabel("Mode", { exact: true }).selectOption("default");

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
-import { chooseRowAction, clickRow, pairingLink, sidebar } from "./browser-fixture.ts";
+import { chooseRowAction, clickRow, openNewLaneDialog, openSettings, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // The Changes panel on lanes with real git, in a real browser.
@@ -144,11 +144,10 @@ test("between 901 and 1119 px the sidebar folds, and the chat keeps its room", a
   expect(await sideways(page)).toBe(0);
   // The folded sidebar opens over the page, and a menu opened there closes on its own.
   await page.getByRole("button", { name: "Toggle project flyout" }).click();
-  await page.getByRole("button", { name: /^Theme and palette:/ }).click();
-  const themeMenu = page.getByRole("menu", { name: "Theme and palette" });
-  expect((await themeMenu.boundingBox())?.width).toBeGreaterThan(180);
+  const settings = await openSettings(page);
+  expect((await settings.boundingBox())?.width).toBeGreaterThan(180);
   await page.keyboard.press("Escape");
-  await themeMenu.waitFor({ state: "hidden" });
+  await settings.waitFor({ state: "hidden" });
   expect(await page.locator(".list-flyout").isVisible()).toBe(true);
   await panel(page).getByRole("button", { name: "Close changes" }).click();
   await page.locator(".list:not(.list-flyout)").waitFor();
@@ -216,7 +215,10 @@ test("in a split of a lane and its lead, the panel stays when the focus moves, s
   await press("Label", "Changes");
   await until(page, "+5 −1");
   await panel(page).getByRole("heading", { name: "Changes in Label" }).waitFor();
-  await press("Lead", "New lane");
+  const lead = side("Lead");
+  await lead.getByRole("heading", { name: /^Lead/u }).click();
+  await lead.and(page.locator("[data-chat-focus]")).waitFor();
+  await openNewLaneDialog(page);
   await page.getByRole("dialog").waitFor();
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });

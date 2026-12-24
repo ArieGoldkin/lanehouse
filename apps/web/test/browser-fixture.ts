@@ -23,6 +23,23 @@ export async function visible(page: Page, text: string) {
   await page.getByText(text, { exact: true }).waitFor({ timeout: conditionTimeout });
 }
 
+export async function waitForLive(page: Page) {
+  await page.locator('.chats-view[data-live="true"]').waitFor({ timeout: conditionTimeout });
+}
+
+export async function openSettings(page: Page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await dialog.waitFor();
+  return dialog;
+}
+
+export async function openNewLaneDialog(page: Page) {
+  await page.getByRole("button", { name: "New chat", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: /^New lane in / }).first().click();
+  await page.getByRole("dialog", { name: /^New lane in / }).waitFor();
+}
+
 export async function rendered(page: Page, text: string) {
   await page.locator(".xterm-rows").getByText(text, { exact: true }).waitFor({ timeout: conditionTimeout });
 }

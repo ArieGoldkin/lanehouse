@@ -6,7 +6,7 @@ import type { Browser, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
-import { chooseRowAction, pairingLink, sidebar } from "./browser-fixture.ts";
+import { chooseRowAction, openNewLaneDialog, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // Small behaviours, in a real browser on the fake agents. Two projects have a lead, the third has none.
@@ -126,7 +126,7 @@ test("on a phone a new chat leaves the box alone, so no keyboard opens", async (
 test("a started lane puts the cursor in its message box", async () => {
   await launch(wide, async (page) => {
     await sidebar(page).getByRole("link", { name: "Main lead", exact: true }).click();
-    await page.getByRole("button", { name: "New lane", exact: true }).click();
+    await openNewLaneDialog(page);
     const form = page.getByRole("dialog", { name: /^New lane in /u });
     await form.getByRole("textbox", { name: /task/iu }).fill("Name the colours");
     const before = world.fake.queries.length;

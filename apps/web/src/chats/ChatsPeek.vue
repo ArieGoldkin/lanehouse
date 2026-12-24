@@ -134,7 +134,7 @@ const lastActivity = computed(() => {
   display: grid; align-content: start; gap: var(--chats-space-8); width: min(400px, 100% - 2 * var(--chats-space-8));
   max-height: calc(100% - var(--peek-y) - var(--chats-space-8)); overflow: auto; overscroll-behavior: contain;
   padding: var(--chats-space-12) var(--chats-space-16) var(--chats-space-16);
-  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--panel); box-shadow: 0 18px 50px var(--shadow);
+  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--panel); box-shadow: 0 18px 50px var(--shadow);
   color: var(--text); font-size: var(--chats-text-label); overflow-wrap: anywhere;
 }
 .peek-header { display: flex; align-items: flex-start; gap: var(--chats-space-8); }

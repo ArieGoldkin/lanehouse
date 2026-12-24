@@ -39,19 +39,21 @@ function goHome(event: MouseEvent) {
       </span>
       <span :id="`${railId}-counts-${project.id}`" class="sr-only">{{ describeChatCounts(project.counts) }}</span>
     </button>
+    <div v-if="$slots.default" class="rail-settings"><slot /></div>
   </nav>
 </template>
 
 <style scoped>
 .chats-rail {
-  grid-column: 1; grid-row: 1; min-height: 0; overflow: auto;
+  grid-column: 1; grid-row: 1; display: flex; flex-direction: column; min-height: 0; overflow: auto;
   padding: var(--chats-space-8) var(--chats-space-4); border-inline-end: 1px solid var(--line);
   background: var(--sidebar);
 }
 .rail-project, .rail-expand {
-  position: relative; display: grid; place-items: center; width: 100%; min-height: 36px;
+  position: relative; display: grid; place-items: center; flex: none; width: 100%; min-height: 36px;
   border: 1px solid transparent; border-radius: var(--chats-radius-surface); color: var(--muted); cursor: pointer;
 }
+.rail-settings { position: sticky; bottom: 0; display: grid; place-items: center; margin-block-start: auto; background: var(--sidebar); }
 .rail-project:hover, .rail-expand:hover { background: var(--hover); }
 .rail-project[aria-current] { background: var(--active); border-color: var(--line); }
 .rail-project::before {

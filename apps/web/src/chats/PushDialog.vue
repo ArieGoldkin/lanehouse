@@ -130,7 +130,7 @@ async function copy() {
 <style scoped>
 .push-dialog { position: fixed; inset: 0; width: min(560px, calc(100% - 24px)); height: fit-content; max-height: calc(100% - 24px);
   margin: auto; padding: var(--chats-space-16); overflow: hidden; border: 1px solid var(--line-strong);
-  border-radius: var(--chats-radius-surface); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
+  border-radius: var(--chats-radius-bubble); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
 .push-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 form, .push-body, footer, label { display: grid; gap: var(--chats-space-8); }
 form { grid-template-rows: auto minmax(0, 1fr) auto; max-height: calc(100dvh - 58px); font-size: var(--chats-text-label); overflow-wrap: anywhere; }
@@ -150,7 +150,7 @@ dd { min-width: 0; }
 .file-tail { display: flex; align-items: center; gap: var(--chats-space-8); }
 .green { color: var(--green); }
 .red { color: var(--red); }
-input, textarea { width: 100%; padding: var(--chats-space-8); border: 1px solid var(--line-strong); border-radius: var(--chats-radius-code); }
+input, textarea { width: 100%; padding: var(--chats-space-8); border: 1px solid var(--line-strong); border-radius: var(--chats-radius-control); }
 .draft { display: flex; align-items: center; }
 .draft input { width: auto; }
 .push-warning { color: var(--amber); }

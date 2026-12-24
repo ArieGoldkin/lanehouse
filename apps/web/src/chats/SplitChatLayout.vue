@@ -26,7 +26,7 @@ function resize(width: number) {
   --thread-gutter: var(--chats-space-16);
   display: grid;
   grid-template-columns: minmax(0, var(--first-chat-width, 55fr)) var(--chats-space-8) minmax(0, 45fr);
-  grid-template-rows: [alert] auto [header] auto [lead] auto [terminal-picker] auto [terminal-note] auto [body] minmax(0, 1fr);
+  grid-template-rows: [alert] auto [header] auto [terminal-picker] auto [terminal-note] auto [body] minmax(0, 1fr);
 }
 .chat-split > [data-chat-pane="0"] { grid-column: 1; }
 .chat-split > [data-chat-pane="1"] { grid-column: 3; }
@@ -38,19 +38,10 @@ function resize(width: number) {
   flex-wrap: nowrap;
   padding-inline: var(--chats-space-16);
 }
-.chat-split > .room-header .room-identity {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, max-content);
-  flex: 0 1 auto;
-  overflow: hidden;
-}
-.chat-split > .room-header .room-identity:has(.room-lane-kind) {
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, max-content) auto;
-}
-.chat-split > .room-header .room-breadcrumb { max-width: 100%; }
+.chat-split > .room-header .room-identity { flex: 1 1 0; overflow: hidden; }
+.chat-split > .room-header .room-breadcrumb { max-width: 42%; }
 .chat-split > .room-header .header-actions { flex: none; flex-wrap: nowrap; margin-inline-start: auto; }
 .chat-split > .room-header .room-status { white-space: nowrap; }
-.chat-split > .lead-room-switch { grid-row: lead; }
 .chat-split > .terminal-choices { grid-row: terminal-picker; }
 .chat-split > .codex-asks { grid-row: terminal-note; }
 .chat-split > :is(.room-content, .room-empty, .lanes-view) { grid-row: body; }
@@ -67,7 +58,7 @@ function resize(width: number) {
   content: "";
   width: 2px;
   height: 28px;
-  border-radius: 2px;
+  border-radius: var(--chats-radius-swatch);
   background: var(--line-strong);
 }
 .chats-view .panel-grip.chat-split-divider:is(:hover, :focus-visible, :active) { background: var(--hover); }
@@ -75,5 +66,4 @@ function resize(width: number) {
 .chat-split > .room-header[data-chat-focus] { box-shadow: inset 0 2px 0 var(--accent); }
 .chat-split > .room-header:not([data-chat-focus]) h2 { color: var(--muted); }
 .chat-split > .room-header:not([data-chat-focus]) .close-pane { visibility: hidden; }
-.chat-split > .room-header .room-action-label { display: none; }
 </style>

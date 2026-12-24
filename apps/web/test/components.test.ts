@@ -203,7 +203,7 @@ test("sign-in explains blocked browser storage and offers a fresh link", async (
   await nextTick();
   expect(host.querySelector('[role="status"]')?.textContent).toBe("Browser storage is blocked for this address.");
   expect(host.querySelector("main")?.textContent).toContain("Enable site storage");
-  expect(host.querySelector("main a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
+  expect(host.querySelector(".recovery-aside a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
   expect(onRedeemed).toHaveBeenCalledTimes(1);
   expect(redeem).toHaveBeenCalledTimes(1);
 });
@@ -824,7 +824,7 @@ for (const [code, message, holderStartupReason] of [
       type: "command.ack", status: "rejected", code, holderStartupReason, commandId: id, requestId: id,
     });
     const host = mount(() => h(App, { runtime }));
-    const button = [...host.querySelectorAll("button")].find((item) => item.textContent === "Open shell");
+    const button = named(host, "Open shell");
     expect(button).toBeDefined();
     button!.click();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -832,7 +832,8 @@ for (const [code, message, holderStartupReason] of [
     expect(host.querySelector("details code")?.textContent).toBe(code);
     const chip = host.querySelector(".runtime-chip");
     if (code === "TERMINAL_SERVICE_UNAVAILABLE") {
-      expect(chip?.textContent).toBe("Holder off");
+      expect(chip?.textContent).toContain("Holder off");
+      expect(chip?.closest(".service-notice")?.closest(".chats-view")).toBeNull();
       expect(chip?.getAttribute("title")).toBe(message);
     } else {
       expect(chip).toBeNull();
@@ -1008,9 +1009,9 @@ for (const [scenario, rows, message] of [
     });
     expect(host.querySelector(".room-empty")?.textContent).toBe(message);
     expect(host.querySelector(".terminal-view, .terminal-host textarea")).toBeNull();
-    const actions = [...host.querySelectorAll("button")].filter((button) =>
-      ["Open terminal", "Try again", "Open shell"].includes(button.textContent?.trim() ?? ""));
-    expect(actions.map((button) => button.textContent?.trim())).toEqual(["Open shell"]);
+    const label = (button: HTMLButtonElement) => button.getAttribute("aria-label") ?? button.textContent?.trim() ?? "";
+    const actions = [...host.querySelectorAll("button")].filter((button) => ["Open terminal", "Try again", "Open shell"].includes(label(button)));
+    expect(actions.map(label)).toEqual(["Open shell"]);
     const button = host.querySelector<HTMLButtonElement>(".room-header .solid")!;
     expect(button === actions[0]).toBe(true);
     button.click();
@@ -1160,7 +1161,7 @@ test("the sidebar's projects and chats show roster fields by ID and open a room"
   expect(host.querySelector(".room-breadcrumb")?.textContent).toBe("garden");
   expect(host.querySelector(".room-header h2")?.getAttribute("title")).toBe("spring");
   expect(named(host.querySelector(".room-header")!, "Open shell").querySelector('svg[aria-hidden="true"]')).not.toBeNull();
-  expect(host.textContent).toContain("Open shell");
+  expect(named(host.querySelector(".room-header")!, "Open shell").getAttribute("title")).toBe("Open shell");
 });
 
 function protocolRoom(otherSessions: Entity[] = [], status: "ready" | "working" | "waiting_question" = "working", profile?: string) {
@@ -1219,7 +1220,8 @@ test("the conversation shows one CLI sign-in banner only while Claude reports si
   expect(rowStatus()).toBeUndefined();
   expect(rowDescription()).not.toContain("Ready");
   expect(host.querySelector(`[data-chat-row="${secondId}"] .row-phrase`)?.textContent).toBe("Ready");
-  expect(host.querySelector('.connection[data-connection="live"]')?.textContent?.trim()).toBe("Live");
+  expect(host.querySelector('.chats-view[data-live="true"]')).not.toBeNull();
+  expect(host.querySelector(".connection")).toBeNull();
   await update({ auth: { state: "signed_in", label: "Claude Pro" } });
   expect(host.querySelector(help)).toBeNull();
   expect(host.textContent).toContain("Claude Pro");
@@ -1791,7 +1793,8 @@ test("the command menu explains when a restart is required and offers refresh fo
   const catalog = reactive({ state: "failed" as const, rows: [], overflow: false, restartRequired: true as true | undefined });
   const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false,
     commandCatalog: catalog }));
-  named(host, "Commands").click();
+  composer(host).focus();
+  fill(composer(host), "/");
   await nextTick();
   expect(host.querySelector(".command-status")?.textContent).toBe("Claude commands need a Lanehouse restart to load.");
   expect(host.querySelector(".command-menu-heading button")?.textContent).toBeUndefined();
@@ -2035,13 +2038,12 @@ test("a Codex chat has the same context meter, with nothing about Claude in it",
   expect(host.querySelector(".context-note")?.textContent).toBe("New model applies from your next message");
 });
 
-test.each(["the Commands button", "typing /"])("a Codex chat's / menu has no Claude commands and says where Codex's run: %s", async (how) => {
+test("a Codex chat's typed / menu has no Claude commands and says where Codex's run", async () => {
   const { host, runtime } = protocolRoom([], "ready", "codex-chat");
   runtime.requestChatCommands = mock(() => {});
-  if (how === "typing /") {
-    composer(host).focus();
-    fill(composer(host), "/");
-  } else named(host, "Commands").click();
+  expect(host.querySelector('button[aria-label="Commands"]')).toBeNull();
+  composer(host).focus();
+  fill(composer(host), "/");
   await nextTick();
   expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
   expect(host.querySelectorAll('.command-menu [role="option"]')).toHaveLength(0);
@@ -4026,7 +4028,7 @@ test("an untouched tool group does not stay open on a stale running view while t
   expect(group()?.open).toBe(true);
 
   await connection.drop();
-  expect(host.textContent).toContain("Server off");
+  expect(host.querySelector('[data-connection="reconnecting"]')?.textContent?.trim()).toBe("Reconnecting");
   expect(host.textContent).toContain("Waiting for the server…");
   expect(shown(group())).toBe(true);
   expect(group()?.open).toBe(false);
@@ -4037,7 +4039,7 @@ test("an untouched tool group does not stay open on a stale running view while t
 
   await connection.live();
   await update({ watchId: crypto.randomUUID(), revision: 2, turn: { id, outcome: "completed" }, entries: [tool] });
-  expect(host.textContent).not.toContain("Server off");
+  expect(host.querySelector(".connection")).toBeNull();
   expect(group()?.open).toBe(false);
 });
 
@@ -4802,7 +4804,11 @@ test("a lead that changes while New lane is open turns \"the lead's folder\" int
     configured.probeGit = async () => ({ type: "git.probe.result", probeId: id, state: "repo", ref: "main", commit: "845dc49" });
   });
   await nextTick();
-  named(host.querySelector(".room-header")!, "New lane").click();
+  const plus = named(host.querySelector(".brand")!, "New chat");
+  plus.focus();
+  key(plus, "Enter");
+  await settleChatDialog();
+  document.querySelector<HTMLElement>(".new-chat-menu .new-lane-item")!.click();
   await settleChatDialog();
   const form = () => document.querySelector<HTMLElement>(".new-lane")!;
   const choice = (text: string) => [...form().querySelectorAll("label")].find((label) => label.textContent!.includes(text))!.querySelector("input")!;
@@ -4898,14 +4904,19 @@ test("the lead's room shows the Lanes view behind its Lanes switch", async () =>
   const { lanes, rows } = laneRoster();
   const host = chats(`#/chat/${id}`, "live", rows).host;
   await nextTick();
-  const switcher = host.querySelector<HTMLElement>('[aria-label="Lead view"]')!;
-  [...switcher.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === "Lanes")!.click();
+  const toggle = named(host.querySelector(".room-header")!, "Lanes");
+  toggle.click();
   await nextTick();
   // The same order as the sidebar beside it.
   const titles = [...host.querySelectorAll("[data-lane-row] .lane-title")].map((node) => node.textContent!);
   expect(titles).toEqual(["Lane · fix · unread", "Lane · build · peek"]);
   expect(sideTitles(host).filter((title) => titles.includes(title!))).toEqual(titles);
   expect(lanes).toHaveLength(3);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  toggle.click();
+  await nextTick();
+  expect(host.querySelector(".lanes-view")).toBeNull();
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
 });
 
 test("the sidebar's rows, folds and row buttons get the 40 px phone sizes", async () => {
@@ -4978,11 +4989,11 @@ test("the signed-out shell carries both saved appearance choices", () => {
   expect(shell?.getAttribute("data-chats-palette")).toBe("rose");
 });
 
-test("both top bars show the Lanehouse mark right before the name, which still reads exactly Lanehouse", async () => {
+test("the sidebar and recovery show the Lanehouse mark right before the name", async () => {
   for (const connection of ["signed-out", "live"] as const) {
     const { host } = chats("#/", connection, connection === "live" ? [project, worktree, session] : []);
     await nextTick();
-    const wordmark = host.querySelector(".chats-topbar .wordmark")!;
+    const wordmark = host.querySelector(connection === "live" ? ".brand .wordmark" : ".recovery .wordmark")!;
     expect(wordmark.textContent).toBe("Lanehouse");
     const mark = wordmark.firstElementChild!;
     expect(mark.tagName.toLowerCase()).toBe("svg");
@@ -4991,7 +5002,7 @@ test("both top bars show the Lanehouse mark right before the name, which still r
     expect(wordmark.querySelectorAll("svg")).toHaveLength(1);
   }
   const css = await Bun.file(new URL("../src/chats/shell.css", import.meta.url)).text();
-  expect(css).toMatch(/\.chats-topbar \.wordmark \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*gap: 6px;/u);
+  expect(css).toMatch(/\.chats-shell \.wordmark \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*gap: 6px;/u);
 });
 
 test("the signed-out shell links to the server's sign-in instructions", () => {
@@ -5000,7 +5011,7 @@ test("the signed-out shell links to the server's sign-in instructions", () => {
   expect(shell.querySelector(".wordmark")?.textContent).toBe("Lanehouse");
   expect(shell.querySelector(".connection")?.textContent).toBe("Signed out");
   expect(shell.querySelector(".recovery h1")?.textContent).toBe("Open Lanehouse");
-  expect(shell.querySelector(".recovery a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
+  expect(shell.querySelector(".recovery-aside a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
   expect(shell.querySelector("button, input, textarea, code")).toBeNull();
 });
 
@@ -5015,7 +5026,7 @@ test("the storage-blocked shell says what to allow, then the same way back in", 
   expect(shell.querySelector(".recovery h1")?.textContent).toBe("Open Lanehouse");
   expect(shell.querySelector(".recovery p")?.textContent?.replace(/\s+/g, " ").trim())
     .toBe("This browser cannot keep its sign-in. Enable site storage for this address, then follow the sign-in instructions.");
-  expect(shell.querySelector(".recovery a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
+  expect(shell.querySelector(".recovery-aside a")?.getAttribute("href")).toBe("/lanehouse/signed-out");
 });
 
 test("a version mismatch shows a reload action", () => {
@@ -5042,11 +5053,11 @@ test("a phone launch opens Home even when a stored chat exists", async () => {
   }
 });
 
-test("the runtime shows Server off when the server is unreachable", () => {
+test("the shell shows the offline reason when the server is unreachable", () => {
   const { host } = chats("#/", "unreachable", []);
-  const chip = host.querySelector(".runtime-chip");
-  expect(chip?.textContent).toBe("Server off");
-  expect(chip?.getAttribute("title")).toBe("Server unreachable at this address.");
+  const notice = host.querySelector('[data-connection="unreachable"]');
+  expect(notice?.textContent).toBe("Server unreachable at this address.");
+  expect(notice?.closest(".chats-view")).toBeNull();
 });
 
 test("the runtime shows Terminal unknown when the selected terminal is unavailable", () => {
@@ -5054,8 +5065,9 @@ test("the runtime shows Terminal unknown when the selected terminal is unavailab
     project, session, { entity: "terminal", value: { ...terminal.value, lifecycle: "unknown" } },
   ]);
   const chip = host.querySelector(".runtime-chip");
-  expect(chip?.textContent).toBe("Terminal unknown");
+  expect(chip?.textContent).toContain("Terminal unknown");
   expect(chip?.getAttribute("title")).toBe("This terminal is unavailable");
+  expect(chip?.closest(".service-notice")?.closest(".chats-view")).toBeNull();
 });
 
 test("the project rail folds, opens a project, and expands", async () => {
@@ -5126,14 +5138,18 @@ test("J advances and K goes back in a sidebar with three rows", async () => {
   expect(document.activeElement === rows[1]).toBe(true);
 });
 
-test("theme trigger names both of the saved settings", async () => {
+test("Settings shows both saved appearance choices", async () => {
   writeThemeChoice("system");
   writePaletteChoice("orchid");
   const { host } = chats();
   await nextTick();
-  const button = named(host, "Theme and palette: System, Orchid");
-  expect(button.textContent?.trim()).toBe("Theme");
-  expect(button.getAttribute("aria-haspopup")).toBe("menu");
+  const button = named(host, "Settings");
+  expect(button.getAttribute("aria-haspopup")).toBe("dialog");
+  button.click();
+  await settleChatDialog();
+  const dialog = host.querySelector('[role="dialog"]')!;
+  expect([...dialog.querySelectorAll<HTMLInputElement>("input:checked")].map((choice) =>
+    (choice.getAttribute("aria-label") ?? choice.closest("label")?.textContent)?.trim())).toEqual(["System", "Orchid"]);
   expect(host.querySelector(".chats-view")?.getAttribute("data-chats-palette")).toBe("orchid");
 });
 
@@ -5768,12 +5784,15 @@ test.each([
   expect(dialog.querySelector("details .detail")?.textContent).toBe(detail);
 });
 
-test("a worktree chat shows its branch in the header and in its row", async () => {
+test("a worktree chat shows its branch in Chat details and in its row", async () => {
   const { host } = chats("#/chat/" + id, "live", [project, lanehouseTree, session]);
   await nextTick();
-  const header = host.querySelector(".room-header .room-branch");
-  expect(header?.textContent?.replace(/\s+/g, " ").trim()).toBe("lanehouse/fix-login-3fa1c2 · worktree");
-  const rows = [...host.querySelectorAll<HTMLElement>("[data-chat-branch]")].filter((node) => node !== header);
+  named(host.querySelector(".room-header")!, "Chat details").click();
+  await nextTick();
+  const card = host.querySelector(".chat-details")!;
+  expect(card.querySelector("[data-chat-branch]")?.textContent).toBe("lanehouse/fix-login-3fa1c2");
+  expect(card.querySelector(".worktree")?.textContent).toBe("worktree");
+  const rows = [...host.querySelectorAll<HTMLElement>(".list [data-chat-branch]")];
   expect(rows.length).toBeGreaterThan(0);
   for (const row of rows) {
     expect(row.textContent?.trim()).toBe("lanehouse/fix-login-3fa1c2");
@@ -5892,7 +5911,7 @@ test("Remove worktree on a closed lane confirms, asks again for a dirty folder, 
     };
   });
   await nextTick();
-  [...host.querySelectorAll<HTMLElement>('[aria-label="Lead view"] button')].find((button) => button.textContent === "Lanes")!.click();
+  named(host.querySelector(".room-header")!, "Lanes").click();
   // Vue drops a click from the same millisecond its listeners were added in.
   await Bun.sleep(2);
   host.querySelector<HTMLElement>("[data-closed-lane] [data-remove-lane-worktree]")!.click();
@@ -5920,7 +5939,7 @@ test("the Lanes panel starts with a heading, and heading levels in the lead's ro
   const { lanes, rows: open } = laneRoster();
   const { host } = chats(`#/chat/${id}`, "live", [...rows, ...open.filter((row) => row.entity === "lane" || row.entity === "session")]);
   await nextTick();
-  [...host.querySelectorAll<HTMLElement>('[aria-label="Lead view"] button')].find((button) => button.textContent === "Lanes")!.click();
+  named(host.querySelector(".room-header")!, "Lanes").click();
   await nextTick();
   const panel = host.querySelector<HTMLElement>(".lanes-view")!;
   expect(panel.firstElementChild?.tagName).toBe("H3");
@@ -5942,7 +5961,7 @@ test("Cancel at a closed lane's dirty second confirm sends no forced removal", a
     };
   });
   await nextTick();
-  [...host.querySelectorAll<HTMLElement>('[aria-label="Lead view"] button')].find((button) => button.textContent === "Lanes")!.click();
+  named(host.querySelector(".room-header")!, "Lanes").click();
   // Vue drops a click from the same millisecond its listeners were added in.
   await Bun.sleep(2);
   host.querySelector<HTMLElement>("[data-closed-lane] [data-remove-lane-worktree]")!.click();
@@ -5966,7 +5985,7 @@ test("a closed lane's Remove refused because a chat opened in the folder says so
     runtime.removeWorktree = async () => ({ type: "command.ack", status: "rejected", code: "SESSION_BUSY", commandId: id, requestId: id });
   });
   await nextTick();
-  [...host.querySelectorAll<HTMLElement>('[aria-label="Lead view"] button')].find((button) => button.textContent === "Lanes")!.click();
+  named(host.querySelector(".room-header")!, "Lanes").click();
   // Vue drops a click from the same millisecond its listeners were added in.
   await Bun.sleep(2);
   host.querySelector<HTMLElement>("[data-closed-lane] [data-remove-lane-worktree]")!.click();
@@ -5977,16 +5996,20 @@ test("a closed lane's Remove refused because a chat opened in the folder says so
   expect(host.textContent).toContain("a chat is open in this folder. Close it first");
 });
 
-test("the header says that a chat's worktree is missing or removed", async () => {
+test("Chat details says that a chat's worktree is missing or removed", async () => {
   const missing: Entity = { entity: "worktree", value: { ...lanehouseTree.value, state: "missing" } as Worktree };
   let { host } = chats("#/chat/" + id, "live", [project, missing, session]);
   await nextTick();
-  expect(host.querySelector(".room-header .room-branch")?.textContent?.replace(/\s+/g, " ").trim())
-    .toBe("lanehouse/fix-login-3fa1c2 · worktree missing");
+  named(host.querySelector(".room-header")!, "Chat details").click();
+  await nextTick();
+  expect(host.querySelector(".chat-details [data-chat-branch]")?.textContent).toBe("lanehouse/fix-login-3fa1c2");
+  expect(host.querySelector(".chat-details .worktree")?.textContent).toBe("worktree missing");
   const removed: Entity = { entity: "worktree", value: { ...lanehouseTree.value, state: "removed" } as Worktree };
   ({ host } = chats("#/chat/" + id, "live", [project, removed, session]));
   await nextTick();
-  expect(host.querySelector(".room-header .room-branch")?.textContent).toContain("worktree removed");
+  named(host.querySelector(".room-header")!, "Chat details").click();
+  await nextTick();
+  expect(host.querySelector(".chat-details .worktree")?.textContent).toBe("worktree removed");
 });
 
 // Close: one Close… for a conversation chat, in its menu and in Peek; its dialog can also remove the worktree.
@@ -6578,7 +6601,7 @@ test("on a phone, after closing a lane from the lead's Lanes view the focus is i
       };
     });
     await nextTick();
-    named(host.querySelector('[aria-label="Lead view"]')!, "Lanes").click();
+    named(host.querySelector(".room-header")!, "Lanes").click();
     await nextTick();
     await rowMenuOpen(host.querySelectorAll("[data-lane-row]")[0]!);
     [...document.querySelectorAll<HTMLElement>(".chat-action-menu .item")].find((item) => item.textContent?.includes("Close…"))!.click();

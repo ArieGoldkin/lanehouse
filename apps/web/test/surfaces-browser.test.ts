@@ -7,7 +7,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { chooseRowAction, openNewChatDialog, pairingLink, visible } from "./browser-fixture.ts";
+import { chooseRowAction, openNewChatDialog, pairingLink, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // Menus, dialogs, the palette and Peek enter with the motion spec; a sidebar row that changes group tints
@@ -85,9 +85,9 @@ async function surfaces(reduced: boolean) {
     page.setDefaultTimeout(4_000);
     await page.addInitScript(recordMotions, SURFACES);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
 
-    // The + menu fades out once an item is chosen (its scale-in is checked on the theme menu below: here the item can be
+    // The + menu fades out once an item is chosen (the model menu checks scale-in below: here the item can be
     // clicked before the first frame); the New chat dialog and its backdrop enter.
     const dialog = await openNewChatDialog(page);
     expect(await waitForMotion(page, ({ name, role }) => name === "chats-fade-out" && role === "menu"))
@@ -159,10 +159,10 @@ async function surfaces(reduced: boolean) {
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Command palette");
 
     // A mouse-opened menu scales in; Escape fades it out, then focus is back on its trigger.
-    const themeButton = page.locator(".theme-toggle");
+    const modelButton = page.getByRole("button", { name: /^Model and mode:/ });
     const before = (await motions(page)).length;
-    await themeButton.click();
-    const menu = page.getByRole("menu", { name: "Theme and palette" });
+    await modelButton.click();
+    const menu = page.getByRole("menu", { name: "Model and mode" });
     await menu.waitFor();
     const opened = await waitForMotion(page, ({ name, role, className }) => name === "chats-pop" && role === "menu" && className.includes("theme-menu"));
     expect(opened).toMatchObject({ transform: moving(true), duration: 140 });
@@ -177,7 +177,7 @@ async function surfaces(reduced: boolean) {
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "detached" });
     expect((await motions(page)).slice(before).some(({ name, role }) => name === "chats-fade-out" && role === "menu")).toBe(true);
-    expect(await themeButton.evaluate((button) => button === document.activeElement)).toBe(true);
+    expect(await modelButton.evaluate((button) => button === document.activeElement)).toBe(true);
 
     // A reload shows the same sidebar: nothing tints.
     await page.reload();

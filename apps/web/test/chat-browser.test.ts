@@ -14,7 +14,7 @@ import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { command, WireClient } from "../../server/test/wire-client.ts";
-import { createSession, pairingLink, visible, openNewChatDialog, chooseRowAction, clickRow, sidebar } from "./browser-fixture.ts";
+import { createSession, pairingLink, visible, openNewChatDialog, openSettings, chooseRowAction, clickRow, sidebar, waitForLive } from "./browser-fixture.ts";
 import { contrast } from "./color-contrast.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -36,7 +36,14 @@ async function expectPhoneHeader(header: Locator) {
 
 async function expectNoPhoneOverflow(page: Page, surface: Locator) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
-  expect(await surface.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+  const { extra, outside } = await surface.evaluate((node) => {
+    const extra = node.scrollWidth - node.clientWidth;
+    const right = node.getBoundingClientRect().right;
+    const outside = extra > 0 ? [...node.querySelectorAll("*")].filter((child) => child.getBoundingClientRect().right > right + 1)
+      .slice(0, 12).map((child) => child.tagName + "." + [...child.classList].join(".")) : [];
+    return { extra, outside };
+  });
+  expect(extra, outside.join(", ")).toBeLessThanOrEqual(0);
 }
 
 function hexColor(rgb: string) {
@@ -44,8 +51,13 @@ function hexColor(rgb: string) {
 }
 
 async function setTerminalTheme(page: Page, scheme: "Light" | "Dark") {
-  await page.locator(".theme-toggle").click();
-  await page.getByRole("menuitemradio", { name: scheme, exact: true }).click();
+  const viewport = page.viewportSize();
+  if (viewport && viewport.width <= 900) await page.setViewportSize({ ...viewport, width: 1280 });
+  const settings = await openSettings(page);
+  await settings.getByRole("radio", { name: scheme, exact: true }).check();
+  await settings.getByRole("button", { name: "Close Settings" }).click();
+  await settings.waitFor({ state: "hidden" });
+  if (viewport && viewport.width <= 900) await page.setViewportSize(viewport);
   // xterm refreshes rows in an animation frame. Read their colors after the redraw.
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 }
@@ -123,7 +135,7 @@ test("a stale tab reloads once after a server version refusal and connects with 
       });
     });
     await page.goto(await pairingLink(stateDir));
-    await visible(page, "Live");
+    await waitForLive(page);
     expect(versions).toEqual([PROTOCOL_VERSION - 1, PROTOCOL_VERSION]);
     expect(reloads).toBe(1);
   } finally {
@@ -154,7 +166,7 @@ test("New chat stays open after text drags, works at phone width, and the palett
     const page = await context.newPage();
     page.setDefaultTimeout(4_000);
     await page.goto(await pairingLink(stateDir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await visible(page, "No chats yet.");
     expect(await page.getByRole("dialog", { name: "New chat" }).count()).toBe(0);
     const plus = page.getByRole("button", { name: "New chat", exact: true });
@@ -309,7 +321,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     expect(await agents.locator(".chats-fold").count()).toBe(0);
     await clickRow(ordinaryInbox, () => page.locator(".room-header").getByRole("heading", { name: "Second-project chat", exact: true }).isVisible());
     await room.getByRole("textbox", { name: "Message", exact: true }).waitFor();
-    expect(await room.getByRole("group", { name: "Lead view" }).count()).toBe(0);
+    expect(await room.getByRole("button", { name: "Lanes", exact: true }).count()).toBe(0);
 
     const leadInbox = inbox.getByRole("link", { name: "Demo lead", exact: true });
     await leadInbox.click({ button: "right" });
@@ -349,9 +361,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     const leadRoute = new URL(page.url()).hash;
     expect(holder.spawnCalls).toEqual([]);
 
-    const switcher = room.getByRole("group", { name: "Lead view" });
-    const conversation = switcher.getByRole("button", { name: "Conversation", exact: true });
-    const lanes = switcher.getByRole("button", { name: "Lanes", exact: true });
+    const lanes = room.getByRole("button", { name: "Lanes", exact: true });
     await lanes.click();
     expect(await lanes.getAttribute("aria-pressed")).toBe("true");
     await composer.waitFor({ state: "hidden" });
@@ -360,7 +370,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     await menu.getByRole("menuitem", { name: "Open terminal", exact: true }).click();
     const terminal = room.locator(".room-terminal");
     await terminal.waitFor();
-    expect(await conversation.getAttribute("aria-pressed")).toBe("true");
+    expect(await lanes.getAttribute("aria-pressed")).toBe("false");
     expect(holder.spawnSpecs[0]).toMatchObject({ cwd: primary, argv: [expect.any(String), "-l"] });
 
     expect(new URL(page.url()).hash).toBe(leadRoute);
@@ -375,7 +385,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     await replace.getByRole("button", { name: "Replace lead", exact: true }).click();
     await challenger.getByText("Lead", { exact: true }).waitFor();
     expect(await agents.locator(".row-title").allTextContents()).toEqual(["Primary-project chat", "Demo lead"]);
-    await switcher.waitFor({ state: "hidden" });
+    await lanes.waitFor({ state: "hidden" });
     await terminal.waitFor();
 
     await page.setViewportSize({ width: 390, height: 800 });
@@ -391,7 +401,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     await expectNoPhoneOverflow(page, menu);
     await page.keyboard.press("Escape");
     await clickRow(challenger, () => page.locator(".room-header").getByRole("heading", { name: "Primary-project chat", exact: true }).isVisible());
-    await switcher.getByRole("button", { name: "Lanes", exact: true }).waitFor();
+    await lanes.waitFor();
     await expectNoPhoneOverflow(page, room);
     await page.getByRole("link", { name: "Projects", exact: true }).click();
     const clearLead = async () => {
@@ -451,7 +461,7 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
       if (new URL(request.url()).pathname.endsWith(`/${extraFont}`)) pairingRequests.push("font finished");
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     expect(pairingRequests).toEqual(["font requested", "font finished", "redeem"]);
     const faces = await page.evaluate(() => [...document.fonts].map(({ family, status, weight }) => ({ family, status, weight })));
     const interWeights = faces.filter(({ family }) => family === "Inter").map(({ weight }) => weight).sort();
@@ -752,7 +762,7 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     await jumpToLatest.waitFor({ timeout: 2000 });
     const otherTab = await context.newPage();
     await otherTab.goto(page.url());
-    await visible(otherTab, "Live");
+    await waitForLive(otherTab);
     const otherComposer = otherTab.getByRole("textbox", { name: "Message" });
     const otherSend = otherTab.getByRole("button", { name: "Send", exact: true });
     const beforeSend = await browserStorage(page);
@@ -849,9 +859,10 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
       ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
     expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
     expect(await phoneHeader.locator(".room-breadcrumb, .room-separator").filter({ visible: true }).count()).toBe(0);
-    const actionLabels = phoneHeader.locator(".room-action-label");
-    expect(await actionLabels.count()).toBeGreaterThan(0);
-    expect(await actionLabels.filter({ visible: true }).count()).toBe(0);
+    const barButtons = await phoneHeader.locator(".header-actions button:visible").evaluateAll((buttons) =>
+      buttons.map((button) => ({ name: button.getAttribute("aria-label"), title: button.getAttribute("title"), text: button.textContent?.trim() })));
+    expect(barButtons.length).toBeGreaterThan(0);
+    expect(barButtons.every(({ name, title, text }) => name && title && !text)).toBe(true);
     expect(await phoneHeader.locator(".room-status-label").evaluate((label) => {
       const { width, height } = label.getBoundingClientRect();
       return { width, height };
@@ -978,7 +989,7 @@ test.each(["room", "Peek"] as const)("a stopped chat keeps its composer disabled
       });
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const title = "Stopped conversation";
     await createConversation(page, workspace, title);
     const openTerminal = page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true });
@@ -1069,7 +1080,7 @@ test("an own wake shows Working in the chat, sidebar and Home and marks an off-r
       });
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const chat = await createConversation(page, project, "Wake chat");
     const composer = page.locator(".conversation-composer textarea");
     await composer.fill("Start a watcher");
@@ -1166,12 +1177,14 @@ test("a standalone chat marks unread, alerts off-room, and opens and clears from
       disconnect = () => socket.close();
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const side = await createConversation(page, project, "Side chat");
     const reply = await createConversation(page, project, "Reply chat");
     expect(await page.evaluate(() => Notification.permission)).toBe("default");
-    await page.getByRole("button", { name: "Enable chat notifications" }).click();
-    await page.getByRole("button", { name: "Disable chat notifications" }).waitFor();
+    const settings = await openSettings(page);
+    await settings.getByRole("switch", { name: "Chat notifications", checked: false }).click();
+    await settings.getByRole("switch", { name: "Chat notifications", checked: true }).waitFor();
+    await settings.getByRole("button", { name: "Close Settings" }).click();
 
     async function send(text: string, initial: boolean) {
       const composer = page.locator(".conversation-composer textarea");
@@ -1208,8 +1221,10 @@ test("a standalone chat marks unread, alerts off-room, and opens and clears from
       };
     });
     await observer.goto(side);
-    await visible(observer, "Live");
-    await observer.getByRole("button", { name: "Disable chat notifications" }).waitFor();
+    await waitForLive(observer);
+    const observerSettings = await openSettings(observer);
+    await observerSettings.getByRole("switch", { name: "Chat notifications", checked: true }).waitFor();
+    await observerSettings.getByRole("button", { name: "Close Settings" }).click();
     await page.bringToFront();
     paused = true;
     query.final("background-reply", { type: "text", text: "A background reply." });
@@ -1289,7 +1304,7 @@ test("a standalone chat marks unread, alerts off-room, and opens and clears from
     }
     await disconnect();
     await visible(page, "Reconnecting");
-    await visible(page, "Live");
+    await waitForLive(page);
     await page.locator(".conversation-composer textarea:enabled").waitFor();
     const clearedAfterReconnect = await clearsBadge();
     if (clearedAfterReconnect) {
@@ -1304,7 +1319,9 @@ test("a standalone chat marks unread, alerts off-room, and opens and clears from
     await phone.getByRole("link", { name: "Projects", exact: true }).click();
     await phone.getByRole("link", { name: "Reply chat", exact: true })
       .getByRole("img", { name: "Unread reply", exact: true }).waitFor();
-    expect(await phone.getByRole("button", { name: "Enable chat notifications" }).count()).toBe(0);
+    const phoneSettings = await openSettings(phone);
+    expect(await phoneSettings.getByRole("switch", { name: "Chat notifications" }).count()).toBe(0);
+    await phoneSettings.getByRole("button", { name: "Close Settings" }).click();
 
     await page.bringToFront();
     await page.getByRole("button", { name: "Peek at Reply chat" }).click();
@@ -1327,7 +1344,7 @@ test("a standalone chat marks unread, alerts off-room, and opens and clears from
       afterForeground.length, { timeout: 500 },
     ).then(() => true, () => false);
     await page.reload();
-    await visible(page, "Live");
+    await waitForLive(page);
     await row.getByText("Asks you a question", { exact: true }).waitFor();
     expect(await alerts()).toEqual([]);
 
@@ -1380,7 +1397,7 @@ async function withMenuPage(run: (page: Page, project: string, server: Awaited<R
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: "light" });
     page.setDefaultTimeout(5_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await run(page, project, server);
   } finally {
     await browser?.close();
@@ -1599,16 +1616,14 @@ test("shipped notices include the installed VueUse and ohash credits", async () 
   expect(notices).toContain("Copyright (c) Pooya Parsa <pooya@pi0.io>");
 });
 
-test("opening the palette closes the theme menu and Escape returns to the palette trigger", async () => {
+test("opening the palette closes Settings and Escape returns to the palette trigger", async () => {
   await withMenuPage(async (page) => {
     const { dialog, search, trigger } = menuPalette(page);
-    const theme = page.getByRole("button", { name: /^Theme and palette:/ });
-    await theme.press("Enter");
-    await page.getByRole("menuitemradio", { name: "System", exact: true }).and(page.locator(":focus")).waitFor();
+    const settings = await openSettings(page);
+    await settings.getByRole("button", { name: "Close Settings" }).and(page.locator(":focus")).waitFor();
     await page.keyboard.press("Control+k");
     await search.and(page.locator(":focus")).waitFor();
-    // The menu fades out for 100 ms behind the palette, then leaves.
-    await page.locator(".theme-menu").waitFor({ state: "detached" });
+    await settings.waitFor({ state: "detached" });
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
     expect(await trigger.evaluate((button) => button === document.activeElement)).toBe(true);
@@ -1631,47 +1646,44 @@ test("theme navigation and palette Peek keep keyboard focus on their intended co
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     page.setDefaultTimeout(5_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await createConversation(page, project, "Palette keyboard chat");
     await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
 
-    const theme = page.getByRole("button", { name: /^Theme and palette:/ });
-    const menu = page.getByRole("menu", { name: "Theme and palette" });
-    const radio = (name: string) => menu.getByRole("menuitemradio", { name, exact: true });
+    const theme = page.getByRole("button", { name: "Settings", exact: true });
+    const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+    const radio = (name: string) => settings.getByRole("radio", { name, exact: true });
     const focus = async (control: Locator) => control.and(page.locator(":focus")).waitFor();
-    await theme.press("ArrowDown");
+    await theme.press("Enter");
+    await focus(settings.getByRole("button", { name: "Close Settings" }));
+    await page.keyboard.press("Tab");
     await focus(radio("System"));
-    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Tab");
+    await focus(radio("Graphite"));
+    await page.keyboard.press("ArrowLeft");
     await focus(radio("Orchid"));
-    await page.keyboard.press("Home");
-    await focus(radio("System"));
-    await page.keyboard.press("End");
-    await focus(radio("Orchid"));
-    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
     await focus(theme);
     expect(await page.locator(".chats-view").getAttribute("data-chats-palette")).toBe("orchid");
     await theme.press("Enter");
+    await page.keyboard.press("Tab");
     await focus(radio("System"));
-    await page.keyboard.press("d");
+    await page.keyboard.press("ArrowLeft");
     await focus(radio("Dark"));
-    await page.keyboard.press("Space");
+    await page.keyboard.press("Escape");
     await focus(theme);
     expect(await page.locator(".chats-view").getAttribute("data-chats-theme")).toBe("dark");
     expect(await page.evaluate(() => localStorage.getItem("lanehouse.chats.theme:v1"))).toBe('"dark"');
     await theme.press("Enter");
+    await page.keyboard.press("Tab");
     await focus(radio("Dark"));
+    await page.keyboard.press("Shift+Tab");
+    await focus(settings.getByRole("button", { name: "Close Settings" }));
     await page.keyboard.press("Escape");
     await focus(theme);
-    await theme.press("Enter");
-    await page.keyboard.press("Tab");
-    await focus(page.getByRole("button", { name: "Enable chat notifications" }));
-    await menu.waitFor({ state: "hidden" });
+    await settings.waitFor({ state: "hidden" });
     await page.keyboard.press("Tab");
     await focus(page.getByRole("separator", { name: "Resize projects" }));
-    await theme.press("Enter");
-    await page.keyboard.press("Shift+Tab");
-    await focus(theme);
-    await menu.waitFor({ state: "hidden" });
 
     const trigger = page.getByRole("button", { name: "Command palette" });
     const palette = page.getByRole("dialog", { name: "Command palette" });
@@ -1789,7 +1801,7 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
       });
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await createConversation(page, project, "Side conversation");
     const roomAddress = await createConversation(page, project, "Question workspace");
     const composer = page.getByRole("textbox", { name: "Message" });
@@ -1831,7 +1843,7 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
       };
     });
     await otherTab.goto(roomAddress);
-    await visible(otherTab, "Live");
+    await waitForLive(otherTab);
 
     const deck = page.locator(".question-deck");
     const otherDeck = otherTab.locator(".question-deck");
@@ -1950,7 +1962,7 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
     }
     await questionPeek.click();
     await disconnect();
-    await visible(page, "Live");
+    await waitForLive(page);
     await peek.getByText("Asks you a question", { exact: true }).waitFor();
     streamSideReply("side-reconnected", "Streaming after reconnect with Peek open");
     await visible(page, "Streaming after reconnect with Peek open");
@@ -2124,7 +2136,7 @@ async function withCliCompatibilityBrowser(
     const page = await context.newPage();
     page.setDefaultTimeout(7_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await check(page, project, fake, (reason) => { codexReason = reason; });
   } finally {
     await browser?.close();
@@ -2221,7 +2233,7 @@ test("CLI compatibility notice is quiet when healthy and returns for new finding
     const observer = await page.context().newPage();
     observer.setDefaultTimeout(7_000);
     await observer.goto(page.url());
-    await visible(observer, "Live");
+    await waitForLive(observer);
     const observerNotice = observer.locator(".cli-compatibility-notice");
     const deny = async () => {
       await card.getByRole("button", { name: "Deny", exact: true }).click();
@@ -2238,7 +2250,7 @@ test("CLI compatibility notice is quiet when healthy and returns for new finding
     expect(await notice.count()).toBe(0);
     await deny();
     await page.reload();
-    await visible(page, "Live");
+    await waitForLive(page);
     expect(await notice.count()).toBe(0);
     fake.approve("Bash", { command: "printf sample", anotherOption: true });
     await notice.getByRole("status").filter({ hasText: /anotherOption/ }).waitFor();
@@ -2386,7 +2398,7 @@ test("/clear waits for a pending approval and keeps its row above the new sessio
       });
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await createConversation(page, project, "Approval then fresh session");
     expect(offeredVersion).toBe(PROTOCOL_VERSION);
 
@@ -2489,7 +2501,7 @@ test("a plan file that changes before Approve turns the plan card into the fallb
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await createConversation(page, project, "Plan file changes");
 
     await page.getByRole("textbox", { name: "Message" }).fill("Plan a small change.");
@@ -2577,7 +2589,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
       };
     });
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const sideAddress = await createConversation(page, project, "Side room");
     const roomAddress = await createConversation(page, project, "Approval room");
     const composer = page.getByRole("textbox", { name: "Message" });
@@ -2621,7 +2633,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
       };
     });
     await observer.goto(roomAddress);
-    await visible(observer, "Live");
+    await waitForLive(observer);
 
     const screenshots = fileURLToPath(new URL("../../../state/screenshots/narrow/", import.meta.url));
     async function capture(stage: string) {
@@ -2841,7 +2853,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     const context = await browser.newContext({ viewport: { width: 1280, height: 880 }, hasTouch: true });
     const page = await context.newPage();
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await openNewChatDialog(page);
     const picker = page.getByRole("dialog", { name: "New chat" });
     await picker.getByLabel("Folder").fill(project);
@@ -2854,7 +2866,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     const option = page.getByRole("option", { name: /kit:auto-research/ });
     const send = page.getByRole("button", { name: "Send", exact: true });
     const form = page.locator(".conversation-composer");
-    await form.locator("button.composer-commands:enabled").waitFor({timeout: 5_000});
+    await form.locator(".model-mode-trigger:enabled").waitFor({ timeout: 5_000 });
     page.setDefaultTimeout(8_000);
     const shots = join(dir, "command-screenshots");
     await mkdir(shots, { mode: 0o700 });
@@ -2887,7 +2899,10 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     for (const scheme of ["Light", "Dark"] as const) {
       await setTerminalTheme(page, scheme);
       // The theme menu takes focus. Restore the leading-token edit for the screenshot.
-      if (!await combo.isVisible()) await page.getByRole("button", { name: "Commands" }).click();
+      if (!await combo.isVisible()) {
+        await composer.press("End");
+        await composer.press("ArrowRight");
+      }
       await option.waitFor();
       await page.screenshot({ path: join(shots, `commands-1280-${scheme.toLowerCase()}.png`), animations: "disabled" });
     }
@@ -2924,8 +2939,8 @@ test("Claude command completion selects with keyboard and tap and preserves manu
       await page.setViewportSize({ width: 1280, height: 880 });
       await setTerminalTheme(page, scheme);
       await page.setViewportSize({ width: 390, height: 740 });
-      await page.getByRole("button", { name: "Commands" }).tap();
-      await combo.fill("/kit:au");
+      await composer.tap();
+      await composer.fill("/kit:au");
       await option.waitFor();
       await expectNoPhoneOverflow(page, form);
       expect(await send.isVisible()).toBe(true);
@@ -2958,8 +2973,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await visible(page, "Use /clear, /reset, or /new without arguments.");
     expect(await composer.inputValue()).toBe("/clear extra");
     await composer.fill("");
-    await page.getByRole("button", { name: "Commands" }).click();
-    await combo.fill("/reset");
+    await composer.fill("/reset");
     const clear = page.getByRole("option", { name: /\/clear/ });
     await clear.click();
     expect(await composer.inputValue()).toBe("/clear ");
@@ -3021,7 +3035,7 @@ test("an approval arriving with the slash menu open preserves the draft and keyb
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await createConversation(page, project, "Approval and slash commands");
 
     const composer = page.getByRole("textbox", { name: "Message" });
@@ -3087,7 +3101,7 @@ test("a standalone chat queues messages while Claude works, shares the queue acr
     const page = await context.newPage();
     page.setDefaultTimeout(5_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const room = await createConversation(page, project, "Queue chat");
     const composer = page.locator(".conversation-composer textarea");
     await composer.fill("First message");
@@ -3161,7 +3175,7 @@ test("a kept terminal comes back in the theme chosen while it was away", async (
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 800 } })).newPage();
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(stateDir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const terminal = page.locator(".room-terminal");
     const colors = () => terminal.evaluate((room) => {
       const xterm = room.querySelector(".xterm")!;
