@@ -14,7 +14,7 @@
 }
 .wordmark .brand-mark { flex: none; }
 .transient-connection {
-  position: absolute; z-index: 31; inset-block-start: calc(var(--chats-room-header-height) + var(--chats-space-4));
+  position: absolute; z-index: 31; inset-block-start: calc(var(--action-error-height, 0px) + var(--chats-room-header-height) + var(--chats-space-4));
   inset-inline-start: 50%; translate: -50% 0; pointer-events: none;
   padding: var(--chats-space-4) var(--chats-space-8); border: 1px solid var(--line-strong);
   border-radius: var(--chats-radius-surface); background: var(--panel); color: var(--text);
@@ -27,8 +27,6 @@
   border: 1px solid var(--grey);
   border-radius: var(--chats-radius-pill);
 }
-.shell-lamp[data-lamp-status="ready"] { border-color: var(--green); background: var(--green); }
-.shell-lamp[data-lamp-status="offline"] { border-color: var(--red); background: var(--red); }
 
 .shell-ghost {
   display: inline-flex;

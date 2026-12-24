@@ -8,7 +8,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, type FakeQuery } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { pairingLink, visible , openNewChatDialog, waitForLive } from "./browser-fixture.ts";
+import { openNewChatDialog, pairingLink, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 const models = [
@@ -76,7 +76,7 @@ test("a running Codex chat explains a refused mode change and keeps its selectio
     const page = await browser.newPage({ viewport: { width: 1280, height } });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await openNewChatDialog(page);
     const dialog = page.getByRole("dialog", { name: "New chat" });
     await dialog.getByLabel("Folder", { exact: true }).fill(projectRoot);
@@ -93,9 +93,24 @@ test("a running Codex chat explains a refused mode change and keeps its selectio
     await picker.click();
     const menu = page.getByRole("menu", { name: "Model and mode" });
     await menu.getByRole("menuitemradio", { name: /^Ask/ }).click();
-    await page.getByText("Wait for the chat to finish before changing access.", { exact: true }).waitFor();
+    const refusal = page.locator(".conversation-composer").getByText("Wait for the chat to finish before changing access.", { exact: true });
+    await refusal.waitFor();
     await menu.getByRole("menuitemradio", { name: /^Auto/, checked: true }).waitFor();
     expect(await picker.isVisible()).toBe(true);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height });
+      await menu.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      expect(await refusal.evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const lines = [...range.getClientRects()];
+        return lines.length > 0 && lines.every(({ left, top, right, bottom }) => {
+          const painted = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+          return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight && painted === element;
+        });
+      }), `refusal visible at ${width} px`).toBe(true);
+    }
   } finally {
     await browser?.close();
     await server?.stop();

@@ -173,8 +173,8 @@ To sign in again, run `claude auth login` or `codex login` in the shell, then re
 
 The chat's top bar puts its **⋯** menu next to its name. **Chat details** shows the folder and, where available, the
 branch, worktree state, context use and compaction point. The card opens beside the chat when there's room, and
-your choice to show or hide it there is shared across chats. On a narrow screen, open it from the same button
-and press Escape or click outside to dismiss it.
+your choice to show or hide it there is shared across chats. In split view and on narrow screens, open it as an
+overlay from the same button. Press Escape, click outside, or move focus away to dismiss it.
 
 The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
 elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.

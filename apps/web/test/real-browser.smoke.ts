@@ -181,9 +181,10 @@ smoke("Chats hands shell control from desktop to a read-only phone", async (brow
       if (typeof payload === "string" && payload.includes('"op":"terminal.input"')) inputFrames++;
     }));
     await pair(second, launch.directory, "#/chats");
-    await second.getByRole("heading", { name: "Projects", level: 1 }).waitFor();
+    const projects = second.getByRole("complementary", { name: "Projects and chats" });
+    await projects.waitFor();
     expect(await second.locator(".terminal-view").count()).toBe(0);
-    await second.getByRole("complementary", { name: "Projects and chats" }).getByRole("link", { name: title }).click();
+    await projects.getByRole("link", { name: title }).click();
     await visible(second, "Read-only · Another viewer has control");
     await rendered(second, "Handoff ready");
     await rendered(second, "sprout-reload");

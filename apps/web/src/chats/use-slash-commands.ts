@@ -154,26 +154,6 @@ export function useSlashCommands({
     }
   }
 
-  const leadingTokenEnd = computed(() => /^\s*\/[\w:-]*(?=\s|$)/u.exec(draft().text)?.[0].length);
-  const canOpen = computed(() => !draft().text.trim() ||
-    (leadingTokenEnd.value !== undefined && !slashCommandTreatment(draft().text)));
-
-  function open() {
-    if (!enabled() || !canOpen.value) return;
-    const text = draft().text;
-    const end = leadingTokenEnd.value;
-    if (end !== undefined && !slashCommandTreatment(text)) {
-      dismissed.value = undefined;
-      inspect(text, end);
-      focusInput(end);
-    } else if (!text.trim()) {
-      edited();
-      draft().text = "/";
-      dismissed.value = undefined;
-      inspect("/", 1);
-    }
-  }
-
   function focusout(event: FocusEvent) {
     const form = event.currentTarget as HTMLElement;
     if (form.contains(event.relatedTarget as Node | null)) return;
@@ -185,7 +165,7 @@ export function useSlashCommands({
   }
 
   return { combo, trigger, active, matches, hint, listId, optionId, fromTextarea, inspectTextarea, fromInput,
-    choose, keydown, open, canOpen, focusout,
+    choose, keydown, focusout,
     commitComposition(event: CompositionEvent) { composing.value = false; fromInput(event); },
     startComposition() { composing.value = true; }, composing,
   };

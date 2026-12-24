@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ChatGroup } from "./model.ts";
 
-defineProps<{ status: "ready" | "connecting" | "offline" | ChatGroup; dot?: boolean }>();
+defineProps<{ status: ChatGroup; dot?: boolean }>();
 </script>
 
 <template>

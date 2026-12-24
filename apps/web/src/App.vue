@@ -523,6 +523,16 @@ const besideProject = computed(() => beside.value && roster.value.projects.get(b
 const split = computed(() => !phone.value && !!selected.value && !!besideProject.value && selected.value.id !== besideId.value);
 const roomElement = ref<HTMLElement>();
 const roomWidth = ref(splitMinimum);
+const actionErrorElement = ref<HTMLElement>();
+const actionErrorHeight = ref(0);
+watch(actionErrorElement, (element, _, cleanup) => {
+  const measure = () => { actionErrorHeight.value = element?.getBoundingClientRect().height ?? 0; };
+  measure();
+  if (!element) return;
+  const observer = new ResizeObserver(measure);
+  observer.observe(element, { box: "border-box" });
+  cleanup(() => observer.disconnect());
+}, { flush: "post" });
 const splitRatio = ref(defaultSplitRatio);
 const splitExpanded = ref(false);
 const narrowSplit = computed(() => roomWidth.value < splitMinimum);
@@ -621,7 +631,18 @@ const pageTitle = computed(() => {
 });
 watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
 const settingsOrigin = ref<HTMLButtonElement>();
-function openSettings(event: MouseEvent) { settingsOrigin.value = event.currentTarget as HTMLButtonElement; }
+const signOutError = ref("");
+function openSettings(event: MouseEvent) {
+  signOutError.value = "";
+  settingsOrigin.value = event.currentTarget as HTMLButtonElement;
+}
+function signOut() {
+  void runAction(async () => {
+    signOutError.value = "";
+    try { await props.runtime.signOut(); }
+    catch (error) { signOutError.value = error instanceof Error ? error.message : "Could not sign out."; }
+  });
+}
 function closeSettings(restore = true) {
   const origin = settingsOrigin.value;
   settingsOrigin.value = undefined;
@@ -1214,10 +1235,11 @@ function goHome() {
 function togglePalette(origin?: HTMLElement) {
   if (showPalette.value) { closePalette(); return; }
   const focused = document.activeElement as HTMLElement | null;
-  const settingsOpened = !!settingsOrigin.value;
-  if (settingsOpened) closeSettings(false);
-  paletteOrigin = origin ?? (settingsOpened || focused === document.body ? undefined : focused) ?? list.value?.paletteButton;
-  if (settingsOpened) void nextTick(() => { showPalette.value = true; });
+  const settingsOpener = settingsOrigin.value;
+  if (settingsOpener) closeSettings(false);
+  const returnFocus = settingsOpener ? list.value?.paletteButton ?? settingsOpener : focused;
+  paletteOrigin = origin ?? (returnFocus === document.body ? undefined : returnFocus) ?? list.value?.paletteButton;
+  if (settingsOpener) void nextTick(() => { showPalette.value = true; });
   else showPalette.value = true;
 }
 
@@ -1303,6 +1325,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <p class="sr-only" role="status" data-connection-announcement>{{ statusLabel[state.connection] }}</p>
   <div v-if="state.connection === 'signed-out' || state.connection === 'storage-blocked'"
     class="chats-shell recovery-shell" :data-chats-theme="theme" :data-chats-palette="palette">
     <main class="recovery">
@@ -1311,7 +1334,7 @@ onUnmounted(() => {
       <p v-if="state.connection === 'storage-blocked'">
         This browser cannot keep its sign-in. Enable site storage for this address, then follow the sign-in instructions.
       </p>
-      <p class="connection" role="status" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
+      <p class="connection" aria-hidden="true" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
       <p class="recovery-aside"><a :href="BROWSER_SIGNED_OUT_PATH">Open sign-in instructions</a></p>
     </main>
   </div>
@@ -1319,7 +1342,7 @@ onUnmounted(() => {
   <div v-else class="chats-shell" :data-chats-theme="theme" :data-chats-palette="palette">
     <div v-if="offline || mustReload" class="launch-notice">
       <TriangleAlert :size="16" aria-hidden="true" />
-      <p class="connection" role="status" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
+      <p class="connection" aria-hidden="true" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
       <button v-if="mustReload" type="button" class="shell-ghost" @click="props.runtime.reloadPage()">Reload page</button>
     </div>
 
@@ -1342,7 +1365,8 @@ onUnmounted(() => {
     <main class="chats-view" :class="{ 'with-rail': showRail, 'phone-list': phoneList }"
       :data-chats-theme="theme" :data-chats-palette="palette" :data-live="live"
       :style="{ '--list-width': `${expanded ? 0 : showRail ? 52 : listWidth}px`, '--side-width': sideColumn, '--list-grip': showRail || expanded ? '0px' : 'var(--chats-space-8)' }">
-      <p v-if="connecting" class="connection transient-connection" role="status" :data-connection="state.connection">
+      <p v-if="connecting" class="connection transient-connection" aria-hidden="true" :data-connection="state.connection"
+        :style="{ '--action-error-height': `${phone && peek ? 0 : actionErrorHeight}px` }">
         {{ statusLabel[state.connection] }}
       </p>
       <ChatsRail v-if="showRail" :projects="projects" :needs="needs" :at-home="onHome" :hues="hues" :active="project?.id"
@@ -1368,9 +1392,9 @@ onUnmounted(() => {
         </template>
       </ChatsList>
       <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
-        :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :reload="mustReload"
+        :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
         @dismiss="closeSettings()" @theme="setTheme" @palette="setPalette" @notifications="toggleNotifications"
-        @reload="props.runtime.reloadPage()" @sign-out="runAction(() => props.runtime.signOut())" />
+        @reload="props.runtime.reloadPage()" @sign-out="signOut" />
       <PanelGrip v-if="!showRail && !expanded" class="list-grip" label="Resize projects" :value="listWidth" :min="200" :max="360" :initial="272"
         @resize="(width) => { listWidth = width; writePreference('projects-width', String(width)); }" />
 
@@ -1378,7 +1402,7 @@ onUnmounted(() => {
         :style="split && !onePane ? { '--first-chat-width': `${firstWidth}px` } : undefined" :inert="phone && !!peek"
         :role="split ? 'group' : undefined" :aria-label="split ? 'Two chats side by side' : onHome ? 'Home' : 'Chat'"
         @pointerdown.capture="notePaneFocus" @focusin="notePaneFocus">
-        <div v-if="problem && !chatDialog && !phoneList" class="action-error">
+        <div v-if="problem && !chatDialog && !phoneList" ref="actionErrorElement" class="action-error">
           <p role="alert">{{ problem.message }}</p>
           <details v-if="problem.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
         </div>

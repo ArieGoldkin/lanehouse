@@ -5053,6 +5053,32 @@ test("a phone launch opens Home even when a stored chat exists", async () => {
   }
 });
 
+test("Settings displays a failed Sign out beside its button", async () => {
+  const { host } = chats("#/", "live", [project, session], (runtime) => {
+    runtime.signOut = async () => { throw new Error("Could not sign out. Try again."); };
+  });
+  named(host, "Settings").click();
+  await nextTick();
+  const dialog = host.querySelector('[role="dialog"]')!;
+  named(dialog, "Sign out").click();
+  await settle();
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toBe("Could not sign out. Try again.");
+});
+
+test("the same connection live region announces reconnection and recovery", async () => {
+  const room = protocolRoom();
+  const region = room.host.querySelector('[role="status"][data-connection-announcement]');
+  expect(region?.textContent?.trim()).toBe("Live");
+  const connection = droppedConnection(room);
+  await connection.drop();
+  expect(region?.textContent?.trim()).toBe("Reconnecting");
+  const notice = room.host.querySelector('[data-connection="reconnecting"]');
+  expect(notice?.getAttribute("role")).toBeNull();
+  await connection.live();
+  expect(region?.textContent?.trim()).toBe("Live");
+  expect(room.host.querySelector('[role="status"][data-connection-announcement]')).toBe(region);
+});
+
 test("the shell shows the offline reason when the server is unreachable", () => {
   const { host } = chats("#/", "unreachable", []);
   const notice = host.querySelector('[data-connection="unreachable"]');

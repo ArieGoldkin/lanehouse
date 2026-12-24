@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { ChatView } from "@lanehouse/contracts";
+import type { ChatView, ClientMessage } from "@lanehouse/contracts";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import { FakeClaude, type FakeQuery } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { command, WireClient } from "../../server/test/wire-client.ts";
-import { openNewChatDialog, openSettings, pairingLink, sidebar, visible, waitForLive } from "./browser-fixture.ts";
+import { chooseRowAction, openNewChatDialog, openSettings, pairingLink, sidebar, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 let webRoot: string;
@@ -63,12 +63,21 @@ async function startChat(page: Page, root: string, title: string) {
 const details = (page: Page) => page.getByRole("complementary", { name: "Chat details", exact: true });
 const detailsButton = (page: Page) => page.getByRole("button", { name: "Chat details", exact: true });
 
-function watchConnection(page: Page) {
+function watchConnection(page: Page, model = "Model 5.6 1M") {
   let gate = Promise.withResolvers<void>();
   let disconnect: (() => void) | undefined;
+  let refuseTerminal = false;
   return {
     install: () => page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
       const upstream = socket.connectToServer();
+      socket.onMessage((message) => {
+        const frame = typeof message === "string" ? JSON.parse(message) as ClientMessage : undefined;
+        if (refuseTerminal && frame?.type === "command" && frame.op === "terminal.open") {
+          refuseTerminal = false;
+          const { commandId, requestId } = frame;
+          socket.send(JSON.stringify({ type: "command.ack", commandId, requestId, status: "rejected", code: "UNAVAILABLE" }));
+        } else upstream.send(message);
+      });
       const ready = gate.promise;
       disconnect = () => socket.close();
       upstream.onMessage(async (message) => {
@@ -78,12 +87,13 @@ function watchConnection(page: Page) {
           socket.send(JSON.stringify({ ...frame,
             context: { used: 30_000, limit: 80_000, window: 100_000, compactAt: 80_000 },
             settings: { model: "frame-model", effort: "medium", mode: "bypass" },
-            selectedModel: { id: "frame-model", label: "Model 5.6 1M", effortLevels: ["medium"] },
+            selectedModel: { id: "frame-model", label: model, effortLevels: ["medium"] },
           }));
         } else socket.send(message);
       });
     }),
     release: () => gate.resolve(),
+    refuseNextTerminal: () => { refuseTerminal = true; },
     drop: () => {
       gate = Promise.withResolvers<void>();
       if (!disconnect) throw new Error("No socket to disconnect");
@@ -92,7 +102,10 @@ function watchConnection(page: Page) {
   };
 }
 
-async function checkNotice(page: Page, state: "connecting" | "reconnecting", label: string) {
+const barControls = ".room-header :is(button, a):visible";
+const composerControls = ".conversation-composer:visible";
+
+async function checkNotice(page: Page, state: "connecting" | "reconnecting", label: string, protectedControls: string[]) {
   const notice = page.locator(`[data-connection="${state}"]`);
   expect((await notice.innerText()).trim()).toBe(label);
   const box = (await notice.boundingBox())!;
@@ -100,10 +113,7 @@ async function checkNotice(page: Page, state: "connecting" | "reconnecting", lab
   expect(await notice.evaluate((element) => ({
     pointer: getComputedStyle(element).pointerEvents, tabIndex: element.tabIndex, children: element.childElementCount,
   }))).toEqual({ pointer: "none", tabIndex: -1, children: 0 });
-  const protectedControls = [
-    ".room-header :is(button, a):visible", ".brand :is(button, a):visible", ".tower-header button:visible",
-    ".approval-card button:visible", ".question-deck :is(button, input):visible", ".conversation-composer:visible",
-  ];
+  for (const selector of protectedControls) expect(await page.locator(selector).count(), selector).toBeGreaterThan(0);
   const overlaps = await page.locator(protectedControls.join(", ")).evaluateAll(
     (controls, box) => controls.filter((control) => {
       const { x, y, width, height } = control.getBoundingClientRect();
@@ -121,9 +131,10 @@ test.each([1280, 390])("connection transitions leave controls clear and the fram
     await connection.install();
     await page.goto(pair);
     const position = () => page.locator(".chats-view").boundingBox();
-    await visible(page, "Connecting");
+    await page.locator('[data-connection="connecting"]').waitFor();
     const beforeWelcome = await position();
-    await checkNotice(page, "connecting", "Connecting");
+    await checkNotice(page, "connecting", "Connecting",
+      [width === 390 ? "[data-home] .phone-back:visible" : ".brand :is(button, a):visible"]);
     connection.release();
     await page.locator('[data-connection="connecting"]').waitFor({ state: "hidden" });
     expect(await position()).toEqual(beforeWelcome);
@@ -137,8 +148,9 @@ test.each([1280, 390])("connection transitions leave controls clear and the fram
     }
     const beforeReconnect = await position();
     connection.drop();
-    await visible(page, "Reconnecting");
-    await checkNotice(page, "reconnecting", "Reconnecting");
+    await page.locator('[data-connection="reconnecting"]').waitFor();
+    await checkNotice(page, "reconnecting", "Reconnecting", width === 390
+      ? [barControls, ".tower-header button:visible"] : [barControls, ".brand :is(button, a):visible", composerControls]);
     expect(await position()).toEqual(beforeReconnect);
     if (width === 1280) {
       const dialog = await openSettings(page);
@@ -165,8 +177,8 @@ test("a tap through the phone Projects notice opens Home", async () => {
     await home.waitFor();
     const before = await page.locator(".chats-view").boundingBox();
     connection.drop();
-    await visible(page, "Reconnecting");
-    const notice = await checkNotice(page, "reconnecting", "Reconnecting");
+    await page.locator('[data-connection="reconnecting"]').waitFor();
+    const notice = await checkNotice(page, "reconnecting", "Reconnecting", [".brand :is(button, a):visible"]);
     const link = (await home.boundingBox())!;
     const x = notice.x + notice.width / 2;
     const y = notice.y + notice.height / 2;
@@ -192,7 +204,7 @@ test("Settings is one window and returns focus to its gear", async () => {
     await dialog.getByRole("radio", { name: "Light", exact: true }).check();
     await dialog.getByRole("radio", { name: "Teal", exact: true }).check();
     await dialog.getByRole("button", { name: "Sign out", exact: true }).waitFor();
-    await visible(page, "Live");
+    await dialog.getByText("Live", { exact: true }).waitFor();
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
     await gear.and(page.locator(":focus")).waitFor();
@@ -260,13 +272,124 @@ test("Chat details remembers docked choices and resets the narrow overlay", asyn
   });
 }, 45_000);
 
-async function captureFrame(page: Page, width: number) {
+test("wide split Details always overlays and preserves both conversation widths", async () => {
+  await withFrame(async (page, root, pair) => {
+    await page.goto(pair);
+    await startChat(page, root, "First split chat");
+    await startChat(page, root, "Second split chat");
+    await chooseRowAction(page, "First split chat", "Open beside");
+    const panes = page.getByRole("group", { name: "Two chats side by side" });
+    await panes.waitFor();
+    await details(page).waitFor({ state: "hidden", timeout: 1_000 });
+    const widths = () => panes.locator(".conversation-composer").evaluateAll((boxes) => boxes.map((box) => box.getBoundingClientRect().width));
+    const before = await widths();
+    expect(before).toHaveLength(2);
+    for (const pane of await panes.locator(".room-header").all()) {
+      await pane.getByRole("button", { name: "Chat details", exact: true }).click();
+      await details(page).waitFor();
+      expect(await widths()).toEqual(before);
+    }
+    await page.keyboard.press("Escape");
+    await details(page).waitFor({ state: "hidden" });
+    expect(await widths()).toEqual(before);
+  }, 2500);
+}, 45_000);
+
+test("the dialog, chat menu and Peek take Escape ahead of narrow Details", async () => {
+  await withFrame(async (page, root, pair) => {
+    await page.goto(pair);
+    await startChat(page, root, "Peek target");
+    await startChat(page, root, "Current chat");
+    await page.setViewportSize({ width: 390, height: 844 });
+    const toggle = detailsButton(page);
+    await toggle.click();
+    await page.keyboard.press("Control+k");
+    await page.getByRole("combobox", { name: "Search commands" }).fill("Peek target");
+    await page.getByRole("option", { name: /Peek target/ }).press("Space");
+    const peek = page.getByRole("complementary", { name: "Peek", exact: true });
+    await peek.getByRole("button", { name: "Close Peek", exact: true }).and(page.locator(":focus")).waitFor();
+    await page.keyboard.press("Escape");
+    expect(await peek.isVisible()).toBe(false);
+    await details(page).waitFor({ state: "hidden" });
+
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await toggle.click();
+    const trigger = page.locator(".room-header").getByRole("button", { name: "Actions for Current chat" });
+    await trigger.press("Enter");
+    const menu = page.getByRole("menu");
+    await menu.waitFor();
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    await trigger.and(page.locator(":focus")).waitFor();
+
+    await toggle.click();
+    const gear = page.getByRole("button", { name: "Settings", exact: true });
+    await gear.press("Enter");
+    const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+    await settings.waitFor();
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "hidden" });
+    await gear.and(page.locator(":focus")).waitFor();
+  });
+}, 45_000);
+
+test("Escape from the palette returns to the Settings gear in the collapsed rail", async () => {
+  await withFrame(async (page, root, pair) => {
+    await page.goto(pair);
+    await startChat(page, root, "Frame notes");
+    await page.getByRole("button", { name: "Collapse projects" }).click();
+    const gear = page.getByRole("button", { name: "Settings", exact: true });
+    await gear.press("Enter");
+    await page.getByRole("dialog", { name: "Settings", exact: true }).waitFor();
+    await page.keyboard.press("Control+k");
+    const search = page.getByRole("combobox", { name: "Search commands" });
+    await search.waitFor();
+    await page.keyboard.press("Escape");
+    await search.waitFor({ state: "hidden" });
+    await gear.and(page.locator(":focus")).waitFor();
+  });
+}, 30_000);
+
+test.each(["approval", "question"] as const)("reconnect clears the pending %s buttons and the phone bar", async (kind) => {
+  await withFrame(async (page, root, pair, fake) => {
+    const connection = watchConnection(page);
+    await connection.install();
+    connection.release();
+    await page.goto(pair);
+    await startChat(page, root, "Pending request");
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    await composer.fill("Ask before continuing");
+    await composer.press("Enter");
+    const query = await fake.liveQuery(0);
+    await startTranscript(query);
+    const toolUseID = "tool_" + crypto.randomUUID();
+    const input = { command: "printf sample" };
+    if (kind === "approval") query.final("msg_" + toolUseID, { type: "tool_use", id: toolUseID, name: "Bash", input });
+    const pending = kind === "approval" ? query.options.canUseTool!("Bash", input, {
+      signal: new AbortController().signal, toolUseID, requestId: crypto.randomUUID(),
+    }) : query.ask([{
+      header: "Fruit", question: "Which fruit?", multiSelect: false,
+      options: [{ label: "Pear", description: "Firm" }, { label: "Plum", description: "Soft" }],
+    }]);
+    void pending.catch(() => {});
+    const card = kind === "approval" ? ".approval-card" : ".question-deck";
+    await page.locator(card).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    connection.drop();
+    await page.locator('[data-connection="reconnecting"]').waitFor();
+    await checkNotice(page, "reconnecting", "Reconnecting", [barControls, composerControls, card + " button:visible"]);
+    connection.release();
+    await waitForLive(page);
+  });
+}, 45_000);
+
+async function captureFrame(page: Page, width: number, suffix = "") {
   const shots = process.env.LANEHOUSE_FRAME_SHOTS;
   if (!shots) return;
   await mkdir(shots, { recursive: true, mode: 0o700 });
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
-    await page.screenshot({ path: join(shots, `frame-${width}-${colorScheme}.png`), animations: "disabled" });
+    await page.screenshot({ path: join(shots, `frame-${width}${suffix}-${colorScheme}.png`), animations: "disabled" });
   }
 }
 
@@ -382,3 +505,62 @@ test("the docked frame stays fixed through a stream and the phone keeps the full
     await box.getByRole("button", { name: "Send, nothing written yet", exact: true }).waitFor();
   });
 }, 40_000);
+
+
+test("the phone chat bar and a long model label fit with a lead or lane shell", async () => {
+  await withFrame(async (page, root, pair, fake, app) => {
+    const lanes = await seedLead(app, root, fake);
+    try {
+      const connection = watchConnection(page, "Orchard reasoning model with extended context");
+      await connection.install();
+      connection.release();
+      await page.goto(pair);
+      await sidebar(page).getByRole("link", { name: "Seed plan", exact: true }).click();
+      const bar = page.locator(".room-header");
+      connection.refuseNextTerminal();
+      await bar.getByRole("button", { name: "Open terminal", exact: true }).click();
+      await page.locator(".main .action-error").getByRole("alert").waitFor();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await bar.getByRole("button", { name: "Changes", exact: true }).waitFor();
+      connection.drop();
+      const notice = page.locator('[data-connection="reconnecting"]');
+      await notice.waitFor();
+      const noticeBox = await checkNotice(page, "reconnecting", "Reconnecting", [barControls, composerControls]);
+      const barBox = (await bar.boundingBox())!;
+      expect(noticeBox.y).toBe(barBox.y + barBox.height + 4);
+      connection.release();
+      await waitForLive(page);
+      await page.setViewportSize({ width: 1280, height: 844 });
+
+      async function checkShell(title: string) {
+        await sidebar(page).getByRole("link", { name: title, exact: true }).click();
+        await bar.getByRole("button", { name: "Open terminal", exact: true }).click();
+        await page.locator(".room-terminal").waitFor();
+        for (const width of [390, 360]) {
+          await page.setViewportSize({ width, height: 844 });
+          expect(await bar.getByRole("button", { name: "Expand terminal", exact: true }).count()).toBe(0);
+          expect(await bar.locator(".room-name").evaluate((element) => element.getBoundingClientRect().width),
+            `${title} at ${width} px`).toBeGreaterThanOrEqual(40);
+          expect(await bar.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+          if (width === 390) {
+            const trigger = page.locator(".model-mode-trigger");
+            const name = (await trigger.locator(".trigger-name").boundingBox())!;
+            const options = (await trigger.locator(".trigger-options").boundingBox())!;
+            expect(options.y).toBeGreaterThanOrEqual(name.y + name.height - 1);
+            const separator = (await trigger.locator(".model-separator").boundingBox())!;
+            const clip = (await trigger.locator(".trigger-line").boundingBox())!;
+            expect(separator.x).toBeGreaterThanOrEqual(clip.x + clip.width - 1);
+            await captureFrame(page, width, title === "Seed plan" ? "-lead-shell" : "-lane-shell");
+          }
+        }
+        await page.setViewportSize({ width: 1280, height: 844 });
+      }
+
+      await checkShell("Seed plan");
+      await checkShell("Check the frost forecast");
+    } finally {
+      for (const lane of lanes) lane.result();
+    }
+  });
+}, 60_000);

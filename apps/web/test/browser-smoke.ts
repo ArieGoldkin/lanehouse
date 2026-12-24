@@ -195,6 +195,7 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
   assert.equal(holder.inputs.length, beforeReplay, "A viewer without the lease sent input");
   await second.reload();
   await waitForLive(second);
+  await second.getByRole("link", { name: "Projects", exact: true }).click();
   await (await openSettings(second)).getByRole("button", { name: "Sign out", exact: true }).click();
   await visible(second, "Signed out");
   await second.reload();

@@ -6,7 +6,7 @@ import Dialog from "./ui/Dialog.vue";
 import { PALETTES, THEMES, paletteWord, themeWord, type PaletteChoice, type ThemeChoice } from "./theme.ts";
 
 defineProps<{ theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
-  connection: string; signOutDisabled: boolean; reload: boolean }>();
+  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean }>();
 const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: [] }>();
 const id = useId();
 </script>
@@ -55,9 +55,10 @@ const id = useId();
       <section aria-label="This browser">
         <h3>This browser</h3>
         <div class="settings-box settings-row">
-          <div><strong>Signed in</strong><p role="status">Connection: <span>{{ connection }}</span></p></div>
+          <div><strong>Signed in</strong><p>Connection: <span>{{ connection }}</span></p></div>
           <button v-if="reload" class="chats-ghost" type="button" @click="emit('reload')">Reload page</button>
           <button class="chats-ghost" type="button" :disabled="signOutDisabled" @click="emit('signOut')">Sign out</button>
+          <p v-if="signOutError" class="sign-out-error" role="alert">{{ signOutError }}</p>
         </div>
       </section>
     </DialogContent>
@@ -85,6 +86,7 @@ h3 { margin-block-end: var(--chats-space-8); color: var(--muted); font: var(--ch
 .settings-row > div:first-child { flex: 1; min-width: 0; }
 strong { font-weight: 600; }
 p { color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anywhere; }
+.sign-out-error { flex-basis: 100%; color: var(--red); }
 .settings-row .chats-ghost { border-color: var(--line); }
 .theme-options, .colour-options { display: flex; }
 .theme-options { background: var(--hover); border-radius: var(--chats-radius-control); padding: 2px; }

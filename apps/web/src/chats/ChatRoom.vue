@@ -117,7 +117,7 @@ const detailsAvailable = computed(() => !!props.chat && showChatBody.value && !p
 const detailsBeside = computed(() => {
   const roomForCard = 280 + 12;
   const conversation = showTerminal.value ? 2 * (640 + 2 * 16) : 640 + 2 * 24;
-  return !props.phone && roomWidth.value >= roomForCard + conversation;
+  return !props.split && !props.phone && roomWidth.value >= roomForCard + conversation;
 });
 const detailsShown = computed(() => detailsAvailable.value && (detailsBeside.value ? props.detailsDocked !== false : detailsOverlay.value));
 const detailsFolder = computed(() => props.chat?.worktreeRow?.checkout ?? props.chat?.worktreeRow?.root ??
@@ -145,20 +145,23 @@ function toggleDetails() {
 }
 watchEffect((cleanup) => {
   if (!detailsOverlay.value || !detailsShown.value) return;
-  const away = (event: PointerEvent) => {
+  const away = (event: Event) => {
     const target = event.target;
     if (target instanceof Element && !detailsButton.value?.contains(target) && !target.closest(".chat-details")) detailsOverlay.value = false;
   };
   const escape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented ||
+      (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], .chats-peek'))) return;
     event.preventDefault();
     detailsOverlay.value = false;
     detailsButton.value?.focus({ preventScroll: true });
   };
   document.addEventListener("pointerdown", away);
+  document.addEventListener("focusin", away);
   document.addEventListener("keydown", escape);
   cleanup(() => {
     document.removeEventListener("pointerdown", away);
+    document.removeEventListener("focusin", away);
     document.removeEventListener("keydown", escape);
   });
 });
@@ -321,7 +324,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         @choose="emit('action', chat.id, $event)" />
     </div>
     <div class="header-actions">
-      <span v-if="chat && !(signedOutChat && status === 'ready')" class="room-status" :data-status="opening ? 'opening' : status" :title="statusLabel">
+      <span v-if="chat && !(signedOutChat && status === 'ready')" class="room-status" :data-status="opening ? 'opening' : status">
         <span class="room-status-label">{{ statusLabel }}</span>
       </span>
       <button v-if="leadRoom && !phoneTower" class="chats-ghost" type="button" aria-label="Lanes" title="Lanes"
@@ -523,9 +526,12 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
 }
 @media (max-width: 700px) {
   /* Names first: the id is in the heading's description. */
-  .room-lane-id { display: none; }
+  .room-lane-id, .room-lane-kind { display: none; }
   .room-header { padding-inline: var(--chats-space-8); }
   .room-identity { gap: var(--chats-space-4); }
+  .room-identity h2 { gap: 0; }
+  .room-header .header-actions { gap: calc(var(--chats-space-4) / 2); }
+  .room-header .header-actions .expand-terminal { display: none; }
   .room-header .header-actions .chats-ghost,
   :is(.room-empty, .terminal-choices) :is(button, select),
   .room-terminal :deep(button),

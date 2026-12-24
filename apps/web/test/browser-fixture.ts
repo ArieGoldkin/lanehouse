@@ -20,7 +20,8 @@ export async function pairingLink(stateDir: string) {
 }
 
 export async function visible(page: Page, text: string) {
-  await page.getByText(text, { exact: true }).waitFor({ timeout: conditionTimeout });
+  await page.getByText(text, { exact: true }).and(page.locator(":not([data-connection-announcement])"))
+    .waitFor({ timeout: conditionTimeout });
 }
 
 export async function waitForLive(page: Page) {
