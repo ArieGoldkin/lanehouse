@@ -115,9 +115,14 @@ export class ConversationState {
     return this.get(old.agentId);
   }
 
-  start(agentId: string, turnId: string, commandId: string) {
+  start(agentId: string, turnId: string, commandId: string | null) {
     this.db.run("UPDATE protocol_chats SET turn_id = ?, command_id = ?, outcome = 'running' WHERE agent_id = ?",
       [turnId, commandId, agentId]);
+  }
+
+  restoreTurn(binding: Binding, wakeId: string) {
+    this.db.run("UPDATE protocol_chats SET turn_id = ?, command_id = ?, outcome = ? WHERE agent_id = ? AND turn_id = ?",
+      [binding.turnId, binding.commandId, binding.outcome, binding.agentId, wakeId]);
   }
 
   finish(agentId: string, turnId: string, outcome: Exclude<ChatTurnOutcome, "running">) {

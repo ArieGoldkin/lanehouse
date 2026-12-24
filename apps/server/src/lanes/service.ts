@@ -690,6 +690,14 @@ export class LaneService implements AgentVerbs {
         for (let pass = 0; pass < 8; pass++) {
           const lane = this.lane(laneId);
           const binding = this.store.conversations.get(laneId);
+          const overlap = lane?.link.finished;
+          if (overlap?.overlap && overlap.report && lane?.link.reportTurnId !== overlap.turnId) {
+            const saved = this.saveReport(laneId, overlap.turnId, "completed", overlap.report);
+            if (saved?.access === "full" && overlap.report.report === "DONE" && overlap.report.line) {
+              this.queueCommit(laneId, overlap.turnId, overlap.report.line, false);
+            }
+            continue;
+          }
           if (!lane || !binding?.turnId || binding.outcome === "running" || binding.outcome === null) return this.succeeded(laneId);
           if (lane.link.reportTurnId === binding.turnId) return this.succeeded(laneId);
           if (binding.outcome !== "completed") {
@@ -814,8 +822,10 @@ export class LaneService implements AgentVerbs {
     this.store.write(() => {
       const now = this.store.conversations.get(laneId);
       const link = this.store.lanes.link(laneId);
-      if (!link || link.reportTurnId === turnId || now?.turnId !== turnId) return;
-      if (ended === "completed" ? now.outcome !== "completed" : now.outcome === "running" || now.outcome === "completed") return;
+      if (!link || link.reportTurnId === turnId) return;
+      const overlap = ended === "completed" && link.finished?.overlap && link.finished.turnId === turnId;
+      if (!overlap && (now?.turnId !== turnId || (ended === "completed" ? now.outcome !== "completed"
+        : now.outcome === "running" || now.outcome === "completed"))) return;
       const access = link.finished?.turnId === turnId ? link.finished.access : undefined;
       this.store.lanes.saveReport(laneId, report, access);
       saved = { access };

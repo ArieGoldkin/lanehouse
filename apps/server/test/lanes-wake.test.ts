@@ -182,6 +182,33 @@ test("a lane's report reaches its idle lead as one message, which says first tha
   expect(await prompts(lead)).toHaveLength(2);
 });
 
+test("a lane's own wake reports its STATUS once even when the lane takes its next queued message", async () => {
+  const lead = await leadChat();
+  const { lane } = await startLane(lead, "Waiting for background work");
+  const query = world.queries.get(lane.agentId)!;
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+  query.init();
+  query.final("wake-step", { type: "tool_use", id: "toolu_wake_step", name: "Read", input: {} });
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "running");
+  await world.wire(async (peer, launchId) => {
+    const { generation } = await world.view(peer, lane);
+    expect(await peer.command({ ...command("chat.queue", { ...lane, generation, effort: "default", text: "Next lane work" }),
+      serverLaunchId: launchId }))
+      .toMatchObject({ status: "applied" });
+  });
+  query.final("wake-answer", { type: "text", text: "STATUS: CHECKPOINT Background work finished" });
+  query.result();
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  expect((await query.nextPrompt())?.message.content).toBe("Next lane work");
+  const leadQuery = world.queries.get(lead.agentId)!;
+  const report = (await leadQuery.nextPrompt())!;
+  expect(report.message.content).toContain("STATUS: CHECKPOINT Background work finished");
+  leadQuery.echo(report);
+  leadQuery.result();
+  await until(() => prompts(lead), (rows) => rows.some((row) => row.includes("Background work finished")));
+  expect((await prompts(lead)).filter((row) => row.includes("Background work finished"))).toHaveLength(1);
+});
+
 // What each chat's browser gets for its user messages, without the text.
 const cards = async (chat: Chat) => (await view(chat)).entries.filter(({ role }) => role === "user").map(({ report }) => report);
 

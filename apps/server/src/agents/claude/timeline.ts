@@ -24,6 +24,8 @@ export const PEEK_HISTORY_FILE_BYTES = 16 * 1024 * 1024;
 const PEEK_HISTORY_MESSAGES = 4096;
 export const QUESTION_TOOL = "AskUserQuestion";
 const WAIT_ONLY_TOOLS = new Set([QUESTION_TOOL, "WaitForMcpServers"]);
+export const BACKGROUND_WAKE = "Background work finished.";
+export const MONITOR_WAKE = "A watched command reported something.";
 // The text Lanehouse returns to Claude when the user declines; a saved error result with it was a decline.
 export const DECLINED = "The user declined to answer these questions.";
 export type HistoryAnchor = { offset: number; uuid: string };
@@ -129,6 +131,7 @@ export class Timeline {
   private fullText?: { id: string; blocks: Map<number, string> };
   private readonly seen = new Set<string>();
   private readonly sources = new Map<string, HistoryAnchor>();
+  private readonly wakeIds = new Map<string, string>();
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
@@ -173,8 +176,16 @@ export class Timeline {
     this.put({ id, role: "user", text, at, turnId, streaming, ...(report && { report }) });
   }
 
-  providerUser(id: string, text: string, turnId?: string, at?: string) {
+  providerUser(id: string, text: string, turnId?: string, at?: string, move = false) {
+    if (move) this.movePendingPrompt(id);
     this.user(id, claudePromptText(text), turnId, at);
+  }
+
+  movePendingPrompt(id: string) {
+    const prompt = this.entries.get(id);
+    if (prompt?.role !== "user" || !prompt.streaming) return;
+    this.entries.delete(id);
+    this.entries.set(id, prompt);
   }
 
   settlePrompt(id: string, delivered: boolean) {
@@ -188,6 +199,23 @@ export class Timeline {
     const entry: ChatEntry = { id: crypto.randomUUID(), role: "notice", text, turnId, at: this.timestamp(), streaming: false };
     this.put(entry);
     return entry;
+  }
+
+  wakeNotice(id: string, text: string, turnId: string | undefined, at = this.timestamp()) {
+    this.put({ id, role: "notice", text, turnId, at, streaming: false });
+  }
+
+  wakeAlias(key: string, id?: string) {
+    if (id) this.wakeIds.set(key, id);
+    const alias = this.wakeIds.get(key);
+    return alias && this.entries.has(alias) ? alias : undefined;
+  }
+
+  retagWake(oldTurn: string, newTurn: string) {
+    if (this.liveTools?.turnId === oldTurn) this.liveTools.turnId = newTurn;
+    for (const entry of this.entries.values()) {
+      if (entry.turnId === oldTurn && entry.role !== "user") this.put({ ...entry, turnId: newTurn });
+    }
   }
 
   // A notice that outlives a reading of the history, and the row it goes back under: the last reply or tool row, since
@@ -421,6 +449,7 @@ export class Timeline {
       const first = this.entries.keys().next().value!;
       this.entries.delete(first);
       this.sources.delete(first);
+      for (const [key, id] of this.wakeIds) if (id === first) this.wakeIds.delete(key);
       this.hasEarlierRows = this.truncated = true;
     }
   }
@@ -435,7 +464,7 @@ export class Timeline {
   // The last assistant message after the last user message: its text blocks joined ("" when it has none), and the
   // turn it belongs to, so a caller can tell a reply of the current turn from one of an earlier turn whose later
   // history is missing. Undefined when neither is known.
-  lastReply(): LastReply | undefined {
+  lastReply(onlyTurn?: string): LastReply | undefined {
     const entries = [...this.entries.values()];
     const parts: string[] = [];
     let message: string | undefined;
@@ -443,6 +472,7 @@ export class Timeline {
     let turnId: string | undefined;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index]!;
+      if (onlyTurn && entry.turnId !== onlyTurn) continue;
       if (entry.role === "user") {
         turnId ??= entry.turnId;
         break;
@@ -548,6 +578,7 @@ function interruptMarker(text: string) {
 export function projectHistory(
   messages: SessionMessage[], start: number, binding: Binding, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
+  wakeAlias?: (key: string) => string | undefined,
 ) {
   const toolUseIds: string[] = [];
   if (approvals) {
@@ -567,6 +598,9 @@ export function projectHistory(
   let historyTurn: string | undefined;
   let needsInterruptNotice = false;
   let followsInterrupt = false;
+  let wake: { source: HistoryAnchor; at?: string; key?: string; text: string; id?: string } | undefined;
+  const lastWake = standalone && binding.commandId === null
+    ? messages.findLastIndex((item) => wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
   const endTurn = () => {
     if (!historyTurn) return;
     timeline.settle(historyTurn);
@@ -580,6 +614,23 @@ export function projectHistory(
     if (item.type === "user") {
       timeline.results(message.content);
       const text = textContent(message.content);
+      const origin = wakeOrigin(item);
+      if (origin) {
+        if (record(item).isQueuedCommand) continue;
+        if (wake && !wake.id) {
+          wake.text = BACKGROUND_WAKE;
+          if (lastWake === index) historyTurn = binding.turnId ?? historyTurn;
+          continue;
+        }
+        endTurn();
+        const key = label(origin.runId);
+        const task = label(/^<summary>Background command "([^"\r\n]+)" (?:completed|failed|stopped)\b/mu.exec(text)?.[1]);
+        wake = { source, at, key, text: task ? `${task} finished.` : key ? BACKGROUND_WAKE : MONITOR_WAKE };
+        historyTurn = (index === lastWake ? binding.turnId : undefined) ?? item.uuid;
+        matchedCurrent ||= historyTurn === binding.turnId;
+        needsInterruptNotice = followsInterrupt = false;
+        continue;
+      }
       const turnId = cancelled.get(item.uuid);
       if (!turnId && item.uuid !== binding.commandId && interruptMarker(text)) {
         timeline.historySource = source;
@@ -590,7 +641,20 @@ export function projectHistory(
         continue;
       }
       if (!text || record(item).isSynthetic === true) continue;
+      if (wake?.id && record(item).isQueuedCommand) {
+        const absorbed = turnId ?? (item.uuid === binding.commandId ? binding.turnId : undefined);
+        if (absorbed && historyTurn) {
+          timeline.retagWake(historyTurn, absorbed);
+          historyTurn = absorbed;
+          matchedCurrent ||= absorbed === binding.turnId;
+          needsInterruptNotice = !!turnId;
+        }
+        timeline.historySource = source;
+        timeline.providerUser(item.uuid, text, historyTurn, at);
+        continue;
+      }
       endTurn();
+      wake = undefined;
       timeline.historySource = source;
       historyTurn = turnId ?? (item.uuid === binding.commandId ? binding.turnId ?? undefined
         : safeParse(IdSchema, item.uuid).success ? item.uuid : undefined);
@@ -599,6 +663,13 @@ export function projectHistory(
       matchedCurrent ||= !!turnId && turnId === binding.turnId;
       followsInterrupt = false;
     } else if (item.type === "assistant" && !isInterruptPlaceholder(message, followsInterrupt)) {
+      if (wake && !wake.id) {
+        timeline.historySource = wake.source;
+        const key = wake.key ?? label(message.id);
+        wake.id = (key && wakeAlias?.(key)) || wake.source.uuid;
+        timeline.wakeNotice(wake.id, wake.text, historyTurn, wake.at);
+        matchedCurrent ||= historyTurn === binding.turnId;
+      }
       timeline.historySource = source;
       timeline.final(message, item.uuid, historyTurn, at, undefined, isPeekFinal(item));
       followsInterrupt = false;
@@ -610,6 +681,11 @@ export function projectHistory(
     timeline.interrupted(binding.turnId, "standalone");
   }
   return timeline;
+}
+
+function wakeOrigin(item: SessionMessage) {
+  const origin = record(record(item).origin);
+  return item.type === "user" && origin.kind === "task-notification" ? origin : undefined;
 }
 
 // The compact record of an ask for its tool row, from the tool input alone.

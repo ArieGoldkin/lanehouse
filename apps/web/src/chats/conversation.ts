@@ -242,7 +242,7 @@ export function observeDraft(runtime: ClientRuntime, draft: Draft, view: ChatVie
   if (ids.has(id)) void trackSend(runtime, draft, { id, text: draft.receiptOnly ? "" : prompt.text }, readSendReceipt(runtime, id));
 }
 
-export function sendMessage(runtime: ClientRuntime, draft: Draft, view: ChatView, retry = false) {
+export function sendMessage(runtime: ClientRuntime, draft: Draft, view: ChatView, retry = false, onBusy?: (text: string) => void) {
   const restored = unconfirmedRestore(draft);
   if (retry !== Boolean(restored)) return;
   const text = restored?.text ?? draft.text;
@@ -254,16 +254,16 @@ export function sendMessage(runtime: ClientRuntime, draft: Draft, view: ChatView
     effort: shownEffort(view.settings, view.selectedModel, view.availableModels),
   });
   draft.text = restored ? removeRestoredText(draft.text, restored) : "";
-  trackChatSend(runtime, draft, id, receipt, text);
+  trackChatSend(runtime, draft, id, receipt, text, onBusy);
 }
 
-export function trackChatSend(runtime: ClientRuntime, draft: Draft, id: string, receipt: Promise<CommandAck>, text = "") {
+export function trackChatSend(runtime: ClientRuntime, draft: Draft, id: string, receipt: Promise<CommandAck>, text = "", onBusy?: (text: string) => void) {
   if (draft.awaiting) forgetPendingSend(draft, draft.awaiting.id);
   savePendingSendIds(draft, pendingSendIds(draft).add(id));
-  void trackSend(runtime, draft, { id, text }, receipt);
+  void trackSend(runtime, draft, { id, text }, receipt, onBusy);
 }
 
-async function trackSend(runtime: ClientRuntime, draft: Draft, pending: PendingSend, receipt: Promise<CommandAck>) {
+async function trackSend(runtime: ClientRuntime, draft: Draft, pending: PendingSend, receipt: Promise<CommandAck>, onBusy?: (text: string) => void) {
   const { id, text } = pending;
   draft.awaiting = pending;
   draft.feedback = "sending";
@@ -273,6 +273,7 @@ async function trackSend(runtime: ClientRuntime, draft: Draft, pending: PendingS
     if (draft.awaiting?.id !== id) return;
     recordReceipt(draft, draft.awaiting, outcome);
     if (text && outcome.status !== "applied") restoreText(draft, text);
+    if (outcome.status === "rejected" && outcome.code === "SESSION_BUSY") onBusy?.(text);
   } catch {
     if (draft.awaiting?.id !== id) return;
     // The server may still be running the send after a disconnect.
