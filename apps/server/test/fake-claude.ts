@@ -142,7 +142,6 @@ export class FakeClaude implements ClaudePort {
   startRefusal = (cwd: string) => excludedCommandsRefusal(this.claudeEnvironment, cwd, "/nonexistent/lanehouse-fake-managed");
   // The project root each live query was given (isolation: a lane's git write grant).
   readonly projectRoots: (string | undefined)[] = [];
-  terminalResume = (id: string) => ({ argv: ["/fake/claude", "--resume", id], env: { PATH: "/fake" } });
   plansDirectory?: string;
   plansDir = () => this.plansDirectory;
   signIn: AuthStatus = { state: "signed_in", label: "Signed in" };

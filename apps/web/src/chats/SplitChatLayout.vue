@@ -26,7 +26,7 @@ function resize(width: number) {
   --thread-gutter: var(--chats-space-16);
   display: grid;
   grid-template-columns: minmax(0, var(--first-chat-width, 55fr)) var(--chats-space-8) minmax(0, 45fr);
-  grid-template-rows: [alert] auto [header] auto [lead] auto [handoff] auto [terminal-picker] auto [terminal-note] auto [body] minmax(0, 1fr);
+  grid-template-rows: [alert] auto [header] auto [lead] auto [terminal-picker] auto [terminal-note] auto [body] minmax(0, 1fr);
 }
 .chat-split > [data-chat-pane="0"] { grid-column: 1; }
 .chat-split > [data-chat-pane="1"] { grid-column: 3; }
@@ -51,10 +51,9 @@ function resize(width: number) {
 .chat-split > .room-header .header-actions { flex: none; flex-wrap: nowrap; margin-inline-start: auto; }
 .chat-split > .room-header .room-status { white-space: nowrap; }
 .chat-split > .lead-room-switch { grid-row: lead; }
-.chat-split > .conversation-handoff { grid-row: handoff; }
 .chat-split > .terminal-choices { grid-row: terminal-picker; }
 .chat-split > .codex-asks { grid-row: terminal-note; }
-.chat-split > :is(.conversation, .room-terminal, .room-empty, .lanes-view) { grid-row: body; }
+.chat-split > :is(.room-content, .room-empty, .lanes-view) { grid-row: body; }
 .chats-view .panel-grip.chat-split-divider {
   grid-column: 2;
   grid-row: header / -1;

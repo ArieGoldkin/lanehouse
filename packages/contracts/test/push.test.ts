@@ -7,8 +7,8 @@ const request = { type: "worktree.push", requestId: id, laneId: id, worktreeId: 
 const confirm = { ...request, action: "confirm", previewId: id, commit: "a".repeat(40), target: "main",
   form: { title: "A change", description: "One\n\nTwo", draft: true } };
 
-test("protocol 37 bounds and validates the browser push actions outside the command catalog", () => {
-  expect(PROTOCOL_VERSION).toBe(37);
+test("the page protocol bounds and validates the browser push actions outside the command catalog", () => {
+  expect(PROTOCOL_VERSION).toBe(38);
   expect(is(ClientMessageSchema, { ...request, action: "preview" })).toBe(true);
   expect(is(ClientMessageSchema, confirm)).toBe(true);
   expect(is(ClientMessageSchema, { ...confirm, address: "https://elsewhere.invalid" })).toBe(false);

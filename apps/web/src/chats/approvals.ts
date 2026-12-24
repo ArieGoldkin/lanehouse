@@ -23,7 +23,7 @@ export function approvalSummary(request: ChatApprovalRequest) {
 }
 
 export function approvalCause(cause: Extract<ChatApprovalRequest, { reviewable: false }>["cause"]) {
-  const where = " Deny it, or retry the operation in the chat's terminal.";
+  const where = " Deny it, then switch to Full access before retrying the operation.";
   return (cause === "too_large" ? "The request is too large to review here." : "This tool or its input cannot be reviewed here.") + where;
 }
 

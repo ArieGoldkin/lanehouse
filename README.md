@@ -64,8 +64,8 @@ own folder and a few places that work needs, such as the project's `.git` for a 
 This is a fence against mistakes and injected instructions, **not an operating-system boundary**. In particular:
 
 - It works from a list. A chat's commands can read any other file you can read, other tools' logins included.
-- Full access, a mode for Codex chats only, is outside it.
-- **Open terminal**, and agents you start yourself, run without it.
+- Switch the chat to **Full access** when you want its tools to run outside this fence.
+- **Open terminal** gives you your own shell in the chat’s folder while the conversation stays open.
 - Your hooks and your plugins' hooks run outside it.
 - A Claude chat can reach every port on `127.0.0.1`.
 - A chat can write files that a later command of yours runs. Look at a lane's changes before you run them.

@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { HolderFault } from "../src/holder.ts";
+import { StateStore } from "../src/store.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneState } from "../src/lanes/lane-state.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -46,6 +47,55 @@ async function startCodex(lead: Chat, ...args: string[]) {
   });
   return { id, lane, spec, started };
 }
+
+test("a legacy Codex lane restores its saved thread only after the terminal stops", async () => {
+  const lead = await leadChat();
+  const { id, lane } = await startCodex(lead, "--message", "Previous turn");
+  expect(await settled(() => agentStatus(lane), "ready")).toBe("ready");
+  await world.launch.stop();
+  const terminalId = crypto.randomUUID();
+  const holderEpoch = world.holder.epoch;
+  const grid = { cols: 80, rows: 24 };
+  const store = new StateStore(world.dir);
+  const agent = store.get("agent", lane.agentId)!;
+  store.write(() => store.put({ entity: "terminal", value: { id: terminalId, holderEpoch, spawnOrdinal: 1,
+    sessionId: lane.sessionId, worktreeId: agent.worktreeId, lifecycle: "running", createdAt: new Date().toISOString(),
+    name: "Conversation terminal", grid } }));
+  store.close();
+  using db = new Database(join(world.dir, "lanehouse.sqlite"));
+  db.run("INSERT INTO protocol_chat_handoffs VALUES (?, ?, 'terminal')", [lane.agentId, terminalId]);
+  await world.holder.spawn({ terminalId, holderEpoch, spawnOrdinal: 1, cwd: world.root, name: "Conversation terminal",
+    grid, argv: ["/fake/terminal-agent"] });
+  world.holder.failStopBeforeExit = true;
+  await world.start();
+  await world.wire(async (peer) => {
+    expect(await world.view(peer, lane)).toMatchObject({ legacyTerminal: "blocked" });
+    expect((await lanehouse(lead, "lane", "send", id, "Must not start before the next restart")).code).not.toBe(EXIT.ok);
+  });
+  await world.launch.stop();
+  await world.start();
+  await world.wire(async (peer, launchId) => {
+    expect(await world.view(peer, lane)).toMatchObject({ legacyTerminal: "blocked" });
+    const stop = world.holder.stop.bind(world.holder);
+    const waiting = Promise.withResolvers<void>();
+    const exit = Promise.withResolvers<void>();
+    world.holder.failStopBeforeExit = false;
+    world.holder.stop = async (target) => { waiting.resolve(); await exit.promise; await stop(target); };
+    const retry = peer.command({ ...command("chat.retry_legacy_terminal", lane), serverLaunchId: launchId });
+    await waiting.promise;
+    try {
+      expect((await lanehouse(lead, "lane", "send", id, "Must not start")).code).not.toBe(EXIT.ok);
+      expect(db.query("SELECT 1 FROM protocol_chat_handoffs").get()).toBeTruthy();
+    } finally {
+      exit.resolve();
+    }
+    expect(await retry).toMatchObject({ status: "applied" });
+    const restored = await world.view(peer, lane);
+    expect(restored).toMatchObject({ legacyTerminal: "restored", state: "ready" });
+    expect(restored.entries.some(({ text }) => text === "Previous turn")).toBe(true);
+    expect(restored.entries.some(({ text }) => text === "Must not start")).toBe(false);
+  });
+});
 
 // Codex's turn-end JSON, as its notify program gets it. `first` is the thread's first input message.
 function turnEnd(spec: { argv: readonly string[] }, last: string | null, first = spec.argv.at(-1)!, turnId: string = crypto.randomUUID(), threadId = "t1") {

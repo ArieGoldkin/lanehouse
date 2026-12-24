@@ -11,7 +11,7 @@ const identity = {
 };
 
 test("approval actions must match whether the complete input is available", () => {
-  const request = { ...identity, reviewable: false, cause: "too_large", actions: ["deny", "open_terminal"] };
+  const request = { ...identity, reviewable: false, cause: "too_large", actions: ["deny"] };
   expect(safeParse(ChatApprovalRequestSchema, request).success).toBe(true);
   expect(safeParse(ChatApprovalRequestSchema, { ...request, actions: ["allow_once", "deny"] }).success).toBe(false);
   expect(safeParse(ChatApprovalRequestSchema, { ...request, revision: 65536 }).success).toBe(false);
@@ -35,7 +35,7 @@ test("unknown approval fields require complete values on an allow card and only 
   const field = { source: "input", name: "futureOption", value: '{"value":true}' };
   const allow = { ...identity, reviewable: true, summary: { kind: "command", command: "printf sample" },
     actions: ["allow_once", "deny"] };
-  const fallback = { ...identity, reviewable: false, cause: "unsupported_input", actions: ["deny", "open_terminal"] };
+  const fallback = { ...identity, reviewable: false, cause: "unsupported_input", actions: ["deny"] };
   expect(safeParse(ChatApprovalRequestSchema, { ...allow, unknownFields: [field] }).success).toBe(true);
   const { value: _, ...name } = field;
   for (const unknownFields of [[name], Array(6).fill(field), [{ ...field, value: "x".repeat(513) }]]) {

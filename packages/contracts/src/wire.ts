@@ -19,7 +19,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 37;
+export const PROTOCOL_VERSION = 38;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -125,12 +125,7 @@ export const CommandSchema = v.variant("op", [
   v.strictObject({ ...commandBase, op: v.literal("lane.draft_discard"), args: v.strictObject({
     leadSessionId: IdSchema, draftId: IdSchema,
   }) }),
-  v.strictObject({ ...commandBase, op: v.literal("chat.open_terminal"), args: v.strictObject({
-    ...ChatGenerationFields, grid: GridSchema, turnId: v.optional(IdSchema),
-  }) }),
-  v.strictObject({ ...commandBase, op: v.literal("chat.return"), args: v.strictObject({
-    ...ChatGenerationFields, ...holderTarget,
-  }) }),
+  v.strictObject({ ...commandBase, op: v.literal("chat.retry_legacy_terminal"), args: v.strictObject(ChatTargetFields) }),
   v.strictObject({ ...commandBase, op: v.literal("question.answer"), args: v.strictObject({
     ...ChatGenerationFields, requestId: IdSchema, revision: ChatRequestRevisionSchema, reply: ChatQuestionReplySchema,
     // A recovered question's answers go out as a new prompt, at this level; a live answer ignores it.
@@ -198,7 +193,7 @@ export const ErrorCodeSchema = v.picklist([
   "NOT_FOUND", "UNSUPPORTED_OPERATION", "UNAVAILABLE", "OUTCOME_UNKNOWN", "FORBIDDEN",
   "CAPACITY", "SESSION_BUSY", "HOLDER_CHANGED", "STALE_SUBSCRIPTION", "READ_ONLY", "INTERNAL",
   "TERMINAL_SERVICE_UNAVAILABLE", "SIGN_IN_REQUIRED", "STALE_REQUEST", "CHAT_CLEAR_UNAVAILABLE", "CHAT_COMMAND_TERMINAL",
-  "STALE_FRESH_INTENT", "CHAT_CLEAR_ARGUMENTS", "CHAT_FRESH_ARMED", "WORKTREE_FAILED", "WORKTREE_DIRTY",
+  "STALE_FRESH_INTENT", "CHAT_CLEAR_ARGUMENTS", "WORKTREE_FAILED", "WORKTREE_DIRTY",
 ]);
 const HolderStartupReasonSchema = v.picklist(["incompatible", "socket_directory", "state_permissions", "timeout", "unknown"]);
 export type HolderStartupReason = v.InferOutput<typeof HolderStartupReasonSchema>;

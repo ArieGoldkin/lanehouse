@@ -8,7 +8,7 @@ import {
   type Grid, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
   type Session, type Status, type Terminal, type Worktree, type WorktreeChanges,
 } from "../../../packages/contracts/src/index.ts";
-import { HolderFault, matchingDescriptor, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
+import { HolderFault, matchingDescriptor, validateHolderInventory, type HolderInventory, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
 import type { StateStore } from "./store.ts";
 import { accountLoginShell, loginShell } from "./terminal-environment.ts";
 import { createSession, isWithinWorkspace } from "./workspace.ts";
@@ -37,7 +37,7 @@ const PUSH_PREVIEW_MS = 300_000;
 type PushPreviewSlot = { session: string; worktreeId: string; laneId: string; expires: number; value: PushPreview };
 type PushRun = { previews: Set<string>; session: string; signature: string; checkOnly: boolean; controller: AbortController; result: Promise<PushResult> };
 type Durable = Extract<Command, { op: "session.open" | "session.close" | "terminal.open" | "agent.start" | "terminal.stop" | "agent.stop"
-  | "chat.send" | "chat.configure" | "chat.fresh_context" | "chat.open_terminal" | "chat.return" | "project.set_lead" }>;
+  | "chat.send" | "chat.configure" | "chat.fresh_context" | "project.set_lead" }>;
 type Removal = Extract<Command, { op: "worktree.remove" }>;
 type Live = Exclude<Command, Durable | Removal>;
 type RecoverableAnswer = Extract<Live, { op: "question.answer" }>;
@@ -45,7 +45,7 @@ type Workspace = { projectRoot: string; worktreeRoot: string };
 type TerminalLaunch = { name: string; role: string; profile: string; argv: readonly string[]; path?: string; identity?: boolean };
 type Attempt = {
   receipt: Receipt; target?: Terminal; intent?: "start" | "stop"; spawn?: SpawnSpec;
-  prepare?: () => Promise<Receipt>; dispatch?: () => void; chatTitle?: string;
+  dispatch?: () => void; chatTitle?: string;
 };
 type LiveReceipt = { fingerprint: string; expiresAt: number; pending: Promise<Receipt>; receipt: Receipt };
 export type CommandContext = {
@@ -106,6 +106,7 @@ export class CommandService {
   private terminalCheck?: Promise<ClaudeTerminal | undefined>;
   private readonly live = new Map<string, LiveReceipt>();
   private readonly scheduled = new Set<string>();
+  private readonly legacyRecoveries = new Map<string, Promise<Receipt>>();
   private liveTimeFloor = 0;
   private onlineEpoch?: string;
   private work = Promise.resolve();
@@ -149,6 +150,7 @@ export class CommandService {
     this.closed = true;
     this.unholder();
     this.unobserve?.();
+    await Promise.all(this.legacyRecoveries.values());
     this.live.clear();
     for (const run of this.pushes.values()) run.controller.abort();
     await Promise.allSettled([...this.pushes.values()].map(({ result }) => result));
@@ -172,14 +174,75 @@ export class CommandService {
     while (this.worktreeWork.size) await Promise.all(runs());
   }
 
-  recover() {
-    this.store.write(() => {
-      for (const handoff of this.store.conversations.unopenedHandoffs()) {
-        this.holder.failHandoffStart(handoff.terminalId);
-      }
-    });
-    return Promise.all([this.conversations?.recover(), this.codexChats?.recover(),
+  async recover() {
+    await Promise.all([this.conversations?.recover(), this.codexChats?.recover(),
       recoverWorktrees(this.store, this.claimFolder).then(() => checkWorktreeFolders(this.store)).catch(() => undefined)]);
+    await Promise.all(this.store.conversations.legacyHandoffs().map(({ agentId }) => {
+      const agent = this.store.get("agent", agentId);
+      if (agent) return this.retryLegacy({ agentId, sessionId: agent.sessionId });
+    }));
+  }
+
+  private retryLegacy(target: { sessionId: string; agentId: string }) {
+    if (!this.chatWorkspace(target)) return Promise.resolve(reject("NOT_FOUND"));
+    const pending = this.legacyRecoveries.get(target.agentId);
+    if (pending) return pending;
+    const attempt = this.restoreLegacy(target).catch(() => reject("UNAVAILABLE"))
+      .finally(() => this.legacyRecoveries.delete(target.agentId));
+    this.legacyRecoveries.set(target.agentId, attempt);
+    return attempt;
+  }
+
+  private async restoreLegacy(target: { sessionId: string; agentId: string }) {
+    const legacy = this.store.conversations.handoff(target.agentId);
+    if (!legacy) return applied();
+    const terminal = this.store.get("terminal", legacy.terminalId);
+    if (!terminal || terminal.id !== legacy.terminalId || terminal.agentId || terminal.sessionId !== target.sessionId ||
+        !Number.isSafeInteger(terminal.spawnOrdinal) || terminal.spawnOrdinal < 1 ||
+        terminal.worktreeId !== this.chatWorkspace(target)?.agent.worktreeId) return reject("UNAVAILABLE");
+    const exit = terminal.exit;
+    const alreadyStopped = terminal.lifecycle === "exited" && exit && !exit.cleanupFailed &&
+      (exit.reason === "start_failed" || exit.reason === "inventory_missing" ||
+        (!exit.reason && (exit.code !== undefined || exit.signal !== undefined)));
+    if (!alreadyStopped) {
+      // The old server changed the stage before sending spawn. Opening could never reach the holder.
+      if (legacy.stage === "opening") this.store.write(() => this.holder.finishLegacyTerminal(terminal, "start_failed"));
+      else if (!await this.stopLegacyTerminal(terminal)) return reject("UNAVAILABLE");
+    }
+    if (this.closed || !this.chatWorkspace(target)) return reject("UNAVAILABLE");
+    try {
+      await this.chats(target.agentId)?.restoreLegacy(target);
+    } finally {
+      if (!this.closed) this.store.write(() => this.store.conversations.endHandoff(terminal.id));
+    }
+    return applied();
+  }
+
+  private async stopLegacyTerminal(terminal: Terminal) {
+    const port = this.holder.port;
+    if (!port) return false;
+    const snapshot = validateHolderInventory(await port.inventory());
+    if (snapshot?.epoch !== terminal.holderEpoch || this.closed) return false;
+    const identity = { terminalId: terminal.id, holderEpoch: terminal.holderEpoch };
+    const cwd = this.store.get("worktree", terminal.worktreeId)?.root;
+    const find = (rows: HolderInventory["terminals"]) => rows.find((row) => row.terminalId === terminal.id);
+    const before = find(snapshot.terminals);
+    if (!cwd) return false;
+    if (!before) {
+      // A future ordinal might still be queued. An admitted terminal missing from its own holder is gone.
+      if (terminal.spawnOrdinal > snapshot.admittedThrough || terminal.exit?.cleanupFailed ||
+          snapshot.terminals.some(({ spawnOrdinal }) => spawnOrdinal === terminal.spawnOrdinal)) return false;
+      this.store.write(() => this.holder.finishLegacyTerminal(terminal, "inventory_missing"));
+      return true;
+    }
+    if (!matchingDescriptor(before, terminal) || before.cwd !== cwd) return false;
+    const stopped = before.lifecycle === "exited" ? before
+      : await port.stop(identity) ?? find(validateHolderInventory(await port.inventory())?.terminals ?? []);
+    if (this.closed || !stopped || !matchingDescriptor(stopped, terminal) || stopped.cwd !== cwd ||
+        stopped.lifecycle !== "exited" || !stopped.exit) return false;
+    // Keep a known cleanup failure even if the exited descriptor is later evicted.
+    this.store.write(() => this.holder.apply(terminal, stopped));
+    return !stopped.exit.cleanupFailed;
   }
 
   async startingProject(root: string) {
@@ -340,7 +403,10 @@ export class CommandService {
     const issued = uuidTime(id);
     if (issued === undefined) return reject("INVALID_COMMAND");
     if (this.closed) return reject("UNAVAILABLE");
-    if (pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
+    if (command.op === "agent.start" && this.protocolSession(command.args.sessionId)) return reject("FORBIDDEN");
+    if (command.op !== "chat.retry_legacy_terminal" && "agentId" in command.args &&
+        "sessionId" in command.args && this.store.conversations.handoff(command.args.agentId)) return reject("SESSION_BUSY");
+    if (this.pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
     try {
       if (command.op === "worktree.remove") return await this.tracked(command, id, () => this.removeWorktree(command, id, issued));
       if (command.op === "question.answer" && (this.store.receipt(id) || this.chats(command.args.agentId)?.hasRecoveredQuestion(command.args))) {
@@ -396,9 +462,6 @@ export class CommandService {
       : command.args.profile === CLAUDE_TERMINAL_PROFILE.id ? await this.checkClaudeTerminal() : undefined;
     const fresh = command.op === "chat.fresh_context" && command.serverLaunchId === this.launchId && !this.store.receipt(id)
       ? await this.claudeChats(command.args.agentId)?.checkFreshContext(command.args) : undefined;
-    if (command.op === "chat.open_terminal" && command.serverLaunchId === this.launchId && !this.store.receipt(id)) {
-      await this.chats(command.args.agentId)?.retryStoppedHandoff(command.args);
-    }
     const recoveredAnswer = command.op === "question.answer" && !this.store.receipt(id)
       ? await this.chats(command.args.agentId)?.checkRecoveredAnswer(command.args) : undefined;
     if (command.op === "chat.configure" && "mode" in command.args && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
@@ -427,7 +490,7 @@ export class CommandService {
       if (this.live.has(id)) return { receipt: reject("COMMAND_ID_CONFLICT") };
       if (issued > time + FUTURE_MS || issued + DAY_MS <= time) return { receipt: reject("COMMAND_ID_EXPIRED") };
       if (full) return { receipt: reject("CAPACITY") };
-      const refused = (pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
+      const refused = (this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
         context.isActive?.() === false ? "FORBIDDEN" : context.admit?.();
       if (refused) return { receipt: reject(refused) };
       const attempt: Attempt = command.op === "question.answer"
@@ -458,7 +521,7 @@ export class CommandService {
       return this.undoWorktree(made, prepared, reject("INTERNAL"));
     }
     if (result.intent && result.target) {
-      this.schedule(id, result.intent, result.target, result.spawn, result.prepare);
+      this.schedule(id, result.intent, result.target, result.spawn);
     }
     if (!dispatchOnCommit) result.dispatch?.();
     const receipt = await this.undoWorktree(made, prepared, result.receipt);
@@ -776,18 +839,12 @@ export class CommandService {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
         return this.openSession(command.args, workspace, signedInPage);
-      case "session.close": return this.closeSession(command.args.sessionId);
+      case "session.close": return this.closeSession(command.args.sessionId, signedInPage);
       case "project.set_lead": return this.setProjectLead(command.args);
       case "terminal.open":
-      case "agent.start": return this.reserveSpawn(command);
+      case "agent.start": return this.reserveSpawn(command, signedInPage);
       case "terminal.stop": return this.reserveStop(this.holder.terminal(command.args));
       case "agent.stop": return this.reserveStop(this.agentTerminal(command.args.agentId, command.args.generation));
-      case "chat.open_terminal":
-        if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
-        return this.reserveHandoff(command.args);
-      case "chat.return":
-        if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
-        return this.reserveReturn(command.args);
       case "chat.fresh_context":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
         return this.claudeChats(command.args.agentId)?.freshContext(command.args, fresh) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
@@ -860,50 +917,6 @@ export class CommandService {
     return attempt;
   }
 
-  private reserveHandoff(args: Extract<Durable, { op: "chat.open_terminal" }>["args"]): Attempt {
-    const current = this.holder.current();
-    const chats = this.chats(args.agentId);
-    if (!current || current.draining || !this.holder.port || !chats) return { receipt: reject("UNAVAILABLE") };
-    if (this.store.activeTerminals().length >= CAPACITY) return { receipt: reject("CAPACITY") };
-    const plan = chats.handoffPlan(args);
-    if (typeof plan === "string") return { receipt: reject(plan) };
-    const target: Terminal = {
-      id: crypto.randomUUID(), holderEpoch: current.epoch,
-      spawnOrdinal: this.store.nextOrdinal(current.epoch, current.admittedThrough),
-      sessionId: args.sessionId, worktreeId: plan.agent.worktreeId, name: "Conversation terminal",
-      grid: args.grid, createdAt: new Date().toISOString(), lifecycle: "starting",
-    };
-    this.store.put({ entity: "terminal", value: target });
-    this.store.conversations.beginHandoff(args.agentId, target.id);
-    return {
-      target, intent: "start", receipt: accepted(target),
-      spawn: { terminalId: target.id, holderEpoch: target.holderEpoch, spawnOrdinal: target.spawnOrdinal,
-        cwd: plan.cwd, name: target.name, grid: target.grid, argv: plan.argv, env: plan.env },
-      prepare: () => chats.prepareHandoff(args),
-    };
-  }
-
-  private reserveReturn(args: Extract<Durable, { op: "chat.return" }>["args"]): Attempt {
-    const chats = this.chats(args.agentId);
-    if (!chats) return { receipt: reject("UNSUPPORTED_OPERATION") };
-    const error = chats.checkReturn(args);
-    if (error) return { receipt: reject(error) };
-    const target = this.holder.terminal(args);
-    if (!target || !this.terminalAllowed(target)) return { receipt: reject("FORBIDDEN") };
-    if (this.store.conversations.terminalHandoff(target.id)?.stage === "opening") {
-      return { receipt: reject("SESSION_BUSY") };
-    }
-    if (!this.observedHandoff(target)) {
-      return { receipt: reject("UNAVAILABLE") };
-    }
-    if (this.store.pendingReceipts(target.id).some(({ intent }) => intent === "stop")) {
-      return { receipt: reject("SESSION_BUSY") };
-    }
-    this.store.conversations.moveHandoff(target.id, "returning");
-    this.store.put({ entity: "terminal", value: { ...target, lifecycle: "stopping", exit: undefined } });
-    return { target, intent: "stop", receipt: accepted(target) };
-  }
-
   private openSession({ title, profile, mode }: Extract<Durable, { op: "session.open" }>["args"],
     workspace: Workspace | ErrorCode | undefined, signedInPage?: boolean): Attempt {
     if (typeof workspace === "string") return { receipt: reject(workspace) };
@@ -941,12 +954,16 @@ export class CommandService {
     return { receipt: applied({ sessionId: session.id, agentId: agent.id, projectRoot: workspace.projectRoot }) };
   }
 
-  private closeSession(sessionId: string): Attempt {
+  private closeSession(sessionId: string, signedInPage?: boolean): Attempt {
     const session = this.store.get("session", sessionId);
     if (!session) return { receipt: reject("NOT_FOUND") };
     const workspace = this.workspaceFor(session.projectId, session.worktreeId);
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
-    if (this.anyChatBusy(sessionId) || this.store.activeTerminals().some((terminal) => terminal.sessionId === sessionId)) {
+    const blockedLegacy = this.store.conversations.sessionHasHandoff(sessionId);
+    if (blockedLegacy && !signedInPage) return { receipt: reject("FORBIDDEN") };
+    const running = this.store.activeTerminals().some(({ id, sessionId: owner }) =>
+      owner === sessionId && (!blockedLegacy || !this.store.conversations.terminalHandoff(id)));
+    if (running || (!blockedLegacy && this.anyChatBusy(sessionId))) {
       return { receipt: reject("SESSION_BUSY") };
     }
     if (!session.closedAt) {
@@ -956,13 +973,20 @@ export class CommandService {
     return { receipt: applied({ sessionId }) };
   }
 
-  private reserveSpawn(command: Extract<Durable, { op: "terminal.open" | "agent.start" }>): Attempt {
+  private reserveSpawn(command: Extract<Durable, { op: "terminal.open" | "agent.start" }>, signedInPage?: boolean): Attempt {
     const { sessionId, grid, name } = command.args;
     const session = this.store.get("session", sessionId);
     if (!session || session.closedAt) return { receipt: reject("NOT_FOUND") };
     const workspace = this.workspaceFor(session.projectId, session.worktreeId);
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
     const current = this.holder.current();
+    const chatShell = command.op === "terminal.open" && this.protocolSession(sessionId);
+    if (chatShell) {
+      if (!signedInPage) return { receipt: reject("FORBIDDEN") };
+      if (this.store.conversations.sessionHasHandoff(sessionId)) return { receipt: reject("SESSION_BUSY") };
+      const shell = this.store.activeTerminals().find((row) => row.sessionId === sessionId && !row.agentId);
+      if (shell) return { receipt: applied({ terminalId: shell.id }) };
+    }
     const holderStartupReason = this.holder.failedToStart();
     if (!current && command.op === "terminal.open" && holderStartupReason) {
       return { receipt: { ...reject("TERMINAL_SERVICE_UNAVAILABLE"), holderStartupReason } };
@@ -971,7 +995,7 @@ export class CommandService {
     if (this.store.activeTerminals().length >= CAPACITY) return { receipt: reject("CAPACITY") };
     const plan = command.op === "agent.start" ? this.agentPlan(command.args, session.worktreeId, workspace) : undefined;
     if (command.op === "agent.start" && !plan) return { receipt: reject("UNSUPPORTED_OPERATION") };
-    return this.stageTerminal(session, workspace, current, grid, name ?? "Terminal", plan);
+    return this.stageTerminal(session, workspace, current, grid, chatShell ? "Shell" : name ?? "Terminal", plan);
   }
 
   private stageTerminal(session: Session, workspace: Workspace, current: { epoch: string; admittedThrough: number },
@@ -1010,6 +1034,7 @@ export class CommandService {
 
   private reserveStop(target?: Terminal): Attempt {
     if (!target) return { receipt: reject("NOT_FOUND") };
+    if (this.store.conversations.terminalHandoff(target.id)) return { receipt: reject("SESSION_BUSY") };
     if (!this.terminalAllowed(target)) return { receipt: reject("FORBIDDEN") };
     const reason = target.exit?.reason;
     if (target.lifecycle === "exited" && reason !== "unknown" &&
@@ -1043,22 +1068,23 @@ export class CommandService {
     return { agent, cwd: workspace.worktreeRoot };
   }
 
-  canAccessTerminal(target: TerminalTarget) {
+  canAccessTerminal(target: TerminalTarget, signedInPage?: boolean) {
     const terminal = this.holder.terminal(target);
     if (!terminal) return true;
-    if (!this.terminalAllowed(terminal)) return false;
-    const handoff = this.store.conversations.terminalHandoff(terminal.id);
-    if (!handoff) return true;
-    const inventory = this.holder.current();
-    if (handoff.stage !== "terminal" || terminal.lifecycle !== "running" || inventory?.epoch !== terminal.holderEpoch) return false;
-    const listed = inventory.terminals.some(({ terminalId }) => terminalId === terminal.id);
-    return !listed || !!this.observedHandoff(terminal);
+    return this.terminalAllowed(terminal) && !this.store.conversations.terminalHandoff(terminal.id) &&
+      (signedInPage === true || !!terminal.agentId || !this.protocolSession(terminal.sessionId));
   }
 
-  private observedHandoff(terminal: Terminal) {
-    const candidate = this.holder.current()?.terminals.find(({ terminalId }) => terminalId === terminal.id);
-    const observed = candidate && matchingDescriptor(candidate, terminal);
-    return observed?.cwd === this.store.get("worktree", terminal.worktreeId)?.root ? observed : undefined;
+  private protocolSession(sessionId: string) {
+    const session = this.store.get("session", sessionId);
+    return !!session && this.store.conversationAgent(sessionId, session.worktreeId)?.mode === "protocol";
+  }
+
+  private pageAccessChoice(command: Command) {
+    if (command.op === "terminal.open") return this.protocolSession(command.args.sessionId);
+    if (command.op === "session.close") return this.store.conversations.sessionHasHandoff(command.args.sessionId);
+    if (command.op === "session.open" || command.op === "lane.start") return command.args.mode !== undefined;
+    return command.op === "chat.configure" && "mode" in command.args && command.args.mode === "bypass";
   }
 
   private terminalAllowed(terminal: Terminal) {
@@ -1072,21 +1098,22 @@ export class CommandService {
     this.onlineEpoch = this.holder.current()?.epoch;
     if (this.closed || !this.onlineEpoch || previous === this.onlineEpoch) return;
     for (const terminal of this.store.pendingStopTerminals()) {
-      if (terminal.holderEpoch !== this.onlineEpoch || !this.terminalAllowed(terminal)) continue;
+      if (terminal.holderEpoch !== this.onlineEpoch || !this.terminalAllowed(terminal) ||
+          this.store.conversations.terminalHandoff(terminal.id)) continue;
       const stop = this.store.pendingReceipts(terminal.id).find((receipt) => receipt.intent === "stop");
       if (stop) this.schedule(stop.id, "stop", terminal);
     }
   }
 
   private schedule(id: string, intent: NonNullable<Attempt["intent"]>, terminal: Terminal,
-    spawn?: SpawnSpec, prepare?: Attempt["prepare"]) {
+    spawn?: SpawnSpec) {
     const effect = intent + ":" + terminal.id;
     if (this.scheduled.has(effect)) return;
     this.scheduled.add(effect);
     if (intent === "start") this.holder.setStartQueued(terminal.id, true);
     this.work = this.work.then(() => {
       if (intent === "start") this.holder.setStartQueued(terminal.id, false);
-      return this.perform(id, intent, terminal, spawn, prepare);
+      return this.perform(id, intent, terminal, spawn);
     })
       .catch(() => { /* The committed intent remains available for reconciliation. */ })
       .finally(() => { this.scheduled.delete(effect); });
@@ -1103,7 +1130,7 @@ export class CommandService {
   }
 
   private async perform(id: string, intent: NonNullable<Attempt["intent"]>, target: Terminal,
-    spawn?: SpawnSpec, prepare?: Attempt["prepare"]) {
+    spawn?: SpawnSpec) {
     if (this.closed || this.store.receipt(id)?.receipt.status !== "accepted") return;
     const port = this.holder.port!;
     const identity = { terminalId: target.id, holderEpoch: target.holderEpoch };
@@ -1122,30 +1149,13 @@ export class CommandService {
         if (!this.closed) this.holder.ingest(status);
         return;
       }
-      if (prepare) {
-        const ready = await prepare();
-        if (this.closed) return;
-        if (ready.status === "outcome_unknown") {
-          this.store.write(() => {
-            const pending = this.store.receipt(id);
-            if (pending) this.store.saveReceipt({ ...pending, receipt: { ...ready, result: pending.receipt.result } });
-            this.holder.markHandoffUncertain(target.id);
-          });
-          return;
-        }
-        if (ready.status !== "applied" || this.holder.current()?.epoch !== target.holderEpoch) {
-          this.store.write(() => this.holder.failHandoffStart(target.id, ready.status === "applied" ? reject("HOLDER_CHANGED") : ready));
-          return;
-        }
-        this.store.write(() => this.store.conversations.moveHandoff(target.id, "starting"));
-      }
       this.holder.setStartInFlight(target.id, true);
       const observed = matchingDescriptor(await port.spawn(spawn!), target);
       if (this.closed) return;
-      if (!observed || (prepare && observed.cwd !== spawn?.cwd) ||
+      if (!observed ||
           this.holder.current()?.epoch !== target.holderEpoch) throw new HolderFault("ambiguous");
       const current = this.store.get("terminal", target.id);
-      if (current?.lifecycle !== "exited" || this.store.conversations.terminalHandoff(target.id)) {
+      if (current?.lifecycle !== "exited") {
         this.store.write(() => this.holder.apply(current ?? target, observed));
       }
     } catch (error) {
@@ -1163,18 +1173,9 @@ export class CommandService {
     const pending = this.store.receipt(id);
     if (!pending || pending.receipt.status !== "accepted") return;
     const rejected = error instanceof HolderFault && error.kind === "rejected";
-    const handoff = this.store.conversations.terminalHandoff(target.id);
-    if (intent === "start" && handoff && (handoff.stage === "opening" || (rejected &&
-        !observed?.terminals.some(({ terminalId }) => terminalId === target.id)))) {
-      this.store.write(() => this.holder.failHandoffStart(target.id));
-      return;
-    }
-    if (handoff) {
-      this.store.write(() => this.holder.markHandoffUncertain(target.id));
-    }
     if (!observed && !rejected) return;
     this.store.write(() => {
-      if (intent === "start" && !handoff) {
+      if (intent === "start") {
         // A refused spawn of a shell never ran.
         const failed = rejected && error.code === "SPAWN_FAILED" && !target.agentId;
         this.holder.finishUnconfirmed(target.id, failed ? "start_failed" : "start_unconfirmed");
@@ -1206,6 +1207,7 @@ export class CommandService {
 
   private async executeLive(command: Live, context: CommandContext): Promise<Receipt> {
     if (this.closed) return reject("UNAVAILABLE");
+    if (command.op === "chat.retry_legacy_terminal") return this.retryLegacy(command.args);
     if (command.op === "chat.set_read") {
       if (context.isActive?.() === false) return reject("NOT_READY");
       return this.setChatRead(command.args);
@@ -1242,7 +1244,7 @@ export class CommandService {
     if (!terminal) return reject("NOT_FOUND");
     if (!this.terminalAllowed(terminal)) return reject("FORBIDDEN");
     const target = { terminalId: terminal.id, holderEpoch: terminal.holderEpoch };
-    if (!this.canAccessTerminal(target)) return reject("READ_ONLY");
+    if (!this.canAccessTerminal(target, context.signedInPage)) return reject("READ_ONLY");
     if (!context.canControl(target, command.args.subscriptionId)) return reject("READ_ONLY");
     const port = this.holder.port;
     if (!port) return reject("UNAVAILABLE");
@@ -1281,16 +1283,11 @@ export class CommandService {
   }
 }
 
-function pageAccessChoice(command: Command) {
-  if (command.op === "session.open" || command.op === "lane.start") return command.args.mode !== undefined;
-  return command.op === "chat.configure" && "mode" in command.args && command.args.mode === "bypass";
-}
-
 function isDurable(command: Command): command is Durable {
   return command.op === "session.open" || command.op === "session.close" || command.op === "terminal.open" ||
     command.op === "agent.start" || command.op === "terminal.stop" || command.op === "agent.stop" ||
     command.op === "chat.send" || command.op === "chat.configure" || command.op === "chat.fresh_context" ||
-    command.op === "chat.open_terminal" || command.op === "chat.return" || command.op === "project.set_lead";
+    command.op === "project.set_lead";
 }
 
 function terminalAgent(sessionId: string, worktreeId: string, role: string, profile: string): Agent {

@@ -201,6 +201,7 @@ export class HolderProjection {
       this.store.write(() => this.reconcile(terminal, observed, next, recoverPending));
     }
     for (const observed of indexed.values()) {
+      if (this.store.conversations.terminalHandoff(observed.terminalId)) continue;
       const terminal = this.store.get("terminal", observed.terminalId);
       const reason = terminal?.exit?.reason;
       if (terminal && (reason === "start_unconfirmed" || reason === "inventory_missing" || reason === "unknown") &&
@@ -233,22 +234,12 @@ export class HolderProjection {
   }
 
   apply(terminal: Terminal, observed: HolderDescriptor) {
-    const handoff = this.store.conversations.terminalHandoff(terminal.id);
-    if (handoff && (handoff.stage === "opening" ||
-        observed.cwd !== this.store.get("worktree", terminal.worktreeId)?.root)) return;
     const exit = observed.lifecycle === "exited"
       ? observed.exit ?? { observedAt: new Date().toISOString(), reason: "unknown" as const }
       : undefined;
     const lifecycle = observed.lifecycle === "draining" ? "stopping" : observed.lifecycle;
     const updated = { ...terminal, grid: observed.grid, lifecycle, exit };
     this.store.put({ entity: "terminal", value: updated });
-    if (handoff) {
-      if (observed.lifecycle === "exited") this.store.conversations.endHandoff(terminal.id);
-      else if (observed.lifecycle === "running" && (handoff.stage === "starting" ||
-          (handoff.stage === "returning" && !this.store.pendingReceipts(terminal.id).some(({ intent }) => intent === "stop")))) {
-        this.store.conversations.moveHandoff(terminal.id, "terminal");
-      }
-    }
     this.updateAgent(updated);
     this.settle(updated, true);
   }
@@ -258,23 +249,8 @@ export class HolderProjection {
     if (terminal && this.wasUnconfirmedStart(terminal)) this.end(terminal, reason);
   }
 
-  failHandoffStart(
-    terminalId: string, receipt: Receipt = { status: "rejected", code: "UNAVAILABLE" },
-    reason: "start_failed" | "start_unconfirmed" = "start_failed",
-  ) {
-    for (const pending of this.store.pendingReceipts(terminalId)) {
-      if (pending.intent === "start") {
-        this.store.saveReceipt({ ...pending, receipt: { ...receipt, result: pending.receipt.result } });
-      }
-    }
-    const terminal = this.store.get("terminal", terminalId);
-    if (terminal) this.end(terminal, reason);
-    this.store.conversations.endHandoff(terminalId);
-  }
-
-  markHandoffUncertain(terminalId: string) {
-    const terminal = this.store.get("terminal", terminalId);
-    if (terminal) this.markUnavailable(terminal);
+  finishLegacyTerminal(terminal: Terminal, reason: "start_failed" | "inventory_missing") {
+    this.end(terminal, reason);
   }
 
   observeAgent(agentId: string, generation: string, candidate: Status) {
@@ -308,23 +284,7 @@ export class HolderProjection {
     terminal: Terminal, observed: HolderDescriptor | undefined, live: HolderInventory | undefined,
     recoverPending: boolean,
   ) {
-    const handoff = this.store.conversations.terminalHandoff(terminal.id);
-    if (handoff) {
-      if (observed && matchingDescriptor(observed, terminal) &&
-          observed.cwd === this.store.get("worktree", terminal.worktreeId)?.root) {
-        return this.apply(terminal, observed);
-      }
-      // Opening may still have an SDK owner. A spawn in flight may not yet appear in inventory.
-      if (handoff.stage === "opening") return;
-      if (!observed && live?.epoch === terminal.holderEpoch && !this.inFlightStarts.has(terminal.id) &&
-          (terminal.spawnOrdinal <= live.admittedThrough || recoverPending)) {
-        // The holder may still admit the spawn; a late row is then stopped as unconfirmed.
-        this.failHandoffStart(terminal.id, undefined, "start_unconfirmed");
-      } else if (!this.inFlightStarts.has(terminal.id) || observed) {
-        this.markUnavailable(terminal);
-      }
-      return;
-    }
+    if (this.store.conversations.terminalHandoff(terminal.id)) return;
     if (observed && matchingDescriptor(observed, terminal)) return this.apply(terminal, observed);
     if (!live) {
       this.markUnavailable(terminal);

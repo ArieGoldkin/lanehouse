@@ -4,7 +4,7 @@ import type { PushForm, PushOutcome, PushResponse } from "@lanehouse/contracts";
 
 const props = defineProps<{ preview?: Extract<PushResponse, { state: "preview" }>; refusal?: string; live: boolean;
   run: (action: "confirm" | "check", form: PushForm, waiting: () => void) => Promise<PushOutcome | undefined>; cancel: () => void }>();
-const emit = defineEmits<{ dismiss: []; review: []; terminal: [] }>();
+const emit = defineEmits<{ dismiss: []; review: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const heading = ref<HTMLHeadingElement>();
 const title = ref(props.preview?.title ?? "");
@@ -24,7 +24,7 @@ const linkText = computed(() => outcome.value?.request ? `Request ${outcome.valu
   github.value ? "Open pull request on GitHub" : "Open merge request");
 const messages: Record<PushOutcome["state"], string> = {
   pushed: "Pushed.", not_pushed: "The host does not have this commit.", refused: "Push refused.",
-  moved: "Someone else pushed to this branch.", no_access: "The host refused access.",
+  moved: "Someone else pushed to this branch.", no_access: "The host refused access. Check your Git login. To run Git commands in the chat, switch it to Full access.",
   timed_out: "The push timed out. It is not known if it was pushed.",
   unknown: "It is not known if it was pushed.",
 };
@@ -116,7 +116,6 @@ async function copy() {
         <div class="push-actions">
           <button class="chats-ghost" type="button" @click="close">{{ !preview || outcome?.state === "pushed" ? "Close" : "Cancel" }}</button>
           <button v-if="preview && (!github || outcome?.copy)" class="chats-ghost" type="button" @click="copy">{{ copied ? "Copied" : "Copy" }}</button>
-          <button v-if="outcome?.state === 'no_access'" class="chats-ghost" type="button" @click="emit('terminal')">Open terminal</button>
           <a v-if="outcome?.url" class="solid" :href="outcome.url" target="_blank" rel="noopener noreferrer">{{ linkText }}</a>
           <button v-else-if="preview && outcome?.state !== 'pushed'" class="solid" type="button"
             :disabled="!live || working || outcome?.stale || (!uncertain && form && !title.trim())" @click="act(uncertain ? 'check' : 'confirm')">

@@ -197,10 +197,6 @@ async function stickyChat(models: object[] = listed(true), config: object = {}) 
       return fakeRecords<{ model?: string; effort?: string }>(join(dir, "fake-state.json"), "model").at(-1);
     },
     restart: async () => { await chats.close(); chats = driver(); },
-    terminal: async () => {
-      const { generation } = await until(view, (shown) => shown.state === "ready" && !!shown.owner?.canResume && !!shown.availableModels);
-      return (chats.handoffPlan({ ...target, generation, grid: { cols: 80, rows: 24 } }) as { argv: readonly string[] }).argv;
-    },
   };
 }
 
@@ -237,7 +233,7 @@ test("effort sticks the same way: back on Default it names the running model's o
 });
 
 test("with no default in Codex's list nothing is sent, and the view says what still applies", async () => {
-  const { set, turn, view, terminal } = await stickyChat(listed(false));
+  const { set, turn, view } = await stickyChat(listed(false));
   await set({ model: "astra" });
   expect(view().stillRuns).toBeUndefined();
   await turn();
@@ -245,7 +241,6 @@ test("with no default in Codex's list nothing is sent, and the view says what st
   expect(view().stillRuns).toEqual({ model: "Astra" });
   expect(await turn()).toEqual({});
   expect(view()).toMatchObject({ stillRuns: { model: "Astra" }, context: { model: "astra" } });
-  expect(await terminal()).not.toContain("-m");
 });
 
 test("an effort whose model's default is not listed is said to still apply", async () => {
@@ -274,19 +269,9 @@ test("Default goes back to the model and effort the user's own Codex config sets
   expect(await turn()).toEqual({ model: "astra" });
 });
 
-test("Open terminal follows the same rule, and a model the terminal left is undone by the next Default turn", async () => {
-  const { set, turn, terminal, restart, view } = await stickyChat();
+test("the next Default turn restores the default model after another writer changed it", async () => {
+  const { turn, restart, view } = await stickyChat();
   await turn();
-  expect(await terminal()).not.toContain("-m");
-  await set({ model: "astra" });
-  await turn();
-  await set({ model: "default" });
-  const argv = await terminal();
-  expect(argv[argv.indexOf("-m") + 1]).toBe("sol");
-  expect(argv).toContain('model_reasoning_effort="medium"');
-  await turn();
-  expect(await terminal()).not.toContain("-m");
-  // The terminal's user picks another model there; the chat resumes the thread afterwards.
   await restart();
   const state = join(dir, "fake-state.json");
   await writeFile(state, JSON.stringify({ ...await Bun.file(state).json(), model: "astra", effort: "high" }));
@@ -443,20 +428,6 @@ test("a new Codex chat lists Codex's models and Default's efforts before its fir
   expect(store.get("session", target.sessionId)?.chatSettings).toMatchObject({ model: "gpt-a", effort: "low" });
 });
 
-test("Open terminal: the plan resumes the thread in a terminal with the chat's identity, and the app server stops first", async () => {
-  const { target, chats, view } = await running("hello");
-  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  store.write(() => chats.configure({ ...target, generation: view().generation, mode: "auto" }));
-  const args = { ...target, generation: view().generation, grid: { cols: 80, rows: 24 } };
-  const plan = chats.handoffPlan(args);
-  if (typeof plan === "string") throw new Error(plan);
-  expect(plan.argv).toEqual([process.execPath, "resume", "--no-daemon", "-c", "check_for_update_on_startup=false", "--approve-for-me", "thread-1"]);
-  expect(plan.cwd).toBe(root);
-  expect(envFor.at(-1)).toBe(target.agentId);
-  expect(await chats.prepareHandoff(args)).toEqual({ status: "applied" });
-  expect((chats as unknown as { rooms: Map<string, { runtime?: unknown }> }).rooms.get(target.agentId)?.runtime).toBeUndefined();
-});
-
 test("the first message of a new Codex chat stays in its timeline when the chat loads", async () => {
   const { target, driver } = await chat();
   const chats = driver();
@@ -523,37 +494,6 @@ test("an approval whose command lost its authorization while the workspace check
   expect((await deciding).status).toBe("rejected");
   expect(view().approvals?.[0]?.id).toBe(card.id);
   expect(store.conversations.get(target.agentId)?.outcome).toBe("running");
-});
-
-test("Open terminal in a worktree Lanehouse made resumes with that worktree trusted for the run", async () => {
-  const { target, chats, view } = await running("hello");
-  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  const worktree = store.get("worktree", store.get("agent", target.agentId)!.worktreeId)!;
-  store.write(() => store.put({ entity: "worktree", value: { ...worktree, origin: "lanehouse" } }));
-  const plan = chats.handoffPlan({ ...target, generation: view().generation, grid: { cols: 80, rows: 24 } });
-  if (typeof plan === "string") throw new Error(plan);
-  expect(plan.argv).toEqual([process.execPath, "resume", "--no-daemon", "-c", "check_for_update_on_startup=false", "-s", "workspace-write", "-a", "on-request", "-c", 'approvals_reviewer="user"',
-    "-c", `projects={${JSON.stringify(worktree.root)}={trust_level="trusted"}}`, "thread-1"]);
-});
-
-test("a Codex lane's Open terminal never runs Full access, though its saved mode is bypass; a chat's still does", async () => {
-  const { target, chats, view } = await running("hello");
-  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  // An older store, or a direct write: the chat's saved mode is Full access.
-  store.write(() => store.put({ entity: "session",
-    value: { ...store.get("session", target.sessionId)!, chatSettings: { mode: "bypass" } } }));
-  const plan = () => {
-    const made = chats.handoffPlan({ ...target, generation: view().generation, grid: { cols: 80, rows: 24 } });
-    if (typeof made === "string") throw new Error(made);
-    return made.argv;
-  };
-  // Not a lane: Full access is the user's own pick, and the terminal keeps it.
-  expect(plan()).toEqual([process.execPath, "resume", "--no-daemon", "-c", "check_for_update_on_startup=false", "--dangerously-bypass-approvals-and-sandbox", "thread-1"]);
-  // A lane (a lead started it): Ask, the mode its turns run in.
-  store.write(() => store.lanes.saveLink({ agentId: target.agentId, parentAgentId: null,
-    projectId: store.get("session", target.sessionId)!.projectId, provider: "claude", role: "build", taskFile: null,
-    startedAt: new Date().toISOString() }));
-  expect(plan()).toEqual([process.execPath, "resume", "--no-daemon", "-c", "check_for_update_on_startup=false", "-s", "workspace-write", "-a", "on-request", "-c", 'approvals_reviewer="user"', "thread-1"]);
 });
 
 // The launch arguments of each chat's app server; the peek reader (no thread, no turn) has none.

@@ -228,10 +228,20 @@ test("New chat stays open after text drags, works at phone width, and the palett
     expect(await composer.inputValue()).toBe("First typed message");
     expect(await page.getByRole("button", { name: "Send", exact: true }).isEnabled()).toBe(true);
     expect(await page.getByRole("button", { name: "Open terminal", exact: true }).count()).toBe(1);
-    await page.getByRole("button", { name: "Open terminal", exact: true }).click();
-    await visible(page, "There is no conversation to resume in Terminal yet.");
-    expect(await page.locator(".terminal-view").count()).toBe(0);
-    expect(holder.spawnCalls).toHaveLength(0);
+    const openShell = page.getByRole("button", { name: "Open terminal", exact: true });
+    await openShell.click();
+    const shell = page.locator(".room-terminal");
+    await shell.waitFor();
+    await visible(page, "You have control");
+    expect(await composer.isEnabled()).toBe(true);
+    expect(await composer.inputValue()).toBe("First typed message");
+    expect((await shell.boundingBox())!.x).toBeGreaterThan((await composer.boundingBox())!.x);
+    await openShell.click();
+    expect(holder.spawnCalls).toHaveLength(1);
+    expect(holder.spawnSpecs[0]).toMatchObject({ cwd: project, argv: [expect.any(String), "-l"] });
+    await page.setViewportSize({ width: 390, height: 800 });
+    expect((await shell.boundingBox())!.y).toBeGreaterThan((await composer.boundingBox())!.y);
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     await page.getByRole("button", { name: "Command palette" }).click();
     await page.getByRole("combobox", { name: "Search commands" }).fill("New Claude terminal");
@@ -244,8 +254,8 @@ test("New chat stays open after text drags, works at phone width, and the palett
     await page.getByRole("menuitem").first().waitFor();
     expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Close…"]);
     await page.keyboard.press("Escape");
-    expect(holder.spawnSpecs).toHaveLength(1);
-    expect(holder.spawnSpecs[0]).toMatchObject({ role: "lead", profile: "first-chat", cwd: project, argv: ["/test/claude"] });
+    expect(holder.spawnSpecs).toHaveLength(2);
+    expect(holder.spawnSpecs[1]).toMatchObject({ role: "lead", profile: "first-chat", cwd: project, argv: ["/test/claude"] });
   } finally {
     await browser?.close();
     await server?.stop();
@@ -351,7 +361,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     const terminal = room.locator(".room-terminal");
     await terminal.waitFor();
     expect(await conversation.getAttribute("aria-pressed")).toBe("true");
-    expect(holder.spawnSpecs[0]).toMatchObject({ cwd: primary, argv: ["/fake/claude", "--resume", native] });
+    expect(holder.spawnSpecs[0]).toMatchObject({ cwd: primary, argv: [expect.any(String), "-l"] });
 
     expect(new URL(page.url()).hash).toBe(leadRoute);
     const challenger = agents.getByRole("link", { name: "Primary-project chat", exact: true });
@@ -461,9 +471,9 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     await picker.locator('button[type="submit"]:enabled').waitFor();
     await picker.getByLabel("Name", { exact: true }).press("Enter");
     await page.getByRole("heading", { name: "Conversation" }).waitFor();
-    const signInHelp = page.getByRole("link", { name: "Claude Code sign-in instructions" });
-    await signInHelp.waitFor();
-    expect(await signInHelp.getAttribute("href")).toBe("https://code.claude.com/docs/en/cli-reference#cli-commands");
+    const signInHelp = page.locator(".sign-in-banner");
+    await signInHelp.getByText("claude auth login").waitFor();
+    expect(await signInHelp.textContent()).toContain("in the shell");
 
 
     const composer = page.getByRole("textbox", { name: "Message" });
@@ -536,9 +546,9 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     expect(await promptRow.count()).toBe(1);
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     await page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true }).click();
-    await page.getByRole("button", { name: "Interrupt and open terminal" }).waitFor();
-    await page.getByRole("button", { name: "Keep working" }).click();
-    expect(holder.spawnCalls).toHaveLength(0);
+    await page.locator(".room-terminal").waitFor();
+    expect(holder.spawnCalls).toHaveLength(1);
+    expect(await composer.isEnabled()).toBe(true);
     query.partial({ type: "message_start", message: { id: "browser-tool" } });
     query.partial({ type: "content_block_start", index: 0,
       content_block: { type: "tool_use", id: "empty-tool", name: "List", input: {} } });
@@ -633,7 +643,7 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     ]);
     expect(await tools.locator("img, script").count()).toBe(0);
     expect(fake.queries).toHaveLength(1);
-    await composer.fill("One more before handoff");
+    await composer.fill("One more with the shell open");
     await composer.press("Enter");
     const followup = (await query.nextPrompt())!;
     query.echo(followup);
@@ -650,8 +660,7 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
       ...item, uuid: item.uuid!, session_id: native, parent_agent_id: null,
     })));
     await chooseRowAction(page, "Stream test", "Open terminal");
-    const back = page.getByRole("button", { name: "Return to Conversation", exact: true });
-    await back.waitFor({ timeout: 5000 });
+    expect(holder.spawnCalls).toHaveLength(1);
     await page.locator(".room-terminal").waitFor();
     await visible(page, "You have control");
     holder.output(holder.spawnCalls.at(-1)!, new TextEncoder().encode(
@@ -689,21 +698,23 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     await page.waitForFunction(terminalFits, undefined, { timeout: 1000 });
     await page.getByRole("button", { name: "Restore layout", exact: true }).click();
     await page.waitForFunction(terminalFits, undefined, { timeout: 1000 });
-    await page.getByRole("button", { name: "Read Conversation", exact: true }).click();
-    await visible(page, "Conversation is read-only during the terminal handoff.");
-    expect(await sentFeedback.count()).toBe(0);
+    await page.getByRole("button", { name: "Stop terminal", exact: true }).click();
+    await page.locator(".room-terminal").waitFor({ state: "hidden" });
+    expect(await composer.isEnabled()).toBe(true);
     const history = Array.from({ length: 135 }, (_, index) => ({
       type: "user" as const, uuid: crypto.randomUUID(), session_id: native, parent_tool_use_id: null, parent_agent_id: null,
       message: { role: "user", content: `Saved prompt ${index}` },
     }));
     fake.save(native, project, [...history, {
       ...prompt, uuid: crypto.randomUUID(), session_id: native, parent_agent_id: null,
-      message: { role: "user", content: "Typed in Terminal" },
+      message: { role: "user", content: "Latest saved prompt" },
     }]);
-    await back.click();
-    await visible(page, "Typed in Terminal");
-    await page.locator("#conversation-message:enabled:focus").waitFor({ timeout: 2000 });
-    expect(await sentFeedback.count()).toBe(0);
+    await server.stop();
+    server = await startServer({ stateDir: dir, webRoot, holder, ...ports.range,
+      commands: { claude: fake, chatClock: clock } });
+    await page.reload();
+    await visible(page, "Latest saved prompt");
+    expect(await composer.isEnabled()).toBe(true);
     const older = page.getByRole("button", { name: "Load older messages" });
     const thread = page.locator(".conversation-thread");
     await thread.evaluate((element) => { element.scrollTop = 0; });
@@ -908,7 +919,6 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     expect(await resetNotice.innerText()).toContain("Start a fresh session");
     expect(await page.getByText("The last reply could not finish.", { exact: true }).count()).toBe(0);
     expect(await page.getByRole("button", { name: "Send, nothing written yet", exact: true }).isDisabled()).toBe(true);
-    expect(await page.getByRole("button", { name: "Continue in terminal", exact: true }).count()).toBe(0);
     await page.getByRole("button", { name: "Start a fresh session", exact: true }).click();
     await fresh.waitFor();
   } finally {
@@ -941,10 +951,7 @@ async function createConversation(page: Page, project: string, title: string) {
   return page.url();
 }
 
-test.each([
-  ["room", "initial"], ["Peek", "initial"], ["room", "retry"],
-] as const)("a stopped chat disables the composer and opens its saved Claude session from %s on %s", async (surface, lookup) => {
-  const retry = lookup === "retry";
+test.each(["room", "Peek"] as const)("a stopped chat keeps its composer disabled when a shell opens from %s", async (surface) => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-stopped-browser-")));
   const workspace = await mkdtemp(join(dir, "workspace-"));
   const outside = await mkdtemp(join(dir, "outside-"));
@@ -963,17 +970,11 @@ test.each([
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
     page.setDefaultTimeout(5_000);
     let sends = 0;
-    const unavailable = Promise.withResolvers<void>();
     page.on("websocket", (socket) => {
       socket.on("framesent", ({ payload }) => {
         if (typeof payload !== "string") return;
         const frame: ClientMessage = JSON.parse(payload);
         if (frame.type === "command" && frame.op === "chat.send") sends++;
-      });
-      if (retry) socket.on("framereceived", ({ payload }) => {
-        if (typeof payload !== "string") return;
-        const frame: ServerMessage = JSON.parse(payload);
-        if (frame.type === "chat.view" && frame.state === "error" && frame.owner?.canResume === false) unavailable.resolve();
       });
     });
     await page.goto(await pairingLink(dir));
@@ -981,10 +982,6 @@ test.each([
     const title = "Stopped conversation";
     await createConversation(page, workspace, title);
     const openTerminal = page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true });
-    const noConversation = page.getByText("There is no conversation to resume in Terminal yet.", { exact: true });
-    await openTerminal.click();
-    await noConversation.waitFor();
-
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     await composer.fill("Save this conversation");
     await composer.press("Enter");
@@ -997,7 +994,6 @@ test.each([
     query.final("saved-reply", { type: "text", text: "Saved reply" });
     query.result();
     await visible(page, "Saved reply");
-    await noConversation.waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ state: "hidden" });
 
     await composer.fill("Stop in a different workspace");
@@ -1007,7 +1003,6 @@ test.each([
     finishClose = closing.resolve;
     const close = query.close.bind(query);
     query.close = async () => { await closing.promise; close(); };
-    if (retry) fake.sdkAvailable = false;
     query.emit(surface === "room" ? { type: "system", subtype: "init", cwd: outside }
       : { type: "system", subtype: "init", cwd: workspace, session_id: crypto.randomUUID() });
     const reason = page.getByRole("alert").filter({ hasText: surface === "room"
@@ -1022,29 +1017,17 @@ test.each([
     await inbox.getByRole("button", { name: `Peek at ${title}` }).click();
     const peek = page.getByRole("complementary", { name: "Peek", exact: true });
     await peek.getByText("Stopped", { exact: true }).waitFor();
-    if (retry) {
-      finishClose();
-      await unavailable.promise;
-      fake.sdkAvailable = true;
-    }
     if (surface === "room") {
       await page.keyboard.press("Escape");
       await openTerminal.click();
     } else {
       await chooseRowAction(page, title, "Open terminal");
     }
-    if (!retry) {
-      await page.getByText("Checking saved conversation…", { exact: true }).waitFor();
-      expect(holder.spawnSpecs).toHaveLength(0);
-      finishClose();
-    }
-    const returnToChat = page.getByRole("button", { name: "Return to Conversation", exact: true });
-    await returnToChat.waitFor();
-    expect(holder.spawnSpecs).toEqual([expect.objectContaining({ cwd: workspace, argv: ["/fake/claude", "--resume", nativeId] })]);
+    await page.locator(".room-terminal").waitFor();
+    expect(holder.spawnSpecs).toEqual([expect.objectContaining({ cwd: workspace, argv: [expect.any(String), "-l"] })]);
     expect(sends).toBe(2);
-    expect(await noConversation.count()).toBe(0);
-    await returnToChat.click();
-    await page.getByRole("button", { name: "Continue in terminal", exact: true }).waitFor();
+    expect(await composer.isDisabled()).toBe(true);
+    await reason.waitFor();
   } finally {
     finishClose();
     await browser?.close();
@@ -2075,7 +2058,7 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
     await clickRow(sidebar(page).getByRole("link", { name: "Side conversation", exact: true }),
       () => page.locator(".room-header").getByRole("heading", { name: "Side conversation" }).isVisible());
     expect(await composer.inputValue()).toBe("Draft in the side room");
-    await composer.fill("Ask before handing off");
+    await composer.fill("Ask while a shell opens");
     await page.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
     await composer.press("Enter");
     const nextQuery = sideQuery;
@@ -2083,17 +2066,14 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
     nextQuery.init();
     nextQuery.echo(nextPrompt);
     await visible(page, "Message sent.");
-    const handedOff = nextQuery.ask([fruitQuestion]);
+    const shellQuestion = nextQuery.ask([fruitQuestion]);
     await deck.getByRole("heading", { name: fruitQuestion.question }).waitFor();
-    fake.save(nextQuery.options.sessionId ?? nextQuery.options.resume!, project, []);
     await page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true }).click();
-    const handoff = page.locator(".conversation-handoff");
-    await handoff.waitFor();
-    expect(await handoff.textContent()).toContain("Interrupt and open terminal");
-    await handoff.getByRole("button", { name: "Interrupt and open terminal" }).click();
-    expect(await handedOff).toMatchObject({ behavior: "deny", interrupt: true });
-    nextQuery.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
-    await page.getByRole("button", { name: "Return to Conversation" }).waitFor();
+    await page.locator(".room-terminal").waitFor();
+    await deck.getByRole("heading", { name: fruitQuestion.question }).waitFor();
+    await deck.getByRole("button", { name: "Decline", exact: true }).click();
+    expect(await shellQuestion).toMatchObject({ behavior: "deny" });
+    nextQuery.result();
     await deck.waitFor({ state: "hidden" });
   } finally {
     await browser?.close();
@@ -2538,7 +2518,7 @@ test("a plan file that changes before Approve turns the plan card into the fallb
     await card.getByRole("button", { name: "Approve" }).click();
     await card.getByRole("heading", { name: "Approve ExitPlanMode" }).waitFor();
     await card.getByRole("button", { name: "Deny" }).waitFor();
-    await card.getByRole("button", { name: "Open terminal" }).waitFor();
+    await card.getByText(/switch to Full access/u).waitFor();
     expect(await page.getByText("This approval is no longer pending.").count()).toBe(0);
     expect(await card.getByRole("button", { name: "Approve" }).count()).toBe(0);
 
@@ -2775,9 +2755,11 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
 
     const unknownTool = fake.approve("ExampleTool", { example: "unsupported" });
     await card.getByText("This tool or its input cannot be reviewed here.").waitFor();
-    await card.getByText("Stop and Open terminal cancel this approval.").waitFor();
+    await card.getByText("Stop cancels this approval.").waitFor();
     expect(await allow.count()).toBe(0);
-    expect(await card.getByRole("button", { name: "Open terminal", exact: true }).isEnabled()).toBe(true);
+    await page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true }).click();
+    await page.locator(".room-terminal").waitFor();
+    expect(await deny.isEnabled()).toBe(true);
     await capture("not-reviewable");
     await deny.click();
     expect(await unknownTool.answer).toMatchObject({ behavior: "deny" });
@@ -2801,19 +2783,6 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
     await card.waitFor({ state: "hidden" });
 
-    const reopening = fake.nextQuery();
-    await askFor("Ask for a tool I can open in a terminal.", true);
-    const reopened = await reopening;
-    reopened.init();
-    reopened.echo((await reopened.nextPrompt())!);
-    await visible(page, "Message sent.");
-    const terminal = fake.approve("ExampleTool", {});
-    await card.getByRole("button", { name: "Open terminal", exact: true }).click();
-    await page.getByRole("button", { name: "Interrupt and open terminal" }).click();
-    expect(await terminal.answer).toMatchObject({ behavior: "deny", interrupt: true });
-    reopened.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
-    await page.getByRole("button", { name: "Return to Conversation" }).waitFor();
-    await card.waitFor({ state: "hidden" });
   } finally {
     await browser?.close();
     await server?.stop();
@@ -2920,9 +2889,8 @@ test("Claude command completion selects with keyboard and tap and preserves manu
 
     await composer.fill("/login");
     await send.click();
-    await form.getByRole("status").filter({ hasText: "This command needs the terminal. Your draft was kept." }).waitFor();
+    await form.getByRole("status").filter({ hasText: "This command is available in the command-line app. Your draft was kept." }).waitFor();
     expect(await composer.inputValue()).toBe("/login");
-    expect(await form.getByRole("button", { name: "Open terminal" }).isVisible()).toBe(true);
 
     await composer.fill("");
     for (const scheme of ["Light", "Dark"] as const) {

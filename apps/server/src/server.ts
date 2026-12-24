@@ -145,9 +145,9 @@ export async function startServer({
       (request, listener) => ready ? http(request, listener) : message(503, "Server starting"), hub.handlers);
     server = listener;
     await processes.recover();
+    await projection.start(requireHolder);
     await service.recover();
     await lanes.recover();
-    await projection.start(requireHolder);
     store.saveAppPort(listener.port!);
     const url = listener.url.href;
     const token = auth.token;

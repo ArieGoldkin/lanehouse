@@ -141,14 +141,6 @@ export class InstalledClaude implements ClaudePort {
     return serverUrlEnvironment(env?.[TOKEN_FILE_ENV] ? this.options.serverUrl?.() : undefined);
   }
 
-  terminalResume(id: string) {
-    const location = this.resolveExecutable();
-    if (location) return {
-      argv: [location.executable, "--resume", id],
-      env: { ...authEnvironment(this.environment), PATH: location.path },
-    };
-  }
-
   query({ prompt, options, owner, exited, projectRoot, fullAccess }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
     const sdk = this.requireSdk();
     const location = this.resolveExecutable();

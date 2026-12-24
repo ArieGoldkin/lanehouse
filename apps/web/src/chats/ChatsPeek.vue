@@ -77,7 +77,6 @@ const summaryStatus = computed(() => {
   if (!props.available) return;
   if (!props.summary || props.summary.state === "loading") return "Loading conversation summary…";
   if (props.summary.state === "unavailable") return "Conversation summary unavailable.";
-  if (props.summary.beforeTerminal) return "Before opening the terminal";
   if (!props.summary.reply) return "No reply yet";
 });
 const lastActivity = computed(() => {

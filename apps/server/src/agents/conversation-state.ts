@@ -314,23 +314,15 @@ export class ConversationState {
     ).get(terminalId) ?? undefined;
   }
 
-  unopenedHandoffs() {
+  legacyHandoffs() {
     return this.db.query<Handoff, []>(
-      `SELECT ${handoffFields} FROM protocol_chat_handoffs WHERE stage = 'opening'`,
+      `SELECT ${handoffFields} FROM protocol_chat_handoffs`,
     ).all();
   }
 
   sessionHasHandoff(sessionId: string) {
     return !!this.db.query("SELECT 1 FROM protocol_chat_handoffs h JOIN agents a ON a.id = h.agent_id WHERE a.session_id = ?")
       .get(sessionId);
-  }
-
-  beginHandoff(agentId: string, terminalId: string) {
-    this.db.run("INSERT INTO protocol_chat_handoffs VALUES (?, ?, 'opening')", [agentId, terminalId]);
-  }
-
-  moveHandoff(terminalId: string, stage: Handoff["stage"]) {
-    this.db.run("UPDATE protocol_chat_handoffs SET stage = ? WHERE terminal_id = ?", [stage, terminalId]);
   }
 
   endHandoff(terminalId: string) {

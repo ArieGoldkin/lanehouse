@@ -84,10 +84,10 @@ const effortUnlisted = (level: EffortLevel) => `Claude's model list has not load
   "confirmed for this chat. Send again once the menu shows the levels, or choose effort Default. Your draft was kept.";
 const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
 const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
-const DENIAL = "Approving tools is unavailable in the app. Open terminal starts a project shell.";
+const DENIAL = "This mode cannot approve the tool. Ask the user to switch this chat to Full access.";
 const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
 const APPROVAL_TOO_LARGE = "This tool request is too large to approve here.";
-const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Open terminal to continue there.";
+const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Ask the user to switch this chat to Full access if the task can continue there.";
 const ASK_ENDED = "The question was withdrawn before the user answered.";
 type CommandWatch = Target & { watchId: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
@@ -192,14 +192,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   protected hasSavedPrompt(binding: Binding, cwd: string) {
     return hasSavedEcho(this.port, binding, cwd);
-  }
-
-  protected historyExists(binding: CurrentBinding, cwd: string) {
-    return locateHistory(this.port, binding, cwd);
-  }
-
-  protected terminalLaunch(nativeId: string) {
-    return this.port.terminalResume(nativeId);
   }
 
   // Whether a known model list lacks a model id (no list known anywhere: false).
@@ -318,7 +310,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const space = this.workspace(target);
     const room = space && this.rooms.get(space.agent.id);
     if (!space || !room) return;
-    const eligible = () => !this.closed && !room.runtime && room.owner?.state === "conversation"
+    const eligible = () => !this.closed && !room.runtime && !this.store.conversations.handoff(room.binding.agentId)
       && !room.binding.stopped && !this.recoveryBlocked?.() && this.port.available()
       && this.workspace(target)?.cwd === space.cwd;
     if (!eligible()) return;
@@ -477,7 +469,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const space = this.workspace(target);
     const room = space && this.room(space.agent);
     if (!room) return { receipt: reject("NOT_FOUND") };
-    this.syncOwner(room);
     const { binding } = room;
     if (target.action === "cancel" && target.freshIntentId !== binding.freshIntentId) {
       return { receipt: reject("STALE_FRESH_INTENT") };
@@ -496,7 +487,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     return { receipt: { status: "applied" } satisfies Receipt, dispatch: () => {
       room.binding.freshIntentId = intent;
-      this.syncOwner(room);
       room.revision++;
     } };
   }
@@ -640,8 +630,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (this.closed || !session || !room || room.generation !== target.generation) {
       return { receipt: reject("NOT_FOUND") };
     }
-    this.syncOwner(room);
-    if (room.owner?.state !== "conversation") return { receipt: reject("SESSION_BUSY") };
+    if (this.store.conversations.handoff(room.binding.agentId)) return { receipt: reject("SESSION_BUSY") };
     const catalog = this.availableModels(room, space.cwd);
     const settings = { ...session.chatSettings };
     if ("model" in target) {
@@ -769,7 +758,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   protected async load(room: Room, cwd: string) {
     const history = room.history;
-    if (room.binding.stopped && room.stoppedCanResume === undefined) void this.checkStoppedSession(room, cwd);
     if (!this.port.available()) {
       room.state = "error";
       room.message ??= CLAUDE_UNAVAILABLE;
@@ -1414,38 +1402,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     room.binding.stopped = 1;
     room.binding.stopReason = reason;
     room.binding.freshIntentId = null;
-    room.stoppedCanResume = undefined;
     room.state = "error";
     room.message = bindingStopMessage(reason);
     room.status = status;
     room.revision++;
     this.lost(room, runtime);
-    void this.checkStoppedSession(room, cwd);
-  }
-
-  protected checkStoppedSession(room: Room, cwd: string) {
-    if (!this.allowsStoppedHandoff(room.binding)) return;
-    room.stoppedResumeCheck ??= this.verifyStoppedSession(room, cwd).finally(() => { room.stoppedResumeCheck = undefined; });
-    return room.stoppedResumeCheck;
-  }
-
-  private async verifyStoppedSession(room: Room, cwd: string) {
-    const binding = room.binding;
-    let canResume = false;
-    try {
-      // Claude may still be saving the session as its process closes.
-      await room.runtime?.closing;
-      if (!room.runtime && this.port.available() && await this.verifyWorkspace(cwd)) {
-        // Without proven delivery, metadata alone could be an unused reservation.
-        canResume = binding.delivered ? !!await locateHistory(this.port, binding, cwd)
-          : (await this.readSegment(binding, cwd)).hasSavedHistory;
-      }
-    } catch {
-      // The transcript could have been removed or moved to a different workspace.
-    }
-    if (this.closed || room.binding !== binding) return;
-    room.stoppedCanResume = canResume;
-    room.revision++;
   }
 
   protected watchTurn(room: Room, runtime: Runtime) {
@@ -1524,7 +1485,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (runtime.wake) return;
     const agent = this.store.get("agent", room.binding.agentId);
     const session = agent && this.store.get("session", agent.sessionId);
-    if (!session || session.closedAt || room.binding.stopped || room.owner?.state !== "conversation" || this.recoveryBlocked?.()) return;
+    if (!session || session.closedAt || room.binding.stopped || this.recoveryBlocked?.() ||
+        this.store.conversations.handoff(room.binding.agentId)) return;
     const tasks = runtime.wakeTasks;
     const [key, notice] = tasks?.entries().next().value ?? [];
     const current = this.store.conversations.get(room.binding.agentId) ?? room.binding;

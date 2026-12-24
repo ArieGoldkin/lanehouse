@@ -143,7 +143,6 @@ export function withAgentIdentity(port: ClaudePort, identities: AgentIdentities)
     auth: (cwd) => port.auth(cwd),
     ...(port.startRefusal && { startRefusal: (cwd: string) => port.startRefusal!(cwd) }),
     ...(port.plansDir && { plansDir: () => port.plansDir!() }),
-    terminalResume: (id) => port.terminalResume(id),
     settingsSetCompactWindow: (cwd, model) => port.settingsSetCompactWindow(cwd, model),
     history: port.history,
   };

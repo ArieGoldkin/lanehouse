@@ -1,6 +1,6 @@
 import type {
   Agent, ChatActivity, ChatApprovalPage, ChatApprovalRequest, ChatAuth, ChatEntry, ChatEntryApproval, ChatEntryQuestion,
-  ChatPage, ChatPeekReply, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
+  ChatPage, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
   ChatModel, ChatSettings, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
 } from "../../../../packages/contracts/src/index.ts";
 import { CHAT_APPROVAL_PAGE_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
@@ -45,7 +45,6 @@ const RECOVERY_BLOCKED = "Claude chat sends are disabled because a previous chat
 export type Workspace = { agent: Agent; cwd: string };
 export type Target = { agentId: string; sessionId: string };
 type PeekRead = { result: ChatPeekSummary; key: string };
-export type OpenTerminal = Extract<Command, { op: "chat.open_terminal" }>["args"];
 export type FreshContext = Extract<Command, { op: "chat.fresh_context" }>["args"];
 export type Send = Extract<Command, { op: "chat.send" }>["args"];
 type Enqueue = Extract<Command, { op: "chat.queue" }>["args"];
@@ -168,9 +167,6 @@ export type Room<R, Res> = {
   modelDiscoveryFailed?: boolean;
   context?: ChatView["context"];
   usage?: ChatUsage;
-  owner?: ChatView["owner"];
-  stoppedCanResume?: boolean;
-  stoppedResumeCheck?: Promise<void>;
   history: { revision: string; cursors: Map<string, HistoryCut> };
   loading?: Promise<void>;
   // A failed load that may be tried again: by a watch this room has not seen yet (the browser
@@ -184,6 +180,7 @@ export type Room<R, Res> = {
   turn?: Turn;
   asks: Map<string, Ask<R, Res>>;
   recoveredQuestions: Map<string, SavedQuestion>;
+  legacyRestored?: true;
   // Messages queued while Claude works. Paused after Stop, a failure or a restart. The items change only together with
   // their rows in the store (setQueue, admitHead, confirm, finish), so a restart or a crash finds the same queue.
   queue?: { items: QueueItem[]; paused?: true };
@@ -324,7 +321,13 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         entries: [], truncated: false, message: "Conversation unavailable in this workspace.",
       };
     }
-    this.syncOwner(room);
+    if (this.store.conversations.handoff(room.binding.agentId)) {
+      return {
+        type: "chat.view", watchId: target.watchId, sessionId: target.sessionId, agentId: target.agentId,
+        generation: room.generation, revision: room.revision,
+        state: "error", status: room.status, entries: [], truncated: false, legacyTerminal: "blocked",
+      };
+    }
     const newWatch = !(room.watchIds ??= new Set()).has(target.watchId);
     room.watchIds.add(target.watchId);
     if (!room.loading || (room.loadFailed && newWatch)) this.startLoad(room, space.cwd);
@@ -349,7 +352,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const { turnId, outcome } = room.turn?.preparingFresh
       ? { turnId: room.turn.id, outcome: "running" as const } : room.binding;
     const canRecoverFresh = this.recoverable(room.binding) && room.timeline.hasSavedHistory
-      && room.owner?.state === "conversation" && !room.runtime?.closing && !this.recoveryBlocked?.();
+      && !room.runtime?.closing && !this.recoveryBlocked?.();
     const blocked = !room.binding.stopped && room.state !== "loading" && this.recoveryBlocked?.();
     const state = blocked ? "error" : room.state;
     return {
@@ -369,7 +372,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       stillRuns,
       accessReview,
       context: room.context,
-      owner: room.owner,
+      ...(room.legacyRestored && { legacyTerminal: "restored" as const }),
       history: {
         revision: room.history.revision,
         before: historyCursor(room, before),
@@ -388,9 +391,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   activity(): ChatActivity[] {
     const active: ChatActivity[] = [];
     if (this.closed) return active;
-    for (const { binding, owner, status, timeline, turn } of this.rooms.values()) {
+    for (const { binding, status, timeline, turn } of this.rooms.values()) {
       if (!turn || turn.interrupt || status.value !== "working" ||
-          (binding.stopped && !turn.preparingFresh) || owner?.state !== "conversation") continue;
+          (binding.stopped && !turn.preparingFresh)) continue;
       const tool = turn.confirmed ? timeline.runningToolLabel(turn.id) : undefined;
       active.push({ agentId: binding.agentId, turnId: turn.id, startedAt: turn.startedAt, tool });
     }
@@ -404,51 +407,35 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   peek(target: Target) {
     let current: PeekRead | undefined;
-    let lastReply: ChatPeekReply | undefined;
-    let lastBinding: string | undefined;
     return (): { key: string; summary: ChatPeekSummary } => {
       const space = this.workspace(target);
       const binding = space && this.store.conversations.get(space.agent.id);
       if (this.closed || !space || !binding || binding.stopped) {
         current = undefined;
-        lastBinding = undefined;
-        lastReply = undefined;
         return { key: "", summary: { state: "unavailable", reason: "TARGET_UNAVAILABLE" } };
       }
       const native = JSON.stringify([binding.agentId, binding.nativeId, space.cwd]);
-      if (lastBinding !== native) lastReply = undefined;
-      lastBinding = native;
       const loaded = this.rooms.get(binding.agentId);
       const room = loaded?.binding.nativeId === binding.nativeId ? loaded : undefined;
-      if (room) this.syncOwner(room);
       const generation = room?.generation ?? native;
-      const handoff = this.store.conversations.handoff(binding.agentId);
-      if (handoff) {
-        if (current && this.peekReads.get(current.key) === current) this.peekReads.delete(current.key);
-        current = undefined;
-        const reply = lastReply;
-        return {
-          key: handoff.terminalId,
-          summary: reply ? { state: "ready", reply, beforeTerminal: true } : { state: "unavailable", reason: "TERMINAL_OWNER" },
-        };
+      if (this.store.conversations.handoff(binding.agentId)) {
+        return { key: "", summary: { state: "unavailable", reason: "TARGET_UNAVAILABLE" } };
       }
       const context = this.store.conversations.context(binding.agentId);
       if (room?.state === "ready") {
         current = undefined;
-        lastReply = room.timeline.latestReply;
+        const lastReply = room.timeline.latestReply;
         const summary: ChatPeekSummary = !lastReply && room.timeline.peekHistoryReason
           ? { state: "unavailable", reason: room.timeline.peekHistoryReason } : { state: "ready", reply: lastReply, context };
         return { key: generation, summary };
       }
       const key = JSON.stringify([native, generation, binding.delivered]);
       if (current?.key !== key) {
-        lastReply = undefined;
         current = this.coldPeek(key, binding, space.cwd);
       }
       if (!current) return { key, summary: { state: "unavailable", reason: "CAPACITY" } };
       const summary = current.result;
       if (summary.state === "ready") {
-        lastReply = summary.reply;
         return { key, summary: { ...summary, context } };
       }
       return { key, summary };
@@ -491,7 +478,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const space = this.workspace(target);
     const room = space && this.rooms.get(space.agent.id);
     if (!space || !room || this.closed) return;
-    this.syncOwner(room);
     const history = room.history;
     const cut = history.cursors.get(target.before);
     const response = { type: "chat.page" as const, ...target };
@@ -501,7 +487,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       return gap();
     }
     if ((room.state !== "ready" && !this.recoverable(room.binding)) || !await this.verifyWorkspace(space.cwd)) return gap();
-    if (room.owner?.state !== "conversation") return gap();
+    if (this.store.conversations.handoff(room.binding.agentId)) return gap();
     try {
       const archived = cut.ordinal !== room.binding.ordinal;
       const binding = archived ? this.store.conversations.segment(room.binding.agentId, cut.ordinal) : room.binding;
@@ -547,91 +533,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     room.revision++;
   }
 
-  protected syncOwner(room: Room<R, Res>) {
-    const handoff = this.store.conversations.handoff(room.binding.agentId);
-    const terminal = handoff && this.store.get("terminal", handoff.terminalId);
-    const resumable = room.binding.stopped
-      ? this.allowsStoppedHandoff(room.binding) && room.stoppedCanResume
-      : !!(room.binding.delivered || room.runtime?.initialized);
-    const canResume = !room.binding.freshIntentId && resumable;
-    const owner: NonNullable<ChatView["owner"]> = handoff ? {
-      state: terminal?.lifecycle === "unknown" || terminal?.lifecycle === "exited" || !terminal ? "uncertain"
-        : handoff.stage === "terminal" ? "terminal" : handoff.stage === "returning" ? "returning" : "opening",
-      terminalId: handoff.terminalId, holderEpoch: terminal?.holderEpoch,
-    } : { state: "conversation", canResume };
-    if (JSON.stringify(room.owner) === JSON.stringify(owner)) return;
-    if (room.owner?.terminalId && !owner.terminalId) {
-      room.generation = crypto.randomUUID();
-      this.resetHistory(room);
-    }
-    room.owner = owner;
-    room.revision++;
-  }
-
-  retryStoppedHandoff(target: OpenTerminal) {
-    const space = this.workspace(target);
-    if (!space || this.closed) return;
-    const room = this.rooms.get(space.agent.id);
-    if (room?.stoppedCanResume !== false || room.generation !== target.generation ||
-        room.owner?.state !== "conversation" || room.binding.freshIntentId) return;
-    return this.checkStoppedSession?.(room, space.cwd);
-  }
-
-  handoffPlan(target: OpenTerminal) {
-    const space = this.workspace(target);
-    if (!space) return "FORBIDDEN" as const;
-    const room = this.room(space.agent);
-    if (!room) return "NOT_FOUND" as const;
-    this.syncOwner(room);
-    if (room.generation !== target.generation) return "NOT_FOUND" as const;
-    if (room.owner?.state !== "conversation" || room.runtime?.closing || room.turn?.interrupt || room.recoveredQuestions.size ||
-        (room.turn && target.turnId !== room.turn.id)) return "SESSION_BUSY" as const;
-    if (room.binding.freshIntentId) return "CHAT_FRESH_ARMED" as const;
-    if (!room.owner.canResume || !this.available() || this.recoveryBlocked?.()) return "UNAVAILABLE" as const;
-    const launch = this.terminalLaunch(room.binding.nativeId);
-    if (!launch) return "UNAVAILABLE" as const;
-    return { ...launch, cwd: space.cwd, agent: space.agent };
-  }
-
-  async prepareHandoff(target: OpenTerminal): Promise<Receipt> {
-    const room = this.rooms.get(target.agentId);
-    const space = this.workspace(target);
-    if (!room || !space || this.closed) return reject("UNAVAILABLE");
-    this.syncOwner(room);
-    const turn = room.turn;
-    if (turn && turn.id !== target.turnId) return reject("SESSION_BUSY");
-    if (turn) {
-      let receipt = await this.interrupt({ ...target, turnId: turn.id });
-      if (receipt.status === "outcome_unknown" && this.active(room, turn)) {
-        receipt = await this.interrupt({ ...target, turnId: turn.id, force: true });
-      }
-      if (this.active(room, turn)) return receipt;
-    }
-    const runtime = room.runtime;
-    if (runtime) {
-      await this.release(room, runtime);
-      if (room.runtime === runtime) return uncertain();
-    }
-    try {
-      if (!this.workspace(target) || !await this.verifyWorkspace(space.cwd)) return reject("FORBIDDEN");
-      if (room.binding.stopped && !this.allowsStoppedHandoff(room.binding)) return reject("UNAVAILABLE");
-      if (!await this.historyExists(room.binding, space.cwd)) return reject("UNAVAILABLE");
-      return { status: "applied" };
-    } catch {
-      return reject("UNAVAILABLE");
-    }
-  }
-
-  checkReturn(target: Extract<Command, { op: "chat.return" }>["args"]): ErrorCode | undefined {
-    const space = this.workspace(target);
-    if (!space) return "FORBIDDEN";
-    const room = this.room(space.agent);
-    if (!room) return "NOT_FOUND";
-    this.syncOwner(room);
-    if (room.generation !== target.generation || room.owner?.terminalId !== target.terminalId ||
-        room.owner.holderEpoch !== target.holderEpoch) return "NOT_FOUND";
-  }
-
   // The first valid answer for the current revision wins; the claim is synchronous after the workspace check.
   async answer(target: Answer): Promise<Receipt> {
     const space = this.workspace(target);
@@ -667,7 +568,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const question = room?.recoveredQuestions.get(target.requestId);
     if (!room || !question || room.generation !== target.generation || question.revision !== target.revision ||
         question.nativeId !== room.binding.nativeId) return { receipt: reject("STALE_REQUEST") };
-    this.syncOwner(room);
     if (this.freshBusy(room)) return { receipt: reject("SESSION_BUSY") };
     if (target.reply.kind === "decline") {
       this.store.conversations.removeRequest(question.id);
@@ -820,12 +720,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return !!binding.stopped && (binding.stopReason === "conversation_reset" || binding.stopReason === null);
   }
 
-  protected allowsStoppedHandoff(binding: CurrentBinding) {
-    return !!binding.stopped && (binding.stopReason === "workspace_changed" || binding.stopReason === "session_changed");
-  }
-
   protected freshBusy(room: Room<R, Res>) {
-    return !!room.turn || !!room.runtime?.closing || !!room.asks.size || room.owner?.state !== "conversation" ||
+    return !!room.turn || !!room.runtime?.closing || !!room.asks.size || this.store.conversations.handoff(room.binding.agentId) ||
       !!room.stopsPending;
   }
 
@@ -834,7 +730,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
     if (!room) return { receipt: reject("NOT_FOUND") };
-    this.syncOwner(room);
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return { receipt: reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS") };
@@ -883,7 +778,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     // Only a running turn has a queue to wait behind. A tab whose view is stale sends instead, so every accepted
     // message goes through the one queue path (retention, capacity, pause).
     if (!room.turn) return reject("STALE_REQUEST");
-    this.syncOwner(room);
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS");
@@ -893,7 +787,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (room.binding.stopped || this.recoveryBlocked?.() || !this.available()) return reject("UNAVAILABLE");
     // While a fresh session is prepared the chat still shows the outgoing context's generation: a message written
     // for it must not run in the new one.
-    if (room.owner?.state !== "conversation" || room.turn?.preparingFresh) return reject("SESSION_BUSY");
+    if (this.store.conversations.handoff(room.binding.agentId) || room.turn?.preparingFresh) return reject("SESSION_BUSY");
     const items = room.queue?.items ?? [];
     if (items.length >= CHAT_QUEUE_LIMIT) return reject("CAPACITY");
     this.setQueue(room, [...items, { id: commandId, sessionId: target.sessionId, text: target.text, effort: target.effort,
@@ -1005,13 +899,28 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       this.store.get("agent", room.binding.agentId)?.sessionId === sessionId) || this.store.conversations.sessionHasHandoff(sessionId);
   }
 
+  async restoreLegacy(target: Target) {
+    const space = this.workspace(target);
+    const room = space && this.room(space.agent);
+    if (!space || !room || this.closed || this.recoveryBlocked?.()) return;
+    await this.startLoad(room, space.cwd);
+    if (!this.workspace(target)) {
+      if (room.runtime) await this.release(room, room.runtime);
+      return;
+    }
+    if (this.closed || (room.state !== "ready" && !room.timeline.hasSavedHistory)) return;
+    room.legacyRestored = true;
+    room.revision++;
+  }
+
   // A notice in the chat, in memory like the chat's other notices. It goes after the chat's history
   // has loaded, which replaces the timeline. False when the chat has no room here.
-  // `keep`: it is put back in its place when the history is read again, such as after the chat's terminal.
+  // `keep`: it is put back in its place when the history is read again, such as when the provider reloads.
   laneNotice(target: Target, text: string, keep = false): boolean {
     const space = this.workspace(target);
     const room = space && !this.closed ? this.room(space.agent) : undefined;
     if (!space || !room) return false;
+    if (this.store.conversations.handoff(room.binding.agentId)) return false;
     const loading = room.loading ?? this.startLoad(room, space.cwd);
     void loading.catch(() => undefined).then(() => {
       if (this.closed) return;
@@ -1036,7 +945,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   async lastReply(target: Target): Promise<LastReply | undefined> {
     const space = this.workspace(target);
     const room = space && this.room(space.agent);
-    if (!room || this.closed) return;
+    if (!room || this.closed || this.store.conversations.handoff(room.binding.agentId)) return;
     if (!room.loading) this.startLoad(room, space.cwd);
     await room.loading;
     return room.timeline.lastReply();
@@ -1416,7 +1325,6 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected abstract segmentPage(binding: CurrentBinding, cut: HistoryCut, cwd: string):
     Promise<{ entries: ChatEntry[]; before: HistoryCut | undefined } | undefined>;
   protected abstract verifiedPeekHistory(binding: Binding, cwd: string): Promise<ChatPeekSummary>;
-  protected abstract historyExists(binding: CurrentBinding, cwd: string): Promise<unknown>;
   protected abstract hasSavedPrompt(binding: Binding, cwd: string): Promise<boolean>;
   // Open or resume the agent and start the reserved turn with this text.
   protected abstract send(room: Room<R, Res>, target: Target & { text: string }, cwd: string, turn: Turn): Promise<void>;
@@ -1433,14 +1341,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"] };
   // End the agent's process for this room.
   protected abstract release(room: Room<R, Res>, runtime: R, preserveGeneration?: boolean, unconfirmed?: string): Promise<void>;
-  // The command that resumes this chat in a terminal (Open terminal).
-  protected abstract terminalLaunch(nativeId: string): { argv: readonly string[]; env: Record<string, string> } | undefined;
 
   // Optional: only an agent that has the feature provides it.
   // Fresh context (a new session in the same chat).
   protected reserveFresh?(room: Room<R, Res>, target: Send, cwd: string, turn: Turn, intent: string): SendAttempt;
-  // Whether a stopped chat can still be resumed in a terminal.
-  protected checkStoppedSession?(room: Room<R, Res>, cwd: string): Promise<void> | undefined;
   // The turn idle limit, renewed once no ask is held.
   protected watchTurn?(room: Room<R, Res>, runtime: R): void;
   // Role notices: record the notice a delivered prompt carried.

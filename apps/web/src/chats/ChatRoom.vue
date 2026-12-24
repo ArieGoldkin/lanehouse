@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from "vue";
-import { ChevronLeft, FileDiff, GitBranch, Maximize, MessageSquare, Minimize, PanelRight, Plus, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
+import { ChevronLeft, FileDiff, GitBranch, Maximize, Minimize, PanelRight, Plus, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
 import type { Agent, ChatActivity, ChatProfile, ChatView, Terminal } from "@lanehouse/contracts";
 import TerminalView, { shellStartFailureMessage } from "../TerminalView.vue";
 import type { TerminalFeed } from "../terminal-feed.ts";
@@ -13,7 +13,7 @@ import LaneStartCard from "./LaneStartCard.vue";
 import { draftCard } from "./lane-cards.ts";
 import { lanesStartedBy } from "./lane-rows.ts";
 import ChatActionMenu from "./ChatActionMenu.vue";
-import { FRESH_TERMINAL_REASON, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
+import { type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
 import { readReviewDraft, reviewDraftKey } from "./diff.ts";
@@ -24,7 +24,7 @@ import { chatRoute, listRoute, projectRoute, routeHref } from "../routes.ts";
 const props = defineProps<{
   project: ChatProject; chat?: Chat; agent?: Agent; terminal?: Terminal; feed: TerminalFeed;
   live: boolean; busy: boolean; hue?: number; tower: boolean; expanded: boolean; phoneTower: boolean; visible: boolean;
-  runtime: ClientRuntime; draft?: Draft; terminalRequest?: string; activity?: ChatActivity;
+  runtime: ClientRuntime; draft?: Draft; activity?: ChatActivity;
   viewing?: boolean; visit?: number; split?: boolean; paneFocused?: boolean; idSuffix?: string; paneIndex?: number;
   phoneBackChat?: Chat; splitBack?: string; splitExpand?: "expand" | "restore";
   questionTarget?: { sessionId: string; agentId: string; kind: "question" | "approval" };
@@ -41,7 +41,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; newLane: [origin: HTMLElement]; openTerminal: []; stopTerminal: [terminal: Terminal];
   openAgent: [agent: Agent]; peek: [id: string, origin: HTMLElement]; selectTerminal: [id: string]; toggleTower: []; togglePanel: [pressed: boolean]; toggleExpand: [];
-  handledTerminalRequest: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
+  closeLegacy: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
   reviewBack: [path?: string, index?: number];
   push: [chat: Chat, origin: HTMLElement];
@@ -57,8 +57,6 @@ const changesLabel = computed(() => {
 const paneAttrs = computed(() => props.split ? { "data-chat-pane": props.paneIndex } : {});
 const terminalView = ref<InstanceType<typeof TerminalView>>();
 const conversationPanel = ref<InstanceType<typeof ConversationPanel>>();
-const focusAfterReturn = ref(false);
-const terminalMode = ref(false);
 const leadPanel = ref<"conversation" | "lanes">("conversation");
 const leadRoom = computed(() => !!props.chat && props.chat.id === props.project.leadChat?.id);
 // The lanes this lead's agent started, as rows in its thread.
@@ -70,8 +68,6 @@ const laneCards = computed(() => {
   return lead ? (chatView.value?.laneDrafts ?? []).map((draft) => draftCard(lead, draft)) : [];
 });
 const leadRoot = computed(() => props.project.worktrees.find(({ id }) => id === props.agent?.worktreeId)?.root);
-const readingConversation = ref(false);
-const handoffLabel = computed(() => readingConversation.value ? "Show Terminal" : "Read Conversation");
 const expandLabel = computed(() => props.expanded ? "Restore layout" : "Expand terminal");
 const backRoute = computed(() => props.phoneBackChat ? chatRoute(props.phoneBackChat.id) : listRoute);
 const backLabel = computed(() => props.phoneBackChat ? `Back to ${props.phoneBackChat.title}` : "Projects");
@@ -85,23 +81,14 @@ watch(() => laneCards.value.length, (count, before) => {
 }, { flush: "post" });
 const chatWatchId = ref<string>();
 const commandCatalog = shallowRef<CommandCatalogState>();
-const confirmHandoff = ref<string>();
-const noConversation = "There is no conversation to resume in Terminal yet.";
-const terminalProblem = ref("");
-const pendingAction = ref(false);
-const waitingForResume = ref(false);
-const owner = computed(() => chatView.value?.owner);
-const stopped = computed(() => {
-  const view = chatView.value;
-  return view?.state === "error" && view.status.value === "unknown" && view.status.reason === "failed";
-});
-const checkingResume = computed(() => stopped.value && owner.value?.state === "conversation" && owner.value.canResume === undefined);
-const canRequestHandoff = computed(() => owner.value?.state === "conversation" && (owner.value.canResume ||
-  (stopped.value && owner.value.canResume === false && !chatView.value?.canRecoverFresh)));
-const handedOff = computed(() => owner.value?.state === "terminal" || owner.value?.state === "returning");
-const handoffTarget = computed(() => props.chat?.terminals.find(({ id, holderEpoch }) =>
-  id === owner.value?.terminalId && holderEpoch === owner.value?.holderEpoch));
-const shell = computed(() => handedOff.value ? handoffTarget.value : props.terminal);
+const retryingLegacy = ref(false);
+const blockedLegacy = computed(() => chatView.value?.legacyTerminal === "blocked");
+const shell = computed(() => protocol.value
+  ? props.chat?.terminals.find(({ agentId, lifecycle }) => !agentId && lifecycle !== "exited")
+  : props.terminal);
+const shellFailed = computed(() => protocol.value && !shell.value && props.chat?.terminals
+  .filter(({ agentId, name }) => !agentId && name === "Shell")
+  .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.exit?.reason === "start_failed");
 const review = ref<{ path?: string; index?: number; pathKey?: string }>();
 const reviewView = ref<InstanceType<typeof ReviewView>>();
 const checkReview = useChangesOf(() => props.changes, () => review.value && props.visible && props.chat ? [props.chat] : [],
@@ -111,30 +98,16 @@ const reviewPrompt = computed(() => activeChatRequest(chatView.value)?.kind ??
 const showBody = computed(() => props.visible && !props.phoneTower && !review.value);
 const showChatBody = computed(() => showBody.value && (!leadRoom.value || leadPanel.value === "conversation"));
 const protocol = computed(() => props.agent?.mode === "protocol" && !props.chat?.closedAt);
-const showConversation = computed(() => protocol.value && !terminalMode.value &&
-  (!handedOff.value || readingConversation.value));
+const showConversation = computed(() => protocol.value && !blockedLegacy.value);
 const signedOutChat = computed(() => (props.split || showBody.value) && showConversation.value && chatView.value?.auth?.state === "signed_out"
   ? chatView.value.sessionId : undefined);
-const readOnly = computed(() => pendingAction.value || (!!owner.value && owner.value.state !== "conversation"));
-const showTerminal = computed(() => !showConversation.value && !props.chat?.closedAt && !!shell.value &&
-  shell.value.lifecycle !== "exited" && shell.value.lifecycle !== "unknown");
-const canReturn = computed(() => protocol.value && owner.value?.terminalId && owner.value.state !== "opening" && !props.phoneTower);
-const returnDisabled = computed(() => !props.live || pendingAction.value || owner.value?.state === "returning");
-const canStopTerminal = computed(() => showTerminal.value && !handedOff.value &&
+const activeShell = computed(() => !!shell.value && shell.value.lifecycle !== "exited");
+const showTerminal = computed(() => !props.chat?.closedAt && activeShell.value &&
+  (protocol.value ? !!chatView.value && !blockedLegacy.value : shell.value?.lifecycle !== "unknown"));
+const canStopTerminal = computed(() => showTerminal.value &&
   (shell.value?.lifecycle === "running" || shell.value?.lifecycle === "starting"));
-const canOpenShell = computed(() => props.chat && !props.chat.closedAt && (!props.agent || terminalMode.value) &&
-  (!shell.value || shell.value.lifecycle === "exited"));
-watch(() => focusAfterReturn.value && showChatBody.value && showConversation.value && !readOnly.value, (ready) => {
-  if (!ready) return;
-  focusAfterReturn.value = false;
-  const room = header.value?.parentElement;
-  if (!room) return;
-  const { activeElement, body } = room.ownerDocument;
-  if ((!props.split || props.paneFocused) && (!activeElement || activeElement === body || room.contains(activeElement))) {
-    conversationPanel.value?.focusComposer();
-  }
-}, { flush: "post" });
-watch(() => props.writeTo !== undefined && props.writeTo === props.chat?.id && showChatBody.value && showConversation.value && !readOnly.value, async (ready) => {
+const canOpenShell = computed(() => props.chat && !props.chat.closedAt && !props.agent && !activeShell.value);
+watch(() => props.writeTo !== undefined && props.writeTo === props.chat?.id && showChatBody.value && showConversation.value, async (ready) => {
   if (!ready) return;
   emit("handledWriteTo");
   // A split focuses the room's title first.
@@ -144,16 +117,7 @@ watch(() => props.writeTo !== undefined && props.writeTo === props.chat?.id && s
 }, { flush: "post", immediate: true });
 watch([() => props.agent?.id, () => props.runtime], ([id, runtime], previous, cleanup) => {
   const changedAgent = id !== previous?.[0];
-  if (changedAgent) {
-    terminalMode.value = false;
-    readingConversation.value = false;
-    confirmHandoff.value = undefined;
-    terminalProblem.value = "";
-    pendingAction.value = false;
-    waitingForResume.value = false;
-    focusAfterReturn.value = false;
-    chatView.value = undefined;
-  }
+  if (changedAgent) chatView.value = undefined;
   chatWatchId.value = undefined;
   commandCatalog.value = undefined;
   const agent = props.agent;
@@ -170,27 +134,10 @@ watch(() => props.draft?.awaiting?.turnId, () => {
 });
 watch(() => props.chat?.id, () => {
   review.value = undefined;
-  terminalMode.value = false;
   leadPanel.value = "conversation";
 });
 watch(leadRoom, () => { leadPanel.value = "conversation"; });
-watch([() => props.terminalRequest, () => chatView.value?.state, owner], ([requested, state]) => {
-  if (requested && requested === props.chat?.id && owner.value && state !== "loading") {
-    emit("handledTerminalRequest");
-    requestTerminal();
-  }
-});
-watch([owner, () => props.live], ([current, live]) => {
-  if (current?.canResume && terminalProblem.value === noConversation) terminalProblem.value = "";
-  if (waitingForResume.value && live && current && !checkingResume.value) {
-    waitingForResume.value = false;
-    requestTerminal();
-  }
-});
-watch(() => chatView.value?.freshIntentId, (intent) => {
-  if (!intent && terminalProblem.value === FRESH_TERMINAL_REASON) terminalProblem.value = "";
-});
-watch([() => props.questionTarget, chatView, showBody, terminalMode, leadPanel], ([target, view, visible, plainShell, panel]) => {
+watch([() => props.questionTarget, chatView, showBody, leadPanel], ([target, view, visible, panel]) => {
   if (!target || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
   if (review.value) {
     review.value = undefined;
@@ -199,10 +146,6 @@ watch([() => props.questionTarget, chatView, showBody, terminalMode, leadPanel],
   if (!visible) return;
   if (leadRoom.value && panel === "lanes") {
     showLeadConversation();
-    return;
-  }
-  if (plainShell) {
-    terminalMode.value = false;
     return;
   }
   if (showConversation.value) {
@@ -244,84 +187,25 @@ function terminalAgent(terminal: Terminal) {
   return props.chat?.agents.find(({ id }) => id === terminal.agentId);
 }
 
-function openShell() {
-  terminalMode.value = true;
-  if (canOpenShell.value) emit("openTerminal");
-}
-
-function openCommandTerminal() {
-  if (chatView.value?.freshIntentId) return;
-  if (canRequestHandoff.value || checkingResume.value) requestTerminal();
-  else openShell();
-}
-
-function requestTerminal() {
-  const view = chatView.value;
-  if (!view || view.state === "loading") return;
+async function requestTerminal() {
+  if (blockedLegacy.value) return;
   leadPanel.value = "conversation";
-  if (view.freshIntentId) {
-    terminalProblem.value = FRESH_TERMINAL_REASON;
-    return;
-  }
-  if (handedOff.value) {
-    readingConversation.value = false;
-    return;
-  }
-  terminalProblem.value = "";
-  if (checkingResume.value) {
-    waitingForResume.value = true;
-  } else if (!canRequestHandoff.value) {
-    terminalProblem.value = view.state === "ready" && !view.turn && !view.entries.length && !view.truncated
-      ? noConversation
-      : "This conversation is unavailable in Terminal.";
-  } else if (view.turn?.outcome === "running") {
-    confirmHandoff.value = view.turn.id;
+  if (activeShell.value) {
+    await nextTick();
+    terminalView.value?.focus();
   } else {
-    void openTerminal();
+    emit("openTerminal");
   }
 }
 
-async function openTerminal(turnId?: string) {
-  const view = chatView.value;
-  if (!view || !canRequestHandoff.value || pendingAction.value || !props.live) return;
-  const { sessionId, agentId, generation } = view;
-  confirmHandoff.value = undefined;
-  readingConversation.value = false;
-  await runTerminalAction(props.runtime.command({
-    op: "chat.open_terminal", args: { sessionId, agentId, generation, turnId, grid: { cols: 80, rows: 24 } },
-  }));
-}
-
-async function returnToConversation() {
-  const view = chatView.value;
-  if (!view?.owner?.terminalId || !view.owner.holderEpoch || pendingAction.value || !props.live) return;
-  const { sessionId, agentId, generation } = view;
-  const { terminalId, holderEpoch } = view.owner;
-  const returned = await runTerminalAction(props.runtime.command({
-    op: "chat.return", args: { sessionId, agentId, generation, terminalId, holderEpoch },
-  }));
-  if (returned && props.agent?.id === agentId && showBody.value) focusAfterReturn.value = true;
-}
-
-async function runTerminalAction(receipt: ReturnType<ClientRuntime["command"]>) {
-  const agentId = props.agent?.id;
-  pendingAction.value = true;
-  terminalProblem.value = "";
+async function retryLegacyTerminal() {
+  if (!props.agent || retryingLegacy.value) return;
+  const { id: agentId, sessionId } = props.agent;
+  retryingLegacy.value = true;
   try {
-    let outcome = await receipt;
-    const until = performance.now() + 10_000;
-    while (outcome.status === "accepted" && props.agent?.id === agentId && performance.now() < until) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      outcome = await props.runtime.commandStatus(outcome.commandId);
-    }
-    if (props.agent?.id !== agentId) return;
-    if (outcome.status === "rejected") terminalProblem.value = "The terminal handoff could not finish.";
-    else if (outcome.status !== "applied") terminalProblem.value = "Waiting for the terminal handoff to be confirmed.";
-    else return true;
-  } catch {
-    if (props.agent?.id === agentId) terminalProblem.value = "The terminal handoff could not be confirmed.";
+    await props.runtime.command({ op: "chat.retry_legacy_terminal", args: { sessionId, agentId } }).catch(() => undefined);
   } finally {
-    if (props.agent?.id === agentId) pendingAction.value = false;
+    retryingLegacy.value = false;
   }
 }
 
@@ -332,8 +216,6 @@ function focusHeading() {
 function showLeadConversation() {
   if (!leadRoom.value) return;
   leadPanel.value = "conversation";
-  terminalMode.value = false;
-  readingConversation.value = true;
 }
 
 function openReview(path?: string, index?: number, pathKey?: string) {
@@ -350,14 +232,13 @@ async function leaveReview(target: "back" | "draft" | "pending") {
   review.value = undefined;
   if (target === "back") return emit("reviewBack", path, index);
   showLeadConversation();
-  terminalMode.value = false;
   await nextTick();
   const panel = conversationPanel.value;
   if (target === "draft") panel?.focusComposer();
   else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
 }
 
-defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat });
+defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat });
 </script>
 
 <template>
@@ -393,27 +274,8 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
         aria-haspopup="dialog" :disabled="!live" @click="emit('newLane', $event.currentTarget as HTMLElement)">
         <Plus :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">New lane</span>
       </button>
-      <button v-if="showConversation && !handedOff && !phoneTower" class="chats-ghost" type="button" aria-label="Open terminal"
-        :disabled="!live || readOnly || waitingForResume || !chatView || !!chatView.freshIntentId || chatView.state === 'loading'"
-        :title="chatView?.freshIntentId ? FRESH_TERMINAL_REASON : undefined" @click="requestTerminal">
-        <TerminalIcon :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Open terminal</span>
-      </button>
-      <button v-if="handedOff && !phoneTower" class="chats-ghost" type="button" :aria-label="handoffLabel"
-        @click="leadPanel = 'conversation'; readingConversation = !readingConversation">
-        <component :is="readingConversation ? TerminalIcon : MessageSquare" :size="14" :stroke-width="1.75" aria-hidden="true" />
-        <span class="room-action-label">{{ handoffLabel }}</span>
-      </button>
-      <button v-if="canReturn && !showTerminal" class="chats-ghost" type="button"
-        aria-label="Return to Conversation" :disabled="returnDisabled" @click="returnToConversation">
-        <MessageSquare :size="14" :stroke-width="1.75" aria-hidden="true" />
-        <span class="room-action-label">Return to Conversation</span>
-      </button>
-      <button v-if="protocol && terminalMode && !phoneTower" class="chats-ghost" type="button" aria-label="Conversation"
-        @click="terminalMode = false">
-        <MessageSquare :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Conversation</span>
-      </button>
-      <button v-if="showTerminal && !handedOff && shell?.lifecycle === 'running' && !phoneTower"
-        class="chats-ghost" type="button" aria-label="Open terminal" @click="terminalView?.focus()">
+      <button v-if="(showConversation || (showTerminal && shell?.lifecycle === 'running')) && !phoneTower" class="chats-ghost" type="button" aria-label="Open terminal"
+        :disabled="!live || busy" @click="requestTerminal">
         <TerminalIcon :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Open terminal</span>
       </button>
       <button v-if="canOpenShell && !phoneTower" class="solid chats-ghost" type="button" aria-label="Open shell"
@@ -461,7 +323,7 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
     <ReviewView v-if="review" v-show="visible && !phoneTower" ref="reviewView" v-bind="paneAttrs" :runtime="runtime"
       :worktree-id="chat.worktreeId" :chat-id="chat.id" :lane="chat.title"
       :shared="!chat.worktreeRow?.checkout || !chat.worktreeRow.baseCommit" :path="review.path" :path-key="review.pathKey"
-      :refresh="changes?.answers.get(chat.worktreeId)" :live="live" :draft="draft" :draft-agent-id="agent?.id" :can-draft="showConversation && !readOnly"
+      :refresh="changes?.answers.get(chat.worktreeId)" :live="live" :draft="draft" :draft-agent-id="agent?.id" :can-draft="showConversation"
       :pending="reviewPrompt" @back="leaveReview('back')" @draft="leaveReview('draft')" @pending="leaveReview('pending')" @focusin="reviewFocus" />
     <div v-if="leadRoom" v-show="showBody" class="lead-room-switch" role="group" aria-label="Lead view" v-bind="paneAttrs">
       <button class="chats-ghost" type="button" :aria-pressed="leadPanel === 'conversation'"
@@ -471,62 +333,51 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
     <LanesView v-if="leadRoom && leadPanel === 'lanes'" v-show="showBody" :project="project" :profiles="profiles" :actions="actions" :live="live" :changes="changes"
       :activity="activities" :read-activity-now="readActivityNow" v-bind="paneAttrs" @open-chat="emit('openChat', $event)" @answer="emit('answer', $event)" @action="(id, action) => emit('action', id, action)"
       :push-label="pushLabel" @push="(chat, origin) => emit('push', chat, origin)" @remove-worktree="emit('removeLaneWorktree', $event)" />
-    <div v-if="showChatBody && protocol && (confirmHandoff || waitingForResume || terminalProblem || owner?.state === 'opening' || owner?.state === 'uncertain')"
-      class="conversation-handoff" v-bind="paneAttrs">
-      <template v-if="confirmHandoff">
-        <p>The assistant is working on this reply.</p>
-        <button class="chats-ghost" type="button" @click="confirmHandoff = undefined">Keep working</button>
-        <button class="solid" type="button" @click="openTerminal(confirmHandoff)">Interrupt and open terminal</button>
-      </template>
-      <p v-if="waitingForResume" role="status">Checking saved conversation…</p>
-      <p v-if="terminalProblem" role="status">{{ terminalProblem }}</p>
-      <button v-if="terminalProblem && terminalProblem !== FRESH_TERMINAL_REASON && owner?.state === 'conversation' && !owner.canResume"
-        class="solid" type="button"
-        :disabled="!live || busy" @click="openShell">Open shell</button>
-      <p v-if="owner?.state === 'opening'" role="status">Opening terminal…</p>
-      <p v-if="owner?.state === 'uncertain'" role="status">Waiting to verify terminal ownership.</p>
+    <div v-if="blockedLegacy" v-show="showChatBody" class="room-empty" v-bind="paneAttrs">
+      <p role="status">Lanehouse could not confirm that this chat’s old terminal stopped. End the old terminal’s agent if it’s still running, then close this chat. The agent keeps the saved conversation.</p>
+      <div>
+        <button class="solid" type="button" :disabled="!live || retryingLegacy" @click="retryLegacyTerminal">Try again</button>
+        <button class="chats-ghost" type="button" :disabled="!live || busy" @click="emit('closeLegacy')">Close chat</button>
+      </div>
     </div>
-    <div v-if="chat.terminals.length > 1 && (!agent || terminalMode)" v-show="showChatBody" class="terminal-choices" v-bind="paneAttrs">
+    <div v-if="chat.terminals.length > 1 && !agent" v-show="showChatBody" class="terminal-choices" v-bind="paneAttrs">
       <label :for="'current-terminal' + (idSuffix ?? '')">Terminal</label>
       <select :id="'current-terminal' + (idSuffix ?? '')" :value="shell?.id ?? ''" @change="emit('selectTerminal', ($event.target as HTMLSelectElement).value)">
         <option v-for="terminal in chat.terminals" :key="terminal.id" :value="terminal.id">{{ terminal.name }} · {{ statusLabels[terminalStatus(terminal, terminalAgent(terminal))] }}</option>
       </select>
     </div>
-    <ConversationPanel v-if="protocol && agent && draft" v-show="showChatBody && showConversation" ref="conversationPanel" :key="agent.id"
-      v-bind="paneAttrs" :view="chatView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="readOnly || terminalMode || !showChatBody"
-      :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
-      :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
-      :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)"
-      @open-terminal="requestTerminal"
-      @open-command-terminal="openCommandTerminal">
-      <template v-if="laneCards.length" #cards>
-        <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"
-          :project-root="project.root" :lead-root="leadRoot" :worktrees="project.worktrees" :profiles="profiles ?? []" :models="chatView?.availableModels" :disabled="!live || readOnly" />
-      </template>
-    </ConversationPanel>
-    <p v-if="showTerminal && shell && codexAsks(chat.lane)" v-show="showChatBody" class="codex-asks" role="status" v-bind="paneAttrs">
+    <p v-if="showTerminal && shell && !protocol && codexAsks(chat.lane)" v-show="showChatBody" class="codex-asks" role="status" v-bind="paneAttrs">
       <b>Codex asks</b><span>Answer in the terminal below.</span>
     </p>
-    <!-- A room switch keeps the last few terminals' screens, so coming back shows the current screen at once. -->
-    <div v-show="showChatBody && showTerminal && shell" :class="{ 'room-terminal': showTerminal && shell }" v-bind="paneAttrs">
-      <KeepAlive :max="8">
-      <TerminalView v-if="showTerminal && shell" ref="terminalView" :key="shell.holderEpoch + shell.id" :terminal="shell"
-        :controls="feed" :live="live" :suppress-autofocus="split && !paneFocused" room @leave-focus="focusHeading">
-        <template #actions>
-          <button v-if="canReturn" class="chats-ghost" type="button"
-            :disabled="returnDisabled" @click="returnToConversation">
-            <MessageSquare :size="14" :stroke-width="1.75" aria-hidden="true" />Return to Conversation
-          </button>
-          <button v-if="canStopTerminal && !phoneTower" class="chats-ghost" type="button"
-            :disabled="!live || busy" @click="emit('stopTerminal', shell)">
-            <Square :size="14" :stroke-width="1.75" aria-hidden="true" />{{ chat.lane ? 'Stop lane' : 'Stop terminal' }}
-          </button>
+    <div v-show="showChatBody && !blockedLegacy" class="room-content" :class="{ 'with-shell': showConversation && showTerminal }" v-bind="paneAttrs">
+      <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
+      <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
+        :view="chatView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
+        :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
+        :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
+        :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)">
+        <template v-if="laneCards.length" #cards>
+          <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"
+            :project-root="project.root" :lead-root="leadRoot" :worktrees="project.worktrees" :profiles="profiles ?? []" :models="chatView?.availableModels" :disabled="!live" />
         </template>
-      </TerminalView>
-      </KeepAlive>
-    </div>
-    <div v-if="!(showTerminal && shell) && !showConversation" v-show="showChatBody" class="room-empty" v-bind="paneAttrs">
-      <p role="status">{{ emptyMessage }}</p>
+      </ConversationPanel>
+      <!-- A room switch keeps the last few terminals' screens, so coming back shows the current screen at once. -->
+      <div v-show="showTerminal && shell" :class="{ 'room-terminal': showTerminal && shell }">
+        <KeepAlive :max="8">
+          <TerminalView v-if="showTerminal && shell" ref="terminalView" :key="shell.holderEpoch + shell.id" :terminal="shell"
+            :controls="feed" :live="live" :suppress-autofocus="split && !paneFocused" room @leave-focus="focusHeading">
+            <template #actions>
+              <button v-if="canStopTerminal && !phoneTower" class="chats-ghost" type="button"
+                :disabled="!live || busy" @click="emit('stopTerminal', shell)">
+                <Square :size="14" :stroke-width="1.75" aria-hidden="true" />{{ chat.lane && !protocol ? 'Stop lane' : 'Stop terminal' }}
+              </button>
+            </template>
+          </TerminalView>
+        </KeepAlive>
+      </div>
+      <div v-if="!showTerminal && !protocol" class="room-empty">
+        <p role="status">{{ emptyMessage }}</p>
+      </div>
     </div>
   </template>
 </template>
@@ -597,7 +448,7 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
   color: var(--muted);
   font-size: var(--chats-text-small);
 }
-.room-header:has(~ .room-terminal) { padding-inline-start: var(--chats-space-24); }
+.room-header:has(~ .room-content .room-terminal) { padding-inline-start: var(--chats-space-24); }
 .lead-room-switch {
   display: flex; gap: var(--chats-space-4); flex: none;
   padding: var(--chats-space-4) var(--thread-gutter);
@@ -623,16 +474,16 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
   font-size: var(--chats-text-small);
 }
 .terminal-choices select { border: 1px solid var(--input); border-radius: var(--chats-radius-code); }
-.conversation-handoff {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--chats-space-8);
-  padding: var(--chats-space-8) var(--thread-gutter);
-  color: var(--text-soft);
+.room-content { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.shell-error { margin: 0; padding: var(--chats-space-8) var(--thread-gutter); color: var(--muted); }
+.room-content.with-shell { flex-direction: row; --thread-gutter: var(--chats-space-16); }
+.with-shell .room-terminal { border-inline-start: 1px solid var(--line); }
+@media (max-width: 900px) {
+  .room-content.with-shell { flex-direction: column; }
+  .with-shell .room-terminal { flex: 0 0 36%; border-inline-start: 0; border-block-start: 1px solid var(--line); }
 }
 @media (max-width: 900px) {
-  .room-header, .room-header:has(~ .room-terminal) { flex-wrap: nowrap; padding-inline: var(--chats-space-16); }
+  .room-header, .room-header:has(~ .room-content .room-terminal) { flex-wrap: nowrap; padding-inline: var(--chats-space-16); }
   .room-identity { flex-basis: 0; }
   .room-header .header-actions { flex-wrap: nowrap; }
   .room-breadcrumb, .room-separator, .room-action-label { display: none; }
@@ -641,10 +492,10 @@ defineExpose({ focusHeading, focusChanges: () => changesButton.value?.focus({ pr
 @media (max-width: 700px) {
   /* Names first: the id is in the heading's description. */
   .room-lane-id { display: none; }
-  .room-header, .room-header:has(~ .room-terminal) { gap: var(--chats-space-4); }
+  .room-header, .room-header:has(~ .room-content .room-terminal) { gap: var(--chats-space-4); }
   .room-header .header-actions .chats-ghost,
   .lead-room-switch button,
-  :is(.room-empty, .terminal-choices, .conversation-handoff) :is(button, select),
+  :is(.room-empty, .terminal-choices) :is(button, select),
   .room-terminal :deep(button),
   .conversation :deep(.conversation-composer button) { min-width: 40px; min-height: 40px; }
 }

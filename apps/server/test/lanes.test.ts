@@ -7,6 +7,7 @@ import { LaneState, REPORT_LINE_SQL } from "../src/lanes/lane-state.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
+import { command, settle } from "./wire-client.ts";
 
 let world: LaneWorld;
 
@@ -64,6 +65,22 @@ test("acceptance: the lead opens a lane, says hey, and the reply comes back to t
   expect(read.out).toContain("state: ended_without_status");
   expect(read.out).toEndWith("reply:\nHey! What should I work on?");
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tresearch\tended_without_status\t\there`);
+});
+
+test("lane close stops its plain shell before closing the chat", async () => {
+  const lead = await leadChat();
+  const { id, lane } = await startLane(lead, "Ready", "--message", "hey");
+  const terminalId = await world.wire(async (peer) => {
+    const open = command("terminal.open", { sessionId: lane.sessionId, grid: { cols: 80, rows: 24 } });
+    expect(await peer.command(open)).toMatchObject({ status: "accepted" });
+    const started = await settle(peer, open.commandId);
+    expect(started).toMatchObject({ status: "applied" });
+    return started.result!.terminalId!;
+  }, true);
+  expect(world.holder.terms.get(terminalId)?.lifecycle).toBe("running");
+  expect(await lanehouse(lead, "lane", "close", id)).toMatchObject({ code: EXIT.ok });
+  expect(world.holder.terms.get(terminalId)?.lifecycle).toBe("exited");
+  expect((await lanehouse(lead, "lane", "read", id)).out).toContain("state: closed");
 });
 
 test("a plain chat gets exit 3 from every lane command; a lane the lead started reaches no lane but its own", async () => {

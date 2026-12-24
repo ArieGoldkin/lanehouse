@@ -105,7 +105,6 @@ async function openBeside(page: Page, title: string) {
 
 async function closeFromRow(page: Page, title: string) {
   await chooseRowAction(page, title, "Close…");
-  await page.getByRole("alertdialog").getByRole("button", { name: "Close", exact: true }).click();
 }
 
 test("real first presses activate controls in the unfocused header", async () => {
@@ -142,8 +141,8 @@ test("closing the addressed chat in another tab keeps the beside chat", async ()
     await createChat(page, dir, "Addressed chat");
     const address = page.url();
     const split = await openBeside(page, "Surviving chat");
-    await split.locator('.conversation[data-chat-pane="0"]').getByRole("textbox", { name: "Message" }).fill("Discard with the closed chat.");
-    await split.locator('.conversation[data-chat-pane="1"]').getByRole("textbox", { name: "Message" }).fill("Keep with the surviving chat.");
+    await split.locator('.room-content[data-chat-pane="0"] .conversation').getByRole("textbox", { name: "Message" }).fill("Discard with the closed chat.");
+    await split.locator('.room-content[data-chat-pane="1"] .conversation').getByRole("textbox", { name: "Message" }).fill("Keep with the surviving chat.");
     const other = await page.context().newPage();
     await other.goto(address);
     await closeFromRow(other, "Addressed chat");
@@ -160,18 +159,18 @@ test("a draft reloads only in the tab that wrote it", async () => {
     await createChat(page, dir, "Second chat");
     await openBeside(page, "Draft chat");
     const draft = "Keep this draft in its original tab.";
-    const current = page.locator('.conversation[data-chat-pane="1"]').getByRole("textbox", { name: "Message" });
+    const current = page.locator('.room-content[data-chat-pane="1"] .conversation').getByRole("textbox", { name: "Message" });
     await current.fill(draft);
     const second = await page.context().newPage();
     await second.goto(page.url());
-    const other = second.locator('.conversation[data-chat-pane="1"]').getByRole("textbox", { name: "Message" });
+    const other = second.locator('.room-content[data-chat-pane="1"] .conversation').getByRole("textbox", { name: "Message" });
     expect(await other.inputValue()).toBe("");
     await page.reload();
     expect(await current.inputValue()).toBe(draft);
     const [popup] = await Promise.all([
       page.waitForEvent("popup"), page.evaluate(() => { window.open(location.href, "_blank"); }),
     ]);
-    expect(await popup.locator('.conversation[data-chat-pane="1"]').getByRole("textbox", { name: "Message" }).inputValue()).toBe("");
+    expect(await popup.locator('.room-content[data-chat-pane="1"] .conversation').getByRole("textbox", { name: "Message" }).inputValue()).toBe("");
     await popup.close();
     await second.close();
     await page.getByRole("button", { name: "Close this side" }).click();
@@ -200,7 +199,7 @@ test("reloading never offers text restored from an unconfirmed send", async () =
     });
     await page.reload();
     const split = await openBeside(page, "Unconfirmed chat");
-    const room = split.locator('.conversation[data-chat-pane="1"]');
+    const room = split.locator('.room-content[data-chat-pane="1"] .conversation');
     const composer = room.getByRole("textbox", { name: "Message" });
     const message = "Check if this message was sent.";
     await composer.fill(message);
@@ -250,8 +249,8 @@ test.each(["chat.queue", "chat.fresh_context"] as const)("%s completion leaves f
     });
     await page.reload();
     const split = await openBeside(page, "Other composer");
-    const left = split.locator('.conversation[data-chat-pane="0"]');
-    const right = split.locator('.conversation[data-chat-pane="1"]').getByRole("textbox", { name: "Message" });
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation').getByRole("textbox", { name: "Message" });
     const composer = left.getByRole("textbox", { name: "Message" });
     if (op === "chat.queue") {
       await composer.fill("Start a turn.");
@@ -265,7 +264,7 @@ test.each(["chat.queue", "chat.fresh_context"] as const)("%s completion leaves f
     const release = await held.promise;
     await right.fill("Keep focus here.");
     release();
-    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".conversation[data-chat-pane='0'] textarea")?.value === "");
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".room-content[data-chat-pane='0'] .conversation textarea")?.value === "");
     expect(await right.evaluate((element) => document.activeElement === element)).toBe(true);
   });
 }, 60_000);
@@ -292,8 +291,8 @@ test("open beside keeps two conversations live, replaces the other side, and clo
     const inbox = sidebar(page);
     await chooseRowAction(page, "Release notes", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    const left = split.locator('.conversation[data-chat-pane="0"]');
-    const right = split.locator('.conversation[data-chat-pane="1"]');
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation');
     const leftHeader = split.locator('.room-header[data-chat-pane="0"]');
     const rightHeader = split.locator('.room-header[data-chat-pane="1"]');
     const leftComposer = left.getByRole("textbox", { name: "Message", exact: true });
@@ -362,7 +361,7 @@ test("open beside keeps two conversations live, replaces the other side, and clo
 
     await chooseRowAction(page, "Split view", "Open beside");
     await split.getByRole("heading", { name: "Split view", exact: true }).waitFor();
-    expect(await split.locator('.conversation[data-chat-pane="0"]').getByRole("textbox", { name: "Message" }).inputValue())
+    expect(await split.locator('.room-content[data-chat-pane="0"] .conversation').getByRole("textbox", { name: "Message" }).inputValue())
       .toBe("Please include the keyboard checks in the review.");
     await page.setViewportSize({ width: 390, height: 800 });
     await split.waitFor({ state: "hidden" });
@@ -508,7 +507,7 @@ test("closing the other pane keeps a send in flight and delivers it once", async
     await visible(page, "Live");
     await chooseRowAction(page, "Sending chat", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    const conversation = split.locator('.conversation[data-chat-pane="1"]');
+    const conversation = split.locator('.room-content[data-chat-pane="1"] .conversation');
     const composer = conversation.getByRole("textbox", { name: "Message", exact: true });
     const message = "Send this message exactly once.";
     await composer.fill(message);
@@ -540,8 +539,8 @@ test("split sizes, focus and drafts survive layout changes and reload", async ()
     await createChat(page, project, "Browser checks");
     await chooseRowAction(page, "Release notes", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    const right = split.locator('.conversation[data-chat-pane="1"]');
-    const left = split.locator('.conversation[data-chat-pane="0"]');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation');
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
     const divider = split.getByRole("separator", { name: "Resize the two chats" });
     const originalWidth = Number(await divider.getAttribute("aria-valuenow"));
     await divider.press("ArrowRight");
@@ -599,7 +598,7 @@ test("split sizes, focus and drafts survive layout changes and reload", async ()
     await split.getByRole("button", { name: "Close this side" }).click();
     await split.waitFor({ state: "hidden" });
     await chooseRowAction(page, "Browser checks", "Open beside");
-    const kept = split.locator('.conversation[data-chat-pane="0"]');
+    const kept = split.locator('.room-content[data-chat-pane="0"] .conversation');
     expect(await message(kept).inputValue()).toBe(leftDraft);
     await kept.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
     await message(kept).press("Enter");
@@ -630,8 +629,8 @@ test("a Needs you row opens its request in the pane the user was not using", asy
     await createChat(page, project, "Current pane");
     await chooseRowAction(page, "Previous second pane", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    const left = split.locator('.conversation[data-chat-pane="0"]');
-    const right = split.locator('.conversation[data-chat-pane="1"]');
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation');
     await left.getByRole("textbox", { name: "Message" }).fill("Keep this draft in the current pane.");
     await page.locator('[data-chat-row][data-group="needs"]').and(page.getByRole("link", { name: "Pending request" })).click();
     await right.getByRole("heading", { name: question, exact: true }).waitFor();
@@ -660,7 +659,7 @@ test("a blocked split and draft store leaves the current view usable", async () 
     await page.reload();
     await chooseRowAction(page, "Side room", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    const editor = split.locator('.conversation[data-chat-pane="0"]').getByRole("textbox", { name: "Message" });
+    const editor = split.locator('.room-content[data-chat-pane="0"] .conversation').getByRole("textbox", { name: "Message" });
     await editor.fill("Use a draft in this visit.");
     expect(await editor.inputValue()).toBe("Use a draft in this visit.");
     await editor.fill("");
@@ -721,7 +720,7 @@ if (process.env.LANEHOUSE_SPLIT_TIMING === "1") {
       for (const mode of ["single", "split", "split", "single", "single", "split"] as const) {
         if (mode === "split" && !await split.count()) {
           await chooseRowAction(page, "Second review", "Open beside");
-          const second = split.locator('.conversation[data-chat-pane="1"]');
+          const second = split.locator('.room-content[data-chat-pane="1"] .conversation');
           await second.waitFor();
           await second.locator(".conversation-empty").waitFor({ state: "hidden" });
         } else if (mode === "single" && await split.count()) {
