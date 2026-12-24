@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   BROWSER_APP_PATH, BROWSER_SESSION_PATH, PROTOCOL_VERSION,
-  type ChatView, type ClientMessage, type Command,
+  type ChatView, type ClientMessage, type Command, type ServerMessage,
 } from "@lanehouse/contracts";
 import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

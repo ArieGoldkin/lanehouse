@@ -1485,7 +1485,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (runtime.wake) return;
     const agent = this.store.get("agent", room.binding.agentId);
     const session = agent && this.store.get("session", agent.sessionId);
-    if (!session || session.closedAt || room.binding.stopped || room.owner?.state !== "conversation" || this.recoveryBlocked?.()) return;
+    if (!session || session.closedAt || room.binding.stopped || this.recoveryBlocked?.() ||
+        this.store.conversations.handoff(room.binding.agentId)) return;
     const tasks = runtime.wakeTasks;
     const [key, notice] = tasks?.entries().next().value ?? [];
     const current = this.store.conversations.get(room.binding.agentId) ?? room.binding;
