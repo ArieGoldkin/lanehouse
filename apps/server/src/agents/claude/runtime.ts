@@ -32,6 +32,8 @@ const WARM_SLOTS = 4;
 const PROCESS_CEILING = 8;
 const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
+// Give background jobs time to report back without holding a warm slot indefinitely.
+const BACKGROUND_IDLE_MS = 60 * 60_000;
 // Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
 const COMPACT_SHARE = 0.8;
 const MIN_COMPACT_WINDOW = 100_000;
@@ -121,7 +123,7 @@ type Runtime = {
   // Background tasks of this CLI: the latest background_tasks_changed level, and backgrounded tasks not yet
   // settled by their task_notification or a final task_updated (an empty level can come before it).
   backgroundLevel: Set<string>;
-  backgroundOpen: Set<string>;
+  backgroundOpen: Map<string, string | undefined>;
   // The CLI's own session_state (running and requires_action are busy until idle), and a turn open since its
   // init or a task report, until its result: the CLI runs turns of its own, with no prompt from Lanehouse.
   cliState?: string;
@@ -1100,7 +1102,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const effort = sent === "default" ? undefined : sent;
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
-      backgroundLevel: new Set(), backgroundOpen: new Set(), account: room.account ?? "",
+      backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
       model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
@@ -1557,7 +1559,29 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private idle(room: Room, runtime: Runtime) {
     runtime.timeout?.();
     runtime.lastUsed = this.clock.now();
-    runtime.timeout = this.clock.after(IDLE_MS, () => { void this.release(room, runtime); });
+    const deadline = this.clock.monotonicNow() + BACKGROUND_IDLE_MS;
+    let reported = false;
+    const check = () => {
+      if (this.closed || room.runtime !== runtime || runtime.closing) return;
+      const remaining = deadline - this.clock.monotonicNow();
+      const background = backgroundWork(runtime);
+      if (ownTurn(runtime) || (background && remaining > 0)) {
+        if (background && !reported) {
+          const task = [...runtime.backgroundOpen.values()].find(Boolean);
+          room.timeline.notice(task ? `Background work is still running: ${task}.` : "Background work is still running.");
+          room.revision++;
+          reported = true;
+        }
+        runtime.timeout = this.clock.after(remaining > 0 ? Math.min(IDLE_MS, remaining) : IDLE_MS, check);
+        return;
+      }
+      if (background) {
+        room.timeline.notice("The chat reached its one-hour idle limit and is closing with background work still running.");
+        room.revision++;
+      }
+      void this.release(room, runtime);
+    };
+    runtime.timeout = this.clock.after(IDLE_MS, check);
   }
 
   // A lifecycle frame for the turn's own prompt, before or after init.
@@ -1946,13 +1970,17 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
   if (frame.subtype === "task_notification" || frame.subtype === "init") runtime.reporting = true;
   const id = typeof frame.task_id === "string" ? frame.task_id : undefined;
   if (frame.subtype === "background_tasks_changed" && Array.isArray(frame.tasks)) {
-    runtime.backgroundLevel = new Set(frame.tasks.map((task) => record(task).task_id)
-      .filter((task): task is string => typeof task === "string"));
-    for (const task of runtime.backgroundLevel) runtime.backgroundOpen.add(task);
+    runtime.backgroundLevel.clear();
+    for (const raw of frame.tasks) {
+      const task = record(raw);
+      if (typeof task.task_id !== "string") continue;
+      runtime.backgroundLevel.add(task.task_id);
+      runtime.backgroundOpen.set(task.task_id, label(task.description) ?? runtime.backgroundOpen.get(task.task_id));
+    }
   } else if (!id) {
     return;
   } else if (frame.subtype === "task_started" && frame.is_backgrounded === true) {
-    runtime.backgroundOpen.add(id);
+    runtime.backgroundOpen.set(id, label(frame.description) ?? runtime.backgroundOpen.get(id));
   } else if (frame.subtype === "task_notification"
     || (frame.subtype === "task_updated" && SETTLED_TASK.has(String(record(frame.patch).status)))) {
     runtime.backgroundOpen.delete(id);

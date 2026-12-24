@@ -247,6 +247,10 @@ that the saved conversation does not show, comes back marked **May have been sen
 check the saved conversation, so such a message always comes back marked. The full text of queued messages is stored on
 this Mac, in the state folder (`~/.lanehouse` by default), until each is delivered or removed.
 
+A quiet chat that still has background work stays open past five minutes and shows what is still running. After an hour
+of idle time, the chat says when it stops background work. If the agent is answering a background event, the idle timer
+waits for that reply to finish.
+
 Stopping Lanehouse while a reply streams interrupts the reply first, so a Claude chat still shows its text after the next
 start. The stop waits for this at most 2 seconds. Codex replies are interrupted too, but whether Codex keeps their text is
 not known yet. A crash, or a stop by force, loses the text of a reply that was streaming.

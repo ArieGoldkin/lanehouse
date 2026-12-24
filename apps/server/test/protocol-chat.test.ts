@@ -4731,6 +4731,47 @@ async function warmChat(lifecycleFrames = true) {
   return { ...created, query, idle, send };
 }
 
+test("background idle: a quiet chat still closes after five minutes", async () => {
+  const { query } = await warmChat();
+  clock.advance(299_999);
+  expect(query.closed).toBe(false);
+  clock.advance(1);
+  expect(query.closed).toBe(true);
+});
+
+test("background idle: a named task keeps the chat open up to the one-hour limit", async () => {
+  const { peer, query } = await warmChat();
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [
+    { task_id: "watch", task_type: "local_bash", description: "Watch tests" },
+  ] });
+  await drain();
+  clock.advance(300_000);
+  expect(query.closed).toBe(false);
+  const kept = await view(peer, (frame) => frame.entries.some(({ text }) => text === "Background work is still running: Watch tests."));
+  expect(kept.status.value).toBe("ready");
+  clock.advance(3_300_000 - 1);
+  expect(query.closed).toBe(false);
+  clock.advance(1);
+  expect(query.closed).toBe(true);
+  const closed = await view(peer, (frame) => frame.generation !== kept.generation);
+  expect(closed.entries.at(-1)?.text).toBe("The chat reached its one-hour idle limit and is closing with background work still running.");
+});
+
+test("background idle: an own turn can finish before the chat is released", async () => {
+  const { query } = await warmChat();
+  clock.advance(299_999);
+  query.init();
+  await drain();
+  clock.advance(1);
+  expect(query.closed).toBe(false);
+  clock.advance(3_300_000);
+  expect(query.closed).toBe(false);
+  query.result();
+  await drain();
+  clock.advance(300_000);
+  expect(query.closed).toBe(true);
+});
+
 test("a warm chat that takes a prompt without any delivery evidence settles it as unconfirmed after 15 s", async () => {
   const { peer, query, idle, send, target } = await warmChat();
   const request = send("Quiet");

@@ -56,6 +56,9 @@ restart. Two drivers sit under it. The Claude driver uses the Claude Agent SDK w
 driver runs one `codex app-server` per chat and talks to it over its standard input and output.
 
 A chat's agent is a child of the server and stops with it. The next message in a chat resumes the agent's own conversation.
+The SDK chat driver checks for live background work before closing a quiet process. It checks again every five minutes,
+for up to one hour after the last chat turn. If the process is answering a background event when the timer fires, the
+timer waits for that turn to finish.
 What keeps a chat away from your logins and from other chats is in [isolation.md](isolation.md).
 
 **Lanes.** Each chat's agent gets a token file of its own, and the `lanehouse` command in a Claude chat uses it to call
