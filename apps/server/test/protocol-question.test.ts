@@ -1819,7 +1819,9 @@ test("ordinary tool rows have the same previews with and without approval opt-in
     });
   };
   const baseline = await toolRows(ordinary);
-  expect(baseline).toEqual(fixtures.map(([name, input, summary]) => ({ name, text: JSON.stringify(input), summary })));
+  expect(baseline).toEqual(fixtures.map(([name, input, summary]) => ({
+    name, text: JSON.stringify(name === "Read" ? { offset: input.offset } : input), summary,
+  })));
   expect(await toolRows(optedIn)).toEqual(baseline);
 });
 

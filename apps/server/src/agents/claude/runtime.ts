@@ -375,7 +375,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const page = projectHistory(saved, start, binding, this.clock.now,
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
         (ids) => this.store.conversations.approvals(binding, ids),
-        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding));
+        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding), cwd);
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);
@@ -870,7 +870,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       room.state = "ready";
       room.loading = Promise.resolve();
       if (archive) room.previous = { binding: old, timeline: saved?.hasSavedHistory ? saved : undefined };
-      room.timeline = new Timeline(this.clock.now);
+      room.timeline = new Timeline(this.clock.now, undefined, cwd);
       room.timeline.user(turn.commandId, target.text, turn.id, turn.startedAt, true);
       room.revision++;
     });
@@ -901,7 +901,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const timeline = await this.readSegment(room.binding, cwd).catch((error) => {
         // A saved question can render on its own. Its answer uses the usual delivery checks.
         if (!room.recoveredQuestions.size) throw error;
-        return new Timeline(this.clock.now);
+        return new Timeline(this.clock.now, undefined, cwd);
       });
       const previous = room.binding.ordinal > 0
         ? this.store.conversations.segment(room.binding.agentId, room.binding.ordinal - 1) : undefined;

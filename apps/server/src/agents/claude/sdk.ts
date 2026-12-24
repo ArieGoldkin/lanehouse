@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { detachedGroupStopper } from "../../process-group.ts";
 import type { AuthStatus, ClaudePort, QueryClose, QueryHandle } from "./port.ts";
 import type { ClaudeProcesses } from "./process.ts";
-import { settingsSetCompactWindow } from "./compact-settings.ts";
+import { claudeHome, settingsSetCompactWindow } from "./compact-settings.ts";
 import { serverUrlEnvironment, TOKEN_FILE_ENV } from "../../lanes/identity.ts";
 import { readSpilledStep } from "./step-output.ts";
 

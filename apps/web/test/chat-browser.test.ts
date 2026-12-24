@@ -648,9 +648,7 @@ test("Conversation keeps a failed draft, guards Enter and IME, and renders Markd
     expect(await otherTool.locator("summary").innerText()).toContain("query: <script>query</script> · limit: 2");
     expect(await tools.locator("pre:visible").count()).toBe(0);
     await fileTool.locator("summary").click();
-    expect(await fileTool.locator("pre:visible").allTextContents()).toEqual([
-      '{"file_path":"<img src=x>"}', "<script>tool result</script>",
-    ]);
+    expect(await fileTool.locator("pre:visible").allTextContents()).toEqual(["<script>tool result</script>"]);
     await commandTool.locator("summary").click();
     expect(await commandTool.locator("code:visible").allTextContents()).toContainEqual(expect.stringContaining("ls -la <folder>"));
     expect(await tools.locator("img, script").count()).toBe(0);
@@ -1649,7 +1647,7 @@ test("readable steps keep their reason and page saved output after reload at des
     query.emit({ type: "system", subtype: "init", cwd: root, claude_code_version: "2.1.358", slash_commands: [] });
     query.echo(prompt);
     const call = { type: "tool_use", id: "links", name: "Bash", input: { command: "bun run docs:links", description: "Check the links in the docs" } };
-    const read = { type: "tool_use", id: "read-guides", name: "Read", input: { file_path: "docs/setup.md" } };
+    const read = { type: "tool_use", id: "read-guides", name: "Read", input: { file_path: join(root, "docs/setup.md") } };
     const output = "Exit code 1\n" + Array.from({ length: 500 }, (_, i) => "Checked reference " + (i + 1) + "\n").join("")
       + "docs/setup.md:44 → guide moved\n docs/faq.md:12 → link no longer available\nError: Two links need updating.";
     const after = { type: "tool_result", tool_use_id: call.id, is_error: true, content: output };
@@ -1697,12 +1695,17 @@ test("readable steps keep their reason and page saved output after reload at des
         const pairing = new URL(await pairingLink(dir));
         pairing.hash = "/chat/" + target.sessionId;
         await page.goto(pairing.href);
-        await visible(page, "Live");
+        await waitForLive(page);
         await page.reload();
         const group = page.locator(".work-summary").filter({ hasText: "2 steps · 1 refused" });
         await group.waitFor();
         expect(await group.getAttribute("aria-expanded")).toBe("false");
         await group.press("Enter");
+        const readStep = page.locator(".tool-summary").filter({ hasText: /^Read docs\/setup\.md/u });
+        await readStep.press("Enter");
+        await visible(page, "Setup instructions");
+        expect(await page.locator(".step-details pre:visible").allTextContents()).toEqual(["Setup instructions"]);
+        await readStep.press("Enter");
         const step = page.locator(".tool-summary").filter({ hasText: "Check the links in the docs" });
         await step.getByText("Exit code 1: Error: Two links need updating.", { exact: true }).waitFor();
         expect(await step.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThanOrEqual(width === 390 ? 40 : 24);
@@ -1714,10 +1717,25 @@ test("readable steps keep their reason and page saved output after reload at des
         expect(await page.locator(".step-details pre:visible").innerText()).toBe(
           "docs/setup.md:44 → guide moved\n docs/faq.md:12 → link no longer available\nError: Two links need updating.");
         if (width === 390) await expectNoPhoneOverflow(page, page.locator(".conversation-thread"));
+        const docked = page.locator(".room-content.with-details > .chat-details");
+        if (width === 1280) await docked.waitFor();
         if (shots) await page.screenshot({ path: join(shots, "steps-" + width + "-" + colorScheme + ".png") });
         await open.press("Enter");
         const panel = page.getByRole("dialog", { name: "Check the links in the docs" });
         await panel.getByText("Error: Two links need updating.", { exact: false }).waitFor();
+        const box = (await panel.boundingBox())!;
+        const frame = (await page.locator(".room-header").boundingBox())!;
+        const pane = await page.locator(".conversation").evaluate((node) => ({
+          right: node.getBoundingClientRect().right,
+          reserved: Number.parseFloat(getComputedStyle(node).marginRight) || 0,
+        }));
+        expect(box.y).toBeGreaterThanOrEqual(frame.y + frame.height - 1);
+        expect(Math.abs(box.x + box.width - pane.right - pane.reserved)).toBeLessThan(1);
+        if (width === 1280) {
+          const details = (await docked.boundingBox())!;
+          expect(box.x).toBeGreaterThanOrEqual(pane.right - 1);
+          expect(box.x + box.width).toBeLessThanOrEqual(details.x + 1);
+        }
         const centered = await panel.getByRole("button", { name: "Close output" }).evaluate((button) => {
           const box = button.getBoundingClientRect();
           const icon = button.querySelector("svg")!.getBoundingClientRect();

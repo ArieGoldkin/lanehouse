@@ -19,7 +19,7 @@ export const APPROVAL_REFUSAL = {
 };
 const FILE_UNITS = 128 * 1024;
 const AGENT_DESCRIPTION_UNITS = 80;
-const TOOL_DECLINED = "The user declined this tool call.";
+export const TOOL_DECLINED = "The user declined this tool call.";
 export const PLAN_EXIT_TOOL = "ExitPlanMode";
 const NETWORK_TOOL = "SandboxNetworkAccess";
 

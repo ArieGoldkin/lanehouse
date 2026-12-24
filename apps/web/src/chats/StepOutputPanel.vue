@@ -17,7 +17,11 @@ const loading = ref(false);
 const failed = ref(false);
 const received = ref(false);
 const lifetime = new AbortController();
-onUnmounted(() => lifetime.abort());
+let frameSize: ResizeObserver | undefined;
+onUnmounted(() => {
+  lifetime.abort();
+  frameSize?.disconnect();
+});
 const description = computed(() => {
   if (partial.value === "limit") return "Part of the output · Last 256 KiB";
   if (partial.value) return (partial.value === "missing" ? "Part of the output · Saved output unavailable" : "Part of the output")
@@ -49,7 +53,23 @@ async function read(offset?: number) {
 }
 
 onMounted(() => {
-  dialog.value?.showModal();
+  const panel = dialog.value;
+  const pane = panel?.parentElement;
+  if (!panel || !pane) return;
+  // A modal lives in the top layer. Fit it to the conversation rather than the viewport.
+  const fit = () => {
+    const { top, right, width, height } = pane.getBoundingClientRect();
+    const reserved = Number.parseFloat(getComputedStyle(pane).marginRight) || 0;
+    panel.style.setProperty("--step-output-top", `${top}px`);
+    panel.style.setProperty("--step-output-right", `${document.documentElement.clientWidth - right - reserved}px`);
+    panel.style.setProperty("--step-output-width", `${width + reserved}px`);
+    panel.style.setProperty("--step-output-height", `${height}px`);
+  };
+  fit();
+  frameSize = new ResizeObserver(fit);
+  frameSize.observe(pane);
+  frameSize.observe(document.documentElement);
+  panel.showModal();
   closeButton.value?.focus();
   void read();
 });
@@ -77,11 +97,11 @@ onMounted(() => {
 <style scoped>
 .step-output-panel {
   position: fixed;
-  inset: 0 0 0 auto;
+  inset: var(--step-output-top) var(--step-output-right) auto auto;
   margin: 0;
   inline-size: min(410px, 38vw);
-  max-inline-size: 100%;
-  block-size: 100%;
+  max-inline-size: var(--step-output-width);
+  block-size: var(--step-output-height);
   max-block-size: 100%;
   padding: 0;
   border: 0;
