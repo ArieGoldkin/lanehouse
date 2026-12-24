@@ -157,7 +157,7 @@ test("fresh rows, a question card and Jump to latest enter with motion; history 
     expect(user).toMatchObject({ name: "chats-travel", transform: true, duration: 300 });
     expect(await waitForEnter(page, ({ enter, text }) => enter === "reply" && text.includes("Reply line 1")))
       .toMatchObject({ name: "chats-rise", transform: true, duration: 220 });
-    expect(await waitForEnter(page, ({ enter, text }) => enter === "fade" && text.includes("1 step")))
+    expect(await waitForEnter(page, ({ enter, text }) => enter === "fade" && text.includes("Read 1 file")))
       .toMatchObject({ name: "chats-fade", transform: false, duration: 140 });
     // The confirmed prompt replaces the pending row without entering again.
     expect((await enters(page)).filter(({ text }) => text.includes("First prompt"))).toHaveLength(1);
