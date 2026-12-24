@@ -20,7 +20,6 @@ export class FakeHolder implements HolderPort {
   loseSpawnReply = false;
   failSpawnBeforeAdmission = false;
   rejectSpawn = false;
-  spawnCwdOverride?: string;
   spawnGate?: Promise<void>;
   failStopBeforeExit = false;
   ambiguousInput = false;
@@ -75,7 +74,7 @@ export class FakeHolder implements HolderPort {
     this.admitted = spec.spawnOrdinal;
     const { terminalId, holderEpoch, spawnOrdinal, cwd, name, grid, role, profile } = spec;
     const record: HolderDescriptor = {
-      terminalId, holderEpoch, spawnOrdinal, cwd: this.spawnCwdOverride ?? cwd, name, grid: copy(grid), role, profile,
+      terminalId, holderEpoch, spawnOrdinal, cwd, name, grid: copy(grid), role, profile,
       lifecycle: "running", startedAt: new Date().toISOString(),
     };
     this.terms.set(terminalId, record);

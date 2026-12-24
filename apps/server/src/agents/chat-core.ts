@@ -1,6 +1,6 @@
 import type {
   Agent, ChatActivity, ChatApprovalPage, ChatApprovalRequest, ChatAuth, ChatEntry, ChatEntryApproval, ChatEntryQuestion,
-  ChatPage, ChatPeekReply, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
+  ChatPage, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
   ChatModel, ChatSettings, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
 } from "../../../../packages/contracts/src/index.ts";
 import { CHAT_APPROVAL_PAGE_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
@@ -407,20 +407,14 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   peek(target: Target) {
     let current: PeekRead | undefined;
-    let lastReply: ChatPeekReply | undefined;
-    let lastBinding: string | undefined;
     return (): { key: string; summary: ChatPeekSummary } => {
       const space = this.workspace(target);
       const binding = space && this.store.conversations.get(space.agent.id);
       if (this.closed || !space || !binding || binding.stopped) {
         current = undefined;
-        lastBinding = undefined;
-        lastReply = undefined;
         return { key: "", summary: { state: "unavailable", reason: "TARGET_UNAVAILABLE" } };
       }
       const native = JSON.stringify([binding.agentId, binding.nativeId, space.cwd]);
-      if (lastBinding !== native) lastReply = undefined;
-      lastBinding = native;
       const loaded = this.rooms.get(binding.agentId);
       const room = loaded?.binding.nativeId === binding.nativeId ? loaded : undefined;
       const generation = room?.generation ?? native;
@@ -430,20 +424,18 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       const context = this.store.conversations.context(binding.agentId);
       if (room?.state === "ready") {
         current = undefined;
-        lastReply = room.timeline.latestReply;
+        const lastReply = room.timeline.latestReply;
         const summary: ChatPeekSummary = !lastReply && room.timeline.peekHistoryReason
           ? { state: "unavailable", reason: room.timeline.peekHistoryReason } : { state: "ready", reply: lastReply, context };
         return { key: generation, summary };
       }
       const key = JSON.stringify([native, generation, binding.delivered]);
       if (current?.key !== key) {
-        lastReply = undefined;
         current = this.coldPeek(key, binding, space.cwd);
       }
       if (!current) return { key, summary: { state: "unavailable", reason: "CAPACITY" } };
       const summary = current.result;
       if (summary.state === "ready") {
-        lastReply = summary.reply;
         return { key, summary: { ...summary, context } };
       }
       return { key, summary };
@@ -910,12 +902,15 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   async restoreLegacy(target: Target) {
     const space = this.workspace(target);
     const room = space && this.room(space.agent);
-    if (!space || !room || this.closed || this.recoveryBlocked?.()) return false;
+    if (!space || !room || this.closed || this.recoveryBlocked?.()) return;
     await this.startLoad(room, space.cwd);
-    if (this.closed || (room.state !== "ready" && !room.timeline.hasSavedHistory)) return false;
+    if (!this.workspace(target)) {
+      if (room.runtime) await this.release(room, room.runtime);
+      return;
+    }
+    if (this.closed || (room.state !== "ready" && !room.timeline.hasSavedHistory)) return;
     room.legacyRestored = true;
     room.revision++;
-    return true;
   }
 
   // A notice in the chat, in memory like the chat's other notices. It goes after the chat's history

@@ -249,8 +249,8 @@ export class HolderProjection {
     if (terminal && this.wasUnconfirmedStart(terminal)) this.end(terminal, reason);
   }
 
-  finishUnstartedLegacy(terminal: Terminal) {
-    this.end(terminal, "start_failed");
+  finishLegacyTerminal(terminal: Terminal, reason: "start_failed" | "inventory_missing") {
+    this.end(terminal, reason);
   }
 
   observeAgent(agentId: string, generation: string, candidate: Status) {

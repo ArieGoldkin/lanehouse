@@ -2265,7 +2265,12 @@ function nextQuery(index = 0) {
   return fake.liveQuery(index);
 }
 
-test.each(["offline", "wrong epoch", "wrong id", "pending stop", "clean exit", "never opened"] as const)(
+function failedHistory(frame: View) {
+  return frame.state === "error" && frame.legacyTerminal === undefined && frame.message?.includes("Saved conversation unavailable");
+}
+
+test.each(["offline", "wrong epoch", "wrong id", "wrong folder", "queued spawn", "pending stop",
+  "clean exit", "never opened", "evicted", "recorded disappearance", "cleanup failed", "missing history"] as const)(
   "legacy terminal recovery fences a conversation with %s", async (failure) => {
     const { target } = await create();
     await launch.stop();
@@ -2279,31 +2284,58 @@ test.each(["offline", "wrong epoch", "wrong id", "pending stop", "clean exit", "
       store.conversations.confirm(agent.id);
       store.put({ entity: "terminal", value: { id: terminalId, holderEpoch, spawnOrdinal: 1,
         sessionId: target.sessionId, worktreeId: agent.worktreeId, grid, name: "Conversation terminal",
-        lifecycle: "running", createdAt: new Date().toISOString() } });
+        ...(failure === "recorded disappearance"
+          ? { lifecycle: "exited", exit: { observedAt: new Date().toISOString(), reason: "inventory_missing" } }
+          : { lifecycle: "running" }),
+        createdAt: new Date().toISOString() } });
     });
     store.close();
     using db = new Database(join(dir, "lanehouse.sqlite"));
     db.run("INSERT INTO protocol_chat_handoffs VALUES (?, ?, ?)",
       [agent.id, terminalId, failure === "never opened" ? "opening" : "terminal"]);
-    if (failure !== "never opened") await holder.spawn({ terminalId, holderEpoch, spawnOrdinal: 1, cwd: root, grid,
-      name: "Conversation terminal", argv: ["/fake/terminal-agent"] });
-    fake.save(native, root, [{
+    if (failure !== "never opened" && failure !== "queued spawn" && failure !== "recorded disappearance") {
+      await holder.spawn({ terminalId, holderEpoch, spawnOrdinal: 1, cwd: root, grid,
+        name: "Conversation terminal", argv: ["/fake/terminal-agent"] });
+    }
+    if (failure !== "missing history") fake.save(native, root, [{
       session_id: native, parent_agent_id: null, parent_tool_use_id: null, uuid: crypto.randomUUID(),
       type: "assistant", message: { id: "terminal-reply", content: [{ type: "text", text: "Saved in the terminal" }] },
     }]);
     const stop = holder.stop.bind(holder);
     holder.failStopBeforeExit = failure === "pending stop";
     if (failure === "offline") holder.available = false;
-    if (failure === "wrong epoch") holder.replace();
+    if (failure === "wrong epoch" || failure === "recorded disappearance") holder.replace();
     if (failure === "wrong id") holder.terms.get(terminalId)!.terminalId = crypto.randomUUID();
+    if (failure === "wrong folder") holder.terms.get(terminalId)!.cwd = dir;
+    if (failure === "evicted") {
+      await holder.stop({ terminalId, holderEpoch });
+      holder.terms.delete(terminalId);
+    }
+    if (failure === "cleanup failed") {
+      await holder.stop({ terminalId, holderEpoch });
+      holder.terms.get(terminalId)!.exit!.cleanupFailed = true;
+    }
     await start();
     const { peer, welcome } = await connect();
     const blocked = await watch(peer, target);
-    if (failure === "clean exit" || failure === "never opened") {
+    if (failure === "missing history") {
+      expect(failedHistory(blocked)).toBe(true);
+      expect(db.query("SELECT 1 FROM protocol_chat_handoffs").get()).toBeNull();
+      await launch.stop();
+      await start();
+      expect(failedHistory(await watch((await connect()).peer, target))).toBe(true);
+      return;
+    }
+    if (failure === "clean exit" || failure === "never opened" || failure === "evicted" || failure === "recorded disappearance") {
       expect(blocked).toMatchObject({ legacyTerminal: "restored", state: "ready",
         entries: [expect.objectContaining({ text: "Saved in the terminal" })] });
       expect(db.query("SELECT 1 FROM protocol_chat_handoffs").get()).toBeNull();
       expect(holder.terms.get(terminalId)?.lifecycle).toBe(failure === "clean exit" ? "exited" : undefined);
+      await launch.stop();
+      await start();
+      const reloaded = await watch((await connect()).peer, target);
+      expect(reloaded).toMatchObject({ state: "ready", entries: [expect.objectContaining({ text: "Saved in the terminal" })] });
+      expect(reloaded.legacyTerminal).toBeUndefined();
       return;
     }
     expect(blocked).toMatchObject({ legacyTerminal: "blocked", state: "error" });
@@ -2311,7 +2343,36 @@ test.each(["offline", "wrong epoch", "wrong id", "pending stop", "clean exit", "
       text: "While old writer exists", effort: "default" }), serverLaunchId: welcome.serverLaunchId });
     expect(await send()).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
     expect(fake.queries).toHaveLength(0);
-    if (failure !== "pending stop") return;
+    if (failure !== "pending stop") {
+      if (failure === "cleanup failed") holder.terms.delete(terminalId);
+      await launch.stop();
+      await start();
+      const next = await connect();
+      const fenced = await watch(next.peer, target);
+      expect(fenced).toMatchObject({ legacyTerminal: "blocked", state: "error" });
+      const args = { ...target, generation: fenced.generation };
+      for (const attempt of [command("chat.send", { ...args, text: "Blocked", effort: "default" }),
+        command("chat.queue", { ...args, text: "Blocked", effort: "default" }), command("chat.configure", { ...args, mode: "plan" })]) {
+        expect(await next.peer.command({ ...attempt, serverLaunchId: next.welcome.serverLaunchId }))
+          .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+      }
+      if (failure === "wrong epoch") {
+        const close = command("session.close", { sessionId: target.sessionId });
+        expect(await next.peer.command(close)).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+        const page = await WireClient.page(launch);
+        peers.add(page);
+        await page.open();
+        await page.snapshot();
+        expect(await page.command({ ...close, commandId: Bun.randomUUIDv7() })).toMatchObject({ status: "applied" });
+        expect(await next.peer.command(close)).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+        await launch.stop();
+        await start();
+        expect((await connect()).rows.some((row) => row.entity === "session" && row.value.id === target.sessionId)).toBe(false);
+        expect(savedBinding(target.agentId)).toMatchObject({ native_id: native });
+      }
+      expect(fake.queries).toHaveLength(0);
+      return;
+    }
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     holder.failStopBeforeExit = false;
@@ -2354,6 +2415,11 @@ test("only a paired page opens and attaches to one plain shell while its worktre
   peers.add(page);
   await page.open();
   await page.snapshot();
+  for (const peer of [cli, ticketPeer, page]) {
+    expect(await peer.command(command("agent.start", { sessionId: target.sessionId, role: "lead", grid: { cols: 80, rows: 24 } })))
+      .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  }
+  expect(holder.spawnCalls).toHaveLength(0);
   const first = open();
   const opened = await page.command(first);
   expect(opened.status).toBe("accepted");

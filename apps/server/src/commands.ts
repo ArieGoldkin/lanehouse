@@ -197,18 +197,24 @@ export class CommandService {
     const legacy = this.store.conversations.handoff(target.agentId);
     if (!legacy) return applied();
     const terminal = this.store.get("terminal", legacy.terminalId);
-    if (!terminal || terminal.sessionId !== target.sessionId ||
+    if (!terminal || terminal.id !== legacy.terminalId || terminal.agentId || terminal.sessionId !== target.sessionId ||
+        !Number.isSafeInteger(terminal.spawnOrdinal) || terminal.spawnOrdinal < 1 ||
         terminal.worktreeId !== this.chatWorkspace(target)?.agent.worktreeId) return reject("UNAVAILABLE");
     const exit = terminal.exit;
     const alreadyStopped = terminal.lifecycle === "exited" && exit && !exit.cleanupFailed &&
-      (exit.reason === "start_failed" || (!exit.reason && (exit.code !== undefined || exit.signal !== undefined)));
+      (exit.reason === "start_failed" || exit.reason === "inventory_missing" ||
+        (!exit.reason && (exit.code !== undefined || exit.signal !== undefined)));
     if (!alreadyStopped) {
       // The old server changed the stage before sending spawn. Opening could never reach the holder.
-      if (legacy.stage === "opening") this.store.write(() => this.holder.finishUnstartedLegacy(terminal));
+      if (legacy.stage === "opening") this.store.write(() => this.holder.finishLegacyTerminal(terminal, "start_failed"));
       else if (!await this.stopLegacyTerminal(terminal)) return reject("UNAVAILABLE");
     }
-    if (this.closed || !await this.chats(target.agentId)?.restoreLegacy(target) || this.closed) return reject("UNAVAILABLE");
-    this.store.write(() => this.store.conversations.endHandoff(terminal.id));
+    if (this.closed || !this.chatWorkspace(target)) return reject("UNAVAILABLE");
+    try {
+      await this.chats(target.agentId)?.restoreLegacy(target);
+    } finally {
+      if (!this.closed) this.store.write(() => this.store.conversations.endHandoff(terminal.id));
+    }
     return applied();
   }
 
@@ -221,14 +227,22 @@ export class CommandService {
     const cwd = this.store.get("worktree", terminal.worktreeId)?.root;
     const find = (rows: HolderInventory["terminals"]) => rows.find((row) => row.terminalId === terminal.id);
     const before = find(snapshot.terminals);
-    // In starting, an absent descriptor can still mean the holder has yet to process a queued spawn.
-    if (!before || !matchingDescriptor(before, terminal) || before.cwd !== cwd) return false;
+    if (!cwd) return false;
+    if (!before) {
+      // A future ordinal might still be queued. An admitted terminal missing from its own holder is gone.
+      if (terminal.spawnOrdinal > snapshot.admittedThrough || terminal.exit?.cleanupFailed ||
+          snapshot.terminals.some(({ spawnOrdinal }) => spawnOrdinal === terminal.spawnOrdinal)) return false;
+      this.store.write(() => this.holder.finishLegacyTerminal(terminal, "inventory_missing"));
+      return true;
+    }
+    if (!matchingDescriptor(before, terminal) || before.cwd !== cwd) return false;
     const stopped = before.lifecycle === "exited" ? before
       : await port.stop(identity) ?? find(validateHolderInventory(await port.inventory())?.terminals ?? []);
     if (this.closed || !stopped || !matchingDescriptor(stopped, terminal) || stopped.cwd !== cwd ||
-        stopped.lifecycle !== "exited" || !stopped.exit || stopped.exit.cleanupFailed) return false;
+        stopped.lifecycle !== "exited" || !stopped.exit) return false;
+    // Keep a known cleanup failure even if the exited descriptor is later evicted.
     this.store.write(() => this.holder.apply(terminal, stopped));
-    return true;
+    return !stopped.exit.cleanupFailed;
   }
 
   async startingProject(root: string) {
@@ -389,6 +403,7 @@ export class CommandService {
     const issued = uuidTime(id);
     if (issued === undefined) return reject("INVALID_COMMAND");
     if (this.closed) return reject("UNAVAILABLE");
+    if (command.op === "agent.start" && this.protocolSession(command.args.sessionId)) return reject("FORBIDDEN");
     if (command.op !== "chat.retry_legacy_terminal" && "agentId" in command.args &&
         "sessionId" in command.args && this.store.conversations.handoff(command.args.agentId)) return reject("SESSION_BUSY");
     if (this.pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
@@ -824,7 +839,7 @@ export class CommandService {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
         return this.openSession(command.args, workspace, signedInPage);
-      case "session.close": return this.closeSession(command.args.sessionId);
+      case "session.close": return this.closeSession(command.args.sessionId, signedInPage);
       case "project.set_lead": return this.setProjectLead(command.args);
       case "terminal.open":
       case "agent.start": return this.reserveSpawn(command, signedInPage);
@@ -939,12 +954,16 @@ export class CommandService {
     return { receipt: applied({ sessionId: session.id, agentId: agent.id, projectRoot: workspace.projectRoot }) };
   }
 
-  private closeSession(sessionId: string): Attempt {
+  private closeSession(sessionId: string, signedInPage?: boolean): Attempt {
     const session = this.store.get("session", sessionId);
     if (!session) return { receipt: reject("NOT_FOUND") };
     const workspace = this.workspaceFor(session.projectId, session.worktreeId);
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
-    if (this.anyChatBusy(sessionId) || this.store.activeTerminals().some((terminal) => terminal.sessionId === sessionId)) {
+    const blockedLegacy = this.store.conversations.sessionHasHandoff(sessionId);
+    if (blockedLegacy && !signedInPage) return { receipt: reject("FORBIDDEN") };
+    const running = this.store.activeTerminals().some(({ id, sessionId: owner }) =>
+      owner === sessionId && (!blockedLegacy || !this.store.conversations.terminalHandoff(id)));
+    if (running || (!blockedLegacy && this.anyChatBusy(sessionId))) {
       return { receipt: reject("SESSION_BUSY") };
     }
     if (!session.closedAt) {
@@ -1063,6 +1082,7 @@ export class CommandService {
 
   private pageAccessChoice(command: Command) {
     if (command.op === "terminal.open") return this.protocolSession(command.args.sessionId);
+    if (command.op === "session.close") return this.store.conversations.sessionHasHandoff(command.args.sessionId);
     if (command.op === "session.open" || command.op === "lane.start") return command.args.mode !== undefined;
     return command.op === "chat.configure" && "mode" in command.args && command.args.mode === "bypass";
   }

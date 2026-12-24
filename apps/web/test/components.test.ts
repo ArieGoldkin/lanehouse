@@ -3604,6 +3604,18 @@ test("legacy recovery shows Try again until the restored conversation can take m
   expect(composer(host).disabled).toBe(false);
 });
 
+test("the blocked legacy room can close its chat without asking the holder to stop again", async () => {
+  const legacy = { ...terminal, value: { ...terminal.value, agentId: undefined, name: "Conversation terminal" } };
+  const { host, runtime, update, view } = protocolRoom([legacy], "ready");
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ legacyTerminal: "blocked" });
+  expect(host.textContent).toContain("End the old terminal’s agent if it’s still running");
+  expect(host.textContent).toContain("The agent keeps the saved conversation.");
+  named(host, "Close chat").click();
+  expect(runtime.command).toHaveBeenCalledTimes(1);
+  expect(runtime.command).toHaveBeenCalledWith({ op: "session.close", args: { sessionId: view.sessionId } });
+});
+
 test("a shell that fails to start leaves the chat usable and reports the failure", async () => {
   const failed = { ...terminal, value: { ...terminal.value, id: crypto.randomUUID(), agentId: undefined, name: "Shell",
     lifecycle: "exited" as const, exit: { observedAt: stamp, reason: "start_failed" as const } } };

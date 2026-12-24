@@ -41,7 +41,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; newLane: [origin: HTMLElement]; openTerminal: []; stopTerminal: [terminal: Terminal];
   openAgent: [agent: Agent]; peek: [id: string, origin: HTMLElement]; selectTerminal: [id: string]; toggleTower: []; togglePanel: [pressed: boolean]; toggleExpand: [];
-  handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
+  closeLegacy: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
   reviewBack: [path?: string, index?: number];
   push: [chat: Chat, origin: HTMLElement];
@@ -334,8 +334,11 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       :activity="activities" :read-activity-now="readActivityNow" v-bind="paneAttrs" @open-chat="emit('openChat', $event)" @answer="emit('answer', $event)" @action="(id, action) => emit('action', id, action)"
       :push-label="pushLabel" @push="(chat, origin) => emit('push', chat, origin)" @remove-worktree="emit('removeLaneWorktree', $event)" />
     <div v-if="blockedLegacy" v-show="showChatBody" class="room-empty" v-bind="paneAttrs">
-      <p role="status">Lanehouse could not confirm that this chat’s old terminal stopped. Sending is paused until it can check again.</p>
-      <button class="solid" type="button" :disabled="!live || retryingLegacy" @click="retryLegacyTerminal">Try again</button>
+      <p role="status">Lanehouse could not confirm that this chat’s old terminal stopped. End the old terminal’s agent if it’s still running, then close this chat. The agent keeps the saved conversation.</p>
+      <div>
+        <button class="solid" type="button" :disabled="!live || retryingLegacy" @click="retryLegacyTerminal">Try again</button>
+        <button class="chats-ghost" type="button" :disabled="!live || busy" @click="emit('closeLegacy')">Close chat</button>
+      </div>
     </div>
     <div v-if="chat.terminals.length > 1 && !agent" v-show="showChatBody" class="terminal-choices" v-bind="paneAttrs">
       <label :for="'current-terminal' + (idSuffix ?? '')">Terminal</label>

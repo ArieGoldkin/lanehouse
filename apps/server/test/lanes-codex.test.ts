@@ -68,6 +68,12 @@ test("a legacy Codex lane restores its saved thread only after the terminal stop
     grid, argv: ["/fake/terminal-agent"] });
   world.holder.failStopBeforeExit = true;
   await world.start();
+  await world.wire(async (peer) => {
+    expect(await world.view(peer, lane)).toMatchObject({ legacyTerminal: "blocked" });
+    expect((await lanehouse(lead, "lane", "send", id, "Must not start before the next restart")).code).not.toBe(EXIT.ok);
+  });
+  await world.launch.stop();
+  await world.start();
   await world.wire(async (peer, launchId) => {
     expect(await world.view(peer, lane)).toMatchObject({ legacyTerminal: "blocked" });
     const stop = world.holder.stop.bind(world.holder);

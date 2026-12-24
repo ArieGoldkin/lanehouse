@@ -1395,6 +1395,7 @@ onUnmounted(() => {
               @focus-other="moveToOtherPane" @toggle-split-expand="toggleSplitExpand(index)"
               @toggle-expand="expanded = !expanded" @stop-terminal="stopTerminal"
               @action="chooseChatAction" @remove-lane-worktree="askRemoveLaneWorktree"
+              @close-legacy="pane.chat && closeChat(pane.chat, false)"
               @open-terminal="pane.chat && runAction(() => openTerminal(pane.chat!.id))">
               <template #new-session>
                 <button v-if="!pane.project.chats.length" class="solid" type="button"

@@ -341,7 +341,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return { named, ...((stillRuns.model || stillRuns.effort) && { stillRuns }) };
   }
 
-  // A chat a lead started (it has a lane link), as lanes/service.ts tells lanes from other chats.
   canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
@@ -611,6 +610,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
     const fields = { cwd, permissions, ...(notice && { developerInstructions: notice.text }) };
     if (room.binding.delivered) {
+      // After an abrupt server exit, the previous app server can still be saving after stdin closes.
+      // Codex refuses resume until that process releases its writer.
       for (let attempt = 1; ; attempt++) {
         try {
           const resumed = record(await runtime.server.request("thread/resume", { threadId: room.binding.nativeId, excludeTurns: true, ...fields }, REQUEST_MS));
