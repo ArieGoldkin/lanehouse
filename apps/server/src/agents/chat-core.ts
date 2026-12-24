@@ -115,6 +115,7 @@ export type Turn = {
   submitted: boolean;
   own?: true;
   waking?: true;
+  laneReport?: true;
   beforeSend?: CurrentBinding;
   beforeWake?: Binding;
   // Plans-folder Write/Edit calls this turn by tool_use id, until their results arrive.
@@ -783,7 +784,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return turn ? turn.settings?.mode ?? "default" : undefined;
   }
 
-  reserve(target: Send, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
+  reserve(target: Send & { laneReport?: true }, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
@@ -804,7 +805,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (capacity) return { receipt: capacity };
     const turn: Turn = { id: crypto.randomUUID(), commandId, startedAt: room.timeline.timestamp(),
       resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered, beforeSend: room.binding,
-      settings: this.store.get("session", target.sessionId)?.chatSettings,
+      laneReport: target.laneReport, settings: this.store.get("session", target.sessionId)?.chatSettings,
       // A lane's report is not what this chat is about.
       title: reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
     if (room.binding.delivered && !roleReceiptMarker(this.store.roleTold(space.agent.id)?.revision ?? 0)) {
@@ -1281,10 +1282,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     // A failure is unexpected only when no Stop was asked for this turn: a Stop can still end it as failed.
     const reply = outcome === "completed" ? room.timeline.lastReply(turn.own ? turn.id : undefined) : undefined;
     const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined;
-    // A cold send turned away before submission leaves the previous outcome in place, including after restart.
-    // A new lane still needs a failed first turn so its starter can hear why it did not start.
+    // Preserve an idle chat's outcome on an unsent capacity refusal. Lanes report the failure unless the
+    // refused prompt was itself a lane report, which must remain eligible for automatic delivery.
     const unsent = fallback.code === "CAPACITY" && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
-      (turn.beforeSend?.turnId || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
+      (turn.laneReport || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
     const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
       ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {

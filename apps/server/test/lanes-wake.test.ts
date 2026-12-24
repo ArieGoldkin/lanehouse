@@ -199,6 +199,71 @@ async function occupyPlaces(count: number) {
   return queries;
 }
 
+async function keepUnconfirmedChildren(count: number) {
+  for (let index = 0; index < count; index++) {
+    const chat = await world.openChat(`Unconfirmed ${index}`);
+    const query = await world.say(chat, "Get ready");
+    query.closeError = new Error("Close unconfirmed");
+    world.clock.advance(300_000);
+    await until(() => view(chat), ({ entries }) => entries.some(({ text }) => text?.includes("exit could not be confirmed")));
+  }
+}
+
+test("a cold lane's second job refused at the process ceiling reports its own failure once", async () => {
+  world.fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd,
+    slash_commands: ["help"] });
+  const lead = await leadChat();
+  const oldStatus = "STATUS: DONE First job complete";
+  const task = await startLane(lead, oldStatus, "First job");
+  await until(() => wakesAbout(lead, task.id), (reports) => reports.some((report) => report.includes(oldStatus)));
+  await world.reply(lead, "Seen");
+  await completed(lead);
+  save(lead);
+  save(task.lane);
+  world.clock.advance(300_001);
+  await until(async () => world.queries.get(task.lane.agentId)!.closed && world.queries.get(lead.agentId)!.closed, Boolean);
+  await keepUnconfirmedChildren(6);
+  const busy = await occupyPlaces(10);
+  expect(world.fake.queries.filter(({ closed }) => !closed)).toHaveLength(16);
+
+  let commandId: string | undefined;
+  await patched((run, sent) => {
+    if (sent.op === "chat.send" && sent.args.agentId === task.lane.agentId) commandId = sent.commandId;
+    return run();
+  }, async () => {
+    expect(await lanehouse(lead, "lane", "send", task.id, "Second job"))
+      .toEqual({ code: EXIT.ok, out: `sent to lane ${task.id}`, err: "" });
+  });
+  const refused = await world.wire((peer) => settle(peer, commandId!));
+  expect(refused).toMatchObject({ status: "rejected", code: "CAPACITY" });
+  const reason = refused.detail ?? "";
+  expect(reason).toContain("All chat processes are in use");
+  const failed = await view(task.lane);
+  expect(failed.turn?.outcome).toBe("failed");
+  expect(failed.entries).toContainEqual(expect.objectContaining({ role: "notice", text: reason }));
+  const listed = await lanehouse(lead, "lane", "list");
+  expect(listed.out).toContain(`${task.id}\tbuild\tstopped\t`);
+  expect(listed.out).not.toContain(oldStatus);
+
+  const before = world.fake.queries.length;
+  const { chat, query } = busy[0]!;
+  query.result();
+  await completed(chat);
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  const recipient = await world.fake.liveQuery(before);
+  recipient.init();
+  const report = (await recipient.nextPrompt())!;
+  expect(report.message.content).toEqual(expect.stringContaining(head(task.id)));
+  expect(report.message.content).toEqual(expect.stringContaining(reason));
+  recipient.echo(report);
+  recipient.result();
+  await completed(lead);
+
+  expect(await lanehouse(lead, "lane", "wait", task.id, "--timeout", "2"))
+    .toEqual({ code: EXIT.ok, out: `${task.id} stopped`, err: "" });
+  expect((await wakesAbout(lead, task.id)).filter((text) => text.includes(reason))).toHaveLength(1);
+}, 20_000);
+
 test.each(["one lead", "two leads", "restart", "lead send refused"] as const)("a capacity-held report gets delivered (%s)", async (scenario) => {
   world.fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd,
     slash_commands: ["help"] });
@@ -278,17 +343,12 @@ test.each(["one lead", "two leads", "restart", "lead send refused"] as const)("a
   expect(await wakesAbout(lead, first.id)).toHaveLength(1);
 }, 20_000);
 
-test.each(["user send", "report send"] as const)("a process-ceiling refusal of a %s preserves the held report across restart", async (kind) => {
+test.each(["user send", "report send", "nested report send"] as const)("a process-ceiling refusal of a %s preserves the held report across restart", async (kind) => {
   world.fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd,
     slash_commands: ["help"] });
-  for (let index = 0; index < 5; index++) {
-    const chat = await world.openChat(`Unconfirmed ${index}`);
-    const query = await world.say(chat, "Get ready");
-    query.closeError = new Error("Close unconfirmed");
-    world.clock.advance(300_000);
-    await until(() => view(chat), ({ entries }) => entries.some(({ text }) => text?.includes("exit could not be confirmed")));
-  }
-  const lead = await leadChat();
+  await keepUnconfirmedChildren(5);
+  const rootLead = await leadChat();
+  const lead = kind === "nested report send" ? (await startLane(rootLead, "Ready to start a child", "Parent")).lane : rootLead;
   save(lead);
   const leadQuery = world.queries.get(lead.agentId)!;
   const task = await startLane(lead);

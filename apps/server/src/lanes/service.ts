@@ -1000,11 +1000,11 @@ export class LaneService implements AgentVerbs {
     // The effort the chat shows (its saved setting, else the default), as a click on Send would carry.
     const effort = this.store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
     return this.run({ op: "chat.send", args: { ...target, generation: view.generation, text, approvals: true, effort } },
-      { admit: () => allowed?.() === false ? "FORBIDDEN" : undefined }, commandId);
+      { admit: () => allowed?.() === false ? "FORBIDDEN" : undefined, laneReport: commandId ? true : undefined }, commandId);
   }
 
   // Checked against the wire schema, like a browser's command, so a contract change fails here and not silently.
-  private run(command: { op: Command["op"]; args: unknown }, hooks?: Pick<CommandContext, "admit" | "opened">,
+  private run(command: { op: Command["op"]; args: unknown }, hooks?: Pick<CommandContext, "admit" | "opened" | "laneReport">,
     commandId: string = Bun.randomUUIDv7()): Promise<Receipt> {
     return this.commands.run(v.parse(CommandSchema, { type: "command", requestId: "lanes", commandId,
       serverLaunchId: this.launchId, ...command }), { ...context, ...hooks });
