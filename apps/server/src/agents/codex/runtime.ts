@@ -9,7 +9,7 @@ import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, segmentTail, reject, uncer
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
 import { AppServer } from "./app-server.ts";
-import { CodexTimeline, commandText, toolEntryId } from "./timeline-map.ts";
+import { CodexTimeline, toolEntryId } from "./timeline-map.ts";
 import { codexPermissions, codexTrustArgs } from "./permissions.ts";
 import { CODEX_FULL_ACCESS, codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
 import { RoleNotices } from "../../roles/notices.ts";
@@ -25,6 +25,7 @@ const PEEK_ITEMS = 20;
 const READER_IDLE_MS = 300_000;
 const RESUME_TRIES = 10;
 const RESUME_WAIT_MS = 500;
+const MAX_ASKS = 4;
 const ACTIVE = "Codex chat";
 
 // A chat's app server, one per Codex chat that has run a turn. Unlike a Claude chat's runtime it is not evicted
@@ -353,15 +354,16 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const event = record(params);
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
+    if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) return { decision: "decline" };
     const reason = typeof event.reason === "string" ? event.reason.slice(0, 512) : undefined;
     let body: ApprovalBody;
     let input: Record<string, unknown> = {};
-    // A one-file edit's two sides, served page by page to the browser's edit card (approvalDetail).
     let file: ReturnType<typeof approvalReview>["file"];
     if (method === "item/commandExecution/requestApproval") {
-      input = { command: commandText(event) };
-      // Reviewed as a shell command; named as the Codex row is.
-      body = { ...approvalReview("Bash", input, reason ? { decisionReason: reason } : {}).body, tool: "Shell" };
+      input = { command: event.command };
+      const review = approvalReview("Bash", input, reason ? { decisionReason: reason } : {});
+      body = { ...review.body, tool: "Shell" };
+      file = review.file;
     } else if (method === "item/fileChange/requestApproval" && runtime.changes.get(itemId)?.length === 1) {
       // One file: the same reviewable card as Claude's, from the whole change. An add is the new
       // file's text (a write card), a delete the old file's text, an update the two sides of its hunks. A change
@@ -387,7 +389,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const identity = this.requestIdentity(turn, itemId, room);
     const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID: itemId, body, resolve: answer.resolve,
       unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
-      input: body.reviewable ? input : undefined, file: body.reviewable ? file : undefined };
+      file: body.reviewable ? file : undefined };
     if (this.hold(room, ask, turn, new AbortController().signal) !== "held") return { decision: "decline" };
     runtime.requests.set(String(requestId), ask.id);
     const result = await answer.promise.finally(() => runtime.requests.delete(String(requestId)));
@@ -399,7 +401,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const turn = room.turn;
     const id = typeof item.id === "string" ? item.id : undefined;
     const asked = Array.isArray(item.questions) ? item.questions.map(record) : [];
-    if (!turn || !id || !asked.length || room.asks.size + room.recoveredQuestions.size >= 4) return;
+    if (!turn || !id || !asked.length || room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) return;
     const input = { questions: asked.map((question) => ({
       question: String(question.title ?? ""), header: "Codex", multiSelect: false,
       options: (Array.isArray(question.options) ? question.options : []).map((label) => ({ label: String(label), description: "" })),

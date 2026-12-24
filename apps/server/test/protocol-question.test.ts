@@ -1789,7 +1789,7 @@ test("approval file bodies have independent combined UTF-16 unit and UTF-8 byte 
 
 test("bare CR is unsafe, but CRLF is reviewed unchanged", () => {
   const review = (command: string) => approvalReview("Bash", { command }, {}).body;
-  expect(review("first\rsecond")).toMatchObject({ reviewable: false, cause: "unsupported_input" });
+  expect(review("first\rsecond")).toMatchObject({ reviewable: false, cause: "unsafe_characters" });
   expect(review("first\r\nsecond")).toMatchObject({ reviewable: true, summary: { command: "first\r\nsecond" } });
 });
 
@@ -2056,8 +2056,7 @@ test.each([
   ["Write", { file_path: "/tmp/file", content: "é".repeat(128 * 1024 + 1) }, "too_large"],
   ["Edit", { file_path: "/tmp/file", old_string: "a".repeat(140 * 1024), new_string: "b".repeat(140 * 1024) }, "too_large"],
   ["Write", { file_path: "/tmp/file", content: "start\u202eend" }, "unsupported_input"],
-  ["Bash", { command: "x".repeat(4096) + " && echo hidden" }, "too_large"],
-  ["Bash", { command: "字".repeat(4096) }, "too_large"],
+  ["WebFetch", { url: "https://example.test/", prompt: "x".repeat(4097) }, "too_large"],
   ["Bash", { command: "echo harmless", extra: "unreviewed\u202e" }, "unsupported_input"],
 ] as const)("%s offers denial for input that cannot be reviewed", async (tool, input, cause) => {
   const chat = await running({ approvals: true });
@@ -2070,7 +2069,77 @@ test.each([
   }
   expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
   expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
-  expect(await callback.answer).toEqual({ behavior: "deny", message: "The user declined this tool call.", toolUseID: callback.toolUseID });
+  expect(await callback.answer).toEqual({ behavior: "deny", message: expect.stringContaining("Use smaller steps"), toolUseID: callback.toolUseID });
+});
+
+test.each([
+  ["4,097 characters", "#".padEnd(4097, "a")],
+  ["6,011 characters", "#".padEnd(6011, "b")],
+  ["a hook-added line", "# checked by the pre-execution hook\n" + "#".padEnd(4086, "c")],
+  ["the file size limit in ASCII", "#".padEnd(CHAT_APPROVAL_FILE_BYTES, "d")],
+  ["the file size limit with a surrogate across a page boundary", "#".padEnd(8191, "e") + "😀" +
+    "f".repeat(CHAT_APPROVAL_FILE_BYTES - 8195)],
+] as const)("a long command with %s is paged and applies the reviewed input", async (_label, commandText) => {
+  const chat = await running({ approvals: true });
+  const input = { command: commandText, description: "Sample command" };
+  const callback = approveTool(chat.query, "Bash", input);
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, summary: { kind: "command", command: {
+    units: commandText.length, bytes: Buffer.byteLength(commandText), excerpt: commandText.slice(0, 400),
+  } } });
+  input.command = "echo changed";
+  expect(await readCommandPages(chat.peer, frame, request)).toBe(commandText);
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toEqual({ behavior: "allow", updatedInput: { ...input, command: commandText }, toolUseID: callback.toolUseID });
+});
+
+async function readCommandPages(peer: WireClient, frame: View, request: NonNullable<View["approvals"]>[number]) {
+  let text = "";
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    peer.send({ type: "chat.approval.detail", watchId: frame.watchId, generation: frame.generation,
+      requestId: request.id, revision: request.revision, field: "command", offset });
+    const { approvalDetail } = await peer.take("chat.page");
+    if (approvalDetail?.state !== "ready") throw new Error("Command page was unavailable");
+    text += approvalDetail.text;
+    offset = approvalDetail.nextOffset;
+  }
+  return text;
+}
+
+test.each([
+  ["multibyte text over the byte limit", "字".repeat(Math.floor(CHAT_APPROVAL_FILE_BYTES / 3) + 1), "too_large", "too long to review"],
+  ["a hidden character at the end", "#".padEnd(6010, "d") + "\u202e", "unsafe_characters", "contains characters that cannot be shown"],
+  ["a joiner at the end", "#".padEnd(6010, "d") + "👨‍👩‍👧", "unsafe_characters", "contains characters that cannot be shown"],
+] as const)("a long command with %s is denied with a reason and the turn continues", async (_label, text, cause, reason) => {
+  const chat = await running({ approvals: true });
+  const callback = approveTool(chat.query, "Bash", { command: text });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
+  expect(await chat.peer.command(decide(chat, frame, request, "deny"))).toMatchObject({ status: "applied" });
+  const denial = await callback.answer;
+  expect(denial).toEqual({ behavior: "deny", message: expect.stringContaining(reason), toolUseID: callback.toolUseID });
+  expect(denial).toMatchObject({ message: expect.stringContaining("Use smaller steps or write the text to a file with your file tool.") });
+  expect(chat.query.closed).toBe(false);
+  chat.query.final("after-denial", { type: "text", text: "Continuing in smaller steps" });
+  await view(chat.peer, ({ entries }) => entries.some(({ text }) => text === "Continuing in smaller steps"));
+});
+
+test("two long pending commands serve their own full text", async () => {
+  const chat = await running({ approvals: true });
+  const first = { command: "#".padEnd(9500, "x") };
+  const second = { command: "#".padEnd(11000, "y") };
+  const asks = [approveTool(chat.query, "Bash", first), approveTool(chat.query, "Bash", second)];
+  const { frame } = await approvalPending(chat.peer, 2);
+  expect(frame.approvals).toHaveLength(2);
+  for (const [i, input] of [first, second].entries()) {
+    const request = frame.approvals!.find(({ entryId }) => entryId === `tool:${asks[i]!.toolUseID}`)!;
+    expect(request.reviewable).toBe(true);
+    expect(await readCommandPages(chat.peer, frame, request)).toBe(input.command);
+    expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+    expect(await asks[i]!.answer).toMatchObject({ behavior: "allow", updatedInput: input });
+  }
 });
 
 test("without approval opt-in the tool is denied automatically", async () => {

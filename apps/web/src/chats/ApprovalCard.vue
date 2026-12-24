@@ -41,10 +41,11 @@ const facts = computed(() => {
 });
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
 const isPlan = computed(() => summary.value?.kind === "plan");
+const isCommand = computed(() => summary.value?.kind === "command");
 const planHtml = computed(() => props.fileComplete && props.fileText.plan !== undefined ? renderMessage(props.fileText.plan) : undefined);
 const parts = computed(() => approvalParts(props.request));
 const units = computed(() => parts.value.reduce((total, { part }) => total + part.units, 0));
-const fieldLabel = { content: "File content", oldText: "Current text", newText: "Replacement text", plan: "Plan" };
+const fieldLabel = { content: "File content", oldText: "Current text", newText: "Replacement text", plan: "Plan", command: "Command" };
 const labels = computed(() => ({ allow_once: isPlan.value ? "Approve"
   : summary.value?.kind === "network" ? "Allow for this chat" : "Allow once",
   deny: isPlan.value ? "Keep planning" : "Deny" }));
@@ -96,7 +97,9 @@ defineExpose({ focus, containsFocus });
       :role="isPlan ? 'region' : undefined" :aria-label="isPlan ? 'Plan Markdown' : 'Approval details'">
       <div ref="content" class="approval-content">
         <template v-if="summary?.kind === 'command'">
-          <ApprovalText :text="summary.command" label="Command" />
+          <ApprovalText v-if="typeof summary.command === 'string'" :text="summary.command" label="Command" />
+          <ApprovalText v-else :text="fileText.command ?? summary.command.excerpt"
+            :label="fileText.command === undefined ? 'Command preview' : 'Command'" />
           <ApprovalText v-if="summary.description" :text="summary.description" label="Description" inline />
           <p v-if="summary.background">Run in background.</p>
           <p v-if="summary.sandboxDisabled">Sandbox disabled.</p>
@@ -168,10 +171,12 @@ defineExpose({ focus, containsFocus });
       </div>
     </div>
     <footer class="approval-footer">
-      <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.' : 'Could not read all file text.' }}</p>
+      <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.'
+        : isCommand ? 'Could not read the full command.' : 'Could not read all file text.' }}</p>
       <p v-else-if="isPlan && !fileComplete" role="status">Reading plan…</p>
       <p v-else-if="!isPlan && parts.length" role="status">
-        {{ fileComplete ? 'All file text loaded.' + (clipped ? ' Scroll to review it.' : '') : 'Reading file text… ' + unitsRead + ' / ' + units }}
+        {{ fileComplete ? (isCommand ? 'Full command loaded.' : 'All file text loaded.') + (clipped ? ' Scroll to review it.' : '')
+          : (isCommand ? 'Reading command… ' : 'Reading file text… ') + unitsRead + ' / ' + units }}
       </p>
       <p v-else-if="clipped" role="status">Scroll to review it.</p>
       <p v-if="error" class="approval-error" role="status">{{ error }}</p>
@@ -183,7 +188,7 @@ defineExpose({ focus, containsFocus });
           {{ labels[action] }}
         </button>
         <button v-if="readError" class="chats-ghost" type="button" :disabled="disabled || sending" @click="emit('retry')">
-          {{ isPlan ? 'Retry plan read' : 'Retry file read' }}
+          {{ isPlan ? 'Retry plan read' : isCommand ? 'Retry command read' : 'Retry file read' }}
         </button>
       </div>
       <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>

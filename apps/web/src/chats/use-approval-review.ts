@@ -113,7 +113,7 @@ export function useApprovalReview(runtime: () => ClientRuntime, view: Ref<ChatVi
         decision.value = undefined;
         error.value = "The decision was not sent. Try again.";
       } else {
-        error.value = "Decision unconfirmed. Stop or open the terminal to cancel this approval.";
+        error.value = "Decision unconfirmed. Stop cancels this approval.";
       }
     }
   }

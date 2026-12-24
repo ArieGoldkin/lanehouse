@@ -95,7 +95,7 @@ const approvalFilePart = v.strictObject({
   bytes: approvalFileOffset, units: approvalFileOffset, excerpt: bounded(400),
 });
 export const ChatApprovalSummarySchema = v.variant("kind", [
-  v.strictObject({ kind: v.literal("command"), command: filled(4096), description: v.optional(bounded(512)),
+  v.strictObject({ kind: v.literal("command"), command: v.union([filled(4096), approvalFilePart]), description: v.optional(bounded(512)),
     timeoutMs: v.optional(v.pipe(CursorNumberSchema, v.maxValue(7_200_000))),
     background: v.optional(v.boolean()), sandboxDisabled: v.optional(v.boolean()) }),
   v.strictObject({ kind: v.literal("file_edit"), path: filled(1024), oldText: approvalFilePart,
@@ -129,7 +129,7 @@ export const ChatApprovalRequestSchema = v.variant("reviewable", [
       ...unknownApprovalField, value: filled(CHAT_APPROVAL_UNKNOWN_UNITS),
     })), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     actions: v.tuple([v.literal("allow_once"), v.literal("deny")]) }),
-  v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large"]),
+  v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large", "unsafe_characters"]),
     unknownFields: v.optional(v.pipe(v.array(v.strictObject(unknownApprovalField)), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     moreUnknownFields: v.optional(v.literal(true)),
     excerpt: v.optional(filled(400)), actions: v.tuple([v.literal("deny")]) }),
@@ -143,7 +143,7 @@ export const ChatEntryApprovalSchema = v.strictObject({
 });
 const approvalDetailFields = {
   generation: IdSchema, requestId: IdSchema, revision: ChatRequestRevisionSchema,
-  field: v.picklist(["oldText", "newText", "content", "plan"]), offset: approvalFileOffset,
+  field: v.picklist(["oldText", "newText", "content", "plan", "command"]), offset: approvalFileOffset,
 };
 export const ChatApprovalDetailFields = { watchId: IdSchema, ...approvalDetailFields };
 export const ChatApprovalPageSchema = v.variant("state", [

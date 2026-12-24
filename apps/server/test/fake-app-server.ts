@@ -145,10 +145,11 @@ function codex(id: number | string, method: string, params: Record<string, unkno
           : { path: "a.ts", kind: "update", diff: "@@ -1,2 +1,2 @@\n keep\n-old line\n+new line" }] } } });
       send({ id: "approve-1", method: "item/fileChange/requestApproval", params: { threadId, turnId, itemId: "patch-1" } });
     } else if (text.includes("approve")) {
+      const requested = text.includes("approve long") ? "  # sample\n".repeat(1000) + "# ended\n" : "touch x";
       send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "exec-1",
         command: "touch x", commandActions: [{ type: "unknown", command: "touch x" }], status: "inProgress" } } });
       send({ id: "approve-1", method: "item/commandExecution/requestApproval",
-        params: { threadId, turnId, itemId: "exec-1", command: "touch x", cwd: "/w", availableDecisions: ["accept", "decline"] } });
+        params: { threadId, turnId, itemId: "exec-1", command: requested, cwd: "/w", availableDecisions: ["accept", "decline"] } });
       // "reviewed": Codex's automatic review answers the request itself, a moment later; the turn goes on.
       if (text.includes("reviewed")) setTimeout(() => (withdrawn = true) && send({ method: "serverRequest/resolved", params: { threadId, requestId: "approve-1" } }), 100);
     }

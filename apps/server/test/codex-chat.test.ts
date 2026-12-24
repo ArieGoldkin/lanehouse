@@ -317,6 +317,27 @@ test.each([["allow_once", "succeeded", "Made x"], ["deny", "failed", "Not allowe
     expect(rows.at(-1)?.text).toBe(reply);
   });
 
+test("a long Codex command approval pages the exact request text", async () => {
+  const { target, chats, view } = await running("approve long");
+  const shown = await until(view, (value) => !!value.approvals?.length);
+  const card = shown.approvals![0]!;
+  const expected = "  # sample\n".repeat(1000) + "# ended\n";
+  expect(card).toMatchObject({ reviewable: true, tool: "Shell", summary: { kind: "command", command: { units: expected.length } } });
+  let actual = "";
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    const page = await chats.approvalDetail({ ...target, watchId: shown.watchId, generation: shown.generation,
+      requestId: card.id, revision: card.revision, field: "command", offset, type: "chat.approval.detail" });
+    if (page?.approvalDetail?.state !== "ready") throw new Error("Command page was unavailable");
+    actual += page.approvalDetail.text;
+    offset = page.approvalDetail.nextOffset;
+  }
+  expect(actual).toBe(expected);
+  expect(await chats.decide({ ...target, generation: shown.generation, requestId: card.id, revision: card.revision,
+    decision: "allow_once" })).toMatchObject({ status: "applied" });
+  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+});
+
 test("a Codex question is a card, and the answer goes back into the same turn", async () => {
   const { target, chats, view } = await running("ask me");
   const asked = (await until(view, (shown) => !!shown.requests?.length)).requests![0]!;

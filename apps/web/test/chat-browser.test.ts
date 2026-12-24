@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
-  BROWSER_APP_PATH, BROWSER_SESSION_PATH, PROTOCOL_VERSION,
+  BROWSER_APP_PATH, BROWSER_SESSION_PATH, CHAT_APPROVAL_PAGE_UNITS, PROTOCOL_VERSION,
   type ChatView, type ClientMessage, type Command, type ServerMessage,
 } from "@lanehouse/contracts";
 import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -2518,7 +2518,7 @@ test("a plan file that changes before Approve turns the plan card into the fallb
     await card.getByRole("button", { name: "Approve" }).click();
     await card.getByRole("heading", { name: "Approve ExitPlanMode" }).waitFor();
     await card.getByRole("button", { name: "Deny" }).waitFor();
-    await card.getByText(/switch to Full access/u).waitFor();
+    await card.getByText("This tool or its input cannot be reviewed here.", { exact: true }).waitFor();
     expect(await page.getByText("This approval is no longer pending.").count()).toBe(0);
     expect(await card.getByRole("button", { name: "Approve" }).count()).toBe(0);
 
@@ -2555,6 +2555,7 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     const sent: import("@lanehouse/contracts").Command[] = [];
     let releaseDetails: (() => void) | undefined;
     let holdDetails = false;
+    let holdAfterOffset = -1;
     await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
       const upstream = socket.connectToServer();
       let pages: string[] = [];
@@ -2566,11 +2567,12 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
         upstream.send(message);
       });
       upstream.onMessage((message) => {
-        if (holdDetails && typeof message === "string" && JSON.parse(message).approvalDetail) pages.push(message);
+        if (holdDetails && typeof message === "string" && JSON.parse(message).approvalDetail?.offset > holdAfterOffset) pages.push(message);
         else socket.send(message);
       });
       releaseDetails = () => {
         holdDetails = false;
+        holdAfterOffset = -1;
         for (const detail of pages) socket.send(detail);
         pages = [];
       };
@@ -2686,6 +2688,31 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
     await visible(observer, "This approval is no longer pending.");
     releaseViews!();
     for (const tab of [page, observer]) await tab.locator('[data-approval-state="allowed"]').getByText("Allowed").waitFor();
+
+    holdDetails = true;
+    holdAfterOffset = 0;
+    const steps = "# Verify each item in the release checklist before publishing.\n".repeat(165);
+    const longInput = { command: steps + "printf '%s\\n' 'All checks complete'", description: "Review two pages of command text" };
+    const long = fake.approve("Bash", longInput);
+    await card.getByText(`Reading command… ${CHAT_APPROVAL_PAGE_UNITS} / ${longInput.command.length}`).waitFor();
+    expect(await allow.isDisabled()).toBe(true);
+    expect(await card.getByRole("button").allTextContents()).toEqual(["Allow once", "Deny"]);
+    await capture("long-command-reading");
+    releaseDetails!();
+    await card.getByText("Full command loaded. Scroll to review it.").waitFor();
+    const fullCommand = card.getByLabel("Command", { exact: true });
+    expect(await fullCommand.textContent()).toBe(longInput.command);
+    await capture("long-command-complete");
+    await page.setViewportSize({ width: 390, height: 880 });
+    await fullCommand.focus();
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => (document.activeElement?.scrollTop ?? 0) > 0);
+    await page.keyboard.press("Tab");
+    expect(await allow.evaluate((node) => node.matches(":focus-visible"))).toBe(true);
+    await page.keyboard.press("Space");
+    expect(await long.answer).toMatchObject({ behavior: "allow", updatedInput: longInput });
+    await card.waitFor({ state: "hidden" });
+    await page.setViewportSize({ width: 1280, height: 880 });
 
     const fetch = fake.approve("WebFetch", { url: "https://example.invalid/preview", prompt: "<b>Find the heading</b>" });
     await card.getByRole("heading", { name: "Approve WebFetch" }).waitFor();

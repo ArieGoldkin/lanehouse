@@ -18,7 +18,7 @@ import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
 import { chatPermissionMode, sdkPermissionMode } from "./settings.ts";
-import { APPROVAL_BYTES, APPROVAL_ENDED, TOOL_DECLINED, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
+import { APPROVAL_BYTES, APPROVAL_ENDED, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent,
   fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
 import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName } from "./compatibility.ts";
@@ -434,9 +434,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return reject("UNAVAILABLE");
     }
     this.settle(room, ask, outcome, outcome === "allowed"
-      ? { behavior: "allow", updatedInput: ask.input, toolUseID: ask.toolUseID,
+      ? { behavior: "allow", updatedInput: ask.file?.command ? { ...ask.input, command: ask.file.command.toString("utf8") } : ask.input,
+          toolUseID: ask.toolUseID,
           ...(applyPlanMode && { updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }] }) }
-      : { behavior: "deny", message: plan ? target.reason?.trim() || "The user chose to keep planning." : TOOL_DECLINED,
+      : { behavior: "deny", message: plan ? target.reason?.trim() || "The user chose to keep planning." : approvalDenial(ask.body),
           toolUseID: ask.toolUseID });
     return { status: "applied" };
   }
@@ -1328,11 +1329,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // a call answered as asked. A plan read from its file uses the CLI's empty reply and the file is
     // checked again at approval. The reviewed input is captured before the caller can change it.
     const filePlan = body.reviewable && body.summary.kind === "plan" && !hasInlinePlan(input);
+    const captured = filePlan ? {} : review.file?.command ? { ...input, command: undefined } : input;
     const ask: Ask = {
       ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve, unbind: () => {},
       fromSubagent: !!review.body.subagent,
       row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
-      input: body.reviewable ? Object.freeze(structuredClone(filePlan ? {} : input)) : undefined,
+      input: body.reviewable ? Object.freeze(structuredClone(captured)) : undefined,
       file: body.reviewable ? review.file : undefined,
       planUnchanged: body.reviewable && filePlan ? planUnchanged : undefined,
     };
