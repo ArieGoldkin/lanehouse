@@ -4,11 +4,23 @@ import type { ChatEntry, ChatPage, ChatView } from "@lanehouse/contracts";
 import type { ClientRuntime } from "../src/runtime.ts";
 import { useConversationHistory } from "../src/chats/use-conversation-history.ts";
 
-// Bun has no ResizeObserver: this one reports the size once, as a browser does on observe.
+// Bun has no ResizeObserver: report the initial viewport, then let a test deliver later layout changes.
+const resizeCallbacks = new WeakMap<Element, () => void>();
 globalThis.ResizeObserver ??= class {
+  private readonly targets = new Set<Element>();
   constructor(private readonly report: () => void) {}
-  observe() { this.report(); }
-  disconnect() {}
+  observe(target: Element) {
+    this.targets.add(target);
+    resizeCallbacks.set(target, this.report);
+    if (this.targets.size === 1) this.report();
+  }
+  unobserve(target: Element) {
+    this.targets.delete(target);
+    resizeCallbacks.delete(target);
+  }
+  disconnect() {
+    for (const target of this.targets) this.unobserve(target);
+  }
 } as unknown as typeof ResizeObserver;
 
 // Ids shown at mount and ids from Load older are settled; ids that arrive later enter once.
@@ -138,7 +150,7 @@ test("older rows that come back at the top of the view are not fresh", async () 
 
 function fakeThread(distance: number) {
   const list = { scrollTop: 0, scrollHeight: 1000 + distance, clientHeight: 1000, clientWidth: 600, glides: 0,
-    getClientRects: () => [{}], scrollTo() { list.glides++; } };
+    getClientRects: () => [{}], getBoundingClientRect: () => ({ height: list.clientHeight }), scrollTo() { list.glides++; } };
   return list;
 }
 
@@ -206,26 +218,33 @@ test("an update held by Details pauses following and counts the unseen rows", as
   scope.stop();
 });
 
-test("revealed report growth scrolls into view until the reader scrolls elsewhere", async () => {
+test("a revealed report stays in view through card and viewport resizes until the reader scrolls", async () => {
   const { history, scope } = setup(view([entry("a")]));
   const list = fakeThread(500);
   const reveal: ScrollIntoViewOptions[] = [];
-  const row = { offsetHeight: 100, isConnected: true, scrollIntoView: (options: ScrollIntoViewOptions) => reveal.push(options) };
+  const row = { isConnected: true, height: 100, get offsetHeight() { return this.height; },
+    getBoundingClientRect: () => ({ height: row.height }),
+    scrollIntoView: (options: ScrollIntoViewOptions) => reveal.push(options) };
   history.thread.value = list as unknown as HTMLElement;
   await nextTick();
   const report = row as unknown as HTMLElement;
   history.reveal(report);
-  history.revealGrowth(report);
-  await nextTick();
-  expect(reveal.map(({ block }) => block)).toEqual(["nearest", "nearest"]);
+  row.height = 130.5;
+  list.scrollTop = 475.5;
+  history.scroll();
+  resizeCallbacks.get(report)?.();
+  list.clientHeight = 940;
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(reveal.map(({ block }) => block)).toEqual(["nearest", "nearest", "nearest"]);
   list.scrollTop = 30;
   history.scroll();
   list.scrollTop = list.scrollHeight;
   history.scroll();
-  history.revealGrowth(report);
-  await nextTick();
-  expect(reveal).toHaveLength(2);
-  row.offsetHeight = list.clientHeight + 1;
+  row.height += 20;
+  resizeCallbacks.get(report)?.();
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(reveal).toHaveLength(3);
+  row.height = list.clientHeight + 1;
   history.reveal(report);
   expect(reveal.at(-1)?.block).toBe("start");
   scope.stop();

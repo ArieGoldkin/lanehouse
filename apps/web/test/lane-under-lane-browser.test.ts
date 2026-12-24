@@ -298,18 +298,28 @@ test("Details opens the latest report by keyboard, keeps a finishing lane focuse
     await expanded.getByText(EXCERPT, { exact: true }).waitFor();
     expect(await expanded.locator(".lane-reply").textContent()).toBe(EXCERPT);
     expect(await expanded.locator(".conversation-lane-body").textContent()).not.toMatch(/Automatic report|lanehouse lane read|needs context red/u);
-    const openLane = (await expanded.getByRole("button", { name: "Open lane", exact: true }).boundingBox())!;
-    const viewport = (await thread.boundingBox())!;
-    expect(openLane.y + openLane.height).toBeLessThanOrEqual(viewport.y + viewport.height + 1);
+    const openLane = await expanded.getByRole("button", { name: "Open lane", exact: true }).elementHandle();
+    const checkOpenLane = () => page.waitForFunction((button) => {
+      const viewport = button.closest(".conversation-thread")?.getBoundingClientRect();
+      return !!viewport && button.getBoundingClientRect().bottom <= viewport.bottom + 1;
+    }, openLane);
+    await checkOpenLane();
     if (width === 390) expect(await card.isVisible()).toBe(false);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await capture(`${width}-report`);
+    if (width === 390) {
+      // The visible thread can get shorter after the reply has already been revealed.
+      await page.setViewportSize({ width, height: 780 });
+      await checkOpenLane();
+      await page.setViewportSize({ width, height: 844 });
+    }
     await report.press("Enter");
   }
   await page.setViewportSize({ width: 1280, height: 844 });
   await card.waitFor();
-  await thread.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await page.getByRole("button", { name: /Jump to latest/u }).waitFor({ state: "hidden" });
+  const jump = page.getByRole("button", { name: /Jump to latest/u });
+  if (await jump.isVisible()) await jump.click();
+  await jump.waitFor({ state: "hidden" });
   await workingButton.focus();
   const reportTop = async () => (await report.boundingBox())!.y;
   const anchor = await reportTop();

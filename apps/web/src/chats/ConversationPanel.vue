@@ -440,7 +440,7 @@ const activityPhase = computed<TurnActivityPhase | undefined>(() => {
 const activityShowsAnswerSend = computed(() => activityPhase.value === "sending" && answerFeedback.value === "sending");
 // A report can arrive in the thread while the user is operating the lane controls beside it.
 const readingDetails = () => conversation.value?.parentElement?.contains(document.activeElement?.closest(".chat-details") ?? null) ?? false;
-const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, reveal, revealGrowth } =
+const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, reveal } =
   useConversationHistory(view, () => props.runtime, pendingPrompt, () => (props.lanes ?? []).map((lane) => laneRowId(lane)), readingDetails);
 watch(entries, (rows) => {
   const last = rows.findLastIndex(({ role, report }) => role === "user" && !report);
@@ -1177,7 +1177,7 @@ const commandStatus = computed(() => {
             <ConversationLane v-else-if="row.entry.report" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
               report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)"
-              @toggle="toggleReport(row.id, $event)" @reveal-reply="revealGrowth"
+              @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
             <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
               :entry="row.entry" :time-label="timeLabel(row.entry.at)"

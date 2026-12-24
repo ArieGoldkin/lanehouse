@@ -10,8 +10,7 @@ const props = defineProps<{
   title: string; stage: string; line?: string; open: boolean; description?: string;
   state?: Lane["state"] | "started"; report?: boolean; expanded?: boolean; replyLane?: Lane; runtime?: ClientRuntime;
 }>();
-const emit = defineEmits<{ open: []; toggle: [origin: HTMLElement]; revealReply: [card: HTMLElement] }>();
-const card = ref<HTMLElement>();
+const emit = defineEmits<{ open: []; toggle: [origin: HTMLElement] }>();
 const bodyId = useId();
 const mark = computed(() => laneMark(props.stage, props.state));
 const label = computed(() => [`${props.report ? "Report from lane" : "Open lane"} ${props.title}`, props.stage, props.line].filter(Boolean).join(", "));
@@ -22,9 +21,7 @@ watch([() => props.expanded, () => props.replyLane?.id], ([expanded], _, cleanup
   if (!expanded || !lane || !props.runtime) return;
   const cancel = props.runtime.readPeekReply({ sessionId: lane.sessionId, agentId: lane.id }, (text) => {
     if (!props.expanded || props.replyLane?.id !== lane.id) return;
-    const shown = replyExcerpt(text);
-    if (shown && card.value) emit("revealReply", card.value);
-    reply.value = shown;
+    reply.value = replyExcerpt(text);
   });
   cleanup(cancel);
 }, { immediate: true });
@@ -45,7 +42,7 @@ function replyExcerpt(text?: string) {
 </script>
 
 <template>
-  <div ref="card" class="conversation-lane">
+  <div class="conversation-lane">
     <component :is="report || open ? 'button' : 'div'" class="conversation-lane-row" :type="report || open ? 'button' : undefined"
       :aria-label="report || open ? label : undefined" :aria-description="description"
       :aria-expanded="report ? !!expanded : undefined" :aria-controls="report ? bodyId : undefined"

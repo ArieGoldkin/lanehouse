@@ -46,7 +46,8 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   let measured = false;
   let moves: Animation[] = [];
   let moveCount = 0;
-  let revealed: { element: HTMLElement; top: number } | undefined;
+  let revealed: { element: HTMLElement; top: number; cardHeight: number; threadHeight: number } | undefined;
+  let resizeObserver: ResizeObserver | undefined;
   // Where a message that is being sent starts its travel, by prompt command ID.
   const origins = new Map<string, Point>();
 
@@ -55,13 +56,21 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const observer = new ResizeObserver(() => {
       width = list.clientWidth;
       height = list.clientHeight;
-      if (autoFollow() && height) jump();
+      if (revealed && !revealed.element.isConnected) stopReveal();
+      if (revealed && height && revealed.element.offsetHeight) placeReveal(list, revealed.element);
+      else if (!revealed && autoFollow() && height) jump();
     });
-    observer.observe(list);
-    cleanup(() => observer.disconnect());
+    resizeObserver = observer;
+    observer.observe(list, { box: "border-box" });
+    cleanup(() => {
+      observer.disconnect();
+      resizeObserver = undefined;
+      revealed = undefined;
+    });
   });
   watch(() => view.value?.generation, () => { gap.value = false; });
   watch(() => view.value?.history?.revision, () => {
+    stopReveal();
     cursor.value = undefined;
     older.value = [];
     retained.value = [];
@@ -176,6 +185,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
 
   // The user sent this message: show the end, and let it travel from where it was written. False when it will not.
   function travelFrom(id: string, { left, top }: Point) {
+    stopReveal();
     following.value = true;
     clearNewReplies();
     if (reducedMotion()) return false;
@@ -186,6 +196,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // Changes how much of a row shows, with `element` staying where the reader sees it. The browser would keep a row
   // further down in place instead, and so move the reader.
   function changeInPlace(element: Element, change: () => void) {
+    stopReveal();
     const list = thread.value;
     const top = element.getBoundingClientRect().top;
     if (list) list.style.overflowAnchor = "none";
@@ -207,9 +218,14 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function scroll() {
     const list = thread.value;
     if (!list) return;
-    if (revealed && list.scrollTop !== revealed.top) revealed = undefined;
     // Scroll anchoring can fire a scroll event before the observer handles a resize.
-    if (list.clientWidth !== width || list.clientHeight !== height || (holdPosition() && !following.value)) return;
+    if (list.clientWidth !== width || list.clientHeight !== height) return;
+    if (revealed) {
+      if (revealed.cardHeight !== revealed.element.getBoundingClientRect().height ||
+          revealed.threadHeight !== list.getBoundingClientRect().height) return;
+      if (list.scrollTop !== revealed.top) stopReveal();
+    }
+    if (holdPosition() && !following.value) return;
     const near = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
     if (gliding && !near) {
       armGlide();
@@ -227,20 +243,25 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     if (!list) return;
     stopGlide();
     endMoves();
+    stopReveal();
     following.value = false;
-    const block = element.offsetHeight > list.clientHeight ? "start" : "nearest";
-    element.scrollIntoView?.({ block, inline: "nearest", behavior: "instant" });
-    scroll();
-    revealed = { element, top: list.scrollTop };
+    placeReveal(list, element);
+    resizeObserver?.observe(element, { box: "border-box" });
   }
 
-  // A reply can expand the row again. Only follow that expansion while the reader stays at the reveal position.
-  function revealGrowth(element: HTMLElement) {
-    const pending = revealed;
-    if (pending?.element !== element || thread.value?.scrollTop !== pending.top) return;
-    void nextTick(() => {
-      if (revealed === pending && element.isConnected) reveal(element);
-    });
+  // Reply growth, font changes and composer resizing can change what fits after opening the row.
+  function placeReveal(list: HTMLElement, element: HTMLElement) {
+    const cardHeight = element.getBoundingClientRect().height;
+    const threadHeight = list.getBoundingClientRect().height;
+    const block = cardHeight > list.clientHeight ? "start" : "nearest";
+    element.scrollIntoView?.({ block, inline: "nearest", behavior: "instant" });
+    revealed = { element, top: list.scrollTop, cardHeight, threadHeight };
+    scroll();
+  }
+
+  function stopReveal() {
+    if (revealed) resizeObserver?.unobserve(revealed.element);
+    revealed = undefined;
   }
 
   // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
@@ -264,7 +285,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function jump(smooth = false) {
     const list = thread.value;
     stopGlide();
-    revealed = undefined;
+    stopReveal();
     // At the end already, a smooth scroll sends no event that could end the glide.
     if (list && smooth === true && !reducedMotion() && list.scrollHeight - list.scrollTop - list.clientHeight > 1) {
       gliding = true;
@@ -296,6 +317,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const current = view.value;
     const requested = before.value;
     if (!current || !requested || loadingOlder.value) return;
+    stopReveal();
     loadingOlder.value = true;
     try {
       const page = await runtime().readChatPage(current.watchId, requested);
@@ -319,7 +341,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
   }
 
-  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal, revealGrowth,
+  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal,
     fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
 }
 
