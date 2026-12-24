@@ -150,7 +150,7 @@ defineExpose({ focus, containsFocus, hasDraft });
           {{ sending ? 'Sending…' : 'Send answers' }}
         </button>
       </div>
-      <p class="question-hint">{{ recovered ? 'Your answer will be sent as a new message.' : 'Stop or Open terminal cancels this question.' }}</p>
+      <p class="question-hint">{{ recovered ? 'Your answer will be sent as a new message.' : 'Stop cancels this question.' }}</p>
     </footer>
   </section>
 </template>

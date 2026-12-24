@@ -289,7 +289,7 @@ class Peer {
       case "terminal.detach": return this.terminal.detach(frame.subscriptionId);
       case "terminal.attach":
         if (!this.state.ready) return this.error("NOT_READY");
-        if (!this.commands.canAccessTerminal(frame)) return this.error("FORBIDDEN");
+        if (!this.commands.canAccessTerminal(frame, this.session !== undefined)) return this.error("FORBIDDEN");
         void this.terminal.attach(frame).catch(() => this.error("UNAVAILABLE"));
         return;
     }

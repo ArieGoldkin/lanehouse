@@ -161,6 +161,10 @@ the last half second does nothing. A row that moves because of something you did
 count. A row's **⋯** menu, also on a right click, has Open beside, Mark unread, Make project lead, Open
 terminal and Close…. A plain terminal has Close… too: it stops the terminal, and what runs in it, first.
 
+**Open terminal** in a chat or lane opens your shell in its folder, beside the conversation or below it on a phone.
+The chat stays usable, and closing it stops its shell after confirmation if anything is still running.
+To sign in again, run `claude auth login` or `codex login` in the shell, then retry your message.
+
 The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
 elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.
 
@@ -263,8 +267,8 @@ A finished run of steps folds to how long it took. The newest long reply stays o
 ### Approval details and CLI updates
 
 An approval card lists unfamiliar request details and tool options above its buttons. Read those fields before
-choosing **Allow once** or **Approve**. The card offers **Deny** and **Open terminal** when Lanehouse cannot show every
-field safely or when a plan held in a file includes an unfamiliar tool option.
+choosing **Allow once** or **Approve**. If Lanehouse cannot show every field safely, deny the request. To retry
+the operation with the chat outside the sandbox, wait for the turn to finish or stop it, then switch to **Full access**.
 
 Long approval details scroll above the decision buttons. When you see **Scroll to review it**, scroll the card
 to read the remaining tool input, permission details and unfamiliar fields.

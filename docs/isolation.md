@@ -74,8 +74,8 @@ What this leaves open: Bash can read any file of yours that the list above does 
 hooks (yours and your plugins') run outside the sandbox and can read what the chat cannot, and a `PreToolUse` hook that
 allows every Bash call means Ask permissions shows no card for Bash, only the sandbox; a chat can reach every port on
 127.0.0.1, including other local services such as a database or a dev server; a chat can write `CLAUDE.md` and plain files in
-`.claude/` (not settings) in its folder, which the next chat there loads; **Open terminal** runs Claude without these
-settings; a lane in a worktree can write its main checkout's `.git` except the paths Lanehouse names: the config,
+`.claude/` (not settings) in its folder, which the next chat there loads. To run the chat outside the sandbox, switch
+it to **Full access**. A lane in a worktree can write its main checkout's `.git` except the paths Lanehouse names: the config,
 `config.worktree`, hooks, `info`, `modules`, `commondir`, the main checkout's HEAD and index, and the git folder of each
 lane that existed when its chat started. So it can write objects, refs (other branches' too), logs, `packed-refs`, its
 own git folder and any new file there, and it can leave a rebase stopped with its own todo list, whose
@@ -176,8 +176,5 @@ token file is denied and loopback is closed, so `lanehouse role` prints `none` a
 from it in sandboxed modes. A sandboxed Codex lane cannot write its worktree's `.git`, so Lanehouse commits its work on `STATUS: DONE` (see
 [Codex lanes](usage.md#lanes)). That commit's `git add` runs the filters your git config defines, the repository's or your
 global one (Git LFS, for example), for the files the lane's `.gitattributes` names, as Lanehouse's other git calls do.
-What it leaves open: a chat can write `AGENTS.md` and plain files in its folder, which
-the next chat there loads; **Open terminal** runs Codex in the chat's mode with Codex's own sandbox flags, not these
-profiles. A Full access lane can commit its own work. Open terminal also
-turns off Codex's update prompt for that run, where one stray Enter would upgrade Codex for the whole Mac; update Codex
-yourself when you want to.
+What it leaves open: a chat can write `AGENTS.md` and plain files in its folder, which the next chat there loads.
+Switch the chat to **Full access** to run its tools outside isolation. A Full access lane can commit its own work.

@@ -132,7 +132,7 @@ export const ChatApprovalRequestSchema = v.variant("reviewable", [
   v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large"]),
     unknownFields: v.optional(v.pipe(v.array(v.strictObject(unknownApprovalField)), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     moreUnknownFields: v.optional(v.literal(true)),
-    excerpt: v.optional(filled(400)), actions: v.tuple([v.literal("deny"), v.literal("open_terminal")]) }),
+    excerpt: v.optional(filled(400)), actions: v.tuple([v.literal("deny")]) }),
 ]);
 export const ChatApprovalDecisionSchema = v.picklist(["allow_once", "deny"]);
 export const ChatEntryApprovalSchema = v.strictObject({
@@ -239,12 +239,7 @@ export const ChatViewSchema = v.strictObject({
   // not known. `model` is its label.
   stillRuns: v.optional(v.strictObject({ model: v.optional(LabelSchema), effort: v.optional(LabelSchema) })),
   context: v.optional(ChatContextSchema),
-  owner: v.optional(v.strictObject({
-    state: v.picklist(["conversation", "opening", "terminal", "returning", "uncertain"]),
-    canResume: v.optional(v.boolean()),
-    terminalId: v.optional(IdSchema),
-    holderEpoch: v.optional(IdSchema),
-  })),
+  legacyTerminal: v.optional(v.picklist(["blocked", "restored"])),
   freshIntentId: v.optional(IdSchema),
   canRecoverFresh: v.optional(v.literal(true)),
   // 26: an error view whose saved chat failed to load; a send tries the load again.
@@ -276,11 +271,11 @@ export const ChatPeekViewSchema = v.variant("state", [
   v.strictObject({ ...peekFields, state: v.literal("loading") }),
   v.strictObject({
     ...peekFields, state: v.literal("ready"), reply: v.optional(ChatPeekReplySchema),
-    context: v.optional(ChatContextSchema), beforeTerminal: v.optional(v.literal(true)),
+    context: v.optional(ChatContextSchema),
   }),
   v.strictObject({
     ...peekFields, state: v.literal("unavailable"), reason: v.picklist([
-      "TARGET_UNAVAILABLE", "TERMINAL_OWNER", "HISTORY_UNAVAILABLE", "HISTORY_TIMEOUT", "HISTORY_LIMIT", "CAPACITY", "VIEW_LIMIT",
+      "TARGET_UNAVAILABLE", "HISTORY_UNAVAILABLE", "HISTORY_TIMEOUT", "HISTORY_LIMIT", "CAPACITY", "VIEW_LIMIT",
     ]),
   }),
 ]);

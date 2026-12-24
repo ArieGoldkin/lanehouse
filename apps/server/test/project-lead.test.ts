@@ -116,7 +116,7 @@ test("lead changes replay and survive restart with the existing Claude chats int
     restored.send({ type: "chat.watch", sessionId: first.sessionId, agentId: first.agentId, watchId });
     expect(await restored.find((frame): frame is ChatView =>
       !(frame instanceof Uint8Array) && frame.type === "chat.view" && frame.watchId === watchId && frame.state === "ready"))
-      .toMatchObject({ sessionId: first.sessionId, agentId: first.agentId, owner: { state: "conversation" } });
+      .toMatchObject({ sessionId: first.sessionId, agentId: first.agentId, state: "ready" });
     expect(await restored.command(command("project.set_lead", { projectId, sessionId: null, expectedSessionId: first.sessionId })))
       .toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
     expect(await restored.command(command("project.set_lead", { projectId, sessionId: null, expectedSessionId: second.sessionId })))

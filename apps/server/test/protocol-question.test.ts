@@ -447,7 +447,7 @@ test("questions that cannot be shown are declined at once with a notice, and oth
   const twice = await query.options.canUseTool!("AskUserQuestion", { questions: [color, color] }, { signal: new AbortController().signal, toolUseID: "toolu_x" } as never);
   expect(twice).toMatchObject({ behavior: "deny" });
   const tool = await query.options.canUseTool!("Bash", {}, { signal: new AbortController().signal, toolUseID: "toolu_y" } as never);
-  expect(tool).toMatchObject({ behavior: "deny", message: "Approving tools is unavailable in the app. Open terminal starts a project shell." });
+  expect(tool).toMatchObject({ behavior: "deny", message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
   const shown = await view(peer, (item) => item.entries.filter(({ role }) => role === "notice").length === 2);
   expect(shown.requests).toBeUndefined();
   expect(shown.status.value).not.toBe("waiting_question");
@@ -923,24 +923,6 @@ test("a question row header never cuts an emoji in half", async () => {
     .toEqual([fit, split]);
 });
 
-test("Open terminal while a question waits cancels it with the turn, then hands the chat to the terminal", async () => {
-  const { peer, welcome, target, query, ready } = await running();
-  const { decision, toolUseID } = ask(query, [color]);
-  const { frame } = await pending(peer);
-  fake.save(query.options.sessionId!, root, []);
-  const open = { ...command("chat.open_terminal", { ...target, generation: ready.generation, grid: { cols: 80, rows: 24 }, turnId: frame.turn!.id }),
-    serverLaunchId: welcome.serverLaunchId };
-  expect(await peer.command(open)).toMatchObject({ status: "accepted" });
-  expect(await decision).toMatchObject({ behavior: "deny", interrupt: true });
-  query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
-  expect(await settle(peer, open.commandId)).toMatchObject({ status: "applied" });
-  const terminal = await view(peer, (item) => item.owner?.state === "terminal");
-  expect(terminal.requests).toBeUndefined();
-  expect(query.closed).toBe(true);
-  expect((await roster()).some(({ entity }) => entity === "request")).toBe(false);
-  expect(toolUseID).toBeTruthy();
-});
-
 test("request rows left by a crashed server are removed at startup", async () => {
   const { peer, target } = await running();
   const otherAgent = crypto.randomUUID();
@@ -1209,7 +1191,7 @@ test("a plan file that changes after review is not approved and the card falls b
   const fallen = after.approvals![0]!;
   // A new revision, so a client that settled the old one shows the fallback card instead of hiding it.
   expect(fallen).toMatchObject({ id: request.id, revision: request.revision + 1, cause: "unsupported_input",
-    actions: ["deny", "open_terminal"] });
+    actions: ["deny"] });
   expect(await chat.peer.command(decide(chat, after, request, "deny")))
     .toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
   expect(await chat.peer.command(decide(chat, after, fallen, "allow_once")))
@@ -1476,7 +1458,7 @@ test.each([
   ["a non-finite number", { value: Infinity }],
 ] as const)("unknown approval options fall back for %s and identify the safe name", (_label, futureKey) => {
   expect(approvalReview("Write", { file_path: "/tmp/file", content: "ok", futureKey }, {}).body)
-    .toMatchObject({ reviewable: false, actions: ["deny", "open_terminal"],
+    .toMatchObject({ reviewable: false, actions: ["deny"],
       unknownFields: [{ source: "input", name: "futureKey" }] });
 });
 
@@ -1595,7 +1577,7 @@ test("only the late subagent callback gets a turn-end notice after the main resu
   const done = await view(peer, (item) => item.turn?.outcome === "completed");
   const main = approveTool(query);
   expect(await main.answer).toEqual({ behavior: "deny",
-    message: "Approving tools is unavailable in the app. Open terminal starts a project shell." });
+    message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
   query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, model: "task-notification" });
   const followUp = await view(peer, (item) => item.model?.configured === "task-notification");
   expect(followUp.entries).toEqual(done.entries);
@@ -1668,7 +1650,7 @@ test("approval review preserves a reason of exactly 512 units", () => {
 
 test.each(["file:///tmp/example.txt", "javascript:1"])("WebFetch cannot review the URL %s", (url) => {
   expect(approvalReview("WebFetch", { url, prompt: "Find the title" }, {}).body)
-    .toMatchObject({ reviewable: false, cause: "unsupported_input", actions: ["deny", "open_terminal"] });
+    .toMatchObject({ reviewable: false, cause: "unsupported_input", actions: ["deny"] });
 });
 
 test.each([
@@ -2077,11 +2059,11 @@ test.each([
   ["Bash", { command: "x".repeat(4096) + " && echo hidden" }, "too_large"],
   ["Bash", { command: "字".repeat(4096) }, "too_large"],
   ["Bash", { command: "echo harmless", extra: "unreviewed\u202e" }, "unsupported_input"],
-] as const)("%s offers denial and terminal for input that cannot be reviewed", async (tool, input, cause) => {
+] as const)("%s offers denial for input that cannot be reviewed", async (tool, input, cause) => {
   const chat = await running({ approvals: true });
   const callback = approveTool(chat.query, tool, input);
   const { frame, request } = await approvalPending(chat.peer);
-  expect(request).toMatchObject({ reviewable: false, cause, actions: ["deny", "open_terminal"] });
+  expect(request).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
   if (cause === "too_large") {
     await view(chat.peer, (item) => item.entries.some(({ role, text }) =>
       role === "notice" && text === "This tool request is too large to approve here."));
@@ -2094,8 +2076,8 @@ test.each([
 test("without approval opt-in the tool is denied automatically", async () => {
   const chat = await running();
   const callback = approveTool(chat.query);
-  expect(await callback.answer).toMatchObject({ behavior: "deny", message: "Approving tools is unavailable in the app. Open terminal starts a project shell." });
-  const frame = await view(chat.peer, (item) => item.entries.some(({ text }) => text.includes("Approving tools")));
+  expect(await callback.answer).toMatchObject({ behavior: "deny", message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
+  const frame = await view(chat.peer, (item) => item.entries.some(({ text }) => text.includes("switch this chat to Full access")));
   expect(frame.approvals).toBeUndefined();
   expect((await roster()).some(({ entity }) => entity === "request")).toBe(false);
 });
@@ -2147,7 +2129,7 @@ test("a pending approval cancels the warm delivery deadline and does not rearm i
   expect(query.closed).toBe(false);
 });
 
-test.each(["stop", "abort", "failure", "exit", "handoff"] as const)("%s ends a pending approval", async (event) => {
+test.each(["stop", "abort", "failure", "exit"] as const)("%s ends a pending approval", async (event) => {
   const chat = await running({ approvals: true });
   const { query, peer, target, welcome } = chat;
   const callback = approveTool(query);
@@ -2156,11 +2138,10 @@ test.each(["stop", "abort", "failure", "exit", "handoff"] as const)("%s ends a p
   if (event === "abort") callback.abort.abort();
   if (event === "failure") query.result(true);
   if (event === "exit") query.exit();
-  if (event === "handoff") fake.save(query.options.sessionId!, root, []);
-  if (event === "stop" || event === "handoff") {
+  if (event === "stop") {
     const args = { ...target, generation: frame.generation, turnId: frame.turn!.id };
     finish = peer.command({
-      ...(event === "stop" ? command("chat.interrupt", args) : command("chat.open_terminal", { ...args, grid: { cols: 80, rows: 24 } })),
+      ...command("chat.interrupt", args),
       serverLaunchId: welcome.serverLaunchId,
     });
   }
@@ -2170,18 +2151,11 @@ test.each(["stop", "abort", "failure", "exit", "handoff"] as const)("%s ends a p
     .toEqual({ outcome: "cancelled" });
   if (finish) {
     query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
-    const receipt = await finish;
-    if (event === "handoff") {
-      expect(receipt).toMatchObject({ status: "accepted" });
-      expect(await settle(peer, receipt.commandId)).toMatchObject({ status: "applied" });
-    } else {
-      expect(receipt).toMatchObject({ status: "applied" });
-    }
+    expect(await finish).toMatchObject({ status: "applied" });
   }
   const done = await view(peer, (item) => item.entries.some(({ approval }) => approval?.state === "cancelled"));
   expect(done.approvals).toBeUndefined();
   expect(await peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
-  if (event === "handoff") expect((await view(peer, (item) => item.owner?.state === "terminal")).owner?.state).toBe("terminal");
   expect((await roster()).some(({ entity }) => entity === "request")).toBe(false);
 });
 

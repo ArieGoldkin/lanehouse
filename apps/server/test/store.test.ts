@@ -538,7 +538,7 @@ test("rotateFresh refuses a handoff and a native ID claimed by an archived segme
   const old = state.get(legacyAgentId)!;
   const rotate = db.transaction((nativeId: string) => state.rotateFresh(old, "intent", nativeId, "turn", "command", date, true));
 
-  state.beginHandoff(legacyAgentId, "terminal");
+  db.run("INSERT INTO protocol_chat_handoffs VALUES (?, ?, 'opening')", [legacyAgentId, "terminal"]);
   expect(rotate("unclaimed-native")).toBeUndefined();
   state.endHandoff("terminal");
   expect(rotate("claimed-native")).toBeUndefined();

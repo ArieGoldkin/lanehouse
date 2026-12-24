@@ -73,8 +73,6 @@ test("the native CLI works in both the explicit terminal and typed chat without 
   });
   expect(await installed.terminalLaunch(dir, environment)).toEqual({ executable, path: `/usr/bin:/bin:${bin}` });
   expect(await installed.auth(dir)).toMatchObject({ state: "signed_in" });
-  const id = crypto.randomUUID();
-  expect(installed.terminalResume(id)?.argv).toEqual([executable, "--resume", id]);
 });
 
 test("the explicit Claude terminal uses the probed binary and PATH in a valid project", async () => {

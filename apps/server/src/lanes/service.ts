@@ -546,6 +546,10 @@ export class LaneService implements AgentVerbs {
     if (terminal && terminal.lifecycle !== "exited") {
       await this.run({ op: "agent.stop", args: { agentId: lane.link.agentId, generation: terminal.holderEpoch } });
     }
+    for (const shell of this.store.activeTerminals()) {
+      if (shell.sessionId !== lane.sessionId || shell.agentId) continue;
+      await this.run({ op: "terminal.stop", args: { terminalId: shell.id, holderEpoch: shell.holderEpoch } });
+    }
     const deadline = Date.now() + CLOSE_SETTLE_MS;
     const busy = () => this.commands.chatBusy(lane.sessionId) ||
       this.store.activeTerminals().some((active) => active.sessionId === lane.sessionId);

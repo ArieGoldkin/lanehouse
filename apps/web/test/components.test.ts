@@ -922,11 +922,11 @@ test("phone Sessions hides the terminal and returns to the same mounted view", a
     await nextTick();
     expect(host.querySelector('[aria-label="Project sessions"]')).not.toBeNull();
     expect(host.querySelector(".terminal-view") === terminalView).toBe(true);
-    expect(room.style.display).toBe("none");
+    expect(room.closest<HTMLElement>(".room-content")?.style.display).toBe("none");
     named(host, "Close sessions").click();
     await nextTick();
     expect(host.querySelector(".terminal-view") === terminalView).toBe(true);
-    expect(room.style.display).not.toBe("none");
+    expect(room.closest<HTMLElement>(".room-content")?.style.display).not.toBe("none");
   } finally {
     viewport.mockRestore();
   }
@@ -960,11 +960,11 @@ test("canceling a new shell chat returns to the same mounted terminal", async ()
   await nextTick();
   expect(host.querySelector(".new-session")).not.toBeNull();
   expect(host.querySelector(".terminal-view") === terminalView).toBe(true);
-  expect(room.style.display).toBe("none");
+  expect(room.closest<HTMLElement>(".room-content")?.style.display).toBe("none");
   named(host, "Cancel").click();
   await nextTick();
   expect(host.querySelector(".terminal-view") === terminalView).toBe(true);
-  expect(room.style.display).not.toBe("none");
+  expect(room.closest<HTMLElement>(".room-content")?.style.display).not.toBe("none");
 });
 
 function chatAgent(status: "ready" | "working" | "waiting_approval" | "waiting_question"): Extract<Entity, { entity: "agent" }> {
@@ -1168,7 +1168,7 @@ function protocolRoom(otherSessions: Entity[] = [], status: "ready" | "working" 
   const target = { ...agent.value, mode: "protocol" as const, ...(profile && { profile }) };
   const base: ChatView = {
     type: "chat.view", agentId: target.id, sessionId: id, watchId: id, generation: id,
-    revision: 1, state: "ready", status: target.status, entries: [], truncated: false, owner: { state: "conversation" },
+    revision: 1, state: "ready", status: target.status, entries: [], truncated: false,
   };
   let publish!: (view: ChatView) => void;
   let replaceWatch: ((watchId: string) => void) | undefined;
@@ -1198,7 +1198,7 @@ test("the conversation shows one CLI sign-in banner only while Claude reports si
   const { host, update } = protocolRoom([
     second, { ...otherAgent, value: { ...otherAgent.value, role: "lead", sessionId: secondId } },
   ], "ready");
-  const help = 'a[href="https://code.claude.com/docs/en/cli-reference#cli-commands"]';
+  const help = ".sign-in-banner";
   const roomReady = () => host.querySelector('.room-status[data-status="ready"]');
   const rowSelector = `[data-chat-row="${id}"]`;
   const rowStatus = () => host.querySelector(`${rowSelector} .row-phrase`)?.textContent;
@@ -1256,15 +1256,14 @@ test("the question deck drafts picks, Other and skips, then sends once against t
   const request = questionRequest();
   const receipt = Promise.withResolvers<ReturnType<typeof chatReceipt>>();
   runtime.command = mock(() => receipt.promise);
-  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" }, interrupt: "available",
-    owner: { state: "conversation", canResume: true } });
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" }, interrupt: "available" });
   const deck = currentDeck(host);
   expect(deck.textContent).toContain("Fruit");
   expect(deck.textContent).toContain("For the office.");
   expect(deck.textContent).toContain("Crisp and sweet.");
   expect(deck.textContent).toContain("Recommended");
   expect(deck.textContent).toContain("Part of the question was shortened.");
-  expect(deck.textContent).toContain("Stop or Open terminal cancels this question.");
+  expect(deck.textContent).toContain("Stop cancels this question.");
   expect(key(deck, "Enter").defaultPrevented).toBe(true);
   expect(key(deck.querySelector(".question-option")!, "Enter").defaultPrevented).toBe(false);
   expect(key(deck, "Escape").defaultPrevented).toBe(false);
@@ -1787,7 +1786,7 @@ test("the command menu explains when a restart is required and offers refresh fo
   const view: ChatView = {
     type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
     revision: 1, state: "ready", status: chatAgent("working").value.status,
-    entries: [], truncated: false, owner: { state: "conversation" },
+    entries: [], truncated: false,
   };
   const catalog = reactive({ state: "failed" as const, rows: [], overflow: false, restartRequired: true as true | undefined });
   const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false,
@@ -1809,8 +1808,7 @@ test("a deck action cannot race an interrupt before the buttons update", async (
   const request = questionRequest();
   const receipt = Promise.withResolvers<ReturnType<typeof chatReceipt>>();
   runtime.command = mock(() => receipt.promise);
-  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" }, interrupt: "available",
-    owner: { state: "conversation", canResume: true } });
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" }, interrupt: "available" });
   const decline = named(currentDeck(host), "Decline") as HTMLButtonElement;
   await settledButton(host);
   named(host, "Stop").click();
@@ -2045,7 +2043,7 @@ test.each(["the Commands button", "typing /"])("a Codex chat's / menu has no Cla
     fill(composer(host), "/");
   } else named(host, "Commands").click();
   await nextTick();
-  expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex commands run in Open terminal.");
+  expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
   expect(host.querySelectorAll('.command-menu [role="option"]')).toHaveLength(0);
   expect(host.querySelector(".command-input")?.getAttribute("aria-label")).toBe("Codex command");
   expect(runtime.requestChatCommands).not.toHaveBeenCalled();
@@ -2064,8 +2062,8 @@ test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /ki
   fill(input, text);
   await nextTick();
   await submit();
-  expect(refusal()?.textContent).toContain("Codex commands run in Open terminal.");
-  expect(refusal()?.querySelector("button")?.textContent).toBe("Open terminal");
+  expect(refusal()?.textContent).toContain("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
+  expect(refusal()?.querySelector("button")).toBeNull();
   fill(input, "");
   await nextTick();
   expect(refusal()).toBeNull();
@@ -2073,7 +2071,7 @@ test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /ki
   fill(input, text);
   await nextTick();
   await submit();
-  expect(refusal()?.textContent).toContain("Codex commands run in Open terminal.");
+  expect(refusal()?.textContent).toContain("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
   expect(input.value).toBe(text);
   expect(runtime.command).not.toHaveBeenCalled();
   expect(runtime.sendChat).not.toHaveBeenCalled();
@@ -2338,12 +2336,10 @@ test("Open question from Peek waits for the room view to finish loading before f
 });
 
 test("Peek can reveal the question deck when the same room is showing its shell", async () => {
-  const { host, runtime, update } = protocolRoom();
-  runtime.command = async () => chatReceipt(id, { status: "applied" });
-  named(host, "Open terminal").click();
+  const shell = { ...terminal, value: { ...terminal.value, id: crypto.randomUUID(), agentId: undefined, lifecycle: "running" as const } };
+  const { host, update } = protocolRoom([shell]);
   await nextTick();
-  named(host, "Open shell").click();
-  await nextTick();
+  expect(host.querySelector(".room-terminal")).not.toBeNull();
   await update({ requests: [questionRequest()] });
   named(host, "Peek at Workbench").click();
   await nextTick();
@@ -3010,7 +3006,6 @@ test("a stopped standalone chat explains the failure in the room and needs you i
     type: "chat.view", agentId: agent.id, sessionId: id, watchId: id, generation: id, revision: 1,
     state: "error", status: agent.status, message, turn: { id, outcome: "failed" }, truncated: false,
     entries: [{ id, role: "user", text: "Before Claude changed folders", streaming: false }],
-    owner: { state: "conversation", canResume: false },
   };
   const { host } = chats("#/chat/" + id, "live", [project, worktree, session, { entity: "agent", value: agent }], (runtime) => {
     runtime.watchChat = (_target, receive, onWatch) => {
@@ -3594,43 +3589,28 @@ test("dictation preserves all of an over-limit restored draft", async () => {
   }
 });
 
-test("the terminal strip shows the live terminal and keeps the return action", async () => {
-  const { host, runtime, update } = protocolRoom();
-  const command = mock(async () => ({
-    type: "command.ack", status: "applied", commandId: id, requestId: id,
-  }) as const);
-  runtime.command = command;
-  const { id: terminalId, holderEpoch } = terminal.value;
-  await update({ owner: { state: "terminal", terminalId, holderEpoch } });
-
-  const strip = host.querySelector(".terminal-strip")!;
-  expect(strip?.textContent).toContain("Shell");
-  expect(strip.textContent).toContain("Running");
-  const back = named(strip, "Return to Conversation");
-  expect(back.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
-  back.click();
-  expect(command).toHaveBeenCalledWith({
-    op: "chat.return", args: { sessionId: id, agentId: expect.any(String), generation: id, terminalId, holderEpoch },
+test("legacy recovery shows Try again until the restored conversation can take messages", async () => {
+  const { host, runtime, update, view } = protocolRoom([], "ready");
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ legacyTerminal: "blocked" });
+  expect(host.querySelector("#conversation-message")).toBeNull();
+  expect(host.textContent).toContain("could not confirm that this chat’s old terminal stopped");
+  named(host, "Try again").click();
+  expect(runtime.command).toHaveBeenCalledWith({
+    op: "chat.retry_legacy_terminal", args: { sessionId: view.sessionId, agentId: view.agentId },
   });
+  await update({ legacyTerminal: "restored" });
+  expect(host.textContent).toContain("This chat was in its terminal. It is back here, with everything that was said there.");
+  expect(composer(host).disabled).toBe(false);
 });
 
-test("returning to a ready conversation preserves focus in project search", async () => {
-  const { host, runtime, update } = protocolRoom();
-  const receipt = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["command"]>>>();
-  runtime.command = () => receipt.promise;
-  const { id: terminalId, holderEpoch } = terminal.value;
-  await update({ owner: { state: "terminal", terminalId, holderEpoch } });
-  named(host.querySelector(".terminal-strip")!, "Return to Conversation").click();
-
-  const search = host.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')!;
-  search.focus();
-  expect(document.activeElement === search).toBe(true);
-  receipt.resolve({ type: "command.ack", status: "applied", commandId: id, requestId: id });
-  await receipt.promise;
-  await update({ owner: { state: "conversation" } });
-
-  expect(host.querySelector<HTMLTextAreaElement>("#conversation-message")?.disabled).toBe(false);
-  expect(document.activeElement === search).toBe(true);
+test("a shell that fails to start leaves the chat usable and reports the failure", async () => {
+  const failed = { ...terminal, value: { ...terminal.value, id: crypto.randomUUID(), agentId: undefined, name: "Shell",
+    lifecycle: "exited" as const, exit: { observedAt: stamp, reason: "start_failed" as const } } };
+  const { host } = protocolRoom([failed], "ready");
+  expect(host.textContent).toContain("Could not start the shell.");
+  expect(composer(host).disabled).toBe(false);
+  expect((named(host, "Open terminal") as HTMLButtonElement).disabled).toBe(false);
 });
 
 test("the room terminal refreshes its opaque background and ANSI colors with theme and palette", async () => {
@@ -3818,7 +3798,7 @@ test("the failed-reply banner shows under a failed reply but not under a failed 
   expect(host.querySelector('[data-turn="failed"]')?.textContent).toBeUndefined();
   expect(host.querySelector(".conversation-banner")?.textContent).toBe(notSent);
   // A tool-denial notice is not the turn's end; the API failure after it still shows.
-  const denial = "Approving tools is unavailable in the app. Open terminal starts a project shell.";
+  const denial = "This approval is unavailable. Switch to Full access before retrying.";
   await update({ entries: [prompt, { id: "denial", role: "notice", text: denial, streaming: false, at: stamp, turnId }],
     turn: { id: turnId, outcome: "failed" } });
   expect(host.querySelector('[data-turn="failed"]')?.textContent?.trim()).toBe("The last reply could not finish.");
@@ -4390,8 +4370,6 @@ test("the shared chat actions let a lead with open lanes be replaced", () => {
   expect(buildChatActionMenu(active, chats.get(id)!, available)[0]?.label).toBe("Stop being lead");
   // A chat with no agent, a plain terminal, can only be closed.
   expect(buildChatActionMenu(active, { ...other, agents: [] }, available).map(({ id }) => id)).toEqual(["close"]);
-  expect(buildChatActionMenu(active, other, { ...available, freshSessionArmed: true })[1]?.disabledReason)
-    .toBe("Cancel the fresh session to open Terminal");
 });
 
 test("palette lead actions identify the project when chat titles match", () => {
@@ -5229,7 +5207,6 @@ function approvalView(request: ReturnType<typeof approvalRequest>) {
   return {
     approvals: [request], activeRequestId: request.id,
     turn: { id: request.turnId, outcome: "running" as const }, interrupt: "available" as const,
-    owner: { state: "conversation" as const, canResume: true },
     status: { value: "waiting_approval" as const, source: "protocol" as const, observedAt: stamp },
   };
 }
@@ -6004,7 +5981,7 @@ function withStatus(status: "working" | "waiting_question"): Entity {
   return { ...conversation, value: { ...conversation.value, status: { value: status, source: "lifecycle", observedAt: stamp } } } as Entity;
 }
 
-test("Close… is the last chat action; it waits for a running reply or a chat in Terminal", () => {
+test("Close… is the last chat action; it waits for a reply and remains available with a shell", () => {
   const running: Entity = { ...terminal, value: { ...terminal.value, sessionId: id, agentId: conversation.value.id, lifecycle: "running" } };
   const menu = (rows: Entity[], available = true) => {
     const { projects, chats } = projectChats([project, worktree, session, ...rows]);
@@ -6014,22 +5991,28 @@ test("Close… is the last chat action; it waits for a running reply or a chat i
   expect(menu([conversation], false)?.disabledReason).toBe("Wait for the connection.");
   expect(menu([withStatus("working")])?.disabledReason).toBe("Stop the reply to close");
   expect(menu([withStatus("waiting_question")])?.disabledReason).toBe("Answer or decline its request first");
-  expect(menu([conversation, running])?.disabledReason).toBe("Return the chat from Terminal first");
+  expect(menu([conversation, running])?.disabledReason).toBeUndefined();
   const stopping = { ...running, value: { ...running.value, lifecycle: "stopping" } } as Entity;
-  expect(menu([conversation, stopping])?.disabledReason).toBe("Return the chat from Terminal first");
+  expect(menu([conversation, stopping])?.disabledReason).toBeUndefined();
   const { projects, chats: rows } = projectChats([project, worktree, session, conversation]);
   expect(buildChatActionMenu(projects.get(id)!, rows.get(id)!, { available: true, queued: true }).at(-1)?.disabledReason)
     .toBe("Resume or remove the queued messages first");
 });
 
-test("Close… on a plain terminal says it stops the terminal, stops it, then closes", async () => {
+test("Close… on an idle conversation without a shell closes without a stop prompt", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => chatReceipt(id, { status: "applied" }));
+  const { host } = openConversationChat((runtime) => { runtime.command = command; });
+  await askClose(host);
+  expect(closeConfirm()).toBeNull();
+  expect(command).toHaveBeenCalledWith({ op: "session.close", args: { sessionId: id } });
+});
+
+test.each([false, true])("Close… stops a running shell before closing its session (conversation: %s)", async (withConversation) => {
   const running: Entity = { ...terminal, value: { ...terminal.value, sessionId: id, agentId: undefined, lifecycle: "running" } };
-  const { projects, chats: rows } = projectChats([project, worktree, session, running]);
-  expect(buildChatActionMenu(projects.get(id)!, rows.get(id)!, { available: true }))
-    .toEqual([{ id: "close", label: "Close…", disabledReason: undefined }]);
+  const rows: Entity[] = [project, worktree, session, ...(withConversation ? [conversation] : [])];
   const ops: string[] = [];
   const ended = { ...running, value: { ...running.value, lifecycle: "exited" } } as Entity;
-  const { host, runtime } = chats("#/", "live", [project, worktree, session, running], (runtime) => {
+  const { host, runtime } = chats("#/", "live", [...rows, running], (runtime) => {
     runtime.command = async (request) => {
       ops.push(request.op);
       return { type: "command.ack", status: "applied", commandId: id, requestId: id };
@@ -6038,13 +6021,13 @@ test("Close… on a plain terminal says it stops the terminal, stops it, then cl
   await askClose(host);
   const dialog = closeConfirm()!;
   expect(dialog.textContent).toContain("Its terminal stops, and anything still running in it.");
-  expect(dialog.textContent).not.toContain("agent");
+  if (!withConversation) expect(dialog.textContent).not.toContain("agent");
   expect(ops).toEqual([]);
   named(dialog, "Close").click();
   await settleChatDialog();
   // Not closed while the shell still runs: the server would refuse it (SESSION_BUSY).
   expect(ops).toEqual(["terminal.stop"]);
-  runtime.state = { connection: "live", rows: [project, worktree, session, ended] };
+  runtime.state = { connection: "live", rows: [...rows, ended] };
   for (const listener of (runtime as unknown as { listeners: Set<(state: ClientRuntime["state"]) => void> }).listeners) listener(runtime.state);
   await settleChatDialog();
   await settleChatDialog();
@@ -6300,7 +6283,6 @@ test.each([["Second", "Third"], ["Third", "Second"], ["Workbench", "Second"]])(
     };
   });
   await askClose(host, closed);
-  named(closeConfirm()!, "Close").click();
   for (let i = 0; i < 4; i++) await settleChatDialog();
   expect(sideTitles(host)).toEqual(titles.filter((title) => title !== closed));
   expect(document.activeElement?.getAttribute("aria-label")).toBe(next!);
@@ -6385,7 +6367,9 @@ test("rows that a new project pushes down are guarded; a fold of your own guards
 test("an open menu's item works though its row has just moved", async () => {
   const older = { ...second, value: { ...second.value, updatedAt: "2026-12-03T11:00:00.000Z" } } as Entity;
   const olderAgent = { ...conversation, value: { ...conversation.value, id: crypto.randomUUID(), sessionId: secondId } } as Entity;
-  const { host, runtime } = chats("#/", "live", [project, worktree, session, older, olderAgent]);
+  const command = mock<ClientRuntime["command"]>(async () => chatReceipt(id, { status: "applied" }));
+  const { host, runtime } = chats("#/", "live", [project, worktree, session, older, olderAgent],
+    (runtime) => { runtime.command = command; });
   await rowMenuOpen(sideRow(host, "Seed catalog").closest("li")!);
   const failed = { ...olderAgent, value: { ...olderAgent.value, status: { value: "unknown", source: "lifecycle", reason: "failed", observedAt: stamp } } } as Entity;
   await atOnce(async () => {
@@ -6394,7 +6378,7 @@ test("an open menu's item works though its row has just moved", async () => {
     pointerClick([...document.querySelectorAll<HTMLElement>(".chat-action-menu .item")].find((item) => item.textContent?.includes("Close…"))!);
   });
   await settleChatDialog();
-  expect(closeConfirm()?.textContent).toContain("Close Seed catalog?");
+  expect(command).toHaveBeenCalledWith({ op: "session.close", args: { sessionId: secondId } });
 });
 
 test("on Home a click on a row that has just moved does nothing either", async () => {
@@ -6576,8 +6560,6 @@ test("on a phone, after closing a lane from the lead's Lanes view the focus is i
     await nextTick();
     await rowMenuOpen(host.querySelectorAll("[data-lane-row]")[0]!);
     [...document.querySelectorAll<HTMLElement>(".chat-action-menu .item")].find((item) => item.textContent?.includes("Close…"))!.click();
-    await settleChatDialog();
-    named(closeConfirm()!, "Close").click();
     for (let i = 0; i < 4; i++) await settleChatDialog();
     expect(host.querySelectorAll("[data-lane-row]")).toHaveLength(1);
     expect(lanes).toHaveLength(3);
@@ -6588,7 +6570,7 @@ test("on a phone, after closing a lane from the lead's Lanes view the focus is i
 test("on a phone: Escape in a Close dialog opened from the palette goes to the room's button, not to a hidden row", async () => {
   const viewport = phoneViewport();
   try {
-    const { host } = openConversationChat();
+    const { host } = chats("#/chat/" + id, "live", [project, lanehouseTree, session, conversation]);
     await nextTick();
     key(host.querySelector(".chats-view")!, "k", { ctrlKey: true });
     await nextTick();
@@ -6642,7 +6624,7 @@ test("while the Close dialog is open, Ctrl+K does not open the command palette",
 function openConversationChat(configure?: (runtime: ClientRuntime) => void) {
   const view: ChatView = {
     type: "chat.view", agentId: conversation.value.id, sessionId: id, watchId: id, generation: id, revision: 1,
-    state: "ready", status: { value: "ready", source: "lifecycle", observedAt: stamp }, entries: [], truncated: false, owner: { state: "conversation" },
+    state: "ready", status: { value: "ready", source: "lifecycle", observedAt: stamp }, entries: [], truncated: false,
   };
   return chats("#/chat/" + id, "live", [project, worktree, session, conversation], (runtime) => {
     runtime.watchChat = (_target, receive, onWatch) => { onWatch?.(view.watchId); receive(view); return () => {}; };
@@ -6663,7 +6645,7 @@ test("Close warns that this tab's unsent message for the chat will be discarded"
   fill(composer, "   ");
   await nextTick();
   await askClose(host);
-  expect(closeConfirm()!.querySelector("[data-close-draft]")).toBeNull();
+  expect(closeConfirm()).toBeNull();
 });
 
 test.each(["Close", "Close and remove worktree"] as const)(
@@ -6825,7 +6807,7 @@ function configureRoom() {
   const view = reactive<ChatView>({
     type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
     revision: 1, state: "ready", status: chatAgent("ready").value.status,
-    entries: [], truncated: false, owner: { state: "conversation" },
+    entries: [], truncated: false,
     settings: {}, availableModels: menuModels, selectedModel: menuModels[0],
   });
   mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false }));
@@ -7270,8 +7252,8 @@ test("a Codex chat's refusal of /compact says its sentence once", async () => {
   await nextTick();
   composer(host).form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
   await nextTick();
-  expect(host.textContent!.split("Codex commands run in Open terminal.")).toHaveLength(2);
-  expect(host.querySelector(".composer-refusal button")?.textContent).toBe("Open terminal");
+  expect(host.textContent!.split("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.")).toHaveLength(2);
+  expect(host.querySelector(".composer-refusal button")).toBeNull();
 });
 
 test.each([

@@ -39,7 +39,6 @@ export interface ClaudePort {
   startRefusal?(cwd: string): string | undefined;
   // Folder where Claude Code writes plan files (default ~/.claude/plans). Read only, for plan review.
   plansDir?(): string | undefined;
-  terminalResume(id: string): { argv: readonly string[]; env: Record<string, string> } | undefined;
   // Whether an explicit Claude Code setting (user, project or local) chooses the compaction window for
   // this model in cwd.
   settingsSetCompactWindow(cwd: string, model: string | undefined): boolean;

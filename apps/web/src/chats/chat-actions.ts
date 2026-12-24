@@ -3,9 +3,6 @@ import { activityStatus, type Chat, type ChatProject } from "./model.ts";
 export type ChatActionId = "open-beside" | "mark-unread" | "make-lead" | "clear-lead" | "open-terminal" | "close";
 export type ChatAction = { id: ChatActionId; label: string; disabledReason?: string };
 export type ChatActionMenu = (chat: Chat) => readonly ChatAction[];
-export const FRESH_TERMINAL_REASON = "Cancel the fresh session to open Terminal";
-// The server refuses session.close while a turn holds the chat or a terminal runs in it (SESSION_BUSY).
-export const CLOSE_TERMINAL_REASON = "Return the chat from Terminal first";
 export const CLOSE_REPLY_REASON = "Stop the reply to close";
 export const CLOSE_REQUEST_REASON = "Answer or decline its request first";
 // Closing would drop the queued messages, which the server keeps only while the chat is open.
@@ -14,10 +11,10 @@ export const CLOSE_QUEUE_REASON = "Resume or remove the queued messages first";
 // `beside`: another chat is open and this one is not shown, so it can open next to it.
 // `queued`: the shown chat's view holds queued messages. For other chats only a paused queue is known; else the server's
 // SESSION_BUSY is the check.
-type ActionAvailability = { available: boolean; freshSessionArmed?: boolean; queued?: boolean; beside?: boolean };
+type ActionAvailability = { available: boolean; queued?: boolean; beside?: boolean };
 
 export function buildChatActionMenu(
-  project: ChatProject, chat: Chat, { available, freshSessionArmed, queued, beside }: ActionAvailability,
+  project: ChatProject, chat: Chat, { available, queued, beside }: ActionAvailability,
 ): ChatAction[] {
   if (chat.projectId !== project.id || chat.closedAt) return [];
   const unavailable = available ? undefined : "Wait for the connection.";
@@ -40,8 +37,7 @@ export function buildChatActionMenu(
   return [
     ...reading,
     ...lead,
-    { id: "open-terminal", label: "Open terminal",
-      disabledReason: freshSessionArmed ? FRESH_TERMINAL_REASON : unavailable },
+    { id: "open-terminal", label: "Open terminal", disabledReason: unavailable },
     { id: "close", label: "Close…", disabledReason: unavailable ?? closeBlocked(chat) ?? (queued || chat.queuePaused ? CLOSE_QUEUE_REASON : undefined) },
   ];
 }
@@ -56,8 +52,6 @@ export function closesWithTerminal(chat: Chat) {
 }
 
 function closeBlocked(chat: Chat) {
-  // Any terminal not yet exited counts on the server, a stopping one too.
-  if (chat.terminals.some(({ lifecycle }) => lifecycle !== "exited")) return CLOSE_TERMINAL_REASON;
   const { group } = activityStatus(chat);
   if (group === "needs") return CLOSE_REQUEST_REASON;
   if (group !== "idle") return CLOSE_REPLY_REASON;

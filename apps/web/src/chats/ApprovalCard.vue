@@ -17,7 +17,7 @@ const props = defineProps<{
   readError: boolean;
   error?: string;
 }>();
-const emit = defineEmits<{ decide: [decision: "allow_once" | "deny", reason?: string]; openTerminal: []; retry: [] }>();
+const emit = defineEmits<{ decide: [decision: "allow_once" | "deny", reason?: string]; retry: [] }>();
 const card = ref<HTMLElement>();
 const body = ref<HTMLElement>();
 const content = ref<HTMLElement>();
@@ -47,7 +47,7 @@ const units = computed(() => parts.value.reduce((total, { part }) => total + par
 const fieldLabel = { content: "File content", oldText: "Current text", newText: "Replacement text", plan: "Plan" };
 const labels = computed(() => ({ allow_once: isPlan.value ? "Approve"
   : summary.value?.kind === "network" ? "Allow for this chat" : "Allow once",
-  deny: isPlan.value ? "Keep planning" : "Deny", open_terminal: "Open terminal" }));
+  deny: isPlan.value ? "Keep planning" : "Deny" }));
 
 watch([body, content, () => props.request, () => props.fileText, () => props.fileComplete], ([body, content], _, cleanup) => {
   if (!body || !content) {
@@ -65,8 +65,7 @@ watch([body, content, () => props.request, () => props.fileText, () => props.fil
 
 function act(action: keyof typeof labels.value) {
   if (props.disabled || props.sending || (action === "allow_once" && !props.fileComplete)) return;
-  if (action === "open_terminal") emit("openTerminal");
-  else if (isPlan.value && action === "deny" && feedback.value.trim()) emit("decide", action, feedback.value);
+  if (isPlan.value && action === "deny" && feedback.value.trim()) emit("decide", action, feedback.value);
   else emit("decide", action);
 }
 
@@ -188,7 +187,7 @@ defineExpose({ focus, containsFocus });
         </button>
       </div>
       <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>
-      <p v-else>Stop and Open terminal cancel this approval.</p>
+      <p v-else>Stop cancels this approval.</p>
     </footer>
   </section>
 </template>

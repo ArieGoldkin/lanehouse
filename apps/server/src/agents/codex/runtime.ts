@@ -10,7 +10,7 @@ import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
 import { AppServer } from "./app-server.ts";
 import { CodexTimeline, commandText, toolEntryId } from "./timeline-map.ts";
-import { codexPermissions, codexResumeArgs, codexTrustArgs } from "./permissions.ts";
+import { codexPermissions, codexTrustArgs } from "./permissions.ts";
 import { CODEX_FULL_ACCESS, codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
 import { RoleNotices } from "../../roles/notices.ts";
 import { approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
@@ -28,7 +28,7 @@ const RESUME_WAIT_MS = 500;
 const ACTIVE = "Codex chat";
 
 // A chat's app server, one per Codex chat that has run a turn. Unlike a Claude chat's runtime it is not evicted
-// when idle, and there is no cap on how many run: it ends when its chat closes, opens a terminal, or the server
+// when idle, and there is no cap on how many run: it ends when its chat closes or the server
 // stops.
 export type CodexRuntime = CoreRuntime & {
   server: AppServer;
@@ -105,7 +105,7 @@ function replayPage(timeline: Timeline, listed: Record<string, unknown>, page: s
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-// A model or effort as Codex names it. Both become launch arguments too (Open terminal), so only a plain word.
+// A model or effort as Codex names it. Only allow plain words.
 const word = (value: unknown) => typeof value === "string" && /^\w[\w.:/-]{0,127}$/u.test(value) ? value : undefined;
 
 export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
@@ -231,11 +231,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     await this.reader?.server.close();
   }
 
-  // A thread exists once a prompt reached it; Codex keeps it in its own sessions folder.
-  protected async historyExists(binding: CurrentBinding, _cwd: string) {
-    return !!binding.delivered;
-  }
-
   // A turn running at a restart is not proven delivered: its outcome is unknown.
   protected async hasSavedPrompt(_binding: Binding, _cwd: string) {
     return false;
@@ -347,10 +342,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   // A chat a lead started (it has a lane link), as lanes/service.ts tells lanes from other chats.
-  private isLane(agentId: string) {
-    return !!this.store.lanes.link(agentId);
-  }
-
   canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
@@ -553,20 +544,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return this.modelsReading;
   }
 
-  // Open terminal runs `codex resume <thread>` with the chat's mode, model and effort and its identity. The chat's
-  // app server is stopped first (prepareHandoff releases it), so the terminal is the thread's one writer.
-  protected terminalLaunch(nativeId: string) {
-    const room = [...this.rooms.values()].find((entry) => entry.binding.nativeId === nativeId);
-    const agent = room && this.store.get("agent", room.binding.agentId);
-    const saved = agent ? this.store.get("session", agent.sessionId)?.chatSettings : undefined;
-    // Terminal handoff keeps its own mode behavior for lanes.
-    const mode = saved?.mode === "bypass" && agent && this.isLane(agent.id) ? undefined : saved?.mode;
-    // The model and effort a turn would name now. What the terminal leaves is read when the thread resumes.
-    const settings = { ...saved, ...(room?.runtime && this.naming(room.runtime, saved?.model, saved?.effort).named), mode };
-    return { argv: [this.codex.command, ...codexResumeArgs(settings, nativeId, this.trustedWorktree(agent?.id))],
-      env: this.codex.env(agent?.id) };
-  }
-
   // The chat's worktree when Lanehouse made it, so Codex trusts it for this run only; no other folder is trusted.
   private trustedWorktree(agentId: string | undefined) {
     const agent = agentId ? this.store.get("agent", agentId) : undefined;
@@ -634,11 +611,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
     const fields = { cwd, permissions, ...(notice && { developerInstructions: notice.text }) };
     if (room.binding.delivered) {
-      // After Return the terminal's codex may still be exiting and hold the thread: try again for a few seconds.
       for (let attempt = 1; ; attempt++) {
         try {
           const resumed = record(await runtime.server.request("thread/resume", { threadId: room.binding.nativeId, excludeTurns: true, ...fields }, REQUEST_MS));
-          // Open terminal may have changed them, so what Codex says now counts.
           runtime.thread = { model: word(resumed.model), effort: word(resumed.reasoningEffort), left: true };
           break;
         } catch (error) {

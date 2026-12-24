@@ -29,7 +29,7 @@ import PushDialog from "./chats/PushDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
-import { canRemoveWorktree, countChats, laneDone, laneKind, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
+import { canRemoveWorktree, countChats, laneDone, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
 import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
@@ -293,7 +293,7 @@ async function openTerminal(sessionId: string) {
   if (!opened) return;
   if (!opened.result?.terminalId) throw new Error("The server did not confirm the new shell. Check the session before trying again.");
   selectTerminal(opened.result.terminalId, sessionId);
-  if (sessionId !== besideId.value) navigate(chatRoute(sessionId));
+  if (sessionId !== besideId.value && selected.value?.id !== sessionId) navigate(chatRoute(sessionId));
 }
 
 function stopTerminal(terminal: Terminal) {
@@ -369,11 +369,10 @@ function closePush(restore = true) {
   if (restore) void nextTick(() => origin?.focus({ preventScroll: true }));
 }
 
-function reviewPush(terminal = false) {
+function reviewPush() {
   const id = pushActive.value?.chatId;
   closePush(false);
   if (!id) return;
-  if (terminal) return openPeekTerminal(id);
   openChat(id, false);
   panel.value = false;
   void nextTick(() => roomForChat(id)?.openReview());
@@ -616,7 +615,6 @@ watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
 const themeMenu = ref<InstanceType<typeof ChatsThemeMenu>>();
 const peekPanel = ref<InstanceType<typeof ChatsPeek>>();
 const peekId = ref<string>();
-const peekTerminalRequest = ref<string>();
 const peekQuestionTarget = shallowRef<{ sessionId: string; agentId: string; kind: "question" | "approval" }>();
 const peek = computed(() => peekId.value ? roster.value.chats.get(peekId.value) : undefined);
 const visit = ref(0);
@@ -927,8 +925,8 @@ function markUnread(chat: Chat) {
 }
 
 function openPeekTerminal(id: string) {
-  peekTerminalRequest.value = id;
-  openPeekChat(id, false);
+  openChat(id);
+  void nextTick(() => roomForChat(id)?.requestTerminal());
 }
 
 function actionsForChat(chat: Chat) {
@@ -936,7 +934,6 @@ function actionsForChat(chat: Chat) {
   const view = viewForChat(chat.id);
   return project ? buildChatActionMenu(project, chat, {
     available: live.value && !busy.value,
-    freshSessionArmed: view?.sessionId === chat.id && !!view.freshIntentId,
     queued: view?.sessionId === chat.id && !!view.queue?.items.length,
     beside: canOpenBeside.value && chat.id !== selected.value?.id && !(split.value && chat.id === besideId.value),
   }) : [];
@@ -1019,15 +1016,17 @@ function openedFrom() {
 function askCloseChat(chat: Chat) {
   const project = roster.value.projects.get(chat.projectId);
   const agentId = chat.agents.find(({ mode }) => mode === "protocol")?.id;
+  const worktree = canRemoveWorktree(chat.worktreeRow) ? chat.worktreeRow : undefined;
+  const leads = project?.lead?.sessionId === chat.id ? project.label : undefined;
+  const draft = !!agentId && !!(drafts.get(agentId)?.value.text ?? loadDraftText(agentId)).trim();
+  if (!closesWithTerminal(chat) && !runningTerminals(chat).length && !worktree && !leads && !draft) {
+    closeChat(chat, false);
+    return;
+  }
   closingOrigin = openedFrom();
   closingChatId = chat.id;
-  const worktree = canRemoveWorktree(chat.worktreeRow) ? chat.worktreeRow : undefined;
   alsoRemove.value = !!chat.lane && !!worktree && !roster.value.worktreeInUse(worktree.checkout ?? worktree.root, chat.id);
-  removingWorktree.value = {
-    chat, worktree,
-    leads: project?.lead?.sessionId === chat.id ? project.label : undefined,
-    draft: !!agentId && !!(drafts.get(agentId)?.value.text ?? loadDraftText(agentId)).trim(),
-  };
+  removingWorktree.value = { chat, worktree, leads, draft };
 }
 
 // On a phone the list is in the page but hidden while a chat is open, and a hidden row cannot take the focus.
@@ -1077,14 +1076,13 @@ function confirmCloseDialog() {
   else closeChat();
 }
 
-function closeChat() {
-  const chat = removingWorktree.value?.chat;
+function closeChat(chat = removingWorktree.value?.chat, stopShell = true) {
   if (!chat || !live.value || busy.value) return;
   removingWorktree.value = undefined;
   const next = rowAfter(chat.id);
   expectMove(chat.id);
   void runAction(async () => {
-    if (!await stopBeforeClose(chat)) return;
+    if (stopShell && !await stopBeforeClose(chat)) return;
     const receipt = await props.runtime.command({ op: "session.close", args: { sessionId: chat.id } });
     if (receipt.status === "rejected" && receipt.code === "SESSION_BUSY") {
       problem.value = { code: receipt.code, message: "The chat is still busy: a reply, a request, queued messages or its terminal. Try Close again when it is idle." };
@@ -1097,14 +1095,12 @@ function closeChat() {
   });
 }
 
-// Close on a Codex lane or a plain terminal stops it first, as `lane close` does, and waits for its terminal to exit:
-// the server refuses session.close and worktree.remove while a terminal runs in the chat (SESSION_BUSY).
+// Close waits for the chat's terminal to exit before closing the session or removing its folder.
 const TERMINAL_STOP_MS = 10_000;
 const CLOSED_ROW_MS = 5_000;
 const runningTerminals = (chat: Chat) => roster.value.chats.get(chat.id)?.terminals.filter(({ lifecycle }) => lifecycle !== "exited") ?? [];
 async function stopBeforeClose(chat: Chat) {
-  const codex = !!chat.lane && laneKind(chat.lane) === "Codex";
-  if (!codex && !closesWithTerminal(chat)) return true;
+  const codex = chat.lane?.provider === "terminal";
   const running = () => runningTerminals(chat);
   for (const { agentId, id: terminalId, holderEpoch } of running()) {
     const receipt = await props.runtime.command(agentId
@@ -1381,7 +1377,6 @@ onUnmounted(() => {
           :first-width="firstWidth" :max-first-width="maxFirstWidth" :one-pane="onePane" @resize="splitRatio = $event" v-slot="{ index }">
           <template v-for="pane in [roomPanes[index]]" :key="index">
             <ChatRoom v-if="pane" :ref="setRoomRef[index]" v-bind="pane"
-              :terminal-request="peekTerminalRequest" @handled-terminal-request="peekTerminalRequest = undefined"
               :question-target="peekQuestionTarget" @handled-question-target="peekQuestionTarget = undefined"
               :write-to="writeTo" @handled-write-to="writeTo = undefined"
               :activity="index === primarySlot ? agentActivity : state.activity?.find(({ agentId }) => agentId === pane.agent?.id)"
@@ -1459,7 +1454,7 @@ onUnmounted(() => {
       <NewLaneDialog v-if="newLane && newLaneProject" :project="newLaneProject" :card="newLane.card" :runtime="props.runtime"
         :profiles="state.chatProfiles ?? []" :lead-models="viewForChat(newLaneProject.leadChat?.id)?.availableModels" :live="live" @dismiss="closeNewLane()" @starting="openStartedLane(newLane.card, $event)" />
       <PushDialog v-if="pushActive" :preview="pushActive.preview" :refusal="pushActive.refusal" :live="live" :run="runPush"
-        :cancel="() => activePushPreview && props.runtime.cancelWorktreePush(activePushPreview)" @dismiss="closePush()" @review="reviewPush()" @terminal="reviewPush(true)" />
+        :cancel="() => activePushPreview && props.runtime.cancelWorktreePush(activePushPreview)" @dismiss="closePush()" @review="reviewPush()" />
       <ChatsPalette v-if="showPalette" :entries="entries" @dismiss="closePalette()" @choose="chooseEntry" />
       <AlertDialogRoot v-if="replacingLead" open @update:open="(open) => { if (!open) replacingLead = undefined; }">
         <AlertDialogOverlay class="lead-confirm-backdrop" />
@@ -1483,8 +1478,9 @@ onUnmounted(() => {
           <template v-if="removingWorktree.dirty === undefined && removingWorktree.chat">
             <AlertDialogTitle>Close {{ removingWorktree.chat.title }}?</AlertDialogTitle>
             <AlertDialogDescription>
+              <template v-if="runningTerminals(removingWorktree.chat).length">Its terminal stops, and anything still running in it. </template>
               <template v-if="removingWorktree.chat.lane || !closesWithTerminal(removingWorktree.chat)">The chat leaves the list and its agent stops.</template>
-              <template v-else>{{ runningTerminals(removingWorktree.chat).length ? "Its terminal stops, and anything still running in it. " : "" }}It leaves the list.</template>
+              <template v-else>It leaves the list.</template>
               Lanehouse cannot reopen it.
             </AlertDialogDescription>
             <p v-if="removingWorktree.draft" class="close-confirm-lead" data-close-draft>Your unsent message will be discarded.</p>
@@ -1528,7 +1524,7 @@ onUnmounted(() => {
           <div class="header-actions">
             <AlertDialogCancel class="chats-ghost">Cancel</AlertDialogCancel>
             <button v-if="removingWorktree.chat && removingWorktree.dirty !== undefined" class="chats-ghost" type="button"
-              :disabled="!live || busy" @click="closeChat">
+              :disabled="!live || busy" @click="closeChat()">
               Close, keep worktree
             </button>
             <button v-if="removingWorktree.chat && removingWorktree.dirty === undefined" class="solid" type="button"

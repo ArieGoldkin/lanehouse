@@ -2265,76 +2265,112 @@ function nextQuery(index = 0) {
   return fake.liveQuery(index);
 }
 
-async function openFakeHandoff() {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  fake.save(query.options.sessionId!, root, []);
-  const open = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-  const accepted = await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId });
-  expect(accepted.status).toBe("accepted");
-  expect(await settle(peer, open.commandId)).toMatchObject({ status: "applied" });
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  const identity = { terminalId: terminal.owner!.terminalId!, holderEpoch: terminal.owner!.holderEpoch! };
-  return { peer, target, welcome, identity };
-}
+test.each(["offline", "wrong epoch", "wrong id", "pending stop", "clean exit", "never opened"] as const)(
+  "legacy terminal recovery fences a conversation with %s", async (failure) => {
+    const { target } = await create();
+    await launch.stop();
+    const terminalId = crypto.randomUUID();
+    const holderEpoch = holder.epoch;
+    const grid = { cols: 80, rows: 24 };
+    const store = new StateStore(dir);
+    const agent = store.get("agent", target.agentId)!;
+    const native = store.conversations.get(agent.id)!.nativeId;
+    store.write(() => {
+      store.conversations.confirm(agent.id);
+      store.put({ entity: "terminal", value: { id: terminalId, holderEpoch, spawnOrdinal: 1,
+        sessionId: target.sessionId, worktreeId: agent.worktreeId, grid, name: "Conversation terminal",
+        lifecycle: "running", createdAt: new Date().toISOString() } });
+    });
+    store.close();
+    using db = new Database(join(dir, "lanehouse.sqlite"));
+    db.run("INSERT INTO protocol_chat_handoffs VALUES (?, ?, ?)",
+      [agent.id, terminalId, failure === "never opened" ? "opening" : "terminal"]);
+    if (failure !== "never opened") await holder.spawn({ terminalId, holderEpoch, spawnOrdinal: 1, cwd: root, grid,
+      name: "Conversation terminal", argv: ["/fake/terminal-agent"] });
+    fake.save(native, root, [{
+      session_id: native, parent_agent_id: null, parent_tool_use_id: null, uuid: crypto.randomUUID(),
+      type: "assistant", message: { id: "terminal-reply", content: [{ type: "text", text: "Saved in the terminal" }] },
+    }]);
+    const stop = holder.stop.bind(holder);
+    holder.failStopBeforeExit = failure === "pending stop";
+    if (failure === "offline") holder.available = false;
+    if (failure === "wrong epoch") holder.replace();
+    if (failure === "wrong id") holder.terms.get(terminalId)!.terminalId = crypto.randomUUID();
+    await start();
+    const { peer, welcome } = await connect();
+    const blocked = await watch(peer, target);
+    if (failure === "clean exit" || failure === "never opened") {
+      expect(blocked).toMatchObject({ legacyTerminal: "restored", state: "ready",
+        entries: [expect.objectContaining({ text: "Saved in the terminal" })] });
+      expect(db.query("SELECT 1 FROM protocol_chat_handoffs").get()).toBeNull();
+      expect(holder.terms.get(terminalId)?.lifecycle).toBe(failure === "clean exit" ? "exited" : undefined);
+      return;
+    }
+    expect(blocked).toMatchObject({ legacyTerminal: "blocked", state: "error" });
+    const send = () => peer.command({ ...command("chat.send", { ...target, generation: blocked.generation,
+      text: "While old writer exists", effort: "default" }), serverLaunchId: welcome.serverLaunchId });
+    expect(await send()).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+    expect(fake.queries).toHaveLength(0);
+    if (failure !== "pending stop") return;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    holder.failStopBeforeExit = false;
+    holder.stop = async (identity) => { entered.resolve(); await release.promise; await stop(identity); };
+    const retry = peer.command({ ...command("chat.retry_legacy_terminal", target), serverLaunchId: welcome.serverLaunchId });
+    await entered.promise;
+    try {
+      expect(await send()).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+    } finally {
+      release.resolve();
+    }
+    expect(await retry).toMatchObject({ status: "applied" });
+    const restored = await view(peer, (frame) => frame.legacyTerminal === "restored");
+    expect(restored.entries.some(({ text }) => text === "Saved in the terminal")).toBe(true);
+    expect(fake.queries).toHaveLength(0);
+    expect(await peer.command({ ...command("chat.send", { ...target, generation: restored.generation,
+      text: "Continue here", effort: "default" }), serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
+    expect((await nextQuery()).options.resume).toBe(native);
+  });
 
-test.each(["history", "auth"] as const)("Peek keeps refreshed room history and auth after late terminal-era %s", async (heldStep) => {
-  const { target, identity } = await openFakeHandoff();
-  const native = fake.queries[0]!.options.sessionId!;
-  await launch.stop();
-  await start();
-  const { peer, welcome } = await connect();
-  const save = (text: string) => fake.save(native, root, [{
-    session_id: native, parent_tool_use_id: null, parent_agent_id: null, type: "assistant",
-    uuid: crypto.randomUUID(), message: { id: crypto.randomUUID(), content: [{ type: "text", text }] },
-  }]);
-  save("Old terminal-era read");
-  const messages = fake.history.messages;
-  const started = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let reads = 0;
-  let authProbes = 0;
-  fake.auth = async () => {
-    if (++authProbes === 1 && heldStep === "auth") {
-      await release.promise;
-      return { state: "signed_out", label: "Old terminal-era auth" };
-    }
-    return fake.signIn;
-  };
-  fake.history.messages = async (...args) => {
-    const held = ++reads === 1;
-    const rows = await messages(...args);
-    if (held) {
-      started.resolve();
-      if (heldStep === "history") await release.promise;
-    }
-    return rows;
-  };
-  peer.send({ type: "chat.watch", ...target, watchId: crypto.randomUUID() });
-  const old = await view(peer, (frame) => frame.state === "loading" && frame.owner?.state === "terminal");
-  try {
-    await started.promise;
-    await drain();
-    save("Refreshed after return");
-    const back = command("chat.return", { ...target, generation: old.generation, ...identity });
-    expect(await peer.command({ ...back, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-    await view(peer, (frame) => frame.state === "ready" && frame.entries.some(({ text }) => text === "Refreshed after return"));
-  } finally {
-    release.resolve();
+test("only a paired page opens and attaches to one plain shell while its worktree chat is replying", async () => {
+  const workspace = await mkdtemp(join(root, "worktree-"));
+  const { peer: cli, target, send } = await create(undefined, workspace);
+  await cli.command(send());
+  const query = await nextQuery();
+  await query.nextPrompt();
+  const open = () => command("terminal.open", { sessionId: target.sessionId, grid: { cols: 80, rows: 24 } });
+  expect(await cli.command(open())).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  const origin = new URL(launch.url).origin;
+  const { ticket } = await (await fetch(new URL("/api/ws-ticket", origin), {
+    method: "POST", headers: { origin, authorization: `Bearer ${launch.token}` },
+  })).json();
+  const ticketPeer = new WireClient(launch, true, 4000, ticket);
+  peers.add(ticketPeer);
+  await ticketPeer.open();
+  await ticketPeer.snapshot();
+  expect(await ticketPeer.command(open())).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  await page.open();
+  await page.snapshot();
+  const first = open();
+  const opened = await page.command(first);
+  expect(opened.status).toBe("accepted");
+  expect(await page.command(open())).toMatchObject({ status: "applied", result: opened.result });
+  expect(await cli.command(first)).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  expect(await settle(page, first.commandId)).toMatchObject({ status: "applied" });
+
+  const attach = { type: "terminal.attach", terminalId: opened.result!.terminalId!, holderEpoch: holder.epoch, access: "control" } as const;
+  for (const peer of [cli, ticketPeer]) {
+    peer.send(attach);
+    expect(await peer.take("error")).toMatchObject({ code: "FORBIDDEN" });
   }
-  await drain();
-  const roomWatch = crypto.randomUUID();
-  peer.send({ type: "chat.watch", ...target, watchId: roomWatch });
-  expect(await view(peer, (frame) => frame.watchId === roomWatch)).toMatchObject({ auth: fake.signIn });
-  const watchId = crypto.randomUUID();
-  peer.send({ type: "chat.peek.watch", ...target, watchId });
-  expect(await peekFrame(peer, watchId, "ready")).toMatchObject({ reply: { text: "Refreshed after return" } });
+  page.send(attach);
+  expect(await page.take("terminal.attached")).toMatchObject({ terminalId: attach.terminalId });
+  expect(holder.spawnSpecs).toEqual([expect.objectContaining({ cwd: workspace, name: "Shell", argv: [expect.any(String), "-l"] })]);
+  expect(holder.spawnSpecs[0]?.extraEnv).toBeUndefined();
+  expect(query.closed).toBe(false);
 });
 
 test("loaded room history is in place when a prompt arrives while auth is pending", async () => {
@@ -3436,54 +3472,7 @@ test("reloads per-turn usage after a server restart", async () => {
   });
 });
 
-test("transfers the native conversation to the holder and reloads history after return and restart", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  const native = query.options.sessionId!;
-  fake.save(native, root, [{ ...prompt, uuid: prompt.uuid!, session_id: native, parent_agent_id: null }]);
-  const handoff = {
-    ...command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } }),
-    serverLaunchId: welcome.serverLaunchId,
-  };
-  const opened = await peer.command(handoff);
-  expect(opened.status).toBe("accepted");
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-  expect(query.closed).toBe(true);
-  expect(holder.spawnSpecs).toEqual([expect.objectContaining({ argv: ["/fake/claude", "--resume", native], cwd: root })]);
-  expect(await peer.command({ ...send("Blocked"), args: { effort: "default" as const, ...target, generation: terminal.generation, text: "Blocked" } }))
-    .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-
-  await launch.stop();
-  await start();
-  const { peer: next, welcome: nextLaunch } = await connect();
-  const restored = await watch(next, target);
-  expect(restored.owner).toEqual(terminal.owner);
-  const { terminalId, holderEpoch } = restored.owner!;
-  const wrong = command("chat.return", { ...target, generation: restored.generation, terminalId: crypto.randomUUID(), holderEpoch: holderEpoch! });
-  expect(await next.command({ ...wrong, serverLaunchId: nextLaunch.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "NOT_FOUND" });
-  fake.save(native, root, [{
-    ...prompt, uuid: crypto.randomUUID(), session_id: native, parent_agent_id: null,
-    message: { role: "user", content: "Terminal turn" },
-  }]);
-  const back = command("chat.return", { ...target, generation: restored.generation, terminalId: terminalId!, holderEpoch: holderEpoch! });
-  expect(await next.command({ ...back, serverLaunchId: nextLaunch.serverLaunchId })).toMatchObject({ status: "accepted" });
-  const ready = await view(next, (frame) => frame.owner?.state === "conversation" && frame.entries.some(({ text }) => text === "Terminal turn"));
-  expect(await settle(next, back.commandId)).toMatchObject({ status: "applied" });
-  expect(holder.terms.get(terminalId!)?.lifecycle).toBe("exited");
-  const followup = command("chat.send", { effort: "default", ...target, generation: ready.generation, text: "Continue" });
-  expect(await next.command({ ...followup, serverLaunchId: nextLaunch.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect((await nextQuery(1)).options.resume).toBe(native);
-});
-
-test("keeps timestamps, an interrupted reply, and last context on return and restart", async () => {
+test("keeps timestamps, an interrupted reply, and last context on restart", async () => {
   const { peer, send, target, welcome } = await create();
   const first = send("First prompt");
   await peer.command(first);
@@ -3533,32 +3522,13 @@ test("keeps timestamps, an interrupted reply, and last context on return and res
   peer.send({ type: "chat.peek.watch", ...target, watchId: peekWatch });
   const beforeHandoff = await peekFrame(peer, peekWatch, "ready");
   expect(beforeHandoff).toMatchObject({ reply: { text: "Before Stop", at: secondReply.timestamp } });
-  const open = command("chat.open_terminal", { ...target, generation: live.generation, grid: { cols: 80, rows: 24 } });
-  expect(await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  const handoffPeek = await peekFrame(peer, peekWatch, "ready");
-  expect(handoffPeek).toMatchObject({ beforeTerminal: true, reply: { text: "Before Stop" } });
-  expect(handoffPeek.generation).not.toBe(beforeHandoff.generation);
-  const { peer: newObserver } = await connect();
-  const newWatch = crypto.randomUUID();
-  newObserver.send({ type: "chat.peek.watch", ...target, watchId: newWatch });
-  expect(await peekFrame(newObserver, newWatch, "unavailable")).toMatchObject({ reason: "TERMINAL_OWNER" });
-  const back = command("chat.return", { ...target, generation: terminal.generation,
-    terminalId: terminal.owner!.terminalId!, holderEpoch: terminal.owner!.holderEpoch! });
-  expect(await peer.command({ ...back, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  const returned = await view(peer, (frame) => frame.owner?.state === "conversation" &&
-    frame.generation !== terminal.generation && frame.state === "ready" &&
-    frame.entries.some(({ text }) => text === "Before Stop"));
-  const returnedPeek = await peekFrame(peer, peekWatch, "ready");
-  expect(returnedPeek.beforeTerminal).toBeUndefined();
-  expect(returnedPeek.generation).not.toBe(handoffPeek.generation);
   await launch.stop();
   await start();
   const reloaded = await watch((await connect()).peer, target);
 
   const visibleEntries = (frame: View) => frame.entries.map(({ id, role, text, at, streaming }) =>
     ({ id, role, text, at, streaming }));
-  for (const restored of [returned, reloaded]) {
+  for (const restored of [reloaded]) {
     expect(visibleEntries(restored)).toEqual(visibleEntries(live));
     expect(restored.entries.slice(-3)).toEqual(live.entries.slice(-3));
     expect(restored.context).toEqual(live.context);
@@ -3587,362 +3557,6 @@ test("projects a terminal-side tool interrupt once and keeps an ordinary reply w
     ["user", "Quote the placeholder"],
     ["assistant", "No response requested."],
   ]);
-});
-
-test("requires confirmation for a running handoff and waits for the query to exit", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  const running = await view(peer, (frame) => frame.entries.length === 1 && frame.owner?.canResume === true);
-  fake.save(query.options.sessionId!, root, []);
-  const open = (turnId?: string) => ({
-    ...command("chat.open_terminal", { ...target, generation: running.generation, grid: { cols: 80, rows: 24 }, turnId }),
-    serverLaunchId: welcome.serverLaunchId,
-  });
-  expect(await peer.command(open())).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-  const handoff = open(running.turn!.id);
-  expect(await peer.command(handoff)).toMatchObject({ status: "accepted" });
-  await view(peer, (frame) => frame.owner?.state === "opening" && frame.interrupt === "stopping");
-  expect(holder.spawnCalls).toHaveLength(0);
-  query.exit();
-  await view(peer, (frame) => frame.owner?.state === "terminal");
-  expect(holder.spawnCalls).toHaveLength(1);
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-});
-
-test("rejects return without a matching holder inventory entry", async () => {
-  const { peer, target, welcome, identity } = await openFakeHandoff();
-  holder.disconnect();
-  const blocked = await view(peer, (frame) => frame.owner?.state === "uncertain");
-  const back = command("chat.return", { ...target, generation: blocked.generation, ...identity });
-  expect(await peer.command({ ...back, serverLaunchId: welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-});
-
-test("clears a handoff that was still opening at server restart", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  const running = await view(peer, (frame) => frame.entries.length === 1 && frame.owner?.canResume === true);
-  fake.save(query.options.sessionId!, root, []);
-  const open = command("chat.open_terminal", {
-    ...target, generation: running.generation, turnId: running.turn!.id, grid: { cols: 80, rows: 24 },
-  });
-  expect(await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  await view(peer, (frame) => frame.owner?.state === "opening" && frame.interrupt === "stopping");
-  await launch.stop();
-  await start();
-  const { peer: next } = await connect();
-  const restored = await watch(next, target);
-  expect(restored).toMatchObject({ state: "ready", owner: { state: "conversation", canResume: true },
-    turn: { outcome: "cancelled" } });
-  expect(restored.owner?.terminalId).toBeUndefined();
-  expect(await settle(next, open.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-  expect(holder.spawnCalls).toHaveLength(0);
-});
-
-test("rejects input to a running handoff terminal while it is returning", async () => {
-  const { identity } = await openFakeHandoff();
-  await launch.stop();
-  const store = new StateStore(dir);
-  const projection = new HolderProjection(store, holder);
-  const launchId = crypto.randomUUID();
-  const service = new CommandService(store, projection, launchId);
-  const input = () => ({
-    ...command("terminal.input", { ...identity, subscriptionId: 1, bytes: "eA==" }), serverLaunchId: launchId,
-  });
-  const control = { canControl: () => true };
-  try {
-    await projection.start(true);
-    store.write(() => store.conversations.moveHandoff(identity.terminalId, "returning"));
-    expect(await service.run(input(), control)).toMatchObject({ status: "rejected", code: "READ_ONLY" });
-    expect(holder.inputs).toHaveLength(0);
-    store.write(() => store.conversations.moveHandoff(identity.terminalId, "terminal"));
-    expect(await service.run(input(), control)).toMatchObject({ status: "applied" });
-  } finally {
-    await service.close();
-    projection.close();
-    store.close();
-  }
-});
-
-test("ignores a holder apply for a handoff terminal in the wrong worktree", async () => {
-  const { target, identity } = await openFakeHandoff();
-  await launch.stop();
-  const store = new StateStore(dir);
-  const projection = new HolderProjection(store, holder);
-  try {
-    const terminal = store.get("terminal", identity.terminalId)!;
-    const observed = holder.terms.get(identity.terminalId)!;
-    store.write(() => projection.apply(terminal, { ...observed, cwd: dir, lifecycle: "exited" }));
-    expect(store.get("terminal", identity.terminalId)?.lifecycle).toBe("running");
-    expect(store.conversations.handoff(target.agentId)?.stage).toBe("terminal");
-  } finally {
-    projection.close();
-    store.close();
-  }
-});
-
-test("does not spawn a terminal when the SDK close is unconfirmed", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const echoed = (await query.nextPrompt())!;
-  query.init();
-  query.echo(echoed);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  fake.save(query.options.sessionId!, root, []);
-  query.closeError = new Error("Fake close unconfirmed");
-
-  try {
-    const open = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-    expect(await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-    expect(await settle(peer, open.commandId)).toMatchObject({ status: "outcome_unknown" });
-    const blocked = await view(peer, (frame) => frame.owner?.state === "uncertain");
-    expect(query.closed).toBe(false);
-    expect(holder.spawnCalls).toHaveLength(0);
-    const retry = command("chat.send", { effort: "default", ...target, generation: blocked.generation, text: "Blocked" });
-    expect(await peer.command({ ...retry, serverLaunchId: welcome.serverLaunchId }))
-      .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-  } finally {
-    query.exit();
-  }
-});
-
-for (const failure of ["rejected", "unobserved", "mismatched"] as const) {
-  test(`handoff holds ownership safely when terminal start is ${failure}`, async () => {
-    const { peer, send, target, welcome } = await create();
-    await peer.command(send());
-    const query = await nextQuery();
-    const prompt = (await query.nextPrompt())!;
-    query.init();
-    query.echo(prompt);
-    query.result();
-    const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-    fake.save(query.options.sessionId!, root, []);
-    holder.rejectSpawn = failure === "rejected";
-    holder.failSpawnBeforeAdmission = failure === "unobserved";
-    holder.spawnCwdOverride = failure === "mismatched" ? dir : undefined;
-    const handoff = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-    expect(await peer.command({ ...handoff, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-    const receipt = await settle(peer, handoff.commandId);
-    expect(receipt.status).toBe(failure === "rejected" ? "rejected" : "outcome_unknown");
-    const owner = await view(peer, (frame) => frame.owner?.state ===
-      (failure === "rejected" ? "conversation" : "uncertain") && frame.generation !== idle.generation);
-    expect(query.closed).toBe(true);
-    if (failure === "mismatched") {
-      peer.send({ type: "terminal.attach", terminalId: owner.owner!.terminalId!, holderEpoch: owner.owner!.holderEpoch!, access: "control" });
-      expect(await peer.take("error")).toMatchObject({ code: "FORBIDDEN" });
-    }
-    const retry = command("chat.send", { effort: "default", ...target, generation: owner.generation, text: "Continue" });
-    expect((await peer.command({ ...retry, serverLaunchId: welcome.serverLaunchId })).status)
-      .toBe(failure === "rejected" ? "accepted" : "rejected");
-  });
-}
-
-test("reconciles a never-admitted handoff on restart with live inventory", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  const native = query.options.sessionId!;
-  fake.save(native, root, []);
-
-  holder.failSpawnBeforeAdmission = true;
-  const open = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-  const accepted = await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId });
-  expect(accepted.status).toBe("accepted");
-  expect(await settle(peer, open.commandId)).toMatchObject({ status: "outcome_unknown" });
-  const uncertain = await view(peer, (frame) => frame.owner?.state === "uncertain" && frame.generation !== idle.generation);
-  const identity = { terminalId: accepted.result!.terminalId!, holderEpoch: holder.epoch };
-  expect(uncertain.owner).toEqual({ state: "uncertain", ...identity });
-  expect(query.closed).toBe(true);
-  expect(await holder.inventory()).toMatchObject({ admittedThrough: 0, terminals: [] });
-
-  // A restart without live inventory must still block writes.
-  holder.available = false;
-  await launch.stop();
-  await start();
-  const offline = await connect();
-  const blocked = await watch(offline.peer, target);
-  expect(blocked.owner).toEqual(uncertain.owner);
-  const blockedSend = command("chat.send", { effort: "default", ...target, generation: blocked.generation, text: "Blocked" });
-  expect(await offline.peer.command({ ...blockedSend, serverLaunchId: offline.welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-
-  holder.available = true;
-  await launch.stop();
-  await start();
-  const online = await connect();
-  const restored = await watch(online.peer, target);
-  const back = command("chat.return", { ...target, generation: restored.generation, ...identity });
-  expect(await online.peer.command({ ...back, serverLaunchId: online.welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "NOT_FOUND" });
-  // The released start is unconfirmed, so a stop asks the holder; nothing is listed there.
-  const stop = command("terminal.stop", identity);
-  expect(await online.peer.command(stop)).toMatchObject({ status: "accepted" });
-  expect(await settle(online.peer, stop.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-  expect(restored).toMatchObject({ state: "ready", owner: { state: "conversation", canResume: true } });
-  expect(restored.owner?.terminalId).toBeUndefined();
-  expect(holder.terms.size).toBe(0);
-  expect(fake.queries).toHaveLength(1);
-
-  const retry = command("chat.send", { effort: "default", ...target, generation: restored.generation, text: "Continue" });
-  expect(await online.peer.command({ ...retry, serverLaunchId: online.welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect((await nextQuery(1)).options.resume).toBe(native);
-});
-
-async function reconnectHolder() {
-  holder.disconnect();
-  holder.available = true;
-  for (let i = 0; i < 400 && holder.watchers.size === 0; i++) await Bun.sleep(5);
-  expect(holder.watchers.size).toBe(1);
-}
-
-test("a holder reconnect keeps an opening handoff while the SDK close is pending", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  const running = await view(peer, (frame) => frame.entries.length === 1 && frame.owner?.canResume === true);
-  fake.save(query.options.sessionId!, root, []);
-  const handoff = {
-    ...command("chat.open_terminal", { ...target, generation: running.generation, grid: { cols: 80, rows: 24 }, turnId: running.turn!.id }),
-    serverLaunchId: welcome.serverLaunchId,
-  };
-  expect(await peer.command(handoff)).toMatchObject({ status: "accepted" });
-  const opening = await view(peer, (frame) => frame.owner?.state === "opening");
-
-  await reconnectHolder();
-  const other = await connect();
-  const held = await watch(other.peer, target);
-  expect(held.owner).toEqual(opening.owner);
-  const blocked = command("chat.send", { effort: "default", ...target, generation: held.generation, text: "Blocked" });
-  expect(await other.peer.command({ ...blocked, serverLaunchId: welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-  expect(holder.spawnCalls).toHaveLength(0);
-
-  query.exit();
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-  expect(holder.terms.get(terminal.owner!.terminalId!)?.lifecycle).toBe("running");
-});
-
-test("a holder reconnect keeps a handoff whose terminal start is in flight", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  fake.save(query.options.sessionId!, root, []);
-  const gate = Promise.withResolvers<void>();
-  holder.spawnGate = gate.promise;
-  const handoff = {
-    ...command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } }),
-    serverLaunchId: welcome.serverLaunchId,
-  };
-  expect(await peer.command(handoff)).toMatchObject({ status: "accepted" });
-  for (let i = 0; i < 200 && !holder.spawnCalls.length; i++) await Bun.sleep(5);
-  expect(holder.spawnCalls).toHaveLength(1);
-  const starting = await view(peer, (frame) => frame.owner?.state === "opening");
-
-  await reconnectHolder();
-  expect(await holder.inventory()).toMatchObject({ admittedThrough: 0, terminals: [] });
-  const other = await connect();
-  const held = await watch(other.peer, target);
-  expect(held.owner).toEqual(starting.owner);
-  const blocked = command("chat.send", { effort: "default", ...target, generation: held.generation, text: "Blocked" });
-  expect(await other.peer.command({ ...blocked, serverLaunchId: welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-
-  gate.resolve();
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-  expect(holder.terms.get(terminal.owner!.terminalId!)?.lifecycle).toBe("running");
-});
-
-test("stops a handoff spawn the holder admits after the reconcile released the chat", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const prompt = (await query.nextPrompt())!;
-  query.init();
-  query.echo(prompt);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  const native = query.options.sessionId!;
-  fake.save(native, root, []);
-
-  holder.failSpawnBeforeAdmission = true;
-  const open = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-  const accepted = await peer.command({ ...open, serverLaunchId: welcome.serverLaunchId });
-  expect(await settle(peer, open.commandId)).toMatchObject({ status: "outcome_unknown" });
-  const terminalId = accepted.result!.terminalId!;
-  await launch.stop();
-  await start();
-  const online = await connect();
-  const released = await watch(online.peer, target);
-  expect(released.owner).toMatchObject({ state: "conversation", canResume: true });
-
-  // The holder now admits the spawn frame it received before the reconcile.
-  holder.failSpawnBeforeAdmission = false;
-  expect(await holder.spawn(holder.spawnSpecs[0]!)).toMatchObject({ terminalId, lifecycle: "running" });
-  for (let i = 0; i < 200 && holder.terms.get(terminalId)?.lifecycle !== "exited"; i++) await Bun.sleep(5);
-  expect(holder.terms.get(terminalId)?.lifecycle).toBe("exited");
-
-  const after = await watch(online.peer, target);
-  expect(after.owner).toMatchObject({ state: "conversation", canResume: true });
-  const retry = command("chat.send", { effort: "default", ...target, generation: after.generation, text: "Continue" });
-  expect(await online.peer.command({ ...retry, serverLaunchId: online.welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect((await nextQuery(1)).options.resume).toBe(native);
-});
-
-test("an unconfirmed terminal stop keeps the composer blocked until a matching exit", async () => {
-  const { peer, send, target, welcome } = await create();
-  await peer.command(send());
-  const query = await nextQuery();
-  const echoed = (await query.nextPrompt())!;
-  query.init();
-  query.echo(echoed);
-  query.result();
-  const idle = await view(peer, (frame) => frame.turn?.outcome === "completed");
-  fake.save(query.options.sessionId!, root, []);
-  const toTerminal = command("chat.open_terminal", { ...target, generation: idle.generation, grid: { cols: 80, rows: 24 } });
-  expect(await peer.command({ ...toTerminal, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  const terminal = await view(peer, (frame) => frame.owner?.state === "terminal");
-  const identity = { terminalId: terminal.owner!.terminalId!, holderEpoch: terminal.owner!.holderEpoch! };
-  const back = command("chat.return", { ...target, generation: terminal.generation, ...identity });
-  holder.failStopBeforeExit = true;
-  expect(await peer.command({ ...back, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect(await settle(peer, back.commandId)).toMatchObject({ status: "outcome_unknown" });
-  const uncertain = await view(peer, (frame) => frame.owner?.state === "uncertain");
-  const retry = command("chat.send", { effort: "default", ...target, generation: uncertain.generation, text: "Blocked" });
-  expect(await peer.command({ ...retry, serverLaunchId: welcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
-  holder.failStopBeforeExit = false;
-  await holder.resize(identity, { cols: 81, rows: 24 });
-  const reconciled = await view(peer, (frame) => frame.owner?.state === "terminal");
-  const retryStop = command("chat.return", { ...target, generation: reconciled.generation, ...identity });
-  expect(await peer.command({ ...retryStop, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect(await settle(peer, retryStop.commandId)).toMatchObject({ status: "applied" });
-  expect(await view(peer, (frame) => frame.owner?.state === "conversation" && frame.state === "ready"))
-    .toMatchObject({ owner: { state: "conversation" } });
 });
 
 test("pages behind a stable saved anchor and reports a gap if that anchor changed", async () => {
@@ -4366,7 +3980,7 @@ test("denies approval requests and explains where to continue", async () => {
   });
   expect(decision).toMatchObject({ behavior: "deny" });
   expect((await view(peer, (frame) => frame.entries.some((entry) => entry.role === "notice"))).entries.at(-1)?.text)
-    .toBe("Approving tools is unavailable in the app. Open terminal starts a project shell.");
+    .toBe("This mode cannot approve the tool. Ask the user to switch this chat to Full access.");
 });
 
 test("an idle query is closed after five minutes and a failed stream releases its slot", async () => {
@@ -4503,10 +4117,7 @@ test.each([
   await start();
   const { peer: next, welcome, rows } = await connect();
   expect(inspectStatus(rows)).toMatchObject({ status: { value: "unknown", reason: "failed" } });
-  const loaded = await watch(next, target);
-  const recovered = loaded.owner?.canResume === undefined
-    ? await view(next, (frame) => frame.watchId === loaded.watchId && frame.owner?.canResume !== undefined)
-    : loaded;
+  const recovered = await watch(next, target);
   expect(recovered).toMatchObject({
     state: "error", message: notice,
     entries: hasConversation ? [expect.objectContaining({ text: "Saved history" })] : [],
@@ -4517,42 +4128,6 @@ test.each([
   expect(await next.command({ ...retry, serverLaunchId: welcome.serverLaunchId }))
     .toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
   expect(fake.queries).toHaveLength(1);
-
-  const handoff = command("chat.open_terminal", { ...target, generation: recovered.generation, grid: { cols: 80, rows: 24 } });
-  const receipt = await next.command({ ...handoff, serverLaunchId: welcome.serverLaunchId });
-  expect(recovered.owner?.canResume).toBe(hasConversation);
-  if (!hasConversation) {
-    expect(receipt).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-    expect(holder.spawnSpecs).toHaveLength(0);
-    return;
-  }
-  expect(receipt).toMatchObject({ status: "accepted" });
-  expect(await settle(next, handoff.commandId)).toMatchObject({ status: "applied" });
-  expect(holder.spawnSpecs).toEqual([expect.objectContaining({ cwd, argv: ["/fake/claude", "--resume", saved.session_id] })]);
-});
-
-test.each([
-  "Claude unavailable",
-  "workspace temporarily missing",
-] as const)("opening a stopped chat retries an unavailable resume check (%s)", async (unavailable) => {
-  const { peer, welcome, send, query, target } = await warmChat();
-  const nativeId = query.options.sessionId!;
-  const stop = await peer.command(send("Stop this session"));
-  await query.nextPrompt();
-  const moved = `${root}-moved`;
-  if (unavailable === "Claude unavailable") fake.sdkAvailable = false;
-  else await rename(root, moved);
-  query.emit({ type: "system", subtype: "init", cwd: root, session_id: crypto.randomUUID() });
-  const stopped = await view(peer, (frame) => frame.turn?.id === stop.result?.turnId && frame.state === "error" &&
-    frame.owner?.canResume === false);
-  expect(holder.spawnSpecs).toHaveLength(0);
-
-  if (unavailable === "Claude unavailable") fake.sdkAvailable = true;
-  else await rename(moved, root);
-  const handoff = command("chat.open_terminal", { ...target, generation: stopped.generation, grid: { cols: 80, rows: 24 } });
-  expect(await peer.command({ ...handoff, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-  expect(holder.spawnSpecs).toEqual([expect.objectContaining({ cwd: root, argv: ["/fake/claude", "--resume", nativeId] })]);
 });
 
 test("stops an initialized binding when a later frame changes session id", async () => {
@@ -4591,18 +4166,13 @@ function savedBinding(agentId: string) {
 }
 
 test("a conversation reset frame stops the old binding with a specific notice, even without a changed-ID frame", async () => {
-  const { peer, welcome: originalWelcome, send, query, target } = await warmChat();
+  const { peer, send, query, target } = await warmChat();
   const active = await peer.command(send("Trigger a reset"));
   const prompt = (await query.nextPrompt())!;
   query.echo(prompt);
   query.emit({ type: "conversation_reset", trigger: "fresh_session", new_conversation_id: crypto.randomUUID() });
-  const stopped = await view(peer, (frame) => frame.turn?.id === active.result?.turnId && frame.turn?.outcome === "failed" &&
-    frame.owner?.canResume !== undefined);
-  expect(stopped).toMatchObject({ state: "error", message: RESET_NOTICE, owner: { canResume: false } });
-  const handoff = command("chat.open_terminal", { ...target, generation: stopped.generation, grid: { cols: 80, rows: 24 } });
-  expect(await peer.command({ ...handoff, serverLaunchId: originalWelcome.serverLaunchId }))
-    .toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-  expect(holder.spawnSpecs).toHaveLength(0);
+  const stopped = await view(peer, (frame) => frame.turn?.id === active.result?.turnId && frame.turn?.outcome === "failed");
+  expect(stopped).toMatchObject({ state: "error", message: RESET_NOTICE });
   expect(query.closed).toBe(true);
   expect(savedBinding(target.agentId)).toMatchObject({ native_id: query.options.sessionId, delivered: 1, stopped: 1 });
   const current = await watch(peer, target);
@@ -4613,7 +4183,7 @@ test("a conversation reset frame stops the old binding with a specific notice, e
   await launch.stop();
   await start();
   const { peer: next } = await connect();
-  expect(await watch(next, target)).toMatchObject({ state: "error", message: RESET_NOTICE, owner: { canResume: false } });
+  expect(await watch(next, target)).toMatchObject({ state: "error", message: RESET_NOTICE });
 
   await launch.stop();
   fake.sdkAvailable = false;
@@ -5069,65 +4639,51 @@ function missing(query: FakeQuery, id = query.options.resume!, diagnosticId = id
   query.error();
 }
 
-for (const close of ["restart", "open terminal"] as const) {
-  test(`a first blocked prompt heals on the next send after ${close}`, async () => {
-    const { peer, send, target, welcome } = await create();
-    const blocked = send("Blocked first");
-    await peer.command(blocked);
-    const first = await nextQuery();
-    await first.nextPrompt();
-    first.emit(lifecycle(blocked.commandId, "started"));
-    first.init();
-    first.emit(blockedByHook("scratch rejected"));
-    first.result();
-    const done = await expectNotSent(peer, blocked.commandId, `${NOT_SENT} Reason: scratch rejected`);
-    const id = first.options.sessionId!;
-    // Claude reserves the ID after the blocked prompt, even if the SDK does not list its transcript.
-    let activePeer = peer;
-    let activeLaunch = welcome.serverLaunchId;
-    let ready: View;
-    if (close === "restart") {
-      await launch.stop();
-      await start();
-      const connection = await connect();
-      activePeer = connection.peer;
-      activeLaunch = connection.welcome.serverLaunchId;
-      ready = await watch(activePeer, target);
-    } else {
-      const handoff = command("chat.open_terminal", { ...target, generation: done.generation, grid: { cols: 80, rows: 24 } });
-      await peer.command({ ...handoff, serverLaunchId: activeLaunch });
-      expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
-      expect(holder.spawnCalls).toHaveLength(0);
-      ready = await view(peer, (frame) => frame.generation !== done.generation && frame.owner?.state === "conversation");
-    }
-    const next = command("chat.send", { effort: "default", ...target, generation: ready.generation, text: "Next" });
-    expect(await activePeer.command({ ...next, serverLaunchId: activeLaunch })).toMatchObject({ status: "accepted" });
-    const retry = await nextQuery(1);
-    expect(retry.options.sessionId).toBe(id);
-    await retry.nextPrompt();
-    occupied(retry);
-    const resume = await nextQuery(2);
-    expect(resume.options.resume).toBe(id);
-    const prompt = (await resume.nextPrompt())!;
-    expect(prompt).toMatchObject({ uuid: next.commandId, session_id: id, message: { content: "Next" } });
-    resume.init();
-    resume.echo(prompt);
-    resume.final("reply", { type: "text", text: "Recovered" });
-    resume.result();
-    expect(await settle(activePeer, next.commandId)).toMatchObject({ status: "applied" });
-    const completed = await view(activePeer, (frame) => frame.turn?.outcome === "completed");
-    expect(completed.entries.filter(({ text }) => text === "Next")).toHaveLength(1);
-    expect(await activePeer.command({ ...blocked, requestId: crypto.randomUUID(), serverLaunchId: activeLaunch }))
-      .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
-    await launch.stop();
-    const store = new StateStore(dir);
-    try {
-      expect(store.conversations.get(target.agentId)).toMatchObject({ nativeId: id, delivered: 1 });
-    } finally {
-      store.close();
-    }
-  });
-}
+test("a first blocked prompt heals on the next send after restart", async () => {
+  const { peer, send, target } = await create();
+  const blocked = send("Blocked first");
+  await peer.command(blocked);
+  const first = await nextQuery();
+  await first.nextPrompt();
+  first.emit(lifecycle(blocked.commandId, "started"));
+  first.init();
+  first.emit(blockedByHook("scratch rejected"));
+  first.result();
+  await expectNotSent(peer, blocked.commandId, `${NOT_SENT} Reason: scratch rejected`);
+  const id = first.options.sessionId!;
+  // Claude reserves the ID after the blocked prompt, even if the SDK does not list its transcript.
+  await launch.stop();
+  await start();
+  const { peer: activePeer, welcome } = await connect();
+  const activeLaunch = welcome.serverLaunchId;
+  const ready = await watch(activePeer, target);
+  const next = command("chat.send", { effort: "default", ...target, generation: ready.generation, text: "Next" });
+  expect(await activePeer.command({ ...next, serverLaunchId: activeLaunch })).toMatchObject({ status: "accepted" });
+  const retry = await nextQuery(1);
+  expect(retry.options.sessionId).toBe(id);
+  await retry.nextPrompt();
+  occupied(retry);
+  const resume = await nextQuery(2);
+  expect(resume.options.resume).toBe(id);
+  const prompt = (await resume.nextPrompt())!;
+  expect(prompt).toMatchObject({ uuid: next.commandId, session_id: id, message: { content: "Next" } });
+  resume.init();
+  resume.echo(prompt);
+  resume.final("reply", { type: "text", text: "Recovered" });
+  resume.result();
+  expect(await settle(activePeer, next.commandId)).toMatchObject({ status: "applied" });
+  const completed = await view(activePeer, (frame) => frame.turn?.outcome === "completed");
+  expect(completed.entries.filter(({ text }) => text === "Next")).toHaveLength(1);
+  expect(await activePeer.command({ ...blocked, requestId: crypto.randomUUID(), serverLaunchId: activeLaunch }))
+    .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  await launch.stop();
+  const store = new StateStore(dir);
+  try {
+    expect(store.conversations.get(target.agentId)).toMatchObject({ nativeId: id, delivered: 1 });
+  } finally {
+    store.close();
+  }
+});
 
 test("an existing failed chat with an unresumable metadata-only transcript takes a fresh native ID", async () => {
   const { peer, send, target, ready } = await create();
@@ -7456,7 +7012,7 @@ test("a binding stopped while armed clears the saved fresh intent", async () => 
   expect(savedBinding(target.agentId)).toMatchObject({ stopped: 1, fresh_intent_id: null });
 });
 
-test("warm fresh rotation retains stable rows and archives and scopes terminal handoff", async () => {
+test("warm fresh rotation retains stable rows and archives across restart", async () => {
   const { peer, query, idle, welcome, target } = await warmChat();
   const oldNative = query.options.sessionId!;
   const old = seedFreshHistory(oldNative, 150, "old ");
@@ -7465,15 +7021,10 @@ test("warm fresh rotation retains stable rows and archives and scopes terminal h
   expect(await peer.command(freshAction(welcome, idle))).toMatchObject({ status: "applied" });
   const armed = await view(peer, (frame) => !!frame.freshIntentId);
   expect(armed.context).toEqual(idle.context);
-  expect(armed.owner?.canResume).toBe(false);
   expect(await earlier.command(freshSend(welcome, idle, "draft from before arming"))).toMatchObject({ code: "STALE_FRESH_INTENT" });
   for (const alias of ["/clear", "/reset", "/new"]) {
     expect(await peer.command(freshSend(welcome, armed, alias + " extra"))).toMatchObject({ code: "CHAT_CLEAR_ARGUMENTS" });
   }
-  const open = (current: View) => ({ ...command("chat.open_terminal", {
-    ...target, generation: current.generation, grid: { cols: 80, rows: 24 },
-  }), serverLaunchId: welcome.serverLaunchId });
-  expect(await peer.command(open(armed))).toMatchObject({ code: "CHAT_FRESH_ARMED" });
   const next = freshSend(welcome, armed);
   expect(await peer.command(next)).toMatchObject({ status: "accepted" });
   const fresh = await nextQuery(1);
@@ -7483,7 +7034,6 @@ test("warm fresh rotation retains stable rows and archives and scopes terminal h
   expect(fresh.options.resume).toBeUndefined();
   const pending = await view(peer, frame => frame.entries.some(({ role }) => role === "session_boundary"));
   expect(pending.context).toBeUndefined();
-  expect(pending.owner?.canResume).toBe(false);
   const prompt = (await fresh.nextPrompt())!;
   expect(prompt.message.content).toBe("/synthetic:plugin");
   fresh.init();
@@ -7499,17 +7049,6 @@ test("warm fresh rotation retains stable rows and archives and scopes terminal h
   const page = await freshPage(peer, done);
   expect(page.entries.some(({ text }) => text === "old 30")).toBe(true);
 
-  const handoff = open(done);
-  expect(await peer.command(handoff)).toMatchObject({ status: "accepted" });
-  expect(await settle(peer, handoff.commandId)).toMatchObject({ status: "applied" });
-  const terminal = await view(peer, frame => frame.owner?.state === "terminal");
-  expect(holder.spawnSpecs.at(-1)?.argv).toEqual(["/fake/claude", "--resume", native]);
-  expect(await peer.command(freshAction(welcome, terminal))).toMatchObject({ code: "SESSION_BUSY" });
-  expect(await peer.command(freshSend(welcome, terminal, "while in terminal"))).toMatchObject({ code: "SESSION_BUSY" });
-  const back = { ...command("chat.return", { ...target, generation: terminal.generation,
-    terminalId: terminal.owner!.terminalId!, holderEpoch: terminal.owner!.holderEpoch! }), serverLaunchId: welcome.serverLaunchId };
-  expect(await peer.command(back)).toMatchObject({ status: "accepted" });
-  expect(await settle(peer, back.commandId)).toMatchObject({ status: "applied" });
   await launch.stop();
   await start();
   const restored = await watch((await connect()).peer, target);

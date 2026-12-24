@@ -132,7 +132,7 @@ export function fallback(
     ...(facts && { facts }),
     ...(unknownFields?.length && { unknownFields: unknownFields.map(({ source, name }) => ({ source, name })) }),
     ...(moreUnknownFields && { moreUnknownFields }),
-    ...(excerpt && { excerpt }), actions: ["deny", "open_terminal"] };
+    ...(excerpt && { excerpt }), actions: ["deny"] };
 }
 
 export function approvalForBudget(body: ApprovalBody, fits: (body: ApprovalBody) => boolean, excerpt?: string) {

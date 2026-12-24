@@ -46,7 +46,7 @@ const props = defineProps<{
   lane?: boolean;
   projectRoot?: string;
 }>();
-const emit = defineEmits<{ openTerminal: []; openCommandTerminal: []; openLane: [sessionId: string] }>();
+const emit = defineEmits<{ openLane: [sessionId: string] }>();
 const view = toRef(props, "view");
 const leadHintNow = computed(() => leadHint(view.value?.sessionId));
 // A lane's report can be the message that tells Claude, so nothing was sent from here.
@@ -127,8 +127,7 @@ const canCompose = computed(() => props.live && !props.readOnly && !freshPending
   canUseConversation.value && view.value?.interrupt !== "stopping" && props.draft.feedback !== "sending");
 const approvalCard = ref<InstanceType<typeof ApprovalCard>>();
 const canDecide = computed(() => props.live && !props.readOnly && !interruptPending.value &&
-  view.value?.state === "ready" && view.value.interrupt !== "stopping" &&
-  (!view.value.owner || view.value.owner.state === "conversation"));
+  view.value?.state === "ready" && view.value.interrupt !== "stopping");
 const {
   current: pendingApproval, notice: approvalNotice, error: approvalError, fileText: approvalText,
   fileComplete: approvalComplete, readError: approvalReadError, unitsRead: approvalUnits,
@@ -363,7 +362,7 @@ const agentName = computed(() => props.codex ? "Codex" : "Claude");
 const queueRefusal = computed((): Partial<Record<string, string>> => ({
   CAPACITY: "The queue is full. Remove a message or wait for this reply.",
   SESSION_BUSY: "This chat cannot take queued messages right now. Your draft was kept.",
-  CHAT_COMMAND_TERMINAL: "This command needs the terminal. Your draft was kept.",
+  CHAT_COMMAND_TERMINAL: "This command is available in the command-line app. Your draft was kept.",
   UNAVAILABLE: `${agentName.value} is unavailable. Your draft was kept.`,
   STALE_REQUEST: `${agentName.value} has finished this reply. Your draft was kept; press Enter to send it.`,
 }));
@@ -887,7 +886,7 @@ async function changeFreshContext(action: "arm" | "cancel", clearDraft = false) 
         }
       }
     } else if (receipt.code === "SESSION_BUSY") {
-      freshFeedback.value = "Wait for the current reply or terminal handoff to finish.";
+      freshFeedback.value = "Wait for the current reply to finish.";
     } else if (receipt.code === "STALE_FRESH_INTENT") {
       freshFeedback.value = "The fresh session selection changed.";
     } else {
@@ -1032,7 +1031,7 @@ function keydown(event: KeyboardEvent) {
   if (!repeat) enter();
 }
 // What a Codex chat's / menu says, and why it refuses /clear and the other commands.
-const CODEX_COMMANDS = "Codex commands run in Open terminal.";
+const CODEX_COMMANDS = "Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.";
 const commandRefusal = ref<{ text: string; treatment: NonNullable<ReturnType<typeof slashCommandTreatment>> }>();
 const visibleRefusal = computed(() => commandRefusal.value?.text === props.draft.text ? commandRefusal.value : undefined);
 const commandEnabled = computed(() => canCompose.value && !props.draft.composing && !voice.active.value);
@@ -1057,9 +1056,11 @@ const commandStatus = computed(() => {
   <section ref="conversation" class="conversation" aria-label="Conversation" tabindex="-1">
     <h3 class="sr-only">Conversation</h3>
     <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
-      <span>Claude Code is signed out. Run <code>claude auth login</code> in your terminal, then send your message.
-        <a href="https://code.claude.com/docs/en/cli-reference#cli-commands" target="_blank" rel="noopener noreferrer">Claude Code sign-in instructions</a>
-      </span>
+      {{ codex ? 'Codex is signed out.' : 'Claude Code is signed out.' }}
+      Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell, then send your message.
+    </p>
+    <p v-if="view?.legacyTerminal === 'restored'" class="conversation-banner" role="status">
+      This chat was in its terminal. It is back here, with everything that was said there.
     </p>
     <p v-if="view?.state === 'error'" class="conversation-banner conversation-error" role="alert">
       {{ view.message }}
@@ -1145,7 +1146,7 @@ const commandStatus = computed(() => {
     <ApprovalCard v-else-if="pendingApproval" :key="pendingApproval.key" ref="approvalCard" class="conversation-question"
       :request="pendingApproval.request" :disabled="!canDecide" :sending="approvalSending" :file-text="approvalText"
       :file-complete="approvalComplete" :units-read="approvalUnits" :read-error="approvalReadError" :error="approvalError"
-      @decide="decide" @retry="retryApprovalRead" @open-terminal="canDecide && emit('openTerminal')" />
+      @decide="decide" @retry="retryApprovalRead" />
     </Transition>
     <p v-if="approvalNotice || waitingApproval" class="conversation-question question-notice" role="status">
       {{ approvalNotice || approvalWaitingElsewhere }}
@@ -1175,8 +1176,6 @@ const commandStatus = computed(() => {
       </div>
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
         :disabled="!live || readOnly || freshPending" @click="changeFreshContext('arm')">Start a fresh session</button>
-      <button v-if="stopped && view?.state === 'error' && view.owner?.canResume" class="chats-ghost composer-recovery-action" type="button"
-        :disabled="!live || readOnly" @click="emit('openTerminal')">Continue in terminal</button>
       <p v-if="freshFeedback" class="composer-refusal" role="status">{{ freshFeedback }}</p>
       <div v-if="codex && trigger && !commandComposing && !visibleRefusal" class="command-menu">
         <p role="status" class="command-status">{{ CODEX_COMMANDS }}</p>
@@ -1223,8 +1222,7 @@ const commandStatus = computed(() => {
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">
-        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Use Commands for available chat commands. Claude’s full help is in the terminal.' : 'This command needs the terminal. Your draft was kept.' }}
-        <button class="chats-ghost" type="button" :disabled="!!view?.freshIntentId" @click="emit('openCommandTerminal')">Open terminal</button>
+        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Use Commands for available chat commands.' : 'This command is available in the command-line app. Your draft was kept.' }}
       </p>
       <p v-if="voiceMessage" class="composer-message" :role="voice.active.value ? undefined : 'status'">{{ voiceMessage }}</p>
       <p v-if="voice.preview.value" class="composer-message conversation-voice-preview">{{ voice.preview.value }}</p>
@@ -1251,7 +1249,6 @@ const commandStatus = computed(() => {
           class="composer-message" role="status" :data-feedback="draft.feedback">
           {{ draft.rejection ? rejectedSend[draft.rejection] : feedback[draft.feedback] }}
         </span>
-        <span v-else-if="readOnly" class="composer-message" role="status">Conversation is read-only during the terminal handoff.</span>
         <span v-else-if="!live" class="composer-message" role="status">Waiting for the server…</span>
         <span v-else-if="!answerFeedback && !activityPhase && !stopped" class="composer-message composer-hint">Shift+Enter for a new line</span>
         <button v-if="canRetry && !confirmRetry" class="chats-ghost" type="button" @click="offerRetry">Retry send</button>
@@ -1348,7 +1345,6 @@ const commandStatus = computed(() => {
 .conversation-banner[data-turn="failed"], .conversation-error { color: var(--red); }
 .conversation-banner svg { flex: none; }
 .sign-in-banner, .conversation-error { width: min(calc(100% - 32px), var(--chat-column)); font-size: var(--chats-text-small); }
-.sign-in-banner a { color: var(--link); text-decoration: underline; }
 .conversation-session-boundary {
   display: flex;
   align-items: center;
