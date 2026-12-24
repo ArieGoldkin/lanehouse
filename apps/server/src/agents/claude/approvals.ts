@@ -8,15 +8,16 @@ import {
 import type { PlanFile } from "./plan-file.ts";
 
 export const APPROVAL_BYTES = 8 * 1024;
+export const APPROVAL_QUEUE_FULL = "Tool declined because the approval queue is full.";
 const FILE_UNITS = 128 * 1024;
 const AGENT_DESCRIPTION_UNITS = 80;
-export const TOOL_DECLINED = "The user declined this tool call.";
+const TOOL_DECLINED = "The user declined this tool call.";
 export const APPROVAL_ENDED = "The tool approval ended before the user answered.";
 export const PLAN_EXIT_TOOL = "ExitPlanMode";
 const NETWORK_TOOL = "SandboxNetworkAccess";
 
 type BodyField = ChatApprovalPage["field"];
-type FileBody = Partial<Record<BodyField, string>>;
+type FileBody = Partial<Record<Exclude<BodyField, "command">, string>> & { command?: Buffer };
 type Review = Extract<ChatApprovalRequest, { reviewable: true }>;
 type Fallback = Extract<ChatApprovalRequest, { reviewable: false }>;
 type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent" | "facts">;
@@ -137,16 +138,27 @@ export function fallback(
 
 export function approvalForBudget(body: ApprovalBody, fits: (body: ApprovalBody) => boolean, excerpt?: string) {
   if (fits(body)) return body;
-  const full = fallback(body, "too_large", excerpt);
+  const cause = body.reviewable ? "too_large" : body.cause;
+  const full = fallback(body, cause, excerpt);
   if (fits(full)) return full;
   const names = full.unknownFields ?? [];
   for (let count = names.length; count >= 0; count--) {
     const compact = fallback({ tool: full.tool, unknownFields: names.slice(0, count),
-      ...((full.moreUnknownFields || count < names.length) && { moreUnknownFields: true }) }, "too_large");
+      ...((full.moreUnknownFields || count < names.length) && { moreUnknownFields: true }) }, cause);
     if (fits(compact)) return compact;
   }
-  const minimal = fallback({ tool: full.tool }, "too_large");
+  const minimal = fallback({ tool: full.tool }, cause);
   if (fits(minimal)) return minimal;
+}
+
+export function approvalDenial(body: ApprovalBody, planFeedback?: string) {
+  if (body.reviewable) return planFeedback ? `${TOOL_DECLINED} ${planFeedback}` : TOOL_DECLINED;
+  const reason = body.cause === "too_large" ? "The request is too long to review."
+    : body.cause === "unsafe_characters" ? "The request contains characters that cannot be shown."
+    : "The tool or its input could not be reviewed.";
+  const advice = body.tool === "Bash" && (body.cause === "too_large" || body.cause === "unsafe_characters")
+    ? " Use smaller steps or write the text to a file with your file tool." : "";
+  return `${TOOL_DECLINED} ${reason}${advice}`;
 }
 
 function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<string, unknown>,
@@ -245,18 +257,27 @@ function review(tool: string, input: Record<string, unknown>, planFile?: PlanFil
     return { summary: { kind: "plan", plan: filePart(plan) }, file: { plan } };
   }
 
-  if (tool === "Bash" || tool === "WebFetch") {
-    const { command, description, timeout, run_in_background, dangerouslyDisableSandbox, url, prompt, offset } = input;
-    const longFields = tool === "Bash" ? [command] : [url, prompt];
-    if (longFields.some((value) => typeof value === "string" && value.length > 4096)) return "too_large";
-    const textFields = tool === "Bash" ? [command, description] : [url, prompt];
-    const checked = v.safeParse(ChatApprovalSummarySchema, tool === "Bash"
-      ? { kind: "command", command, description, timeoutMs: timeout, background: run_in_background,
-        sandboxDisabled: dangerouslyDisableSandbox }
-      : { kind: "url", url, prompt, offset });
-    if (!checked.success || !textFields.every((value) => safeOptional(value, 4096)) ||
-        (checked.output.kind === "command" && !checked.output.command.trim()) ||
-        (checked.output.kind === "url" && !httpUrl(checked.output.url))) return "unsupported_input";
+  if (tool === "Bash") {
+    const { command, description, timeout, run_in_background, dangerouslyDisableSandbox } = input;
+    if (typeof command !== "string") return "unsupported_input";
+    if (command.length > CHAT_APPROVAL_FILE_BYTES || Buffer.byteLength(command) > CHAT_APPROVAL_FILE_BYTES) return "too_large";
+    if (!safeOptional(command, CHAT_APPROVAL_FILE_BYTES)) return "unsafe_characters";
+    if (!command.trim() || !safeOptional(description, 512)) return "unsupported_input";
+    // Page commands that would take more than half the card budget when sent inline.
+    const inline = Buffer.byteLength(JSON.stringify(command)) <= APPROVAL_BYTES / 2;
+    const checked = v.safeParse(ChatApprovalSummarySchema, { kind: "command",
+      command: inline ? command : filePart(command), description, timeoutMs: timeout,
+      background: run_in_background, sandboxDisabled: dangerouslyDisableSandbox });
+    if (!checked.success) return "unsupported_input";
+    // Retain one UTF-8 copy so a command fills the same memory budget as a file, even with mixed text.
+    return { summary: checked.output, ...(!inline && { file: { command: Buffer.from(command) } }) };
+  }
+  if (tool === "WebFetch") {
+    const { url, prompt, offset } = input;
+    if ([url, prompt].some((value) => typeof value === "string" && value.length > 4096)) return "too_large";
+    const checked = v.safeParse(ChatApprovalSummarySchema, { kind: "url", url, prompt, offset });
+    if (!checked.success || typeof url !== "string" || !httpUrl(url) ||
+        ![url, prompt].every((value) => safeOptional(value, 4096))) return "unsupported_input";
     return { summary: checked.output };
   }
 
@@ -296,7 +317,7 @@ function httpUrl(text: string) {
 }
 
 function fileInvalid(parts: string[]): ReviewCause | undefined {
-  // Across four asks and eight live children, file-body data is bounded by 8 MiB
+  // Across four asks and eight live children, paged data is bounded by 8 MiB
   // at two bytes per UTF-16 unit. The SDK has already parsed the incoming strings.
   if (parts.reduce((size, part) => size + part.length, 0) > FILE_UNITS ||
       parts.reduce((size, part) => size + Buffer.byteLength(part), 0) > CHAT_APPROVAL_FILE_BYTES) return "too_large";
@@ -356,7 +377,7 @@ export function approvalRow(tool: string, input: Record<string, unknown>, state:
 }
 
 export function approvalPageText(file: FileBody | undefined, field: BodyField, offset: number) {
-  const value = file?.[field];
+  const value = field === "command" ? file?.command?.toString("utf8") : file?.[field];
   if (value === undefined || offset > value.length || boundary(value, offset) !== offset) return;
   const end = boundary(value, Math.min(value.length, offset + CHAT_APPROVAL_PAGE_UNITS));
   return { text: value.slice(offset, end), ...(end < value.length && { nextOffset: end }) };

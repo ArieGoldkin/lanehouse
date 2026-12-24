@@ -5549,6 +5549,16 @@ test("file approval requires complete matching pages for both Edit fields and re
   expect(card.querySelector(".approval-text strong")).toBeNull();
 });
 
+test.each([20, 21])("the command card warns about %i blank lines only above the threshold", async (count) => {
+  const { host, update } = protocolRoom();
+  const command = "# Review\r\n" + " \t\r\n".repeat(count);
+  await update(approvalView(approvalRequest({ summary: { kind: "command", command } })));
+  const footer = host.querySelector(".approval-footer")!;
+  if (count > 20) expect(footer.textContent).toContain(`Contains ${count} blank lines in a row.`);
+  else expect(footer.textContent).not.toContain("blank lines");
+  expect(allowOnce(host).disabled).toBe(false);
+});
+
 test("a ready room opts sends into approvals", async () => {
   const { host, runtime } = protocolRoom();
   const send = mock((_args: Parameters<ClientRuntime["sendChat"]>[0]) =>
