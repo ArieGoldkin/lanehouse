@@ -11,8 +11,9 @@ import { guardClick, type RowGuard } from "./row-moves.ts";
 // The first screen. What needs you, from every project, then what works on its own, then what is done.
 const props = defineProps<{
   chats: Chat[]; guard: RowGuard; available: boolean; activity: ReadonlyMap<string, ChatActivity>; readActivityNow: () => number;
+  pushLabel?: (chat: Chat) => string | undefined;
 }>();
-const emit = defineEmits<{ open: [id: string]; answer: [chat: Chat]; list: [] }>();
+const emit = defineEmits<{ open: [id: string]; answer: [chat: Chat]; list: []; push: [chat: Chat, origin: HTMLElement] }>();
 
 const groups = computed(() => arrangeChats(props.chats).groups);
 const headline = computed(() => {
@@ -69,6 +70,8 @@ function follow(event: MouseEvent, go: () => void) {
             </a>
             <button v-if="pendingRequest(chat)" class="home-answer" type="button" :disabled="!available"
               :aria-label="`Answer ${chat.title}`" @click="emit('answer', chat)">Answer</button>
+            <button v-else-if="pushLabel?.(chat)" class="home-answer" type="button" aria-haspopup="dialog"
+              @click="emit('push', chat, $event.currentTarget as HTMLElement)">{{ pushLabel(chat) }}</button>
           </li>
         </ul>
       </section>

@@ -14,8 +14,8 @@ const view = (queue: unknown) => ({
   status: { value: "working", source: "protocol", observedAt: at }, entries: [], truncated: false, queue,
 });
 
-test("protocol 36: the queue came in 22, close-by-click takes 23, 24 makes a send, a queued message, a Resume and a recovered answer carry their effort, 25 adds the lane entity, 26 lets a chat profile be unavailable, a row approval be automatic and the chat profiles be sent again when they change, 27 adds the Start a lane card, 28 adds a draft's name and the report a chat entry is, 29 lets the Start a lane card name its lane, 30 names a context reading's model and lets a card send effort default, 31 adds a paused queue and a lane's commit to the activity frame, 32 adds worktree.changes, 33 adds unknown approval fields and the compatibility notice, 34 adds the review of a chat's changes, and 36 adds chat and lane access choices and network approvals", () => {
-  expect(PROTOCOL_VERSION).toBe(36);
+test("protocol 37: the queue came in 22, close-by-click takes 23, 24 makes a send, a queued message, a Resume and a recovered answer carry their effort, 25 adds the lane entity, 26 lets a chat profile be unavailable, a row approval be automatic and the chat profiles be sent again when they change, 27 adds the Start a lane card, 28 adds a draft's name and the report a chat entry is, 29 lets the Start a lane card name its lane, 30 names a context reading's model and lets a card send effort default, 31 adds a paused queue and a lane's commit to the activity frame, 32 adds worktree.changes, 33 adds unknown approval fields and the compatibility notice, 34 adds the review of a chat's changes, 36 adds chat and lane access choices and network approvals, and 37 adds browser-only lane pushes and request links", () => {
+  expect(PROTOCOL_VERSION).toBe(37);
 });
 
 test("queue commands carry a chat target and nothing more than they need", () => {

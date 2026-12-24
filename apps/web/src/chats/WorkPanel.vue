@@ -9,8 +9,8 @@ import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 // The work panel beside a lane's chat; on a phone it has the chat's place. It is there at once, and git
 // fills it in. File names come from the lane: they are plain text here, already made visible by the server.
 // `named`: in a split, which of the two chats this is about.
-const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?: boolean }>();
-const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string] }>();
+const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?: boolean; pushLabel?: string }>();
+const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string]; push: [chat: Chat, origin: HTMLElement] }>();
 const panel = ref<HTMLElement>();
 const reviewButton = ref<HTMLButtonElement>();
 function focusReview(path?: string, index?: number) {
@@ -99,6 +99,8 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
       </template>
       <button v-if="data?.list.length || kept" ref="reviewButton" class="chats-ghost again" type="button" :disabled="!live"
         @click="emit('review')">Review changes{{ kept ? " · " + kept + (kept === 1 ? " comment" : " comments") : "" }}</button>
+      <button v-if="pushLabel" class="chats-ghost again" type="button" aria-haspopup="dialog"
+        @click="emit('push', chat, $event.currentTarget as HTMLElement)">{{ pushLabel }}</button>
       <template v-if="data">
         <section v-for="group in groups" :key="group.label" :aria-label="group.label">
           <h4>{{ group.label }}</h4>

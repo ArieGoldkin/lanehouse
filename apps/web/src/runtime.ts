@@ -4,7 +4,7 @@ import {
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
   type ChatPeekView, type ChatProfile, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
-  type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
+  type PushRequest, type PushResponse, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { safeParse } from "valibot";
 import { Roster } from "./roster.ts";
@@ -46,6 +46,7 @@ type Dependencies = {
 type CommandInput = Command extends infer Frame
   ? Frame extends Command ? Pick<Frame, "op" | "args"> : never
   : never;
+type PushInput = PushRequest extends infer Frame ? Frame extends PushRequest ? Omit<Frame, "type" | "requestId"> : never : never;
 type Request = { commandId: string; finish: (result: CommandAck | Error) => void };
 type TerminalListener = {
   frame: (frame: TerminalFrame | ArrayBuffer, send: (message: ClientMessage) => void) => void | Promise<void>;
@@ -101,6 +102,7 @@ export class ClientRuntime {
   private readonly gitProbes = new Map<string, (result?: GitProbe) => void>();
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
+  private readonly pushReads = new Map<string, (result?: PushResponse) => void>();
   private peek?: PeekListener;
   private chatProfiles?: ChatProfile[];
   private cliNotices?: CliCompatibilityNotice[];
@@ -391,6 +393,26 @@ export class ClientRuntime {
 
   readReview(worktreeId: string, view: ReviewViewMode, file?: ReviewSelection): Promise<ReviewResult | undefined> {
     return this.readWorktree(this.reviewReads, { type: "worktree.review", worktreeId, view, ...(file && { file }) });
+  }
+
+  worktreePush(request: PushInput, waiting?: () => void): Promise<PushResponse | undefined> {
+    if (this.state.connection !== "live") return Promise.resolve(undefined);
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (result?: PushResponse) => {
+        if (result?.state === "waiting") return waiting?.();
+        cancel();
+        this.pushReads.delete(requestId);
+        resolve(result);
+      };
+      const cancel = this.schedule(finish, request.action === "preview" ? 20_000 : 195_000);
+      this.pushReads.set(requestId, finish);
+      this.send({ ...request, type: "worktree.push", requestId });
+    });
+  }
+
+  cancelWorktreePush(previewId: string) {
+    if (this.state.connection === "live") this.send({ type: "worktree.push.cancel", previewId });
   }
 
   private readWorktree<T>(reads: Map<string, (result?: T) => void>, request:
@@ -689,6 +711,8 @@ export class ClientRuntime {
         this.reviewReads.get(readId)?.(result);
         return;
       }
+      case "worktree.push.result":
+        return this.pushReads.get(frame.requestId)?.(frame.result);
       case "chat.profiles":
         this.chatProfiles = frame.chatProfiles;
         if (this.state.connection === "live") this.publish("live", this.state.rows);
@@ -787,7 +811,7 @@ export class ClientRuntime {
     this.roster.disconnected();
     this.terminal?.disconnected();
     for (const request of this.requests.values()) request.finish(uncertain());
-    for (const finish of [...this.gitProbes.values(), ...this.changeReads.values(), ...this.reviewReads.values()]) finish();
+    for (const finish of [...this.gitProbes.values(), ...this.changeReads.values(), ...this.reviewReads.values(), ...this.pushReads.values()]) finish();
     socket?.close();
   }
 
