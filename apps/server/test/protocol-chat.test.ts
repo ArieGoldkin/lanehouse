@@ -6233,9 +6233,15 @@ test("twelve working chats refuse the next send before submission and a manual r
   const [first] = await fillChatSlots({ working: 12 });
   const waiting = await create();
   const refused = waiting.send();
-  expect(await waiting.peer.command(refused)).toMatchObject({ status: "accepted" });
-  expect(await settle(waiting.peer, refused.commandId, 2000)).toMatchObject({ status: "rejected", code: "CAPACITY",
-    detail: "12 chats are working. Try again when one is done." });
+  expect(await waiting.peer.command(refused)).toMatchObject({ status: "rejected", code: "CAPACITY",
+    detail: "12 chats are working or waiting for you. Try again when one is done." });
+  expect((await watch(waiting.peer, waiting.target)).turn).toBeUndefined();
+  const fresh = await create();
+  expect(await fresh.peer.command(freshAction(fresh.welcome, fresh.ready))).toMatchObject({ status: "applied" });
+  const armed = await view(fresh.peer, (frame) => !!frame.freshIntentId);
+  expect(await fresh.peer.command(freshSend(fresh.welcome, armed, "Try with a fresh context")))
+    .toMatchObject({ status: "rejected", code: "CAPACITY" });
+  expect((await watch(fresh.peer, fresh.target)).freshIntentId).toBe(armed.freshIntentId);
   expect(fake.queries).toHaveLength(12);
   const idle = fake.queries[0]!;
   idle.result();
@@ -6244,6 +6250,55 @@ test("twelve working chats refuse the next send before submission and a manual r
   expect((await (await nextQuery(12)).nextPrompt())?.message.content).toBe("Try again");
   expect(fake.queries.every((query) => !query.closed)).toBe(true);
 });
+
+test("a fresh context refused on a cold retry keeps the old turn archived", async () => {
+  fake.onProbe = (query) => probeCatalog(query, "ready");
+  await fillChatSlots({ unconfirmed: 5, working: 10 });
+  const chat = await create();
+  await chat.peer.command(chat.send("First turn"));
+  const original = await nextQuery(15);
+  original.init();
+  original.echo((await original.nextPrompt())!);
+  original.result();
+  const done = await view(chat.peer, (frame) => frame.turn?.outcome === "completed");
+  fake.save(original.options.sessionId!, root, []);
+  expect(await chat.peer.command(freshAction(chat.welcome, done))).toMatchObject({ status: "applied" });
+  const armed = await view(chat.peer, (frame) => !!frame.freshIntentId);
+  const send = freshSend(chat.welcome, armed, "New context");
+  expect(await chat.peer.command(send)).toMatchObject({ status: "accepted" });
+  const fresh = await nextQuery(16);
+  await fresh.nextPrompt();
+
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readRealpath = fs.realpath;
+  const verify = spyOn(fs, "realpath").mockImplementation(async (...args) => {
+    if (args[0] === root) {
+      verify.mockRestore();
+      checking.resolve();
+      await release.promise;
+    }
+    return Reflect.apply(readRealpath, fs, args);
+  });
+  try {
+    fresh.options.stderr?.(`Error: Session ID ${fresh.options.sessionId} is already in use.`);
+    fresh.exit();
+    await checking.promise;
+    const other = await create();
+    await other.peer.command(other.send("Claim the process"));
+    expect((await (await nextQuery(17)).nextPrompt())?.message.content).toBe("Claim the process");
+    release.resolve();
+    expect(await settle(chat.peer, send.commandId)).toMatchObject({ status: "rejected", code: "CAPACITY" });
+    expect((await watch(chat.peer, chat.target)).turn).toBeUndefined();
+    expect(savedBinding(chat.target.agentId)).toMatchObject({ native_id: fresh.options.sessionId, command_id: null, outcome: null });
+    using db = new Database(join(dir, "lanehouse.sqlite"), { readonly: true });
+    expect(db.query("SELECT turn_id, outcome FROM protocol_chat_segments WHERE native_id = ?").get(original.options.sessionId!))
+      .toEqual({ turn_id: done.turn!.id, outcome: "completed" });
+  } finally {
+    verify.mockRestore();
+    release.resolve();
+  }
+}, 10_000);
 
 test("provider wakes can use all sixteen live children and the next prompt is refused", async () => {
   const rooms = await fillChatSlots({ background: 4, working: 12 });
@@ -6254,9 +6309,8 @@ test("provider wakes can use all sixteen live children and the next prompt is re
   }
   const waiting = await create();
   const request = waiting.send();
-  await waiting.peer.command(request);
-  expect(await settle(waiting.peer, request.commandId)).toMatchObject({ code: "CAPACITY",
-    detail: "16 chats are working. Try again when one is done." });
+  expect(await waiting.peer.command(request)).toMatchObject({ status: "rejected", code: "CAPACITY",
+    detail: "16 chats are working or waiting for you. Try again when one is done." });
   expect(fake.queries.filter(({ closed }) => !closed)).toHaveLength(16);
 });
 
@@ -6273,13 +6327,18 @@ test("a queued message refused at capacity pauses with the reason and can be res
   query.result();
   const refused = await view(peer, (frame) => !!frame.queue?.paused);
   expect(refused.queue?.items).toEqual([{ id: expect.any(String), preview: "Keep this queued" }]);
-  expect(refused.entries).toContainEqual(expect.objectContaining({ role: "notice",
-    text: "12 chats are working. Try again when one is done." }));
+  const words = "12 chats are working or waiting for you. Try again when one is done.";
+  expect(refused.entries).toContainEqual(expect.objectContaining({ role: "notice", text: words }));
+  const retry = () => peer.command({ ...command("chat.queue_resume", { ...target, itemId: refused.queue!.items[0]!.id, effort: "default" }),
+    serverLaunchId: welcome.serverLaunchId });
+  expect(await retry()).toMatchObject({ status: "rejected", code: "CAPACITY", detail: words });
+  const stillPaused = await watch(peer, target);
+  expect(stillPaused.queue).toEqual(refused.queue);
+  expect(stillPaused.entries.filter(({ text }) => text === words)).toHaveLength(1);
 
   other!.query.result();
   await view(other!.peer, (frame) => frame.turn?.outcome === "completed");
-  expect(await peer.command({ ...command("chat.queue_resume", { ...target, itemId: refused.queue!.items[0]!.id, effort: "default" }),
-    serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  expect(await retry()).toMatchObject({ status: "applied" });
   const prompt = (await query.nextPrompt())!;
   expect(prompt.message.content).toBe("Keep this queued");
   query.echo(prompt);
@@ -6986,9 +7045,8 @@ test("a probe whose close cannot be confirmed still counts against the process c
   const waiting = await create();
   const request = waiting.send();
   expect(await waiting.peer.command(request)).toMatchObject({ status: "accepted" });
-  await view(waiting.peer, (frame) => frame.turn?.outcome === "failed");
-  waiting.peer.send({ type: "command.status", requestId: crypto.randomUUID(), commandId: request.commandId });
-  expect(await waiting.peer.take("command.ack")).toMatchObject({ status: "rejected", code: "CAPACITY" });
+  expect(await settle(waiting.peer, request.commandId)).toMatchObject({ status: "rejected", code: "CAPACITY" });
+  expect((await watch(waiting.peer, waiting.target)).turn).toBeUndefined();
   expect(fake.queries).toHaveLength(15);
 });
 

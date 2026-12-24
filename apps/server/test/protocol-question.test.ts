@@ -101,7 +101,7 @@ async function nextQuery(index = 0) {
   return fake.queries[index]!;
 }
 
-async function beginSend(approvals?: true, mode?: "plan") {
+async function beginSend(approvals?: true, mode?: "plan", status: "accepted" | "rejected" = "accepted") {
   const { peer, welcome } = await connect();
   const ack = await peer.command(command("session.open", { projectRoot: root, profile: welcome.chatProfiles![0]!.id }));
   const target = { agentId: ack.result!.agentId!, sessionId: ack.result!.sessionId! };
@@ -111,7 +111,7 @@ async function beginSend(approvals?: true, mode?: "plan") {
       serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
   }
   const send = { ...command("chat.send", { effort: "default", ...target, generation: ready.generation, text: "Ask me", approvals }), serverLaunchId: welcome.serverLaunchId };
-  expect(await peer.command(send)).toMatchObject({ status: "accepted" });
+  expect(await peer.command(send)).toMatchObject({ status });
   return { peer, welcome, target, ready, send };
 }
 
@@ -487,11 +487,12 @@ test("held questions and approvals fill admission capacity and can still be answ
   const approval = await running({ index: 11, approvals: true });
   const asked = approveTool(approval.query);
   const heldApproval = await approvalPending(approval.peer);
-  const next = await beginSend();
-  const result = await view(next.peer, (item) => item.turn?.outcome === "failed");
+  const next = await beginSend(undefined, undefined, "rejected");
+  const result = await watch(next.peer, next.target);
   expect(await settle(next.peer, next.send.commandId)).toMatchObject({ status: "rejected", code: "CAPACITY",
-    detail: "12 chats are working. Try again when one is done." });
+    detail: "12 chats are working or waiting for you. Try again when one is done." });
   expect(result.requests).toBeUndefined();
+  expect(result.turn).toBeUndefined();
   expect(fake.queries).toHaveLength(12);
   expect(fake.queries.every(({ closed }) => !closed)).toBe(true);
   const { chat, frame, request } = waiting[0]!;

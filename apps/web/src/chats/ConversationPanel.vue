@@ -537,7 +537,7 @@ const failedUnexplained = computed(() => {
   if (current?.state === "error" && current.message) return false;
   const last = current?.entries.at(-1);
   return !(last?.role === "notice" && last.turnId === turn.id &&
-    /^(Not sent|Claude acknowledged|Claude did not confirm|Claude chat stopped|\d+ chats? (?:is|are) working\.|The chat process (?:exited|did not become ready)|Sign in before starting the lane|The lane's workspace is unavailable)/.test(last.text));
+    /^(Not sent|Claude acknowledged|Claude did not confirm|Claude chat stopped|\d+ chats? (?:is|are) working(?: or waiting for you)?\.|The chat process (?:exited|did not become ready)|The workspace is unavailable)/.test(last.text));
 });
 const usage = computed(() => {
   const usage = view.value?.turn?.usage;

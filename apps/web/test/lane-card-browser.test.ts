@@ -108,7 +108,7 @@ test("capacity refusal keeps the chat message and New lane fields with the same 
     });
   }
   const page = await open("Lead");
-  const words = "12 chats are working. Try again when one is done.";
+  const words = "12 chats are working or waiting for you. Try again when one is done.";
   const composer = page.getByRole("textbox", { name: "Message", exact: true });
   await composer.fill("Keep this message");
   await composer.press("Enter");

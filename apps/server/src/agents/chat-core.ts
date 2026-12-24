@@ -115,6 +115,7 @@ export type Turn = {
   submitted: boolean;
   own?: true;
   waking?: true;
+  beforeSend?: CurrentBinding;
   beforeWake?: Binding;
   // Plans-folder Write/Edit calls this turn by tool_use id, until their results arrive.
   planWrites?: Map<string, string>;
@@ -799,8 +800,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if ((!intent && room.binding.stopped) || this.recoveryBlocked?.() || !this.available()) return { receipt: reject("UNAVAILABLE") };
     if (this.freshBusy(room) || (!resumeOnly && room.recoveredQuestions.size)) return { receipt: reject("SESSION_BUSY") };
     if (!target.text.trim()) return { receipt: reject("INVALID_COMMAND") };
+    const capacity = this.workingCapacity?.(room);
+    if (capacity) return { receipt: capacity };
     const turn: Turn = { id: crypto.randomUUID(), commandId, startedAt: room.timeline.timestamp(),
-      resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered,
+      resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered, beforeSend: room.binding,
       settings: this.store.get("session", target.sessionId)?.chatSettings,
       // A lane's report is not what this chat is about.
       title: reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
@@ -933,6 +936,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     }
     if (attempt.receipt.status === "accepted") return { status: "applied", result: attempt.receipt.result };
     if (room.queue) room.queue.paused = true;
+    const { code, detail } = attempt.receipt;
+    if (code === "CAPACITY" && detail && room.timeline.rows.at(-1)?.text !== detail) room.timeline.notice(detail);
     room.revision++;
     return resuming ? attempt.receipt : { status: "applied" };
   }
@@ -1276,8 +1281,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     // A failure is unexpected only when no Stop was asked for this turn: a Stop can still end it as failed.
     const reply = outcome === "completed" ? room.timeline.lastReply(turn.own ? turn.id : undefined) : undefined;
     const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined;
-    const prior = turn.own && !pending && !report?.line && !room.binding.stopped
-      ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined;
+    // A cold send turned away before submission leaves the previous outcome in place, including after restart.
+    // A new lane still needs a failed first turn so its starter can hear why it did not start.
+    const unsent = fallback.code === "CAPACITY" && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
+      (turn.beforeSend?.turnId || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
+    const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
+      ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
       this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id,
         cause: fallback.detail ? { detail: fallback.detail } : "failed" });
@@ -1327,6 +1336,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       return;
     }
     if (keepWake) room.binding = { ...room.binding, turnId: pending.id, commandId: null, outcome: "running" };
+    else if (unsent) room.binding = { ...room.binding, turnId: unsent.turnId, commandId: unsent.commandId, outcome: unsent.outcome };
     else if (!pending) room.binding.outcome = outcome;
     room.timeline.settlePrompt(turn.commandId, false);
     if (turn.interrupt && outcome === "cancelled") {
@@ -1389,6 +1399,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected abstract readonly profile: string;
   // Whether the agent can run here at all.
   protected abstract available(): boolean;
+  protected workingCapacity?(room: Room<R, Res>): Receipt | undefined;
   // History: read the chat's history into the room, one page of a segment, the peek, whether the history exists,
   // and whether a prompt reached it before a restart.
   protected abstract load(room: Room<R, Res>, cwd: string): Promise<void>;

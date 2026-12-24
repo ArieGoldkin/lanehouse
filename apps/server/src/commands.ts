@@ -364,6 +364,17 @@ export class CommandService {
     return this.conversations?.laneCapacity();
   }
 
+  async discardLaneWorktree(worktreeId: string) {
+    const worktree = this.store.get("worktree", worktreeId);
+    const project = worktree && this.store.get("project", worktree.projectId);
+    if (!worktree || !project || !await rollbackWorktree(this.store, worktree, project.root, { claimFolder: this.claimFolder }).catch(() => false)) {
+      return false;
+    }
+    const row = this.store.get("worktree", worktreeId);
+    if (row) this.store.write(() => this.store.put({ entity: "worktree", value: { ...row, state: "removed" } }));
+    return true;
+  }
+
   laneSettings(leadAgentId: string, wanted: Parameters<ClaudeChats["laneSettings"]>[1], agent: "claude" | "codex" = "claude") {
     if (agent === "codex") return this.codexChats?.laneSettings(wanted) ?? "Codex chats are not available here";
     return this.conversations?.laneSettings(leadAgentId, wanted, this.claudeChatDefaults())

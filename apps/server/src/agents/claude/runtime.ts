@@ -47,6 +47,7 @@ const MIN_COMPACT_WINDOW = 100_000;
 // per MCP server and a prompt hook may run for 60 s. Meanwhile the prompt row shows "Pending", the
 // chat shows "working" and Stop stays available. A started lifecycle frame ends this budget early.
 export const STARTUP_MS = 300_000;
+const STARTUP_EXIT = "The chat process exited before it was ready.";
 const TURN_IDLE_MS = 600_000;
 // A warm or freshly initialized provider must show delivery evidence for a prompt this soon.
 const DELIVERY_MS = 15_000;
@@ -107,6 +108,7 @@ type Runtime = {
   handle?: QueryHandle;
   startup: {
     exited: PromiseWithResolvers<boolean>;
+    processExited?: true;
     stderr: string;
     missing: boolean;
   };
@@ -813,8 +815,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   protected reserveFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
-    const capacity = this.workingCapacity(room);
-    if (capacity) return { receipt: capacity };
     const { commandId } = turn;
     turn.preparingFresh = true;
     turn.freshAdmissionGeneration = room.generation;
@@ -867,6 +867,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         crypto.randomUUID(), turn.id, turn.commandId, room.timeline.timestamp(), archive));
       if (!binding) throw new Error("Fresh reservation changed");
       delete turn.preparingFresh;
+      turn.beforeSend = { ...binding, turnId: null, commandId: null, outcome: null };
       room.binding = binding;
       room.generation = crypto.randomUUID();
       room.history = { revision: crypto.randomUUID(), cursors: new Map() };
@@ -939,8 +940,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     room.loading ??= this.load(room, cwd);
     await room.loading;
     if (!this.active(room, turn)) return;
-    const capacity = this.workingCapacity(room);
-    if (capacity) return this.finish(room, "failed", capacity);
     // A send built on the default before the list showed it missing goes on Claude Code's own settings.
     const sent = turn.settings;
     if (sent?.model === CLAUDE_CHAT_DEFAULT.model) {
@@ -1001,7 +1000,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (!this.active(room, turn)) return;
       const startFresh = attempt === 0 ? prepareFresh : undefined;
       if (!startFresh && (!this.workspace(target) || !await this.verifyWorkspace(cwd))) {
-        if (this.active(room, turn)) this.finish(room, "failed", reject("FORBIDDEN"));
+        if (this.active(room, turn)) this.finish(room, "failed", { ...reject("FORBIDDEN"), detail: "The workspace is unavailable." });
         return;
       }
       const resumeCatalogs = startFresh && this.catalogs.pause();
@@ -1066,8 +1065,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (room.runtime === runtime || !refused || (resume && (room.binding.delivered || turn.resumeOnly)) ||
           attempt === 2 || (attempt === 1 && !resume)) {
         if (!room.runtime) this.rotateGeneration(room);
-        return this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+        const fallback = turn.submitted ? uncertain() : reject("UNAVAILABLE");
+        return this.finish(room, "failed", runtime.startup.processExited ? { ...fallback, detail: STARTUP_EXIT } : fallback, "lost");
       }
+      turn.submitted = false;
       resume = !resume;
     }
   }
@@ -1264,7 +1265,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       runtime.handle = this.port.query({
         prompt: runtime.input,
         owner: { agentId: room.binding.agentId, generation: room.generation },
-        exited: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true); },
+        exited: () => {
+          if (!runtime.initialized) runtime.startup.processExited = true;
+          if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true);
+        },
         options: {
           cwd, abortController: runtime.abort,
           ...(resume ? { resume: id } : { sessionId: id }),
@@ -1617,13 +1621,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const queuedAtCapacity = turn && fallback.code === "CAPACITY" && room.queue?.items.some((item) => item.turnId === turn.id);
     if (outcome === "failed" && turn && !turn.own && !turn.interrupt && !turn.delivered &&
         (queuedAtCapacity || this.store.lanes.link(room.binding.agentId))) {
-      const detail = fallback.detail ?? (fallback.code === "SIGN_IN_REQUIRED" ? "Sign in before starting the lane."
-        : fallback.code === "FORBIDDEN" ? "The lane's workspace is unavailable."
-        : !room.binding.delivered && !runtime?.initialized ? "The chat process exited before it was ready." : undefined);
-      if (detail) {
-        if (room.timeline.rows.at(-1)?.text !== detail) room.timeline.notice(detail, turn.id);
-        fallback = { ...fallback, detail };
-      }
+      const { detail } = fallback;
+      if (detail && !room.timeline.rows.at(-1)?.text?.startsWith(detail)) room.timeline.notice(detail, turn.id);
     }
     if (!pending && runtime?.wake && !runtime.closing && source !== "lost" && !room.binding.stopped &&
         turn && !turn.own && !turn.delivered && !turn.interrupt) {
@@ -1805,8 +1804,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         // prompt before the model saw it, even though the CLI had started it. Keep the user's draft.
         // A result for a prompt never started is not this one's: a CLI without lifecycle frames ends
         // it below as unconfirmed.
-        room.timeline.notice(turn.blockReason ? `${NOT_SENT} Reason: ${turn.blockReason}` : NOT_SENT, turn.id);
-        this.finish(room, "failed", reject("FORBIDDEN"), "result");
+        const notice = turn.blockReason ? `${NOT_SENT} Reason: ${turn.blockReason}` : NOT_SENT;
+        room.timeline.notice(notice, turn.id);
+        this.finish(room, "failed", { ...reject("FORBIDDEN"), detail: notice.slice(0, 240).toWellFormed() }, "result");
         this.idle(room, runtime, false);
         return;
       }
@@ -2117,16 +2117,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       (room.turn || (room.runtime && !room.runtime.closing && ownTurn(room.runtime)))).length;
   }
 
-  private workingCapacity(except?: Room): Receipt | undefined {
+  protected workingCapacity(except?: Room): Receipt | undefined {
     const count = this.workingCount(except);
     if (count >= WORKING_SLOTS) {
-      return { ...reject("CAPACITY"), detail: `${count} chats are working. Try again when one is done.` };
+      return { ...reject("CAPACITY"), detail: `${count} chats are working or waiting for you. Try again when one is done.` };
     }
   }
 
   private processCapacity(except?: Room): Receipt {
     const count = this.workingCount(except);
-    const active = count === 1 ? "1 chat is working." : `${count} chats are working.`;
+    const active = `${count === 1 ? "1 chat is" : `${count} chats are`} working or waiting for you.`;
     return { ...reject("CAPACITY"), detail: `${active} All chat processes are in use. Try again when a place is free.` };
   }
 
@@ -2190,7 +2190,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         return;
       }
       const fallback = room.turn.submitted ? uncertain() : reject("UNAVAILABLE");
-      this.finish(room, "failed", detail ? { ...fallback, detail } : fallback, "lost");
+      const reason = detail ?? (providerExited && runtime.startup.processExited ? STARTUP_EXIT : undefined);
+      this.finish(room, "failed", reason ? { ...fallback, detail: reason } : fallback, "lost");
     }
     void this.release(room, runtime);
   }
