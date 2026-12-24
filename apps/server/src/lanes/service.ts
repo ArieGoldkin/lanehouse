@@ -44,6 +44,7 @@ type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // `tasks` is the folder for a Codex lane message too long for its prompt.
 const context = { canControl: () => false };
 const fail = (code: Extract<AgentReply, { ok: false }>["code"], text: string): AgentReply => ({ ok: false, code, text });
+const cannotInheritMode = () => fail("FAILED", "This chat's current permission mode cannot be inherited by a lane.");
 
 // The lane verbs, one function each. The agent CLI reaches them through the agent API; the browser reaches the
 // same functions through its own commands. Every change goes through CommandService.run, the path a
@@ -260,6 +261,7 @@ export class LaneService implements AgentVerbs {
     const chosen = args.model !== undefined || args.effort !== undefined;
     const codex = args.agent === "codex";
     const atRequest = this.chatMode(agentId);
+    if (atRequest === null && page?.mode === undefined) return { reply: cannotInheritMode() };
     let mode: ChatPermissionMode | undefined;
     const checked = chosen ? this.commands.laneSettings(agentId, { model: args.model, effort: args.effort }, codex ? "codex" : "claude")
       : undefined;
@@ -280,10 +282,11 @@ export class LaneService implements AgentVerbs {
         if (!now.ok || now.scope.projectId !== projectId || page?.isActive?.() === false || isCurrent?.() === false) return "FORBIDDEN";
         const current = this.chatMode(agentId);
         if (page?.mode === undefined) {
+          if (current === null) return "FORBIDDEN";
           if (page?.draftMode !== undefined && page.draftMode !== current) return "STALE_REQUEST";
           if (current !== atRequest && current !== "plan") return "STALE_REQUEST";
         }
-        mode = page?.mode ?? current;
+        mode = page?.mode ?? current ?? undefined;
       },
       opened: (result) => {
         if (result.agentId) this.store.lanes.saveLink({ agentId: result.agentId, parentAgentId: agentId,
@@ -328,6 +331,8 @@ export class LaneService implements AgentVerbs {
       const caller = this.scope(agentId);
       return caller.ok ? fail("NOT_LEAD", "not lead: only the project lead's chat shows lane cards: use lanehouse lane start") : caller.reply;
     }
+    const mode = this.chatMode(agentId);
+    if (mode === null) return cannotInheritMode();
     const drafts = this.commands.laneDrafts(agentId);
     if (drafts.length >= LANE_DRAFT_LIMIT) {
       return fail("FAILED", `your chat already has ${drafts.length} lane drafts: the user must start or cancel one first`);
@@ -338,7 +343,7 @@ export class LaneService implements AgentVerbs {
     const checked = model !== undefined || effort !== undefined ? this.commands.laneSettings(agentId, { model, effort }, agent) : undefined;
     if (typeof checked === "string") return fail("USAGE", checked);
     const draft: SavedLaneDraft = { id: crypto.randomUUID(), ...(args.name !== undefined && { name: args.name }), role: args.role, agent,
-      mode: this.chatMode(agentId) ?? "default",
+      mode: mode ?? "default",
       // "default" (Claude Code's or Codex's own) is kept, so the card does not show the new-chat default.
       ...(model && { model }), ...(effort && { effort }),
       worktree: args.worktree ?? "new", task: args.task ? fileTask(args.task) : args.message!,
@@ -600,10 +605,12 @@ export class LaneService implements AgentVerbs {
   }
 
   // A pending selection cannot grant a caller more access than its current process or turn.
-  private chatMode(agentId: string): ChatPermissionMode | undefined {
+  private chatMode(agentId: string): ChatPermissionMode | null | undefined {
     const agent = this.store.get("agent", agentId);
     if (!agent) return;
-    const mode = this.commands.runningChatMode(agentId) ??
+    const running = this.commands.runningChatMode(agentId);
+    if (running === null) return null;
+    const mode = running ??
       this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode ?? "default";
     return mode === "bypass" && !this.commands.canInheritFullAccess(agentId) ? "default" : mode;
   }
@@ -708,9 +715,8 @@ export class LaneService implements AgentVerbs {
           // earlier turn's report, and never a lane stuck in working.
           const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full)
             : staged ?? { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
-          // A Codex lane cannot commit (its sandbox denies .git), so its DONE work is committed here, once: only
-          // the call that saved the report commits. The commit is queued before the report's delivery runs (a
-          // microtask), so the report waits for it.
+          // Limited Codex lanes need Lanehouse to commit their DONE work. Only the call that saves the report can
+          // queue the commit. Report delivery waits for it.
           const saved = this.saveReport(laneId, binding.turnId, "completed", report);
           if (saved && report.report === "DONE" && report.line) {
             const agent = this.store.get("agent", laneId);

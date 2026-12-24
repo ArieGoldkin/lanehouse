@@ -137,8 +137,10 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
   const dirty = await world.wire(async (peer) => (await peer.take("chat.activity")).dirty);
   expect(dirty?.some((agentId) => agentId.startsWith(id))).toBe(true);
   const threads = fakeRecords<{ developerInstructions?: string; sandbox?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
-  expect(threads.at(-1)).toMatchObject({ sandbox: "danger-full-access",
-    developerInstructions: expect.stringContaining("In Full access, commit your own work.") });
+  const instruction = threads.at(-1);
+  expect(instruction?.sandbox).toBe("danger-full-access");
+  expect(instruction?.developerInstructions ?? "").toContain("In Full access, commit your own work.");
+  expect(instruction?.developerInstructions ?? "").toContain("Push or merge only if the user asks.");
 }, 30_000);
 
 test("a Codex lane ending DONE on a dirty tree gets exactly one commit, its STATUS line as message; the lead hears the sha", async () => {

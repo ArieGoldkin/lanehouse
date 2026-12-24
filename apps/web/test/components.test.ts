@@ -6879,7 +6879,7 @@ test("a second pick while a chat setting is saving is not shown as chosen, and n
   expect(sent.map(({ effort, mode }) => effort ?? mode)).toEqual(["high", "plan"]);
   await apply({ mode: "plan" });
   expect(checked()).toEqual(["Claude Code's setting", "High", "Plan"]);
-  expect(menu()!.querySelector(".model-mode-note")?.textContent).toBe("Applies from your next message, in this chat only.");
+  expect(menu()!.querySelector(".model-mode-note")?.textContent).toBe("These settings apply to this chat only.");
 });
 
 test("the menu and Send stay locked from a chat setting's receipt until the view shows it", async () => {

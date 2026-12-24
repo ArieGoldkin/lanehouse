@@ -468,11 +468,10 @@ export class CommandService {
       ? await this.claudeChats(command.args.agentId)?.checkFreshContext(command.args) : undefined;
     const recoveredAnswer = command.op === "question.answer" && !this.store.receipt(id)
       ? await this.chats(command.args.agentId)?.checkRecoveredAnswer(command.args) : undefined;
-    if (command.op === "chat.configure" && "mode" in command.args && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
+    if (command.op === "chat.configure" && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
+      if (context.isActive?.() === false) return reject("FORBIDDEN");
       const expired = this.admission(id, issued);
       if (expired) return reject(expired);
-      const refused = await this.claudeChats(command.args.agentId)?.closeForAccessChange(command.args);
-      if (refused) return reject(refused);
     }
     if (this.closed) return this.undoWorktree(made, prepared, reject("UNAVAILABLE"));
     // Nothing new starts in a chat whose folder Remove worktree is deleting.
@@ -494,7 +493,7 @@ export class CommandService {
       if (this.live.has(id)) return { receipt: reject("COMMAND_ID_CONFLICT") };
       if (issued > time + FUTURE_MS || issued + DAY_MS <= time) return { receipt: reject("COMMAND_ID_EXPIRED") };
       if (full) return { receipt: reject("CAPACITY") };
-      const refused = (this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
+      const refused = (command.op === "chat.configure" || this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
         context.isActive?.() === false ? "FORBIDDEN" : context.admit?.();
       if (refused) return { receipt: reject(refused) };
       const attempt: Attempt = command.op === "question.answer"
@@ -518,7 +517,9 @@ export class CommandService {
     }, dispatchOnCommit ? (attempt: Attempt) => attempt.dispatch?.() : undefined);
     let result: Attempt;
     try {
-      result = write();
+      const claude = command.op === "chat.configure" && command.serverLaunchId === this.launchId && !this.store.receipt(id)
+        ? this.claudeChats(command.args.agentId) : undefined;
+      result = claude && command.op === "chat.configure" ? await claude.closeForAccessChange(command.args, write) : write();
     } catch {
       // A write that throws (a lane's link insert, say) rolled back, so the chat never opened
       // in the folder this command made; undo it like any refused open, then report the failure as before.

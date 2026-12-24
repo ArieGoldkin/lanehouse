@@ -10,7 +10,7 @@ Lanehouse may tell you your role in a "Lanehouse role" notice. With none, you ar
 \`lanehouse role\` prints your role. The project's own instructions win over this text.`;
 
 export const FULL_ACCESS_LANE_TEXT = `
-- You can commit your work. Push or merge only if the user asks.`;
+- You can commit your work.`;
 
 export const LEAD_TEXT = `## Lanehouse role: project lead
 You lead project "{project}" ({root}), revision {revision}. You were chosen as lead in the app.
@@ -50,9 +50,10 @@ This notice replaces any earlier Lanehouse role notice in this conversation.
 - End a turn that finishes the task, or needs your lead, with a last line
   \`STATUS: <WORD> <one line>\`, where WORD is DONE, CHECKPOINT or BLOCKED, or your own project word,
   after a \`Result: <path>\` line if you wrote a result file.
-- Tool approvals and questions go to the user in the app; wait for them.{commits}`;
+- Tool approvals and questions go to the user in the app; wait for them.
+- Push or merge only if the user asks.{commits}`;
 
-// A Codex lane's sandbox denies .git, so Lanehouse commits its work. A Claude lane commits itself.
+// Limited Codex modes restrict writes to .git. Lanehouse commits for those lanes.
 export const CODEX_COMMITS_TEXT = `
 - In Full access, commit your own work. In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.`;
 

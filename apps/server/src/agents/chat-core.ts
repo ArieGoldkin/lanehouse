@@ -151,6 +151,7 @@ export type Room<R, Res> = {
   roleChecked?: true;
   cwd?: string;
   generation: string;
+  modeChange?: { from: NonNullable<ChatSettings["mode"]> | null; to: NonNullable<ChatSettings["mode"]>; awaitingBypass?: true };
   revision: number;
   state: ChatView["state"];
   message?: string;
@@ -257,6 +258,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         else this.store.conversations.finish(agent.id, turnId, "cancelled");
         if (confirmed && commandId) {
           this.confirmDelivery(binding, this.store.receipt(commandId)?.chatTitle);
+          if (!binding.delivered) this.store.recordNativeMode(agent.id);
           this.store.conversations.removeAnswered(commandId);
         }
         // The agent has this queued message, so it is not sent again.
@@ -726,7 +728,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       !!room.stopsPending;
   }
 
-  runningMode(agentId: string): ChatSettings["mode"] {
+  // Null means the provider reports a mode that a lane cannot inherit.
+  runningMode(agentId: string): ChatSettings["mode"] | null {
     const turn = this.rooms.get(agentId)?.turn;
     return turn ? turn.settings?.mode ?? "default" : undefined;
   }
@@ -736,6 +739,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
     if (!room) return { receipt: reject("NOT_FOUND") };
+    if (room.modeChange) return { receipt: reject("SESSION_BUSY") };
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return { receipt: reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS") };
@@ -845,7 +849,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (room.queue.items.find(({ turnId }) => !turnId)?.id !== target.itemId) return reject("STALE_REQUEST");
     if (!room.queue.paused) return { status: "applied" };
     // The stopped turn has not ended yet, so its end would pause the queue again.
-    if (room.turn?.interrupt || room.runtime?.closing || room.stopsPending) return reject("SESSION_BUSY");
+    if (room.turn?.interrupt || room.runtime?.closing || room.stopsPending || room.modeChange) return reject("SESSION_BUSY");
     // The level is the one the user sees when they act, so a head refused for its level can go at another one.
     this.setQueue(room, room.queue.items.map((item) => item.id === target.itemId ? { ...item, effort: target.effort } : item));
     if (room.turn) {
@@ -887,7 +891,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   // After a completed turn, the next queued message starts unless the queue is paused or a Stop is still checked.
   protected advance(room: Room<R, Res>) {
-    if (room.queue && !room.queue.paused && !room.turn && !room.stopsPending) this.admitHead(room);
+    if (room.queue && !room.queue.paused && !room.turn && !room.stopsPending && !room.modeChange) this.admitHead(room);
   }
 
   // A Stop finished its checks. An accepted one pauses the queue (also when its turn already ended); when the last

@@ -43,11 +43,11 @@ link; while the main checkout's `.git` holds a `commondir` file; while a worktre
 leads elsewhere, or two git folders name the same worktree; or, in a repository with `extensions.worktreeConfig` on,
 while the `config.worktree` this call reads (the main checkout's, and the worktree's own) holds anything but the sparse
 checkout settings git writes there (and `core.bare` or `core.worktree` in the main one). Remove what it names, then try
-again. If
-a `config.worktree` changes while Lanehouse's git runs, Lanehouse stops and does not use that call's result; git may
-already have read the change.
+again.
 
 Known limits:
+- An agent whose mode can write Git configuration may change `config.worktree` during a Git operation.
+  Lanehouse discards the result when it detects a change. Git may already have used the changed value.
 - `git worktree remove` follows a link at the worktree's git folder when it deletes it, so a process a lane left running
   that swaps one in could make git empty the folder it names.
 - In a project recorded in a subfolder of a repository, a chat there can write a `.git` file in that subfolder, and
@@ -88,7 +88,7 @@ affect the send. Git uses the reviewed login settings from your personal config 
 The window shows project-specific commands and their sources. A change before confirmation requires another review.
 Lanehouse refuses login settings from lane-writable config or executable paths and refuses values that appear to contain a secret.
 It puts the approved command settings in the temporary 0600 Git config. Relative paths and shell snippets that cannot run
-the same way from the private directory are refused. An agent in Full access can change the project's Git config.
+the same way from the private directory are refused. An agent can change the project's Git config when its own mode allows it.
 Lanehouse copies the checkout's personal transport settings and checks that HTTP settings come from trusted config. Pushes use SSH or HTTPS,
 with hooks and HTTPS redirects disabled. An interrupted operation can be checked
 against the refs on the host after reconnecting or restarting Lanehouse.

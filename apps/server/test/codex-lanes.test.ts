@@ -292,7 +292,7 @@ test("a Codex lane takes the lead's mode at admission: a switch to Plan while th
   }
 });
 
-test("an idle lead with background work in Plan cannot start a lane in newly selected Accept edits", async () => {
+test("a lane inherits the effective mode while a background lead's mode change is pending", async () => {
   const lead = await leadChat();
   const configure = (mode: "plan" | "acceptEdits") => world.wire(async (peer, serverLaunchId) => {
     const shown = await world.view(peer, lead);
@@ -301,11 +301,39 @@ test("an idle lead with background work in Plan cannot start a lane in newly sel
   expect((await configure("plan")).status).toBe("applied");
   const query = await world.say(lead, "Keep background work open");
   query.emit({ type: "system", subtype: "task_started", task_id: "work", description: "Background work", is_backgrounded: true });
-  expect((await configure("acceptEdits")).status).toBe("applied");
-  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "go");
-  expect(started.code).toBe(EXIT.ok);
-  expect(await laneSettings(started.out)).toMatchObject({ mode: "plan" });
+  const entered = Promise.withResolvers<void>();
+  const confirm = Promise.withResolvers<{ mode: "acceptEdits" }>();
+  query.setPermissionMode = async () => { entered.resolve(); return confirm.promise; };
+  const changing = configure("acceptEdits");
+  try {
+    expect(await Promise.race([entered.promise.then(() => "applying"), changing.then(() => "accepted")])).toBe("applying");
+    const send = await world.wire(async (peer, serverLaunchId) => {
+      const shown = await world.view(peer, lead);
+      expect(shown.settings?.mode).toBe("plan");
+      return peer.command({ ...command("chat.send", { ...lead, generation: shown.generation, text: "Next", effort: "default" }), serverLaunchId });
+    });
+    expect(send).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+    const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "go");
+    expect(started.code).toBe(EXIT.ok);
+    expect(await laneSettings(started.out)).toMatchObject({ mode: "plan" });
+  } finally {
+    confirm.resolve({ mode: "acceptEdits" });
+  }
+  expect((await changing).status).toBe("applied");
+  expect(query.closed).toBe(false);
   query.emit({ type: "system", subtype: "task_notification", task_id: "work", status: "completed" });
+}, 15_000);
+
+test.each(["auto", "acceptEdits", "plan"] as const)("a Claude lane inherits %s from its lead", async (mode) => {
+  offerModels();
+  const lead = await leadChat();
+  await setLeadMode(lead, mode, "opus");
+  await leadModels(lead);
+  const before = world.fake.queries.length;
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "go", "--model", "opus", "--effort", "default");
+  expect(started.code).toBe(EXIT.ok);
+  expect(await laneSettings(started.out)).toMatchObject({ mode });
+  expect((await world.fake.liveQuery(before)).options.permissionMode).toBe(mode);
 }, 15_000);
 
 test("lane send reaches a saved Codex lane whose load failed, once Codex is back", async () => {

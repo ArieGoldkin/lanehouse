@@ -145,7 +145,7 @@ function leaveWithTab() {
       <DropdownMenuSeparator class="separator" />
       <p v-if="stillRunsNote" class="group-name model-mode-note" role="status" data-still-runs>{{ stillRunsNote }}</p>
       <p class="group-name model-mode-note" aria-live="polite">
-        {{ pending ? "Saving…" : "Applies from your next message, in this chat only." }}
+        {{ pending ? "Saving…" : "These settings apply to this chat only." }}
       </p>
     </DropdownMenuContent>
   </DropdownMenu>

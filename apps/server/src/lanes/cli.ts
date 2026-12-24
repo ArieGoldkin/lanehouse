@@ -225,8 +225,7 @@ export function exitFor(reply: AgentReply, io: CliIo) {
 
 // One verb call to the server this agent belongs to. The token file is the agent's identity; its state directory
 // is two levels up (<stateDir>/agents/<id>.token), where the live launch record names the server's address. A chat
-// uses LANEHOUSE_URL when it is present; the
-// server then checks the protocol itself and refuses another build's call before it acts.
+// uses LANEHOUSE_URL when present. The server checks the protocol before acting on the request.
 function serverFromEnvironment(env: NodeJS.ProcessEnv) {
   const url = URL.parse(env[SERVER_URL_ENV] ?? "");
   // Loopback http only: the agent's token is never sent anywhere else.

@@ -476,20 +476,22 @@ test("an eligible Auto mode reaches cold and warm Claude queries and falls back 
   const warmPrompt = (await query.nextPrompt())!;
   expect(warmPrompt.message.content).toBe("Warm Auto prompt");
   expect(query.modeChanges).toEqual(["auto"]);
-  expect((await configure({ model: "claude-fable-5-2" })).status).toBe("applied");
-  await view(peer, (frame) => frame.settings?.model === "claude-fable-5-2" && frame.settings.mode === "default");
+  expect(await configure({ model: "claude-fable-5-2" })).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
   expect(query.modeChanges).toEqual(["auto"]);
   query.echo(warmPrompt);
   query.result();
   await view(peer, (frame) => frame.turn?.id === warm.result?.turnId && frame.turn?.outcome === "completed");
+  expect((await configure({ model: "claude-fable-5-2" })).status).toBe("applied");
+  await view(peer, (frame) => frame.settings?.model === "claude-fable-5-2" && frame.settings.mode === "default");
+  expect(query.modeChanges).toEqual(["auto", "default"]);
 
   expect((await peer.command(send("Fallback prompt"))).status).toBe("accepted");
   expect((await query.nextPrompt())?.message.content).toBe("Fallback prompt");
   expect(query.modelChanges).toEqual(["claude-fable-5-2"]);
-  expect(query.modeChanges).toEqual(["auto", "default"]);
+  expect(query.modeChanges).toEqual(["auto", "default", "default"]);
 });
 
-test("chat settings persist and are applied only at the next send", async () => {
+test("Claude applies an idle mode change before the next send and persists model and mode", async () => {
   fake.onProbe = (probe) => { probe.initializationResult = async () => ({
     commands: [], models: pickerModels, agents: [], output_style: "default", available_output_styles: [], account: {},
   }); };
@@ -512,12 +514,14 @@ test("chat settings persist and are applied only at the next send", async () => 
   expect((await peer.command(configure({ model: "unknown" }))).code).toBe("INVALID_COMMAND");
   expect((await peer.command({ ...configure({ mode: "plan" }), serverLaunchId: crypto.randomUUID() })).code).toBe("WRONG_LAUNCH");
   expect((await peer.command(configure({ model: "opus" }))).status).toBe("applied");
-  expect((await peer.command(configure({ mode: "plan" }))).status).toBe("applied");
-  await view(peer, (frame) => frame.settings?.model === "opus" && frame.settings.mode === "plan");
+  expect(await peer.command(configure({ mode: "plan" }))).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
   expect(first.modelChanges).toEqual([]);
   expect(first.modeChanges).toEqual([]);
   first.result();
   await view(peer, (frame) => !!frame.turn && frame.turn.outcome !== "running");
+  expect((await peer.command(configure({ mode: "plan" }))).status).toBe("applied");
+  await view(peer, (frame) => frame.settings?.model === "opus" && frame.settings.mode === "plan");
+  expect(first.modeChanges).toEqual(["plan"]);
 
   const other = await create();
   expect(other.ready.settings).toBeUndefined();
@@ -532,7 +536,7 @@ test("chat settings persist and are applied only at the next send", async () => 
   const second = (await first.nextPrompt())!;
   expect(second.message.content).toBe("Second");
   expect(first.modelChanges).toEqual(["opus"]);
-  expect(first.modeChanges).toEqual(["plan"]);
+  expect(first.modeChanges).toEqual(["plan", "plan"]);
   first.echo(second);
   first.result();
   await view(peer, (frame) => !!frame.turn && frame.turn.outcome !== "running");
@@ -1375,7 +1379,7 @@ test("Full access rereads policy after a restart and completes a turn which ente
   expect(next.modeChanges).toEqual(["bypassPermissions"]);
 });
 
-test("a signed-in page cannot switch Full access while approval, queued work or Claude background work is active", async () => {
+test("a signed-in page waits for the user turn, then narrows Full access with Claude background work still open", async () => {
   const { peer, send, target } = await create();
   const page = await WireClient.page(launch);
   peers.add(page);
@@ -1410,8 +1414,128 @@ test("a signed-in page cannot switch Full access while approval, queued work or 
   query.emit({ type: "system", subtype: "task_started", task_id: "shell-work", description: "Watch tests", is_backgrounded: true });
   query.result();
   await view(page, (frame) => frame.turn?.outcome === "completed");
-  expect(await setMode("default")).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  expect(await setMode("default")).toMatchObject({ status: "applied" });
+  expect(query.modeChanges.at(-1)).toBe("default");
   expect(query.closed).toBe(false);
+  clock.advance(300_000);
+  expect(query.closed).toBe(false);
+
+  query.init();
+  query.partial({ type: "message_start" });
+  query.final("wake-after-mode-change", { type: "text", text: "Background task woke this chat" });
+  const wake = await view(page, (frame) => frame.turn?.outcome === "running" &&
+    frame.entries.some(({ text }) => text === "Background task woke this chat"));
+  expect(wake.settings?.mode).toBe("default");
+  const approvalInWake = query.options.canUseTool!("Bash", { command: "printf wake" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_wake_switch", requestId: crypto.randomUUID(),
+  });
+  const approvalView = await view(page, ({ approvals }) => !!approvals?.some(({ entryId }) => entryId === "tool:toolu_wake_switch"));
+  const card = approvalView.approvals!.find(({ entryId }) => entryId === "tool:toolu_wake_switch")!;
+  expect(card).toMatchObject({ reviewable: true, actions: ["allow_once", "deny"] });
+  expect(await page.command({ ...command("approval.decide", { ...target, generation: approvalView.generation,
+    requestId: card.id, revision: card.revision, decision: "deny" }), serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  expect(await approvalInWake).toMatchObject({ behavior: "deny" });
+  expect(fake.queries).toHaveLength(1);
+});
+
+test.each([["accepted", true], ["refused", false]] as const)("a wake during a live mode change with confirmation %s", async (_label, accepted) => {
+  const { peer, query, idle, target, welcome } = await warmChat();
+  const started = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<{ mode: "plan" | "default" }>();
+  query.setPermissionMode = async () => { started.resolve(); return confirmed.promise; };
+  const changing = peer.command({ ...command("chat.configure", { ...target, generation: idle.generation, mode: "plan" }),
+    serverLaunchId: welcome.serverLaunchId });
+  await started.promise;
+  query.init();
+  query.partial({ type: "message_start" });
+  const wake = await view(peer, (frame) => frame.turn?.outcome === "running" && frame.turn.id !== idle.turn?.id);
+  expect(wake.settings?.mode ?? "default").toBe("default");
+
+  confirmed.resolve({ mode: accepted ? "plan" : "default" });
+  expect(await changing).toMatchObject({ status: "applied" });
+  const changed = await view(peer, (frame) => frame.settings?.mode === "plan");
+  expect(query.closed).toBe(!accepted);
+  expect(changed.turn?.outcome).toBe(accepted ? "running" : "failed");
+});
+
+test("returning to Full access saves the page choice before the retained process can wake with it", async () => {
+  const { peer, send, target } = await create();
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  const welcome = await page.open();
+  await page.snapshot();
+  const ready = await watch(page, target);
+  const setMode = (mode: "bypass" | "plan") => page.command({ ...command("chat.configure",
+    { ...target, generation: ready.generation, mode }), serverLaunchId: welcome.serverLaunchId });
+  expect(await setMode("bypass")).toMatchObject({ status: "applied" });
+  await peer.command(send("First"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.result();
+  await view(page, (frame) => frame.turn?.outcome === "completed");
+  expect(await setMode("plan")).toMatchObject({ status: "applied" });
+  const applying = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<{ mode: "bypassPermissions" }>();
+  query.setPermissionMode = async (mode) => {
+    query.modeChanges.push(mode);
+    applying.resolve();
+    return confirmed.promise;
+  };
+  const returning = setMode("bypass");
+  try {
+    await applying.promise;
+    const { rows } = await connect();
+    const session = rows.find((row) => row.entity === "session" && row.value.id === target.sessionId);
+    expect(session).toMatchObject({ value: { chatSettings: { mode: "bypass" } } });
+
+    query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, permissionMode: "bypassPermissions" });
+    query.partial({ type: "message_start" });
+    query.final("wake-after-widening", { type: "text", text: "Woke after Full access was saved" });
+    const wake = await view(page, (frame) => frame.turn?.outcome === "running" &&
+      frame.entries.some(({ text }) => text === "Woke after Full access was saved"));
+    expect(wake.settings?.mode).toBe("bypass");
+  } finally {
+    confirmed.resolve({ mode: "bypassPermissions" });
+    expect(await returning).toMatchObject({ status: "applied" });
+  }
+  expect(query.modeChanges).toEqual(["bypassPermissions", "plan", "bypassPermissions"]);
+  expect(query.closed).toBe(false);
+});
+
+test.each(["refused", "timeout"] as const)("a stricter idle mode releases Claude when confirmation is %s", async (failure) => {
+  const { peer, send, target } = await create();
+  writeStoredChatSettings(target.sessionId, { mode: "acceptEdits" });
+  await peer.command(send("First"));
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.result();
+  await view(peer, (frame) => frame.turn?.outcome === "completed");
+
+  const called = Promise.withResolvers<void>();
+  query.setPermissionMode = async (mode) => {
+    expect(mode).toBe("plan");
+    called.resolve();
+    return failure === "refused" ? { mode: "acceptEdits" } : new Promise<never>(() => {});
+  };
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  const welcome = await page.open();
+  await page.snapshot();
+  const ready = await watch(page, target);
+  const request = page.command({ ...command("chat.configure", { ...target, mode: "plan", generation: ready.generation }),
+    serverLaunchId: welcome.serverLaunchId });
+  if (failure === "timeout") {
+    expect(await Promise.race([called.promise.then(() => "attempted"), request.then(() => "already accepted")])).toBe("attempted");
+    clock.advance(600_000);
+  }
+  expect(await request).toMatchObject({ status: "applied" });
+  expect(query.closed).toBe(true);
+  const narrowed = await view(page, (frame) => frame.settings?.mode === "plan");
+  expect(narrowed.entries.some(({ role, text }) => role === "notice" && text?.includes("could not confirm the new mode"))).toBe(true);
 });
 
 test("a stored CLI mode alias runs Ask and an unexpected reported bypass closes that process", async () => {
@@ -2393,9 +2517,15 @@ test.each(["offline", "wrong epoch", "wrong id", "wrong folder", "queued spawn",
     expect((await nextQuery()).options.resume).toBe(native);
   });
 
-test("only a paired page opens and attaches to one plain shell while its worktree chat is replying", async () => {
+test.each(["default", "bypass"] as const)("only a paired page opens and attaches to one plain shell beside a %s worktree chat", async (mode) => {
   const workspace = await mkdtemp(join(root, "worktree-"));
-  const { peer: cli, target, send } = await create(undefined, workspace);
+  const { peer: cli, target, send, ready } = await create(undefined, workspace);
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  const welcome = await page.open();
+  await page.snapshot();
+  expect(await page.command({ ...command("chat.configure", { ...target, generation: ready.generation, mode }),
+    serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
   await cli.command(send());
   const query = await nextQuery();
   await query.nextPrompt();
@@ -2411,10 +2541,6 @@ test("only a paired page opens and attaches to one plain shell while its worktre
   await ticketPeer.snapshot();
   expect(await ticketPeer.command(open())).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
 
-  const page = await WireClient.page(launch);
-  peers.add(page);
-  await page.open();
-  await page.snapshot();
   for (const peer of [cli, ticketPeer, page]) {
     expect(await peer.command(command("agent.start", { sessionId: target.sessionId, role: "lead", grid: { cols: 80, rows: 24 } })))
       .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
@@ -3933,6 +4059,7 @@ for (const savedEcho of [true, false]) {
     resumed.echo(continued);
     resumed.result();
     const later = await view(next, (frame) => frame.turn?.outcome === "completed");
+    expect(later.entries.some(({ text }) => text?.startsWith("This chat now runs on your Mac"))).toBe(false);
     if (savedEcho) {
       expect(later.entries.slice(1, 3)).toEqual(current.entries.slice(1, 3));
       fake.save(id, root, [
@@ -4381,8 +4508,8 @@ test("background idle: a quiet chat still closes after five minutes", async () =
   expect(query.closed).toBe(true);
 });
 
-test("background idle: a named task keeps the chat open up to the one-hour limit", async () => {
-  const { peer, query } = await warmChat();
+test("background idle: a mode change keeps a named task and preserves its one-hour limit", async () => {
+  const { peer, query, target, welcome } = await warmChat();
   query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [
     { task_id: "watch", task_type: "local_bash", description: "Watch tests" },
   ] });
@@ -4391,6 +4518,9 @@ test("background idle: a named task keeps the chat open up to the one-hour limit
   expect(query.closed).toBe(false);
   const kept = await view(peer, (frame) => frame.entries.some(({ text }) => text === "Background work is still running: Watch tests."));
   expect(kept.status.value).toBe("ready");
+  expect(await peer.command({ ...command("chat.configure", { ...target, generation: kept.generation, mode: "plan" }),
+    serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  expect(query.modeChanges.at(-1)).toBe("plan");
   clock.advance(3_300_000 - 1);
   expect(query.closed).toBe(false);
   clock.advance(1);

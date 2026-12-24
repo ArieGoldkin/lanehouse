@@ -154,7 +154,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
       "Ask permissionsYour Claude Code rules and hooks can allow a tool without asking.", "Accept edits", "Plan", "Auto",
       "Full accessRuns as you: your logins, tools and network. Does not ask first.",
     ]);
-    await menu.getByText("Applies from your next message, in this chat only.", { exact: true }).waitFor();
+    await menu.getByText("These settings apply to this chat only.", { exact: true }).waitFor();
     for (const theme of themes) {
       await page.emulateMedia({ colorScheme: theme });
       for (const width of widths) {

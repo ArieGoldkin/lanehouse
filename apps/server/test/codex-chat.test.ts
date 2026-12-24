@@ -319,7 +319,9 @@ test("both directions of an idle Codex mode change use the same app server", asy
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
   for (const mode of ["bypass", "default"] as const) {
     const { generation } = view();
+    const before = fakeRecords(join(dir, "fake-state.json"), "start").length;
     expect(store.write(() => chats.configure({ ...target, generation, mode })).receipt.status).toBe("applied");
+    expect(fakeRecords(join(dir, "fake-state.json"), "start")).toHaveLength(before);
     const send = store.write(() => chats.reserve({ ...target, generation, text: mode, effort: "default" }, crypto.randomUUID()));
     send.dispatch?.();
     await until(() => store.conversations.get(target.agentId), (binding) =>

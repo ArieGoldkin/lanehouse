@@ -99,6 +99,8 @@ export class InstalledClaude implements ClaudePort {
       prompt,
       options: {
         ...options,
+        // Cold catalogue discovery needs native metadata but must never start configured MCP servers.
+        ...(options.persistSession === false && { extraArgs: { ...options.extraArgs, "safe-mode": null } }),
         pathToClaudeCodeExecutable: location.executable,
         // CTK_CONTRACT=off: Lanehouse gives its chats their contract, so a plugin that adds its own at the session's
         // start leaves it out when it reads this. A plain value: without such a plugin nothing reads it.

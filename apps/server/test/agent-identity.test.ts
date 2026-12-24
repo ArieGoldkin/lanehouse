@@ -222,7 +222,16 @@ test("the installed Claude SDK enables bypass on the process at launch only when
         exited() {},
       })).toThrow("Launch captured");
       expect(argv.includes("--allow-dangerously-skip-permissions")).toBe(useBypass);
+      expect(argv.includes("--safe-mode")).toBe(false);
     }
+    expect(() => installed.query({
+      prompt: (async function* () {})(),
+      options: { cwd: dir, permissionMode: "default", persistSession: false, tools: [] },
+      owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() },
+      exited() {},
+    })).toThrow("Launch captured");
+    expect(argv).toContain("--safe-mode");
+    expect(argv).not.toContain("--strict-mcp-config");
   } finally {
     spawn.mockRestore();
   }
