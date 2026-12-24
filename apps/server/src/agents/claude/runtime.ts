@@ -1,6 +1,6 @@
 import type { CanUseTool, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type {
-  ChatAuth, ChatModel, ChatPeekSummary, ChatUsage, ChatView,
+  ChatAuth, ChatModel, ChatPeekSummary, ChatTurnOutcome, ChatUsage, ChatView,
   ChatCommandCatalog, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
 } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, CLAUDE_CHAT_DEFAULT, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
@@ -25,13 +25,15 @@ import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName 
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
-import { hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
+import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
 
 const WARM_SLOTS = 4;
 // Chats waiting on a question leave the warm slots; this ceiling bounds all live children.
 const PROCESS_CEILING = 8;
 const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
+// Give background jobs time to report back without holding a warm slot indefinitely.
+const BACKGROUND_IDLE_MS = 60 * 60_000;
 // Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
 const COMPACT_SHARE = 0.8;
 const MIN_COMPACT_WINDOW = 100_000;
@@ -93,6 +95,8 @@ type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
 type Callback = Parameters<CanUseTool>[2];
 type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"] };
 type Ask = CoreAsk<Runtime, PermissionResult>;
+type Wake = { previous: CurrentBinding; notice?: string; result?: Record<string, unknown>; key?: string; text: string;
+  ended?: PromiseWithResolvers<void> };
 type Runtime = {
   input: PromptInput;
   abort: AbortController;
@@ -121,11 +125,15 @@ type Runtime = {
   // Background tasks of this CLI: the latest background_tasks_changed level, and backgrounded tasks not yet
   // settled by their task_notification or a final task_updated (an empty level can come before it).
   backgroundLevel: Set<string>;
-  backgroundOpen: Set<string>;
-  // The CLI's own session_state (running and requires_action are busy until idle), and a turn open since its
-  // init or a task report, until its result: the CLI runs turns of its own, with no prompt from Lanehouse.
+  backgroundOpen: Map<string, string | undefined>;
+  settledTasks?: Map<string, string | undefined>;
+  wakeTasks?: Map<string, string>;
+  wake?: Wake;
+  lastBinding?: CurrentBinding;
+  approvals?: true;
+  quietSince?: number;
+  // Running and requires_action stay busy until idle. A notification alone does not open a turn.
   cliState?: string;
-  reporting?: boolean;
   // The last context reading said auto-compact is off: no window applies, so none is worth a restart.
   autoCompactOff?: boolean;
   // The account this CLI was started under, which its measured window is saved for.
@@ -257,7 +265,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected stopRuntime(room: Room & { turn: Turn }, turn: Turn, runtime: Runtime | undefined, force: boolean | undefined) {
     if (!runtime?.handle) {
       this.finish(room, "cancelled", reject("UNAVAILABLE"));
-    } else if (!turn.submitted || !runtime.initialized || force || (turn.queued && !turn.confirmed)) {
+    } else if (!turn.submitted || !runtime.initialized || force || (turn.queued && !turn.confirmed) ||
+        (turn.waking && !turn.own && !turn.delivered)) {
       // A queued prompt is not stopped by an interrupt: the CLI aborts only its own turn and then starts the
       // prompt. Closing the CLI before it starts the prompt keeps it out of the transcript.
       void this.closeInterrupted(room, runtime, turn);
@@ -361,7 +370,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (last?.uuid !== anchor.uuid || last.session_id !== binding.nativeId) return;
       const page = projectHistory(saved, start, binding, this.clock.now,
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
-        (ids) => this.store.conversations.approvals(binding, ids));
+        (ids) => this.store.conversations.approvals(binding, ids),
+        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key));
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);
@@ -1001,14 +1011,19 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     });
   }
 
-  private async sendWarm(room: Room, runtime: Runtime, turn: Turn, text: string, cwd: string) {
+  private async sendWarm(room: Room, runtime: Runtime, turn: Turn, text: string, cwd: string): Promise<void> {
+    if (runtime.wake) {
+      await (runtime.wake.ended ??= Promise.withResolvers<void>()).promise;
+      if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+      return this.sendWarm(room, runtime, turn, text, cwd);
+    }
     runtime.timeout?.();
     // Checked before the setters, so a refused level is never applied, and again just before the push, since the
     // model list can change while a setter is pending.
     const before = this.sendGate(room, cwd, turn, runtime);
     if (before) {
       this.refuseTurn(room, turn, before);
-      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime);
+      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime, false);
       return;
     }
     try {
@@ -1020,15 +1035,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         room.timeline.notice("Claude could not apply this chat’s model, effort and mode. Your draft was kept.", turn.id);
         this.finish(room, "failed", reject("UNAVAILABLE"));
       }
-      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime);
+      if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime, false);
       return;
     }
     if (!this.active(room, turn) || turn.interrupt) return;
     if (room.runtime !== runtime || runtime.closing) return this.finish(room, "failed", reject("UNAVAILABLE"));
+    if (runtime.wake) return this.sendWarm(room, runtime, turn, text, cwd);
     const after = this.sendGate(room, cwd, turn, runtime);
     if (after) {
       this.refuseTurn(room, turn, after);
-      this.idle(room, runtime);
+      this.idle(room, runtime, false);
       return;
     }
     this.push(room, runtime, turn, text);
@@ -1066,14 +1082,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         runtime.model = model;
         runtime.modelNeedsApply = false;
       }
-      if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+      if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
       if (updateEffort) {
         // A refusal applies nothing (SDK applyFlagSettings), so the CLI keeps the level it had. The level is also the
         // ceiling (maxEffortLevel), so a skill's own `effort:` cannot raise the turn above it.
         await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
         runtime.effort = effort;
         runtime.effortNeedsApply = false;
-        if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+        if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
       }
       if (!updateMode) return;
       runtime.permissionMode = undefined;
@@ -1100,7 +1116,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const effort = sent === "default" ? undefined : sent;
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
-      backgroundLevel: new Set(), backgroundOpen: new Set(), account: room.account ?? "",
+      backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
       model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
@@ -1171,7 +1187,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           if (turn?.submitted) {
             room.timeline.notice("Claude reported a permission mode outside this chat's sandboxed launch and was stopped.", turn.id);
             this.finish(room, "failed", uncertain(), "lost");
-          } else if (turn) this.refuseTurn(room, turn, ISOLATION_REFUSED);
+          } else if (turn) this.refuseTurn(room, turn, ISOLATION_REFUSED, "lost");
           else room.timeline.notice(ISOLATION_REFUSED);
           void this.release(room, runtime, true);
           return;
@@ -1180,7 +1196,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           this.stopBinding(room, runtime, "conversation_reset", cwd);
           return;
         }
-        trackActivity(runtime, frame);
+        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame);
         if (frame.type === "system" && frame.subtype === "commands_changed") {
           if (frame.session_id === room.binding.nativeId) {
             const update = providerCatalog(frame.commands, "live");
@@ -1203,6 +1219,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           if (!isWorkspaceCwd(cwd, frame.cwd)) {
             this.stopBinding(room, runtime, "workspace_changed", cwd);
             return;
+          }
+          if (runtime.initialized && !room.turn?.preparingFresh && !room.turn?.interrupt && !frame.parent_tool_use_id &&
+              !frame.parent_agent_id && (!room.turn || (!room.turn.confirmed && runtime.lifecycle &&
+                (runtime.wakeTasks?.size || runtime.cliState === "running")))) {
+            this.beginWake(room, runtime);
           }
           if (!runtime.initialized) {
             runtime.compatibilityStart = this.compatibility.start(frame.claude_code_version);
@@ -1274,12 +1295,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private approve(room: Room, runtime: Runtime, tool: string, input: Record<string, unknown>, options: Callback) {
     const { signal, toolUseID } = options;
     const turn = this.liveCallback(room, runtime, signal);
-    if (!turn && !room.turn && room.binding.turnId && !this.closed && room.runtime === runtime &&
+    // A warm init can precede actual wake work. A subagent callback in that gap still belongs to the ended turn.
+    const endedTurn = runtime.wake && !runtime.wake.notice && (turn?.own || !turn?.delivered) ? runtime.wake.previous.turnId
+      : !room.turn ? room.binding.turnId : undefined;
+    if (endedTurn && !this.closed && room.runtime === runtime &&
         !runtime.closing && !signal.aborted && approvalSubagent(options.agentID)) {
-      return this.denyCallback(room, room.binding.turnId, SUBAGENT_ENDED);
+      return this.denyCallback(room, endedTurn, SUBAGENT_ENDED);
     }
-    if (!turn || (!turn.approvals && !runtime.fullAccess)) return this.denyCallback(room, turn?.id, DENIAL);
-    if (!turn.submitted || room.binding.stopped || this.recoveryBlocked?.() ||
+    const optedIn = turn?.waking && !turn.delivered ? runtime.approvals : turn?.approvals;
+    if (!turn || (!optedIn && !runtime.fullAccess)) return this.denyCallback(room, turn?.id, DENIAL);
+    if ((!turn.submitted && !turn.waking) || room.binding.stopped || this.recoveryBlocked?.() ||
         this.store.conversations.handoff(room.binding.agentId)) {
       return this.denyCallback(room, turn.id, "Tool declined because this turn cannot take an approval.");
     }
@@ -1429,15 +1454,19 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     runtime.timeout?.();
     runtime.timeout = this.clock.after(TURN_IDLE_MS, () => {
       if (!this.active(room, turn) || room.runtime !== runtime || runtime.closing) return;
+      if (runtime.wake?.result) {
+        runtime.cliState = "idle";
+        return this.endWake(room, runtime);
+      }
       room.timeline.notice("Claude chat stopped after ten minutes without a response. Send a message to retry.", turn.id);
-      this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
+      this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"), runtime.wake && "lost");
       void this.release(room, runtime);
     });
   }
 
   // The idle limit alone would leave a prompt that a warm provider took but never acknowledged pending for ten minutes.
   private watchDelivery(room: Room, runtime: Runtime, turn: Turn) {
-    if (turn.cancelDelivery || turn.interrupt || turn.confirmed || turn.queued || room.asks.size) return;
+    if (turn.cancelDelivery || turn.interrupt || turn.confirmed || turn.queued || turn.waking || room.asks.size) return;
     turn.cancelDelivery = this.clock.after(DELIVERY_MS, () => {
       if (!this.active(room, turn) || turn.interrupt || room.runtime !== runtime || runtime.closing) return;
       room.timeline.notice("Claude did not confirm this message within 15 seconds. It may not have been sent. Send it again to retry.", turn.id);
@@ -1461,10 +1490,132 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }).catch(() => {});
   }
 
+  protected confirm(room: Room, turn: Turn) {
+    super.confirm(room, turn);
+    if (room.runtime && !turn.own) {
+      room.runtime.approvals = turn.approvals;
+      room.timeline.approvalTurn = room.runtime.fullAccess || turn.approvals ? turn.id : undefined;
+    }
+  }
+
+  protected finish(room: Room, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
+    source?: "lost" | "result", pending?: Turn) {
+    const { runtime, turn } = room;
+    if (!pending && runtime?.wake && !runtime.closing && source !== "lost" && !room.binding.stopped &&
+        turn && !turn.own && !turn.delivered && !turn.interrupt) {
+      // Settle only the refused send. The provider's wake and its held requests still own the chat.
+      super.finish(room, outcome, fallback, source, this.ownWake(room, runtime, turn.id));
+      this.watchTurn(room, runtime);
+    } else {
+      super.finish(room, outcome, fallback, source, pending);
+      if (runtime && !pending && room.binding.outcome !== "running") {
+        runtime.lastBinding = this.store.conversations.get(room.binding.agentId);
+      }
+    }
+  }
+
+  private ownWake(room: Room, runtime: Runtime, id: string): Turn {
+    return { id, commandId: id, startedAt: room.turn?.startedAt ?? room.timeline.timestamp(), effort: runtime.effort ?? "default",
+      settings: runtime.fullAccess ? { mode: "bypass" } : undefined, approvals: runtime.approvals,
+      own: true, waking: true, submitted: true, delivered: true, confirmed: true, beforeWake: runtime.wake?.previous };
+  }
+
+  private beginWake(room: Room, runtime: Runtime) {
+    if (runtime.wake) return;
+    const agent = this.store.get("agent", room.binding.agentId);
+    const session = agent && this.store.get("session", agent.sessionId);
+    if (!session || session.closedAt || room.binding.stopped || room.owner?.state !== "conversation" || this.recoveryBlocked?.()) return;
+    const tasks = runtime.wakeTasks;
+    const [key, notice] = tasks?.entries().next().value ?? [];
+    const current = this.store.conversations.get(room.binding.agentId) ?? room.binding;
+    const previous = room.turn ? runtime.lastBinding ?? current : current;
+    runtime.wake = { previous, key,
+      text: tasks?.size === 1 && notice ? notice : tasks?.size ? BACKGROUND_WAKE : MONITOR_WAKE };
+    if (!room.turn) {
+      const id = crypto.randomUUID();
+      room.turn = this.ownWake(room, runtime, id);
+      this.store.write(() => this.store.conversations.start(room.binding.agentId, id, null));
+      room.binding = { ...room.binding, turnId: id, commandId: null, outcome: "running" };
+    }
+    room.turn.waking = true;
+    room.turn.cancelDelivery?.();
+    room.timeline.approvalTurn = runtime.fullAccess || runtime.approvals ? room.turn.id : undefined;
+    this.observe(room, "working");
+  }
+
+  private showWake(room: Room, runtime: Runtime, turn: Turn, frame: Record<string, unknown>) {
+    const wake = runtime.wake!;
+    const message = record(frame.message);
+    const event = record(frame.event);
+    wake.key ??= label(message.id ?? record(event.message).id);
+    const visible = Array.isArray(message.content) && message.content.some((value) => {
+      const { type, text } = record(value);
+      return type === "tool_use" || type === "text" && typeof text === "string" && text.trim();
+    }) || record(event.content_block).type === "tool_use" || record(event.delta).type === "text_delta";
+    if (!wake.notice && visible && !isInterruptPlaceholder(frame.message, !!turn.interrupt)) {
+      wake.notice = crypto.randomUUID();
+      room.timeline.wakeNotice(wake.notice, wake.text, turn.id);
+      for (const key of runtime.wakeTasks?.keys() ?? []) room.timeline.wakeAlias(key, wake.notice);
+    }
+    if (wake.key && wake.notice) room.timeline.wakeAlias(wake.key, wake.notice);
+  }
+
+  private wakeResult(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
+    const turn = room.turn;
+    const wake = runtime.wake!;
+    if (!turn) return;
+    if (!turn.own && namesPrompt(frame, turn)) this.confirm(room, turn);
+    if (turn.interrupt || frame.num_turns !== 0 || frame.is_error === true) wake.result = frame;
+    if (turn.interrupt || runtime.cliState !== "running" && runtime.cliState !== "requires_action") this.endWake(room, runtime);
+  }
+
+  private endWake(room: Room, runtime: Runtime) {
+    const wake = runtime.wake!;
+    const turn = room.turn;
+    wake.ended?.resolve();
+    runtime.wake = undefined;
+    runtime.wakeTasks = undefined;
+    if (!turn) return;
+    if (!wake.notice && !turn.interrupt && (turn.own || !turn.delivered)) {
+      delete turn.waking;
+      if (turn.own) {
+        this.store.write(() => this.store.conversations.restoreTurn(wake.previous, turn.id));
+        room.binding = wake.previous;
+        room.turn = undefined;
+        this.observe(room, "ready");
+        this.idle(room, runtime, false);
+        this.advance(room);
+      } else this.watchTurn(room, runtime);
+      return;
+    }
+    const result = wake.result ?? { type: "result", subtype: "error_during_execution", is_error: true };
+    if (!turn.own && !turn.delivered && !turn.interrupt) {
+      const id = crypto.randomUUID();
+      room.timeline.retagWake(turn.id, id);
+      for (const ask of room.asks.values()) if (ask.turnId === turn.id) ask.turnId = id;
+      room.timeline.movePendingPrompt(turn.commandId);
+      room.turn = this.ownWake(room, runtime, id);
+      room.usage = turnUsage(result.usage);
+      this.finish(room, result.is_error || result.subtype !== "success" ? "failed" : "completed", uncertain(), "result", turn);
+      delete turn.waking;
+      runtime.quietSince = this.clock.monotonicNow();
+      this.watchTurn(room, runtime);
+    } else this.frame(room, runtime, result);
+  }
+
   private frame(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
     if (room.turn?.preparingFresh) return;
     this.watchTurn(room, runtime);
     if (frame.parent_tool_use_id || frame.parent_agent_id) return;
+    if (runtime.wake) {
+      const waiting = room.turn;
+      const nextPrompt = waiting && !waiting.own && !waiting.delivered && (
+        ((!runtime.wake.notice || runtime.wake.result) && lifecycle(frame, waiting.commandId) === "started") ||
+        (runtime.wake.result && (frame.type === "user" && frame.uuid === waiting.commandId || namesPrompt(frame, waiting))));
+      if (frame.subtype === "session_state_changed" && frame.state === "idle" ||
+          nextPrompt) this.endWake(room, runtime);
+      if (runtime.wake && frame.type === "result") return this.wakeResult(room, runtime, frame);
+    }
     const turn = room.turn;
     if (frame.type === "system" && frame.subtype === "session_state_changed") {
       if (frame.state === "requires_action" && turn) this.observe(room, "waiting");
@@ -1472,20 +1623,22 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       else if (frame.state === "idle" && !turn) this.observe(room, "ready");
       return;
     }
-    if (!turn || !turn.submitted) return;
+    if (!turn || (!turn.submitted && !turn.waking)) return;
     // A lifecycle CLI sends started before any frame of this prompt's turn. Until then, every frame but a
     // lifecycle frame or the echo of this prompt belongs to the CLI's own work (a background task
     // reporting back), the own turn's result included. Its frames can already be in flight when the prompt is
     // pushed, so the gate starts at the push, not at queued. Their activity still renews the turn
     // idle limit above. A Stop in progress keeps the normal path, so the result it causes ends the turn.
-    if (runtime.lifecycle && !turn.confirmed && !turn.interrupt && frame.type !== "command_lifecycle" && frame.uuid !== turn.commandId) return;
+    if (!turn.waking && runtime.lifecycle && !turn.confirmed && !turn.interrupt && frame.type !== "command_lifecycle" &&
+        frame.uuid !== turn.commandId && !namesPrompt(frame, turn)) return;
     if (frame.type === "user") {
       const content = record(frame.message).content;
       room.timeline.results(content);
       this.notePlanResults(turn, content);
-      const text = frame.uuid === turn.commandId && !frame.isSynthetic ? textContent(content) : "";
+      const text = frame.uuid === turn.commandId && !turn.own && !frame.isSynthetic && record(frame.origin).kind !== "task-notification"
+        ? textContent(content) : "";
       if (text) {
-        room.timeline.providerUser(turn.commandId, text, turn.id, providerTimestamp(frame.timestamp));
+        room.timeline.providerUser(turn.commandId, text, turn.id, providerTimestamp(frame.timestamp), turn.waking);
         this.confirm(room, turn);
       }
     } else if (frame.type === "command_lifecycle") {
@@ -1501,6 +1654,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       }
       return;
     } else if (frame.type === "stream_event" || frame.type === "assistant") {
+      if (turn.waking) this.showWake(room, runtime, turn, frame);
       turn.answeredModel = replyModel(frame) ?? turn.answeredModel;
       runtime.answeredModel = turn.answeredModel ?? runtime.answeredModel;
       if (frame.type === "stream_event") room.timeline.partial(frame, turn.id);
@@ -1508,10 +1662,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         room.timeline.final(frame.message, frame.uuid, turn.id, providerTimestamp(frame.timestamp), room.timeline.timestamp(), isPeekFinal(frame));
         this.notePlanWrite(turn, frame.message);
       } else return;
-      turn.replied = true;
-      this.confirm(room, turn);
+      if (!turn.waking || !turn.own && (turn.delivered || namesPrompt(frame, turn))) {
+        turn.replied = true;
+        this.confirm(room, turn);
+      }
     } else if (frame.type === "result") {
+      runtime.wakeTasks = undefined;
       runtime.timeout?.();
+      if (!turn.delivered && namesPrompt(frame, turn)) this.confirm(room, turn);
       if (!turn.delivered && !turn.interrupt && turn.confirmed) {
         // No echo, stream or reply: the CLI's own prompt check (a UserPromptSubmit hook) stopped the
         // prompt before the model saw it, even though the CLI had started it. Keep the user's draft.
@@ -1519,7 +1677,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         // it below as unconfirmed.
         room.timeline.notice(turn.blockReason ? `${NOT_SENT} Reason: ${turn.blockReason}` : NOT_SENT, turn.id);
         this.finish(room, "failed", reject("FORBIDDEN"), "result");
-        this.idle(room, runtime);
+        this.idle(room, runtime, false);
         return;
       }
       room.usage = turnUsage(frame.usage);
@@ -1554,10 +1712,35 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     room.revision++;
   }
 
-  private idle(room: Room, runtime: Runtime) {
+  private idle(room: Room, runtime: Runtime, renew = true) {
+    if (runtime.wake && room.turn) return;
     runtime.timeout?.();
-    runtime.lastUsed = this.clock.now();
-    runtime.timeout = this.clock.after(IDLE_MS, () => { void this.release(room, runtime); });
+    if (renew) runtime.lastUsed = this.clock.now();
+    const now = this.clock.monotonicNow();
+    if (renew || runtime.quietSince === undefined) runtime.quietSince = now;
+    const deadline = runtime.quietSince + BACKGROUND_IDLE_MS;
+    let reported = false;
+    const check = () => {
+      if (this.closed || room.runtime !== runtime || runtime.closing) return;
+      const remaining = deadline - this.clock.monotonicNow();
+      const background = backgroundWork(runtime);
+      if (ownTurn(runtime) || (background && remaining > 0)) {
+        if (background && !reported) {
+          const task = [...runtime.backgroundOpen.values()].find(Boolean);
+          room.timeline.notice(task ? `Background work is still running: ${task}.` : "Background work is still running.");
+          room.revision++;
+          reported = true;
+        }
+        runtime.timeout = this.clock.after(remaining > 0 ? Math.min(IDLE_MS, remaining) : IDLE_MS, check);
+        return;
+      }
+      if (background) {
+        room.timeline.notice("The chat reached its one-hour idle limit and is closing with background work still running.");
+        room.revision++;
+      }
+      void this.release(room, runtime);
+    };
+    runtime.timeout = this.clock.after(Math.max(0, runtime.quietSince + IDLE_MS - now), check);
   }
 
   // A lifecycle frame for the turn's own prompt, before or after init.
@@ -1573,7 +1756,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       this.finish(room, "failed", uncertain());
       // Before init, release the CLI and its start-up timer: a re-send on it would otherwise
       // replace that timer without cancelling it, and the old one would end the next turn early.
-      if (runtime.initialized) this.idle(room, runtime);
+      if (runtime.initialized) this.idle(room, runtime, false);
       else void this.release(room, runtime);
     }
     room.revision++;
@@ -1681,9 +1864,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!selected?.effortLevels?.includes(turn.effort)) return modelChanged(selected?.label ?? "another model", turn.effort);
   }
 
-  private refuseTurn(room: Room, turn: Turn, reason: string) {
+  private refuseTurn(room: Room, turn: Turn, reason: string, source?: "lost") {
     room.timeline.notice(reason, turn.id);
-    this.finish(room, "failed", reject("UNAVAILABLE"));
+    this.finish(room, "failed", reject("UNAVAILABLE"), source);
   }
 
   private compactWindowChanged(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
@@ -1819,7 +2002,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           continue;
         }
         const idle = this.liveRooms().filter((room) => !room.turn && !room.runtime!.closing)
-          .sort((a, b) => a.runtime!.lastUsed - b.runtime!.lastUsed)[0];
+          .sort((a, b) => Number(busy(a.runtime!)) - Number(busy(b.runtime!)) || a.runtime!.lastUsed - b.runtime!.lastUsed)[0];
         if (!idle) return false;
         await this.release(idle, idle.runtime!);
       }
@@ -1855,6 +2038,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     runtime.input.close();
     const closed = Promise.withResolvers<void>();
     runtime.closing = closed.promise;
+    runtime.wake?.ended?.resolve();
     void (async () => {
       try {
         const outcome = await runtime.handle?.close();
@@ -1930,31 +2114,40 @@ const SETTLED_TASK = new Set(["completed", "failed", "killed"]);
 // Counts every live task, ambient watchers too: a restart would end them all. Also tracks the CLI's own
 // turns: after a task reports back the CLI answers it with no prompt from Lanehouse.
 function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
-  if (frame.parent_tool_use_id || frame.parent_agent_id) return;
-  if (frame.type === "result") {
-    runtime.reporting = false;
-    return;
-  }
-  if (frame.type !== "system") return;
+  if (frame.parent_tool_use_id || frame.parent_agent_id || frame.type !== "system") return;
   if (frame.subtype === "session_state_changed" && typeof frame.state === "string") {
     runtime.cliState = frame.state;
-    if (frame.state === "idle") runtime.reporting = false;
     return;
   }
-  // init opens every turn, including the bare turn a Monitor event wakes the CLI with, which has no
-  // task_notification; a task report starts a turn too. The turn's result or idle ends it.
-  if (frame.subtype === "task_notification" || frame.subtype === "init") runtime.reporting = true;
   const id = typeof frame.task_id === "string" ? frame.task_id : undefined;
   if (frame.subtype === "background_tasks_changed" && Array.isArray(frame.tasks)) {
-    runtime.backgroundLevel = new Set(frame.tasks.map((task) => record(task).task_id)
-      .filter((task): task is string => typeof task === "string"));
-    for (const task of runtime.backgroundLevel) runtime.backgroundOpen.add(task);
+    runtime.backgroundLevel.clear();
+    for (const raw of frame.tasks) {
+      const task = record(raw);
+      if (typeof task.task_id !== "string") continue;
+      runtime.backgroundLevel.add(task.task_id);
+      runtime.backgroundOpen.set(task.task_id, label(task.description) ?? runtime.backgroundOpen.get(task.task_id));
+    }
   } else if (!id) {
     return;
   } else if (frame.subtype === "task_started" && frame.is_backgrounded === true) {
-    runtime.backgroundOpen.add(id);
+    runtime.backgroundOpen.set(id, label(frame.description) ?? runtime.backgroundOpen.get(id));
   } else if (frame.subtype === "task_notification"
     || (frame.subtype === "task_updated" && SETTLED_TASK.has(String(record(frame.patch).status)))) {
+    if (frame.subtype === "task_notification") {
+      if (runtime.backgroundOpen.has(id) || runtime.settledTasks?.has(id)) {
+        const wakes = runtime.wakeTasks ??= new Map();
+        if (wakes.size < 32) {
+          const description = runtime.backgroundOpen.get(id) ?? runtime.settledTasks?.get(id);
+          wakes.set(label(frame.run_id) ?? id, backgroundTaskNotice(frame.status, description));
+        }
+      }
+      runtime.settledTasks?.delete(id);
+    } else if (runtime.backgroundOpen.has(id)) {
+      const settled = runtime.settledTasks ??= new Map();
+      settled.set(id, runtime.backgroundOpen.get(id));
+      if (settled.size > 32) settled.delete(settled.keys().next().value!);
+    }
     runtime.backgroundOpen.delete(id);
   }
 }
@@ -1990,7 +2183,12 @@ function backgroundWork(runtime: Runtime) {
 
 // A turn the CLI runs on its own (a task's report, a Monitor event): a restart stops it.
 function ownTurn(runtime: Runtime) {
-  return !!runtime.reporting || runtime.cliState === "running" || runtime.cliState === "requires_action";
+  return !!runtime.wake || runtime.cliState === "running" || runtime.cliState === "requires_action";
+}
+
+function namesPrompt(frame: Record<string, unknown>, turn: Turn) {
+  return turn.submitted && (frame.user_message_uuid === turn.commandId ||
+    (Array.isArray(frame.user_message_uuids) && frame.user_message_uuids.includes(turn.commandId)));
 }
 
 // The model a main-thread reply names: an assistant message, or the message_start of its stream.

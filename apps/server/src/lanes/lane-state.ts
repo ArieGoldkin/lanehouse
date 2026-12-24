@@ -124,8 +124,10 @@ export class LaneState {
     return this.db.query<{ agentId: string }, []>(`SELECT links.agent_id AS agentId FROM agent_links links
       CROSS JOIN agents CROSS JOIN sessions CROSS JOIN protocol_chats chats
       WHERE agents.id = links.agent_id AND sessions.id = agents.session_id AND sessions.closed_at IS NULL
-        AND chats.agent_id = links.agent_id AND chats.turn_id IS NOT NULL
-        AND chats.outcome IN ('completed', 'failed', 'cancelled') AND links.report_turn_id IS NOT chats.turn_id`)
+        AND chats.agent_id = links.agent_id AND (
+          (chats.turn_id IS NOT NULL AND chats.outcome IN ('completed', 'failed', 'cancelled') AND links.report_turn_id IS NOT chats.turn_id)
+          OR CASE WHEN json_valid(links.report_line) THEN json_extract(links.report_line, '$.finished.overlap') = 1
+            AND links.report_turn_id IS NOT json_extract(links.report_line, '$.finished.turnId') END)`)
       .all().map((row) => row.agentId);
   }
 
@@ -153,10 +155,11 @@ export class LaneState {
   }
 
   // Runs in the transaction that ends the turn. Keep the previous report intact until reconciliation replaces it.
-  finishTurn(agentId: string, turnId: string, access: LaneAccess, report?: LaneReport) {
+  finishTurn(agentId: string, turnId: string, access: LaneAccess, report?: LaneReport, overlap = false) {
     const prior = this.link(agentId);
     if (!prior) return;
-    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, finished: { turnId, access, report } });
+    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess,
+      finished: { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
   }
 
@@ -171,7 +174,7 @@ export class LaneState {
 export type LaneReportKind = "DONE" | "CHECKPOINT" | "BLOCKED" | "NONE" | "STOPPED";
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null };
 type LaneAccess = "full" | "sandboxed";
-type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport };
+type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true };
 export type LaneLink = {
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
   taskFile: string | null; startedAt: string;

@@ -1054,6 +1054,88 @@ test.each([
   }
 }, 30_000);
 
+test("an own wake shows Working in the chat, sidebar and Home and marks an off-room reply unread", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lh-own-wake-browser-")));
+  const project = await mkdtemp(join(dir, "workspace-"));
+  const webRoot = join(dir, "web");
+  const ports = await reserveTestPorts();
+  const fake = new FakeClaude();
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  try {
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      commands: { claude: fake, claudeChatDefaults: {} } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage();
+    const queued = Promise.withResolvers<string>();
+    let queueRequest: string | undefined;
+    let hideChatView = false;
+    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      const upstream = socket.connectToServer();
+      upstream.onMessage((message) => {
+        const frame = typeof message === "string" ? JSON.parse(message) as ServerMessage : undefined;
+        if (frame?.type === "command.ack" && frame.requestId === queueRequest) queued.resolve(frame.status);
+        if (!hideChatView || frame?.type !== "chat.view") socket.send(message);
+      });
+      socket.onMessage((message) => {
+        const frame = typeof message === "string" ? JSON.parse(message) as ClientMessage : undefined;
+        if (frame?.type === "command" && frame.op === "chat.queue") queueRequest = frame.requestId;
+        upstream.send(message);
+      });
+    });
+    await page.goto(await pairingLink(dir));
+    await visible(page, "Live");
+    const chat = await createConversation(page, project, "Wake chat");
+    const composer = page.locator(".conversation-composer textarea");
+    await composer.fill("Start a watcher");
+    await composer.press("Enter");
+    const query = await fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    query.final("watcher-seed", { type: "text", text: "Watcher started." });
+    query.result();
+    await visible(page, "Watcher started.");
+    query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+    query.init();
+    query.final("watcher-step", { type: "tool_use", id: "toolu_watcher", name: "Read", input: {} });
+    await visible(page, "A watched command reported something.");
+    await page.locator(".conversation-composer").getByRole("button", { name: "Stop", exact: true }).waitFor();
+    const row = sidebar(page).getByRole("link", { name: "Wake chat", exact: true });
+    await row.getByText(/^Working/u).waitFor();
+    await page.getByRole("link", { name: "Home", exact: true }).click();
+    await page.getByRole("link", { name: /^Wake chat Working/u }).waitFor();
+    query.final("watcher-answer", { type: "text", text: "The watcher reported a change." });
+    query.result();
+    query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+    await row.getByRole("img", { name: "Unread reply", exact: true }).waitFor();
+
+    await clickRow(row, async () => page.url() === chat);
+    await visible(page, "The watcher reported a change.");
+    hideChatView = true;
+    query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+    query.init();
+    await row.getByText(/^Working/u).waitFor();
+    await composer.fill("Follow up on the watcher");
+    await composer.press("Enter");
+    expect(await queued.promise).toBe("applied");
+    hideChatView = false;
+    query.final("second-watcher-answer", { type: "text", text: "The watcher reported again." });
+    query.result();
+    query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+    const followUp = (await query.nextPrompt())!;
+    expect(followUp.message.content).toBe("Follow up on the watcher");
+    query.echo(followUp);
+    query.result();
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45_000);
+
 test("a standalone chat marks unread, alerts off-room, and opens and clears from the alert", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-unread-browser-")));
   const project = await mkdtemp(join(dir, "plain-folder-"));

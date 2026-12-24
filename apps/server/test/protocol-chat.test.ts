@@ -3084,18 +3084,22 @@ test("a restart for a new window waits while the CLI runs its own turn", async (
   expect(query.closed).toBe(false);
   query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
 
-  // A task's report starts the CLI's own turn before its running state can arrive.
+  // The task report can arrive ahead of the CLI's running state. The running state keeps the process warm.
   query.emit({ type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done" });
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
   await tick();
   const turn2 = await sendText("Turn 2");
   await answer(query, "r2", turn2);
   expect(query.closed).toBe(false);
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
 
   // A bare turn the CLI starts by itself (a Monitor event has no task_notification) opens with init.
   query.emit({ type: "system", subtype: "init", cwd: root, model: "claude-opus-5-5" });
-  await tick();
-  const turnW = await sendText("Turn W");
-  await answer(query, "rw", turnW);
+  const wake = await view(chat.peer, (frame) => frame.turn?.outcome === "running" && ![turn0, turn1, turn2].includes(frame.turn.id));
+  expect(await chat.peer.command(chat.send("Turn W"))).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  query.final("rw", { type: "text", text: "Monitor event handled" });
+  query.result();
+  await view(chat.peer, (frame) => frame.turn?.id === wake.turn?.id && frame.turn?.outcome === "completed");
   expect(query.closed).toBe(false);
 
   fake.save(query.options.sessionId!, root, []);
@@ -4731,6 +4735,51 @@ async function warmChat(lifecycleFrames = true) {
   return { ...created, query, idle, send };
 }
 
+test("background idle: a quiet chat still closes after five minutes", async () => {
+  const { query } = await warmChat();
+  clock.advance(299_999);
+  expect(query.closed).toBe(false);
+  clock.advance(1);
+  expect(query.closed).toBe(true);
+});
+
+test("background idle: a named task keeps the chat open up to the one-hour limit", async () => {
+  const { peer, query } = await warmChat();
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [
+    { task_id: "watch", task_type: "local_bash", description: "Watch tests" },
+  ] });
+  await drain();
+  clock.advance(300_000);
+  expect(query.closed).toBe(false);
+  const kept = await view(peer, (frame) => frame.entries.some(({ text }) => text === "Background work is still running: Watch tests."));
+  expect(kept.status.value).toBe("ready");
+  clock.advance(3_300_000 - 1);
+  expect(query.closed).toBe(false);
+  clock.advance(1);
+  expect(query.closed).toBe(true);
+  const closed = await view(peer, (frame) => frame.generation !== kept.generation);
+  expect(closed.entries.at(-1)?.text).toBe("The chat reached its one-hour idle limit and is closing with background work still running.");
+});
+
+test("background idle: an own turn can finish before the chat is released", async () => {
+  const { query } = await warmChat();
+  clock.advance(299_999);
+  query.init();
+  await drain();
+  clock.advance(1);
+  expect(query.closed).toBe(false);
+  for (let check = 0; check < 11; check++) {
+    query.partial({ type: "message_start" });
+    await drain();
+    clock.advance(300_000);
+  }
+  expect(query.closed).toBe(false);
+  query.result();
+  await drain();
+  clock.advance(300_000);
+  expect(query.closed).toBe(true);
+});
+
 test("a warm chat that takes a prompt without any delivery evidence settles it as unconfirmed after 15 s", async () => {
   const { peer, query, idle, send, target } = await warmChat();
   const request = send("Quiet");
@@ -5894,25 +5943,25 @@ test("a completed after a normal result, or before the result of a started promp
 // user's prompt is queued behind it. That turn's result is not this prompt's, so it must not end it as not sent.
 test("a queued warm prompt is not ended by the result of the CLI's own turn and shows its own reply live", async () => {
   const { peer, query, send } = await warmChat();
-  // The CLI's own turn starts before the user sends: no room turn, so these are dropped.
+  const request = send("Say the word: banana");
+  await peer.command(request);
+  const prompt = (await query.nextPrompt())!;
+  // The prompt has already left the app when the CLI's wake frames arrive.
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
   query.init();
   query.partial({ type: "message_start" });
   query.final("own", { type: "text", text: "finished." });
   query.partial({ type: "message_stop" });
-  await drain();
-  const request = send("Say the word: banana");
-  await peer.command(request);
-  const prompt = (await query.nextPrompt())!;
   query.emit(lifecycle(request.commandId, "queued"));
   query.result();
   await drain();
   clock.advance(60_000);
-  // Still pending: the row stays, no notice, no receipt change, the CLI is kept.
+  // The wake is shown and the prompt is still pending in the same CLI.
   expect(query.closed).toBe(false);
   expect(await peer.command({ ...request, requestId: crypto.randomUUID() })).toMatchObject({ status: "accepted" });
   const waiting = await view(peer, (frame) => frame.turn?.outcome === "running" &&
-    frame.entries.some(({ id, streaming }) => id === request.commandId && streaming));
-  expect(waiting.entries.some(({ role }) => role === "notice")).toBe(false);
+    frame.entries.some(({ id, streaming }) => id === request.commandId && streaming) && frame.entries.some(({ text }) => text === "finished."));
+  expect(waiting.entries.some(({ text }) => text === "finished.")).toBe(true);
   query.emit(lifecycle(request.commandId, "started"));
   query.init();
   query.echo(prompt);
@@ -5925,7 +5974,7 @@ test("a queued warm prompt is not ended by the result of the CLI's own turn and 
   const done = await view(peer, (frame) => frame.turn?.outcome === "completed" && frame.entries.some(({ text }) => text === "banana"));
   expect(done.entries.map(({ role, text }) => ({ role, text })).slice(-2))
     .toEqual([{ role: "user", text: "Say the word: banana" }, { role: "assistant", text: "banana" }]);
-  expect(done.entries.some(({ role }) => role === "notice")).toBe(false);
+  expect(done.entries.filter(({ role }) => role === "notice")).toHaveLength(1);
 });
 
 // While the own turn runs, the queued prompt is bounded by the ten-minute turn idle limit, not by 15 s.

@@ -312,10 +312,12 @@ const queueResuming = ref(false);
 const queueFull = computed(() => (view.value?.queue?.items.length ?? 0) >= CHAT_QUEUE_LIMIT);
 // Only a turn Claude really has (the server says it was delivered): while its prompt is pending, or a fresh session
 // is still being prepared, Enter neither queues nor clears the draft.
-const canQueue = computed(() => running.value && !!view.value?.turn?.delivered && canCompose.value && !pendingQuestion.value &&
-  view.value?.interrupt === "available" && !voice.active.value && !commandComposing.value && !settingsPending.value &&
+const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value && !voice.active.value &&
+  !commandComposing.value && !settingsPending.value &&
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
+const canQueue = computed(() => running.value && !!view.value?.turn?.delivered &&
+  view.value?.interrupt === "available" && canQueueDraft.value);
 const composerMode = computed((): ComposerMode => {
   const written = !!props.draft.text.trim();
   const interrupt = running.value ? view.value?.interrupt : undefined;
@@ -706,9 +708,9 @@ function commandTreatment(text: string) {
   return slashCommandTreatment(text) ?? (props.codex && /^\/[\w:-]+$/u.test(text.trim()) ? "terminal" : undefined);
 }
 
-async function queueDraft() {
+async function queueDraft(staleSend = false) {
   const current = view.value;
-  if (!current || !canQueue.value || props.draft.composing) return;
+  if (!current || !(staleSend ? canQueueDraft.value : canQueue.value) || props.draft.composing) return;
   const draft = props.draft;
   const text = draft.text;
   const treatment = commandTreatment(text);
@@ -842,7 +844,12 @@ function submit(retry = false) {
   approvalNotice.value = "";
   hintAtSend = leadHintGeneration(view.value.sessionId);
   const box = editor.value?.getBoundingClientRect();
-  sendMessage(props.runtime, props.draft, view.value, retry);
+  const original = view.value;
+  const draft = props.draft;
+  sendMessage(props.runtime, draft, original, retry, (text) => {
+    if (!retry && !props.codex && !original.freshIntentId && props.draft === draft && draft.text === text &&
+        view.value?.generation === original.generation) void queueDraft(!running.value);
+  });
   const sent = props.draft.awaiting?.id;
   if (box && sent && travelFrom(sent, box)) traveling.add(sent);
 }

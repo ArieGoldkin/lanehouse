@@ -96,6 +96,9 @@ export type Turn = {
   resumeOnly?: boolean;
   title?: string;
   submitted: boolean;
+  own?: true;
+  waking?: true;
+  beforeWake?: Binding;
   // Plans-folder Write/Edit calls this turn by tool_use id, until their results arrive.
   planWrites?: Map<string, string>;
   // The last plans-folder file this chat wrote or edited successfully in this turn (its ExitPlanMode plan).
@@ -242,21 +245,25 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       const target = agent && { agentId: agent.id, sessionId: agent.sessionId };
       const space = target && this.workspace(target);
       let confirmed = false;
-      if (space && await this.verifyWorkspace(space.cwd)) {
+      if (binding.commandId && space && await this.verifyWorkspace(space.cwd)) {
         try { confirmed = await this.hasSavedPrompt(binding, space.cwd); } catch {}
       }
       const { turnId, commandId } = binding;
-      if (!agent || !turnId || !commandId) continue;
+      if (!agent || !turnId) continue;
+      const priorWake = !commandId && !binding.stopped ? this.beforeWakeReport(binding) : undefined;
       // The restart cut this turn; its end is not a Stop the user gave. A chat stopped before the restart (a reset,
       // a moved folder or session) was not cut by it, so its turn's end keeps no known cause.
-      if (!binding.stopped) this.unexpectedEnds.set(agent.id, { turnId, cause: "restart" });
+      if (!binding.stopped && !priorWake) this.unexpectedEnds.set(agent.id, { turnId, cause: "restart" });
       this.store.write(() => {
-        this.store.conversations.finish(agent.id, turnId, "cancelled");
-        if (confirmed) this.confirmDelivery(binding, this.store.receipt(commandId)?.chatTitle);
-        if (confirmed) this.store.conversations.removeAnswered(commandId);
+        if (priorWake) this.store.conversations.restoreTurn(priorWake, turnId);
+        else this.store.conversations.finish(agent.id, turnId, "cancelled");
+        if (confirmed && commandId) {
+          this.confirmDelivery(binding, this.store.receipt(commandId)?.chatTitle);
+          this.store.conversations.removeAnswered(commandId);
+        }
         // The agent has this queued message, so it is not sent again.
         if (confirmed) this.store.conversations.dropDelivered(turnId);
-        this.updateReceipt(commandId, confirmed ? { status: "applied" } : uncertain());
+        if (commandId) this.updateReceipt(commandId, confirmed ? { status: "applied" } : uncertain());
         this.putStatus(agent.id, this.status("ready", "lifecycle"));
       });
     }
@@ -349,7 +356,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       type: "chat.view", watchId: target.watchId, agentId: target.agentId, sessionId: target.sessionId,
       generation: room.generation, revision: room.revision, state, status: room.status, auth: room.auth,
       turn: turnId && outcome ? { id: turnId, outcome, usage: room.usage,
-        ...(room.turn?.id === turnId && room.turn.delivered && { delivered: true as const }) } : undefined,
+        ...(room.turn?.id === turnId && (room.turn.delivered || room.turn.waking) && { delivered: true as const }) } : undefined,
       freshIntentId: room.binding.freshIntentId ?? undefined,
       canRecoverFresh: canRecoverFresh ? true : undefined,
       // A send tries a failed load again, so the browser and a lane send may make one.
@@ -1272,9 +1279,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     this.store.write(() => this.putStatus(room.binding.agentId, room.status, room.turn?.id));
   }
 
-  protected finish(room: Room<R, Res>, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt, source?: "lost" | "result") {
+  protected finish(room: Room<R, Res>, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
+    source?: "lost" | "result", pending?: Turn) {
     const turn = room.turn;
     if (!turn) return;
+    const keepWake = pending?.own === true;
     // A turn the stop of the server cuts stays running in the store, so the next start finds it cut by a restart,
     // not by a Stop the user gave.
     if (this.stopping && outcome !== "completed") {
@@ -1283,15 +1292,21 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       room.turn = undefined;
       return;
     }
-    for (const ask of room.asks.values()) {
+    for (const ask of keepWake ? [] : room.asks.values()) {
       this.settle(room, ask, "cancelled", this.endingResult?.(room, ask, turn, source), undefined, true);
     }
     const status = room.binding.stopped ? this.stoppedStatus()
+      : keepWake ? this.requestStatus(room)
+      : pending ? this.status("working", "protocol")
       : room.recoveredQuestions.size ? this.status("waiting_question", "protocol")
       : source === "lost" ? this.status("unknown", "lifecycle")
       : this.status("ready", room.runtime?.initialized ? "protocol" : "lifecycle");
     // A failure is unexpected only when no Stop was asked for this turn: a Stop can still end it as failed.
-    if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh) {
+    const reply = outcome === "completed" ? room.timeline.lastReply(turn.own ? turn.id : undefined) : undefined;
+    const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined;
+    const prior = turn.own && !pending && !report?.line && !room.binding.stopped
+      ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined;
+    if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
       this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id, cause: "failed" });
     }
     // A queued message that never reached the model goes back to the head of the paused queue, as a new message.
@@ -1302,12 +1317,13 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     this.store.write(() => {
       if (returned) this.store.conversations.saveQueue(room.binding.agentId, returned);
       if (turn.preparingFresh) this.store.conversations.dropFreshReservation(room.binding.agentId, turn.id);
+      else if (keepWake) this.store.conversations.start(room.binding.agentId, pending.id, null);
       else {
-        this.store.conversations.finish(room.binding.agentId, turn.id, outcome);
-        if (outcome === "completed" || turn.submitted) {
-          const reply = outcome === "completed" ? room.timeline.lastReply() : undefined;
+        if (prior) this.store.conversations.restoreTurn(prior, turn.id);
+        else if (!pending) this.store.conversations.finish(room.binding.agentId, turn.id, outcome);
+        if ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted)) {
           this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
-            reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined);
+            report, !!turn.waking);
         }
         if (room.usage) this.store.conversations.saveUsage(room.binding.agentId, turn.id, room.usage);
         const agent = this.store.get("agent", room.binding.agentId);
@@ -1315,15 +1331,15 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         // The inbox sorts by updatedAt, so a chat moves up when its turn ends, not on each event of the turn.
         if (session && !session.closedAt) this.store.put({ entity: "session", value: { ...session,
           updatedAt: new Date(this.clock.now()).toISOString(),
-          ...(outcome === "completed" && {
+          ...(outcome === "completed" && (!turn.own || reply?.text) && {
             latestReply: { agentId: room.binding.agentId, turnId: turn.id, seen: false, revision: 0 },
           }),
         } });
       }
-      this.updateReceipt(turn.commandId, fallback);
-      this.putStatus(room.binding.agentId, status);
+      if (!turn.own) this.updateReceipt(turn.commandId, fallback);
+      this.putStatus(room.binding.agentId, status, pending?.id);
     });
-    room.turn = undefined;
+    room.turn = pending;
     room.status = status;
     if (returned) room.queue = { items: returned, paused: true };
     // Stop or a failure holds the rest of the queue until Resume.
@@ -1336,14 +1352,25 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       room.revision++;
       return;
     }
-    room.binding.outcome = outcome;
+    if (keepWake) room.binding = { ...room.binding, turnId: pending.id, commandId: null, outcome: "running" };
+    else if (!pending) room.binding.outcome = outcome;
     room.timeline.settlePrompt(turn.commandId, false);
-    room.timeline.settle(turn.id);
+    if (!keepWake) room.timeline.settle(turn.id);
     if (outcome === "cancelled") room.timeline.interrupted(turn.id,
       room.timeline.rows.some(({ id }) => id === turn.commandId) ? "after-prompt" : "standalone");
     turn.interrupt?.cancelDeadline();
     turn.interrupt?.result.resolve({ status: "applied" });
     room.revision++;
+  }
+
+  private beforeWakeReport(binding: Binding, previous?: Binding): Binding | undefined {
+    const lane = this.store.lanes.link(binding.agentId);
+    if (!lane) return;
+    if (previous && previous.outcome !== "running") return previous;
+    const staged = lane.finished?.report?.line ? lane.finished.turnId : undefined;
+    const latest = staged ?? lane.reportTurnId;
+    return { ...binding, turnId: latest, commandId: null,
+      outcome: latest === null ? null : !staged && lane.report === "STOPPED" ? "failed" : "completed" };
   }
 
   protected updateReceipt(id: string, receipt: Receipt) {
