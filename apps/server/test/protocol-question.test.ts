@@ -442,13 +442,11 @@ test("an ask cancels the armed delivery deadline for a warm child's next prompt"
   expect((await roster()).some(({ entity }) => entity === "request")).toBe(true);
 });
 
-test("questions that cannot be shown are declined at once with a notice, and other tools stay denied", async () => {
+test("questions that cannot be shown are declined at once with a notice", async () => {
   const { peer, query } = await running();
   const twice = await query.options.canUseTool!("AskUserQuestion", { questions: [color, color] }, { signal: new AbortController().signal, toolUseID: "toolu_x" } as never);
   expect(twice).toMatchObject({ behavior: "deny" });
-  const tool = await query.options.canUseTool!("Bash", {}, { signal: new AbortController().signal, toolUseID: "toolu_y" } as never);
-  expect(tool).toMatchObject({ behavior: "deny", message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
-  const shown = await view(peer, (item) => item.entries.filter(({ role }) => role === "notice").length === 2);
+  const shown = await view(peer, (item) => item.entries.some(({ role }) => role === "notice"));
   expect(shown.requests).toBeUndefined();
   expect(shown.status.value).not.toBe("waiting_question");
 });
@@ -1577,7 +1575,7 @@ test("only the late subagent callback gets a turn-end notice after the main resu
   const done = await view(peer, (item) => item.turn?.outcome === "completed");
   const main = approveTool(query);
   expect(await main.answer).toEqual({ behavior: "deny",
-    message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
+    message: "Tool declined because this turn cannot take an approval." });
   query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, model: "task-notification" });
   const followUp = await view(peer, (item) => item.model?.configured === "task-notification");
   expect(followUp.entries).toEqual(done.entries);
@@ -2157,12 +2155,13 @@ test("two long pending commands serve their own full text", async () => {
   }
 });
 
-test("without approval opt-in the tool is denied automatically", async () => {
+test("a native tool approval can be accepted from the page without a send hint", async () => {
   const chat = await running();
   const callback = approveTool(chat.query);
-  expect(await callback.answer).toMatchObject({ behavior: "deny", message: "This mode cannot approve the tool. Ask the user to switch this chat to Full access." });
-  const frame = await view(chat.peer, (item) => item.entries.some(({ text }) => text.includes("switch this chat to Full access")));
-  expect(frame.approvals).toBeUndefined();
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(request).toMatchObject({ reviewable: true, actions: ["allow_once", "deny"] });
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", toolUseID: callback.toolUseID });
   expect((await roster()).some(({ entity }) => entity === "request")).toBe(false);
 });
 

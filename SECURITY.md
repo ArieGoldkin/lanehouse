@@ -9,6 +9,4 @@ private data.
 Lanehouse is early software with one maintainer. There is no promised response time, and only the newest commit on
 `main` gets fixes.
 
-What Lanehouse keeps a chat from, and what it does not, is in [docs/isolation.md](docs/isolation.md). The isolation of
-chats is a fence against mistakes and injected instructions, not an operating-system boundary. A limit listed there is
-known; a way past the fence that is not listed there is worth a report.
+See [chat access and Lanehouse's Git](docs/isolation.md) for permission prompts and Git safeguards.

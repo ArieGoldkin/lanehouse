@@ -1,16 +1,24 @@
 import type { ChatPermissionMode } from "../../../../../packages/contracts/src/index.ts";
 
-// Codex's sandbox and approvals for a chat mode, one table for a Codex chat's or lane's turns (app-server
-// fields). Auto is Codex's automatic review in a workspace-write sandbox; Plan is read-only;
-// Full access (`bypass`) has no sandbox and no asks; Ask, Accept edits and no mode are
-// workspace-write with on-request approvals.
+// Ask and Plan use read-only in the app server.
+// Auto uses workspace-write with automatic review. Accept edits uses workspace-write with user approvals.
 export function codexPermissions(mode: ChatPermissionMode | undefined) {
   if (mode === "bypass") return { sandbox: "danger-full-access", approvalPolicy: "never", reviewer: "user" } as const;
   return {
-    sandbox: mode === "plan" ? "read-only" : "workspace-write",
+    sandbox: mode === "auto" || mode === "acceptEdits" ? "workspace-write" : "read-only",
     approvalPolicy: "on-request",
     reviewer: mode === "auto" ? "auto_review" : "user",
   } as const;
+}
+
+// A turn names the same built-in policy as its thread, in the app server's turn format.
+export function codexSandboxPolicy(sandbox: ReturnType<typeof codexPermissions>["sandbox"]) {
+  switch (sandbox) {
+    case "danger-full-access": return { type: "dangerFullAccess" } as const;
+    case "read-only": return { type: "readOnly", networkAccess: false } as const;
+    case "workspace-write": return { type: "workspaceWrite", writableRoots: [], networkAccess: false,
+      excludeTmpdirEnvVar: false, excludeSlashTmp: false } as const;
+  }
 }
 
 // The holder refuses a launch part over 2048 UTF-8 bytes.

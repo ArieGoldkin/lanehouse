@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { HookCallback, HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { startServer } from "../src/server.ts";
-import { CLAUDE_LIMITS_TEXT, FULL_ACCESS_NOTICE, LANEHOUSE_CONTRACT, SANDBOX_NOTICE } from "../src/roles/texts.ts";
+import { LANEHOUSE_CONTRACT } from "../src/roles/texts.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
 import { reserveTestPorts, type PortLease } from "./ports.ts";
@@ -184,12 +184,12 @@ async function restart() {
 
 const LEAD = /^## Lanehouse role: project lead\nYou lead project "demo-app-\w+" \(.+\), revision (\d+)\./u;
 
-test("every chat opens with the Lanehouse contract, the default output style and the role hooks, on open and on resume", async () => {
+test("every chat opens with the Lanehouse contract and the role hooks, on open and on resume", async () => {
   const chat = await openChat("Plain");
   await message(chat, "First");
   const first = queries.get(chat.agentId)!;
-  expect(first.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT + CLAUDE_LIMITS_TEXT });
-  expect(first.options.settings).toMatchObject({ outputStyle: "default" });
+  expect(first.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT });
+  expect(first.options.settings).not.toHaveProperty("outputStyle");
   expect(first.options.sessionId).toBeTruthy();
 
   clock.advance(300_001);
@@ -201,7 +201,7 @@ test("every chat opens with the Lanehouse contract, the default output style and
   expect(resumed).not.toBe(first);
   expect(resumed.options.resume).toBe(first.options.sessionId!);
   expect(resumed.options.systemPrompt).toEqual(first.options.systemPrompt);
-  expect(resumed.options.settings).toMatchObject({ outputStyle: "default" });
+  expect(resumed.options.settings).not.toHaveProperty("outputStyle");
   promptHook(resumed);
   compactHook(resumed);
 });
@@ -214,23 +214,28 @@ test("a plain chat gets no role notice, on a message or after a compaction", asy
   expect(await context(compactHook(query), { hook_event_name: "SessionStart", source: "compact", session_id: sessionOf(query) })).toBeUndefined();
 });
 
-test("a Claude conversation hears each access change once, even across app restarts", async () => {
+test.each([false, true])("an old Claude chat shows the native-mode notice once, previously Full access: %s", async (wasFull) => {
   const chat = await openChat("Plain");
-  const mode = (value: string) => {
+  const text = "This chat now runs on your Mac like a terminal: your logins, tools and network.";
+  await message(chat, "Before");
+  await restart();
+  {
     using db = new Database(join(dir, "lanehouse.sqlite"));
-    db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings', json(?)) WHERE id = ?",
-      [JSON.stringify({ mode: value }), chat.sessionId]);
-  };
-  expect(await message(chat, "Before")).toBeUndefined();
+    db.run("UPDATE protocol_chat_role_told SET revision = ? WHERE agent_id = ?", [wasFull ? 2 ** 52 : 0, chat.agentId]);
+  }
+  await message(chat, "Next");
+  const { peer } = await connect();
+  const entries = (await watch(peer, chat)).entries;
+  const notices = entries.filter((entry) => entry.role === "notice" && entry.text === text);
+  expect(notices).toHaveLength(wasFull ? 0 : 1);
+  if (!wasFull) expect(entries[entries.indexOf(notices[0]!) + 1]?.text).toBe("Next");
+  peer.socket.close();
+
   await restart();
-  mode("bypass");
-  expect(await message(chat, "Wider")).toBe(FULL_ACCESS_NOTICE);
-  expect(queries.get(chat.agentId)?.options.systemPrompt).toMatchObject({ append: LANEHOUSE_CONTRACT });
-  expect(await message(chat, "Still wider")).toBeUndefined();
-  await restart();
-  mode("default");
-  expect(await message(chat, "Narrower")).toBe(SANDBOX_NOTICE);
-  expect(await message(chat, "Still narrower")).toBeUndefined();
+  await message(chat, "Again");
+  const later = await connect();
+  expect((await watch(later.peer, chat)).entries.some((entry) => entry.text === text)).toBe(false);
+  later.peer.socket.close();
 });
 
 test("Make lead tells the running chat once, on its next message, with no restart", async () => {

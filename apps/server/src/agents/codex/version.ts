@@ -15,10 +15,9 @@ const CHAT = {
   notifications: ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
     "serverRequest/resolved", "thread/tokenUsage/updated"],
   fields: {
-    // A thread and each turn name a permission profile (`permissions`) in place of a sandbox.
-    ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "permissions", "developerInstructions"],
-    ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "permissions"],
-    TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "permissions"],
+    ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions"],
+    ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
+    TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"],
     TurnSteerParams: ["threadId", "expectedTurnId", "input"],
   },
 };

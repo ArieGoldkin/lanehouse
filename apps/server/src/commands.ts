@@ -293,6 +293,10 @@ export class CommandService {
     return this.chats(target.agentId)?.view(target);
   }
 
+  runningChatMode(agentId: string) {
+    return this.chats(agentId)?.runningMode(agentId);
+  }
+
   canInheritFullAccess(agentId: string) {
     return this.chats(agentId)?.canInheritFullAccess(agentId) ?? false;
   }
@@ -467,7 +471,7 @@ export class CommandService {
     if (command.op === "chat.configure" && "mode" in command.args && !this.store.receipt(id) && command.serverLaunchId === this.launchId) {
       const expired = this.admission(id, issued);
       if (expired) return reject(expired);
-      const refused = await this.chats(command.args.agentId)?.closeForAccessChange(command.args);
+      const refused = await this.claudeChats(command.args.agentId)?.closeForAccessChange(command.args);
       if (refused) return reject(refused);
     }
     if (this.closed) return this.undoWorktree(made, prepared, reject("UNAVAILABLE"));

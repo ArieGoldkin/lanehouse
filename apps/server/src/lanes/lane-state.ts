@@ -85,7 +85,7 @@ export class LaneState {
     return link.parentAgentId && !this.link(link.parentAgentId) ? 1 : 2;
   }
 
-  // Only a Claude chat lane at depth 1 starts lanes. A Codex lane does not: its sandbox cannot reach this server, and
+  // Only a Claude chat lane at depth 1 starts lanes. A Codex lane cannot start lanes, and
   // Full access, which can, does not change the rule. The lane commands and the role notice both ask here.
   startsLanes(link: Pick<LaneLink, "parentAgentId" | "provider">, profile: string | undefined) {
     return link.provider === "claude" && profile === "conversation" && this.depth(link) === 1;

@@ -67,7 +67,7 @@ test("acceptance: a lane starts a lane; the feed names its parent; that child ge
   expect(await lanes()).toHaveLength(2);
 });
 
-test("a sandboxed child's report waits while its parent lane is Full access", async () => {
+test("a child in Ask can wake its Full access parent with a report", async () => {
   const lead = await leadChat();
   const parent = await startLane(lead);
   const child = await startLane(parent.lane);
@@ -78,20 +78,12 @@ test("a sandboxed child's report waits while its parent lane is Full access", as
   }, true);
   for (const { lane } of [parent, child]) world.fake.save(world.queries.get(lane.agentId)!.options.sessionId!, world.root, []);
   await set(parent.lane, "bypass");
-  await world.say(child.lane, "Report", "STATUS: DONE");
-  expect((await lanehouse(lead, "lane", "read", child.id)).out).toContain("STATUS: DONE");
-  for (let i = 0; i < 2; i++) {
-    const shown = await world.wire((peer) => world.view(peer, parent.lane));
-    expect(shown.entries.filter(({ role, text }) => role === "notice" && text?.includes(`lane read ${child.id}`))).toHaveLength(1);
-  }
   const since = world.fake.queries.length;
-  const before = world.fake.queries.filter((query) => query.options.persistSession !== false).length;
-  await set(child.lane, "bypass");
-  expect(world.fake.queries.filter((query) => query.options.persistSession !== false)).toHaveLength(before);
-  await set(parent.lane, "default");
+  await world.say(child.lane, "Report", "STATUS: DONE");
   const query = await world.fake.liveQuery(since);
   expect((await query.nextPrompt())?.message.content).toContain("STATUS: DONE");
-  expect(query.options.allowDangerouslySkipPermissions).toBeUndefined();
+  expect(query.options.allowDangerouslySkipPermissions).toBe(true);
+  expect((await lanehouse(lead, "lane", "read", child.id)).out).toContain("STATUS: DONE");
 });
 
 test("a lane controls only the lanes it started; the lead controls them all", async () => {

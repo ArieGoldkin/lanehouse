@@ -9,16 +9,6 @@ You are a chat inside Lanehouse, a local app that runs agents per project.
 Lanehouse may tell you your role in a "Lanehouse role" notice. With none, you are a plain chat.
 \`lanehouse role\` prints your role. The project's own instructions win over this text.`;
 
-// What the fence around a Claude chat (agents/claude/isolation.ts) keeps from it, so it does not find out by trying.
-export const CLAUDE_LIMITS_TEXT = `
-Your commands run in a sandbox. They cannot use the user's ssh keys, code host logins, keychain or password manager,
-reach MCP servers or another terminal app, or write outside this chat's folder and its repository. So you cannot push a
-branch, or open, comment on or merge a pull or merge request here. Do not try it or look for a way around it.
-Finish what you can, then give the user the commands
-to run or ask them to switch this chat to Full access.`;
-
-export const FULL_ACCESS_NOTICE = "Access changed to Full access. Your tools can use the user's files, logins and network.";
-export const SANDBOX_NOTICE = "Access changed to a sandboxed mode. The sandbox limits your tools again.";
 export const FULL_ACCESS_LANE_TEXT = `
 - You can commit your work. Push or merge only if the user asks.`;
 
@@ -64,7 +54,7 @@ This notice replaces any earlier Lanehouse role notice in this conversation.
 
 // A Codex lane's sandbox denies .git, so Lanehouse commits its work. A Claude lane commits itself.
 export const CODEX_COMMITS_TEXT = `
-- Do not run git commit: Lanehouse commits your worktree when you end a turn with STATUS: DONE.`;
+- In Full access, commit your own work. In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.`;
 
 export const NO_LANES_TEXT = "You cannot start lanes.";
 

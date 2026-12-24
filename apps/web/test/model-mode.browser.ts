@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,20 @@ const themes = ["light", "dark"] as const;
 const widths = [1280, 390] as const;
 const height = 880;
 
+let webRoot: string;
+
+beforeAll(async () => {
+  webRoot = await mkdtemp(join(tmpdir(), "lanehouse-mode-web-"));
+  const build = Bun.spawn([
+    process.execPath, "--no-env-file", "-e",
+    "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);",
+    new URL("../build.ts", import.meta.url).href, webRoot,
+  ], { stdout: "inherit", stderr: "inherit" });
+  expect(await build.exited).toBe(0);
+}, 240_000);
+
+afterAll(async () => { if (webRoot) await rm(webRoot, { recursive: true, force: true }); });
+
 function backgroundAlpha(menu: Locator) {
   return menu.evaluate((element) => {
     const color = getComputedStyle(element).backgroundColor;
@@ -49,15 +63,8 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
   try {
-    const webRoot = join(dir, "web");
     const projectRoot = join(dir, "Standalone");
     await mkdir(projectRoot);
-    const build = Bun.spawn([
-      process.execPath, "--no-env-file", "-e",
-      "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);",
-      new URL("../build.ts", import.meta.url).href, webRoot,
-    ], { stdout: "inherit", stderr: "inherit" });
-    expect(await build.exited).toBe(0);
     const fake = new FakeClaude();
     fake.onProbe = fake.onQuery = (query) => {
       Object.assign(query, { supportedModels: async () => models });
@@ -75,6 +82,23 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await visible(page, "Open a new chat to get started.");
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
+    const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
+    const dialog = page.getByRole("dialog", { name: "New chat" });
+    const mode = dialog.getByLabel("Mode", { exact: true });
+    expect(await mode.inputValue()).toBe("bypass");
+    expect(await mode.locator("option").allTextContents()).toEqual(["Full access", "Ask permissions", "Accept edits", "Plan", "Auto"]);
+    expect(await dialog.getByText(/runs in|sandbox/iu).count()).toBe(0);
+    if (shots) {
+      for (const theme of themes) {
+        await page.emulateMedia({ colorScheme: theme });
+        for (const width of widths) {
+          await page.setViewportSize({ width, height });
+          await page.screenshot({ path: join(shots, `new-chat-${width}-${theme}.png`), animations: "disabled" });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height });
+      await page.emulateMedia({ colorScheme: "light" });
+    }
     await page.getByRole("button", { name: "Start chat", exact: true }).click();
 
     const picker = page.getByRole("button", { name: /^Model and mode:/ });
@@ -115,8 +139,6 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await page.emulateMedia({ colorScheme: "light" });
     await readyPicker.press("Enter");
     await menu.getByRole("menuitemradio", { name: "Opus 5.5", exact: true }).waitFor();
-    const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
-    if (shots) await page.screenshot({ path: join(shots, "chat-mode.png"), animations: "disabled" });
     await menu.getByText("Ask permissions", { exact: true }).click();
     await menu.getByRole("menuitemradio", { name: /^Ask permissions/, checked: true }).waitFor();
     await keyboardSelect("Fable 5.2");
@@ -257,15 +279,8 @@ test("standalone chat sets Claude's effort from a row under the chosen model", a
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
   try {
-    const webRoot = join(dir, "web");
     const projectRoot = join(dir, "Standalone");
     await mkdir(projectRoot);
-    const build = Bun.spawn([
-      process.execPath, "--no-env-file", "-e",
-      "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);",
-      new URL("../build.ts", import.meta.url).href, webRoot,
-    ], { stdout: "inherit", stderr: "inherit" });
-    expect(await build.exited).toBe(0);
     const fake = new FakeClaude();
     fake.onProbe = fake.onQuery = (query) => {
       Object.assign(query, { supportedModels: async () => effortModels });
@@ -407,15 +422,8 @@ test("one visit to the model menu sets model, effort and mode; a click outside c
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
   try {
-    const webRoot = join(dir, "web");
     const projectRoot = join(dir, "Standalone");
     await mkdir(projectRoot);
-    const build = Bun.spawn([
-      process.execPath, "--no-env-file", "-e",
-      "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);",
-      new URL("../build.ts", import.meta.url).href, webRoot,
-    ], { stdout: "inherit", stderr: "inherit" });
-    expect(await build.exited).toBe(0);
     const fake = new FakeClaude();
     fake.onProbe = fake.onQuery = (query) => {
       Object.assign(query, { supportedModels: async () => effortModels });

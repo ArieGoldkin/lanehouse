@@ -54,23 +54,11 @@ lanehouse
 This starts the server on `127.0.0.1` and opens your browser, signed in. `lanehouse open` opens it again, and
 `lanehouse --no-open` starts without a browser. State is kept in `~/.lanehouse`.
 
-## Isolation, and its limits
+## Chat access
 
-Lanehouse isolates every Claude chat, and every Codex chat in Ask, Auto or Plan. These chats cannot read your
-`gh` or `glab` login in its usual place; one you keep in another folder is not covered. The same goes for your ssh keys
-and your AWS, Kubernetes, npm and Docker logins. Lanehouse's own state is closed to them too. They write only in their
-own folder and a few places that work needs, such as the project's `.git` for a lane's commits.
-
-This is a fence against mistakes and injected instructions, **not an operating-system boundary**. In particular:
-
-- It works from a list. A chat's commands can read any other file you can read, other tools' logins included.
-- Switch the chat to **Full access** when you want its tools to run outside this fence.
-- **Open terminal** gives you your own shell in the chat’s folder while the conversation stays open.
-- Your hooks and your plugins' hooks run outside it.
-- A Claude chat can reach every port on `127.0.0.1`.
-- A chat can write files that a later command of yours runs. Look at a lane's changes before you run them.
-
-[docs/isolation.md](docs/isolation.md) has the full list of what is kept out and what stays open.
+Chats use the agent's own modes and settings. Permission requests reach the signed-in page.
+**Open terminal** opens your shell in the chat’s folder while the conversation stays open.
+[Chat access and Lanehouse's Git](docs/isolation.md) explains those permissions and the safeguards for Git operations.
 
 ## State of the project
 
@@ -80,7 +68,7 @@ release yet; you run it from a checkout.
 ## More
 
 - [Using Lanehouse](docs/usage.md): how lanes, reports, Home, Changes and the chats behave
-- [Isolation](docs/isolation.md)
+- [Chat access and Git](docs/isolation.md)
 - [Architecture](docs/architecture.md)
 - [Development](docs/development.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
 - [SECURITY.md](SECURITY.md): how to report a problem privately

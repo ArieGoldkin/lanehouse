@@ -1,8 +1,18 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { serverUrlEnvironment } from "../../lanes/identity.ts";
-import { codexIsolation } from "./isolation.ts";
 import { codexSupport, type CodexSupport } from "./version.ts";
+
+// What Codex commands inherit from the app server, including only their own Lanehouse identity.
+export const CODEX_SHELL_ENV = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM", "CLAUDE_CONFIG_DIR", "PATH",
+  "LANEHOUSE_AGENT_TOKEN_FILE", "LANEHOUSE_BIN", "LANEHOUSE_URL"] as const;
+
+export const CODEX_SHELL_ARGS = [
+  "-c", "allow_login_shell=false",
+  "-c", 'shell_environment_policy.inherit="all"',
+  "-c", "shell_environment_policy.ignore_default_excludes=true",
+  "-c", "shell_environment_policy.experimental_use_profile=false",
+  "-c", `shell_environment_policy.include_only=[${CODEX_SHELL_ENV.map((name) => JSON.stringify(name)).join(", ")}]`,
+  "--disable", "shell_snapshot",
+];
 
 // How the server runs Codex chats: `codex` as a terminal finds it, an env with the chat's identity (none for the peek
 // reader), and why Codex cannot run a chat when it cannot. The version check runs at most once a minute.
@@ -32,12 +42,6 @@ export function codexChatOptions(stateDir: string, baseEnv: Record<string, strin
     command: command ?? "codex",
     // A chat's CLI finds this server through LANEHOUSE_URL, as a Claude chat's does (one helper, identity.ts).
     env: (agentId?: string) => ({ ...env, ...(agentId ? { ...identity(agentId), ...serverUrlEnvironment(serverUrl?.()) } : {}) }),
-    // What a chat in `cwd` is isolated from, read when its app server starts. HOME and CODEX_HOME are the
-    // ones the app server runs with.
-    isolation: (cwd: string) => {
-      const home = env.HOME ?? homedir();
-      return codexIsolation(home, env.CODEX_HOME ?? join(home, ".codex"), stateDir, cwd);
-    },
     unavailable(): string | undefined {
       check();
       if (!command || support?.state === "missing") return "Codex not found";

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -177,7 +177,8 @@ test("the Claude port puts the lanehouse folder first on PATH and passes the tok
   await Bun.$`chmod 700 ${join(bin, "claude")}`;
   let seen: Options | undefined;
   const installed = new InstalledClaude(new ClaudeProcesses(dir), {
-    loginShellPath: `${bin}:/usr/bin`, environment: { HOME: dir, PATH: bin },
+    loginShellPath: `${bin}:/usr/bin`, environment: { HOME: dir, PATH: bin, LANEHOUSE_PRIVATE: "private" },
+    serverUrl: () => launch.url,
     loadSdk: () => ({
       query: ({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
         seen = options;
@@ -189,10 +190,40 @@ test("the Claude port puts the lanehouse folder first on PATH and passes the tok
   });
   const query = installed.query({
     prompt: (async function* () {})(),
-    options: { cwd: dir, env: { LANEHOUSE_BIN: "/state/bin", LANEHOUSE_AGENT_TOKEN_FILE: "/state/agents/a.token", OTHER: "x" } },
+    options: { cwd: dir, env: { LANEHOUSE_BIN: "/state/bin", LANEHOUSE_AGENT_TOKEN_FILE: "/state/agents/a.token", OTHER: "x" },
+      settingSources: ["user", "project", "local"], permissionMode: "acceptEdits", settings: { maxEffortLevel: "medium" } },
     owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() }, exited: () => {},
   });
   await query.close();
   expect(seen!.env).toEqual({ HOME: dir, PATH: `/state/bin:${bin}:/usr/bin`, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-    CTK_CONTRACT: "off", LANEHOUSE_AGENT_TOKEN_FILE: "/state/agents/a.token" });
+    CTK_CONTRACT: "off", LANEHOUSE_AGENT_TOKEN_FILE: "/state/agents/a.token", LANEHOUSE_URL: launch.url });
+  expect(seen).toMatchObject({ settingSources: ["user", "project", "local"], permissionMode: "acceptEdits" });
+  expect(seen!.settings).toEqual({ maxEffortLevel: "medium" });
+  expect(seen!.disallowedTools).toBeUndefined();
+});
+
+test("the installed Claude SDK enables bypass on the process at launch only when requested", async () => {
+  const processes = new ClaudeProcesses(dir);
+  let argv: readonly string[] = [];
+  const spawn = spyOn(processes, "spawn").mockImplementation((config) => {
+    argv = config.args;
+    throw new Error("Launch captured");
+  });
+  try {
+    const executable = join(dir, "claude");
+    await Bun.write(executable, "#!/bin/sh\nexit 99\n");
+    await chmod(executable, 0o700);
+    const installed = new InstalledClaude(processes, { environment: { HOME: dir, PATH: dir } });
+    for (const useBypass of [false, true]) {
+      expect(() => installed.query({
+        prompt: (async function* () {})(),
+        options: { cwd: dir, permissionMode: "default", ...(useBypass && { allowDangerouslySkipPermissions: true }) },
+        owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() },
+        exited() {},
+      })).toThrow("Launch captured");
+      expect(argv.includes("--allow-dangerously-skip-permissions")).toBe(useBypass);
+    }
+  } finally {
+    spawn.mockRestore();
+  }
 });

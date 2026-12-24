@@ -2116,7 +2116,6 @@ async function withCliCompatibilityBrowser(
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
       claude: fake, chatClock: new FakeClock(), codexChat: {
         command: "/fake/codex", env: () => ({}), unavailable: () => codexReason,
-        isolation: () => { throw new Error("The notice fixture does not open Codex chats"); },
       },
     } });
     browser = await launchHeadlessBrowser();

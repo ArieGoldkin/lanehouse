@@ -84,10 +84,8 @@ message. A lane is a chat that Lanehouse runs: Claude, or Codex with --agent cod
 the project; if the project's rules require plain terminals (for example because of the data in its repository), do not start a lane there.
 
 With --agent codex the lane is a Codex chat inside Lanehouse, as a Claude lane is a Claude chat: its
-approvals and questions reach the user as cards, and its report is the last message of each turn. Its sandbox
-and approvals start from your chat mode: Auto is Codex's automatic review; Plan is a read-only sandbox; any other
-mode lets Codex edit in the lane's folder and ask before anything outside it.
-A lane inherits Full access only from a starter that is already running with Full access.
+approvals and questions reach the user as cards, and its report is the last message of each turn.
+A lane inherits the mode of the chat that starts it.
 A worktree Lanehouse made is trusted for the chat's run, even when its repository is not, so the repository's own
 Codex settings load there; with --here or an existing path, the folder keeps the trust Codex has for it.
 --model and --effort are checked against Codex's own model list.
@@ -227,7 +225,7 @@ export function exitFor(reply: AgentReply, io: CliIo) {
 
 // One verb call to the server this agent belongs to. The token file is the agent's identity; its state directory
 // is two levels up (<stateDir>/agents/<id>.token), where the live launch record names the server's address. A chat
-// that cannot read that record (its isolation denies the state folder to it) has the address in LANEHOUSE_URL; the
+// uses LANEHOUSE_URL when it is present; the
 // server then checks the protocol itself and refuses another build's call before it acts.
 function serverFromEnvironment(env: NodeJS.ProcessEnv) {
   const url = URL.parse(env[SERVER_URL_ENV] ?? "");

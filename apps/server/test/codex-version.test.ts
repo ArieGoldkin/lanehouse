@@ -13,9 +13,9 @@ const REQUESTS = ["item/commandExecution/requestApproval", "item/fileChange/requ
 const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
   "serverRequest/resolved", "thread/tokenUsage/updated"];
 const FIELDS: Record<string, string[]> = {
-  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "permissions", "developerInstructions", "dynamicTools"],
-  ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "permissions"],
-  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "permissions"],
+  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions", "dynamicTools"],
+  ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
+  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"],
   TurnSteerParams: ["threadId", "expectedTurnId", "input"],
 };
 
@@ -77,9 +77,9 @@ test("a schema without a chat method or field is not supported, and names what i
 });
 
 test("a Codex whose threads and turns cannot name a permission profile runs no chat", async () => {
-  const { exec } = fakeCodex(["ThreadStartParams.permissions", "ThreadResumeParams.permissions", "TurnStartParams.permissions"]);
+  const { exec } = fakeCodex(["ThreadStartParams.sandbox", "ThreadResumeParams.sandbox", "TurnStartParams.sandboxPolicy"]);
   expect(await codexSupport("codex", await stateDir(), exec)).toEqual({ state: "unsupported", version: "0.177.4",
-    missing: ["ThreadStartParams.permissions", "ThreadResumeParams.permissions", "TurnStartParams.permissions"] });
+    missing: ["ThreadStartParams.sandbox", "ThreadResumeParams.sandbox", "TurnStartParams.sandboxPolicy"] });
 });
 
 test("a schema without dynamic tools still runs chats, but cannot lead", async () => {

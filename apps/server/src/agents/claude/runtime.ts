@@ -24,7 +24,7 @@ import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
 import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName } from "./compatibility.ts";
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
-import { CLAUDE_LIMITS_TEXT, LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
+import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
 import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, record, textContent, Timeline } from "./timeline.ts";
 
 const WARM_SLOTS = 4;
@@ -54,7 +54,7 @@ const HISTORY_MESSAGES = 24;
 const EXIT_UNCONFIRMED = "Claude's exit could not be confirmed. Restart Lanehouse before sending again.";
 const ACCESS_BUSY = "Wait for Claude to finish before changing access.";
 const ACCESS_REFUSED = "Claude could not confirm Full access. Check Claude's settings or choose Ask permissions. Your draft was kept.";
-const ISOLATION_REFUSED = "Claude could not confirm the sandboxed mode. Your draft was kept.";
+const MODE_REFUSED = "Claude could not confirm the selected permission mode. Your draft was kept.";
 const AUTO_REFUSED = "Claude cannot use Auto with the current model or settings. Choose another model or mode in the picker. Your draft was kept.";
 const RESTART_FAILED = "Claude could not restart to apply the new compaction window: its exit could not be confirmed. "
   + "Restart Lanehouse before sending again.";
@@ -84,7 +84,6 @@ const effortUnlisted = (level: EffortLevel) => `Claude's model list has not load
   "confirmed for this chat. Send again once the menu shows the levels, or choose effort Default. Your draft was kept.";
 const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
 const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
-const DENIAL = "This mode cannot approve the tool. Ask the user to switch this chat to Full access.";
 const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
 const APPROVAL_TOO_LARGE = "This tool request is too large to approve here.";
 const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Ask the user to switch this chat to Full access if the task can continue there.";
@@ -139,6 +138,7 @@ type Runtime = {
   // The account this CLI was started under, which its measured window is saved for.
   account: string;
   permissionMode?: string;
+  bypassEnabled: boolean;
   fullAccess: boolean;
   fullAccessMode?: "bypassPermissions" | "auto";
   models?: ClaudeModelCatalog | null;
@@ -184,6 +184,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   protected available() {
     return this.port.available();
+  }
+
+  protected nativeModeNotice() {
+    return "This chat now runs on your Mac like a terminal: your logins, tools and network.";
   }
 
   compatibilityNotices() {
@@ -652,7 +656,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (target.mode === "auto" && !selectedProviderModel(catalog, settings.model)?.supportsAutoMode) {
         return { receipt: reject("INVALID_COMMAND") };
       }
-      if (crossesAccess(settings.mode, target.mode) && (room.turn || room.runtime)) return { receipt: reject("SESSION_BUSY") };
+      if (crossesAccess(settings.mode, target.mode) && (room.turn || (room.runtime && busy(room.runtime)))) return { receipt: reject("SESSION_BUSY") };
       if (target.mode !== "bypass") room.accessReview = undefined;
       settings.mode = target.mode;
     }
@@ -673,13 +677,28 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     if (room.turn || (runtime && busy(runtime))) return "SESSION_BUSY";
     room.checkAccess = true;
-    if (runtime) await this.release(room, runtime, true);
-    if (room.runtime) return "UNAVAILABLE";
+    // Claude's bypass capability is enabled by a startup flag. Leaving bypass can be applied live.
+    if (target.mode === "bypass" && runtime && !runtime.bypassEnabled) {
+      await this.release(room, runtime, true);
+      if (room.runtime) return "UNAVAILABLE";
+    }
+  }
+
+  runningMode(agentId: string): ChatSettings["mode"] {
+    const mode = super.runningMode(agentId);
+    const runtime = this.rooms.get(agentId)?.runtime;
+    if (!mode && runtime?.fullAccessMode === "auto") {
+      const agent = this.store.get("agent", agentId);
+      if (agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode === "bypass") return "auto";
+    }
+    const permission = runtime?.permissionMode;
+    if (!runtime || !permission || (!mode && !busy(runtime))) return mode;
+    return permission === "bypassPermissions" ? "bypass" : sdkPermissionMode(permission);
   }
 
   canInheritFullAccess(agentId: string) {
     const runtime = this.rooms.get(agentId)?.runtime;
-    return !runtime || (!runtime.closing && runtime.fullAccess && !!runtime.fullAccessMode);
+    return !runtime || (!runtime.closing && runtime.fullAccess && runtime.permissionMode === "bypassPermissions");
   }
 
   protected reserveFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
@@ -817,7 +836,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
     if (!this.active(room, turn)) return;
     const prior = room.runtime;
-    if (prior && prior.fullAccess !== (turn.settings?.mode === "bypass")) {
+    if (prior && !prior.bypassEnabled && turn.settings?.mode === "bypass") {
       if (busy(prior)) return this.refuseTurn(room, turn, ACCESS_BUSY);
       room.checkAccess = true;
       await this.release(room, prior, true);
@@ -938,13 +957,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const cancel = this.clock.after(STARTUP_MS, () => deadline.reject(new Error("Permission mode timed out")));
     const selected = selectedProviderModel(this.availableModels(room, cwd), turn.settings?.model);
     let review: ChatView["accessReview"];
+    const fullAccess = turn.settings?.mode === "bypass";
     const configure = async () => {
-      if (runtime.fullAccess) {
+      if (fullAccess) {
         review = fullAccessReview(await runtime.handle!.getSettings?.());
         if (!this.active(room, turn) || turn.interrupt || runtime.closing) throw new Error("Claude is closing");
         if (review && selected && !selected.supportsAutoMode) throw new Error("Auto is unavailable for this model");
       }
-      const mode = runtime.fullAccess ? review ? "auto" : "bypassPermissions" : sdkPermissionMode(chatPermissionMode(turn.settings, selected));
+      const mode = fullAccess ? review ? "auto" : "bypassPermissions" : sdkPermissionMode(chatPermissionMode(turn.settings, selected));
       if ((await runtime.handle!.setPermissionMode(mode))?.mode !== mode) throw new Error("Claude refused the permission mode");
       return mode;
     };
@@ -953,7 +973,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (!this.active(room, turn) || turn.interrupt) return false;
       if (room.runtime !== runtime || runtime.closing) throw new Error("Claude refused the permission mode");
       runtime.permissionMode = mode;
-      if (runtime.fullAccess) runtime.fullAccessMode = review ? "auto" : "bypassPermissions";
+      runtime.fullAccess = fullAccess;
+      runtime.fullAccessMode = fullAccess ? review ? "auto" : "bypassPermissions" : undefined;
       if (review && room.accessReview !== review) {
         room.timeline.notice(FULL_ACCESS_REVIEW_DESCRIPTION[review], turn.id);
         room.revision++;
@@ -962,7 +983,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return true;
     } catch {
       if (this.active(room, turn) && !turn.interrupt) {
-        this.refuseTurn(room, turn, review ? AUTO_REFUSED : runtime.fullAccess ? ACCESS_REFUSED : ISOLATION_REFUSED);
+        this.refuseTurn(room, turn, review ? AUTO_REFUSED : fullAccess ? ACCESS_REFUSED : MODE_REFUSED);
         void this.release(room, runtime, true);
       }
       return false;
@@ -1015,6 +1036,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime, false);
       return;
     }
+    if (turn.settings?.mode === "bypass" && !runtime.fullAccess && !await this.confirmAccess(room, runtime, turn, cwd)) return;
     try {
       await this.applySettings(room, runtime, turn, cwd);
     } catch {
@@ -1036,14 +1058,18 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       this.idle(room, runtime, false);
       return;
     }
+    room.checkAccess = false;
+    runtime.fullAccess = turn.settings?.mode === "bypass";
+    if (!runtime.fullAccess) runtime.fullAccessMode = undefined;
     this.push(room, runtime, turn, text);
   }
 
   private async applySettings(room: Room, runtime: Runtime, turn: Turn, cwd: string) {
     const model = sdkModel(turn.settings);
     const selected = selectedProviderModel(this.availableModels(room, cwd), turn.settings?.model);
-    if (runtime.fullAccessMode === "auto" && selected && !selected.supportsAutoMode) throw new Error("Auto is unavailable for this model");
-    const permissionMode = runtime.fullAccess ? runtime.permissionMode === "plan" ? "plan" : runtime.fullAccessMode!
+    const fullAccess = turn.settings?.mode === "bypass";
+    if (fullAccess && runtime.fullAccessMode === "auto" && selected && !selected.supportsAutoMode) throw new Error("Auto is unavailable for this model");
+    const permissionMode = fullAccess ? runtime.permissionMode === "plan" ? "plan" : runtime.fullAccessMode!
       : sdkPermissionMode(chatPermissionMode(turn.settings, selected));
     const updateModel = runtime.model !== model || (!!turn.settings?.model && runtime.modelNeedsApply);
     const updateMode = updateModel || runtime.permissionMode !== permissionMode || permissionMode === "plan";
@@ -1106,18 +1132,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
-      model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess,
+      model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled: fullAccess,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
     const id = room.binding.nativeId;
     const compactWindow = fullAccess ? undefined : this.compactWindow(room, cwd, model);
     runtime.compactWindow = compactWindow;
     room.runtime = runtime;
-    const projectRoot = this.projectRoot(room.binding.agentId);
     try {
       runtime.handle = this.port.query({
-        prompt: runtime.input, ...(projectRoot && { projectRoot }),
-        ...(fullAccess && { fullAccess: true }),
+        prompt: runtime.input,
         owner: { agentId: room.binding.agentId, generation: room.generation },
         exited: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true); },
         options: {
@@ -1135,9 +1159,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           ...(cliModel === undefined ? {} : { model: cliModel }), permissionMode, settingSources: [...CLAUDE_SETTING_SOURCES],
           ...(fullAccess && { allowDangerouslySkipPermissions: true }),
           // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
-          // Lanehouse owns what its chats are told: its contract, and the default output style over a user one.
-          systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT + (fullAccess ? "" : CLAUDE_LIMITS_TEXT) },
-          settings: { ...(!fullAccess && { outputStyle: "default" }), ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
+          systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
+          settings: { ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
             // The chosen level is a ceiling too, as live (applySettings); Default sends none.
             ...(effort !== undefined && { maxEffortLevel: effort }) },
           hooks: {
@@ -1158,13 +1181,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return runtime;
   }
 
-  // The project root Lanehouse recorded for this chat's worktree (isolation.ts: a lane's git write grant).
-  private projectRoot(agentId: string) {
-    const worktreeId = this.store.get("agent", agentId)?.worktreeId;
-    const worktree = worktreeId ? this.store.get("worktree", worktreeId) : undefined;
-    return worktree ? this.store.get("project", worktree.projectId)?.root : undefined;
-  }
-
   private async consume(room: Room, runtime: Runtime, cwd: string) {
     try {
       for await (const value of runtime.handle!) {
@@ -1174,10 +1190,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             !runtime.fullAccess && frame.permissionMode === "bypassPermissions") {
           const turn = room.turn;
           if (turn?.submitted) {
-            room.timeline.notice("Claude reported a permission mode outside this chat's sandboxed launch and was stopped.", turn.id);
+            room.timeline.notice("Claude reported Full access while a different mode was selected and was stopped.", turn.id);
             this.finish(room, "failed", uncertain(), "lost");
-          } else if (turn) this.refuseTurn(room, turn, ISOLATION_REFUSED, "lost");
-          else room.timeline.notice(ISOLATION_REFUSED);
+          } else if (turn) this.refuseTurn(room, turn, MODE_REFUSED, "lost");
+          else room.timeline.notice(MODE_REFUSED);
           void this.release(room, runtime, true);
           return;
         }
@@ -1291,8 +1307,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         !runtime.closing && !signal.aborted && approvalSubagent(options.agentID)) {
       return this.denyCallback(room, endedTurn, SUBAGENT_ENDED);
     }
-    const optedIn = turn?.waking && !turn.delivered ? runtime.approvals : turn?.approvals;
-    if (!turn || (!optedIn && !runtime.fullAccess)) return this.denyCallback(room, turn?.id, DENIAL);
+    if (!turn) return { behavior: "deny", message: "Tool declined because this turn cannot take an approval." } as const;
     if ((!turn.submitted && !turn.waking) || room.binding.stopped || this.recoveryBlocked?.() ||
         this.store.conversations.handoff(room.binding.agentId)) {
       return this.denyCallback(room, turn.id, "Tool declined because this turn cannot take an approval.");
@@ -1780,18 +1795,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         !typedModel(runtime, turn)) return EFFORT_RESTART_FAILED;
   }
 
-  // Every place a prompt is handed to a CLI, or a CLI is launched for it, checks this first: the chat's isolation
-  // (a settings file with sandbox.excludedCommands; a running CLI reloads its settings files, so a warm
-  // send is checked too), then its effort.
   private sendGate(room: Room, cwd: string, turn: Pick<Turn, "effort" | "settings">, runtime?: Runtime) {
-    return (turn.settings?.mode === "bypass" ? undefined : this.port.startRefusal?.(cwd)) ??
-      this.ownModelGate(turn, runtime) ?? this.effortGate(room, cwd, turn, runtime);
+    return this.ownModelGate(turn, runtime) ?? this.effortGate(room, cwd, turn, runtime);
   }
 
-  // A running CLI on a named model cannot be moved back to Claude Code's own one without a restart (restartFor). While
-  // a restart would end background work or drop a typed /model, the send is refused rather than sent on another model.
-  // A warm send that reaches here on a named model was not restarted, whatever changed since restartFor, so
-  // it is always refused here, by its cause, and never reaches applySettings.
   private ownModelGate(turn: Pick<Turn, "settings">, runtime?: Runtime) {
     const warm = runtime && !runtime.closing ? runtime : undefined;
     if (!warm || warm.model === undefined || sdkModel(turn.settings) !== undefined) return;

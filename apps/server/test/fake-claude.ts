@@ -1,7 +1,6 @@
 import type { Options, PermissionMode, Query, SDKSessionInfo, SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AuthStatus, ChatClock, ClaudePort, HistoryRange } from "../src/agents/claude/port.ts";
 import { settingsSetCompactWindow } from "../src/agents/claude/compact-settings.ts";
-import { excludedCommandsRefusal } from "../src/agents/claude/isolation.ts";
 
 export class FakeClock implements ChatClock {
   private timers = new Map<() => void, number>();
@@ -138,18 +137,13 @@ export class FakeClaude implements ClaudePort {
   claudeEnvironment: NodeJS.ProcessEnv = { HOME: "/nonexistent/lanehouse-fake-home" };
   settingsSetCompactWindow = (cwd: string, model: string | undefined) =>
     settingsSetCompactWindow(this.claudeEnvironment, cwd, model);
-  // As the installed port refuses it, from the same fake HOME.
-  startRefusal = (cwd: string) => excludedCommandsRefusal(this.claudeEnvironment, cwd, "/nonexistent/lanehouse-fake-managed");
-  // The project root each live query was given (isolation: a lane's git write grant).
-  readonly projectRoots: (string | undefined)[] = [];
   plansDirectory?: string;
   plansDir = () => this.plansDirectory;
   signIn: AuthStatus = { state: "signed_in", label: "Signed in" };
   auth = async () => this.signIn;
-  query({ prompt, options, exited, projectRoot }: Parameters<ClaudePort["query"]>[0]) {
+  query({ prompt, options, exited }: Parameters<ClaudePort["query"]>[0]) {
     const fake = new FakeQuery(prompt, options, exited);
     const probe = options.persistSession === false;
-    if (!probe) this.projectRoots.push(projectRoot);
     const queries = probe ? this.probes : this.queries;
     const waiters = probe ? this.probeWaiters : this.queryWaiters;
     const index = queries.length;

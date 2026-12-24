@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectChats } from "../../web/src/chats/model.ts";
-import { CODEX_SHELL_ENV, type CodexIsolation } from "../src/agents/codex/isolation.ts";
+import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
@@ -19,17 +19,8 @@ let store: StateStore;
 const open: CodexChats[] = [];
 // The agent each app server's env was asked for (undefined: no identity).
 const envFor: (string | undefined)[] = [];
-// The folder each app server's isolation was read for, and what the test gives it; a throw stands for a
-// folder whose isolation cannot be read.
-const isolationFor: string[] = [];
-let isolation: () => CodexIsolation;
-const ISOLATION: CodexIsolation = { denied: ["/home/u/.lanehouse-pilot", "/home/u/.ssh"],
-  mcpServers: [{ name: "node_repl", transport: "stdio" }] };
-
 beforeEach(async () => {
   envFor.length = 0;
-  isolationFor.length = 0;
-  isolation = () => ISOLATION;
   dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-codex-chat-")));
   root = await mkdtemp(join(dir, "workspace-"));
   store = new StateStore(await mkdtemp(join(dir, "state-")));
@@ -50,7 +41,6 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
   const driver = (clock = new FakeClock()) => {
     const chats = new CodexChats(store, clock, () => ({ agent, cwd: root }), verify, {
       command: process.execPath, args: [FAKE], supported: () => true,
-      isolation: (cwd) => (isolationFor.push(cwd), isolation()),
       env: (agentId) => (envFor.push(agentId), { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json"),
         FAKE_INIT_FAIL: join(dir, "init-fail"), FAKE_MODELS: join(dir, "models.json"), FAKE_CONFIG: join(dir, "config.json"), FAKE_WHO: agentId ?? "reader" }),
     });
@@ -99,6 +89,31 @@ test("a Codex chat moves to the top of the inbox when its turn ends, with the tu
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
   expect(store.get("session", target.sessionId)?.updatedAt).toBe(new Date(clock.now()).toISOString());
   expect(inbox()).toEqual([target.sessionId, newer.target.sessionId]);
+});
+
+test("a legacy limited Codex chat shows its native-mode notice before the next message only", async () => {
+  const { target, driver } = await chat();
+  const first = driver();
+  const send = async (chats: CodexChats, text: string) => {
+    const view = () => chats.view({ ...target, watchId: "mode-notice" });
+    const { generation } = await until(view, (shown) => shown.state === "ready");
+    const reserved = store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID()));
+    reserved.dispatch?.();
+    await until(() => store.conversations.get(target.agentId), (binding) =>
+      binding?.turnId === reserved.receipt.result?.turnId && binding?.outcome === "completed");
+    return view().entries;
+  };
+  await send(first, "Before");
+  await first.close();
+  store.write(() => store.saveRoleTold(target.agentId, { role: "none", projectId: null, revision: 0 }));
+  const text = "This chat now uses Codex's own limits for this mode.";
+  const second = driver();
+  const shown = await send(second, "Next");
+  const notice = shown.findIndex((entry) => entry.text === text);
+  expect(notice).toBeGreaterThanOrEqual(0);
+  expect(shown[notice + 1]?.text).toBe("Next");
+  await second.close();
+  expect((await send(driver(), "Again")).some((entry) => entry.text === text)).toBe(false);
 });
 
 test("Stop interrupts the running Codex turn, which ends cancelled", async () => {
@@ -279,7 +294,7 @@ test("the next Default turn restores the default model after another writer chan
   expect(await turn()).toEqual({ model: "sol", effort: "medium" });
 });
 
-async function running(text: string, mode?: "bypass") {
+async function running(text: string, mode?: "bypass" | "default") {
   const { target, driver } = await chat();
   const chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
@@ -289,17 +304,30 @@ async function running(text: string, mode?: "bypass") {
   return { target, chats, view };
 }
 
-test("narrowing a Full access Codex chat ends its process group before the new mode is saved", async () => {
-  const { target, chats, view } = await running("start group child", "bypass");
+test("closing Codex ends its process group, including a child that outlived its turn", async () => {
+  const { target, chats } = await running("start group child", "bypass");
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
   const { server, child } = fakeRecords<{ server: number; child: number }>(join(dir, "fake-state.json"), "group")[0]!;
-  const change = { ...target, generation: view().generation, mode: "default" } as const;
-  expect(await chats.closeForAccessChange(change)).toBeUndefined();
+  await chats.close();
   expect(() => process.kill(server, 0)).toThrow();
   const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
   expect(await until(() => gone(child), Boolean)).toBe(true);
-  expect(store.write(() => chats.configure(change)).receipt.status).toBe("applied");
-  expect(view().settings?.mode).toBe("default");
+});
+
+test("both directions of an idle Codex mode change use the same app server", async () => {
+  const { target, chats, view } = await running("first", "default");
+  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+  for (const mode of ["bypass", "default"] as const) {
+    const { generation } = view();
+    expect(store.write(() => chats.configure({ ...target, generation, mode })).receipt.status).toBe("applied");
+    const send = store.write(() => chats.reserve({ ...target, generation, text: mode, effort: "default" }, crypto.randomUUID()));
+    send.dispatch?.();
+    await until(() => store.conversations.get(target.agentId), (binding) =>
+      binding?.turnId === send.receipt.result?.turnId && binding?.outcome === "completed");
+  }
+  const starts = fakeRecords<{ sandboxPolicy: { type: string } }>(join(dir, "fake-state.json"), "start");
+  expect(starts.map(({ sandboxPolicy }) => sandboxPolicy.type)).toEqual(["readOnly", "dangerFullAccess", "readOnly"]);
+  expect(chatLaunches()).toHaveLength(1);
 });
 
 test.each([["allow_once", "succeeded", "Made x"], ["deny", "failed", "Not allowed"]] as const)(
@@ -499,13 +527,20 @@ test("a send keeps the mode it was accepted in, though the mode changes while th
   hold = false;
   release();
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  const originalProfile = launchedProfile();
   const next = view();
-  store.write(() => chats.reserve({ ...target, generation: next.generation, text: "second", effort: "default" }, crypto.randomUUID())).dispatch?.();
-  await until(() => store.conversations.get(target.agentId)?.commandId, () => true);
-  const starts = () => fakeRecords<{ permissions: string }>(join(dir, "fake-state.json"), "start");
-  await until(starts, (all) => all.length === 2);
-  expect(starts().map((start) => start.permissions)).toEqual([originalProfile, ":danger-full-access"]);
+  const second = store.write(() => chats.reserve({ ...target, generation: next.generation, text: "second", effort: "default" }, crypto.randomUUID()));
+  second.dispatch?.();
+  await until(() => store.conversations.get(target.agentId), (binding) =>
+    binding?.turnId === second.receipt.result?.turnId && binding?.outcome === "completed");
+  setMode("default");
+  store.write(() => chats.reserve({ ...target, generation: view().generation, text: "third", effort: "default" }, crypto.randomUUID())).dispatch?.();
+  const starts = () => fakeRecords<{ sandboxPolicy: { type: string }; approvalPolicy: string }>(join(dir, "fake-state.json"), "start");
+  await until(starts, (all) => all.length === 3);
+  expect(starts().map(({ sandboxPolicy, approvalPolicy }) => [sandboxPolicy.type, approvalPolicy])).toEqual([
+    ["readOnly", "on-request"], ["dangerFullAccess", "never"], ["readOnly", "on-request"],
+  ]);
+  expect(chatLaunches()).toHaveLength(1);
+  expect(fakeRecords(join(dir, "fake-state.json"), "thread")).toHaveLength(1);
 });
 
 test("an approval whose command lost its authorization while the workspace check ran is not applied", async () => {
@@ -532,20 +567,13 @@ test("an approval whose command lost its authorization while the workspace check
 // The launch arguments of each chat's app server; the peek reader (no thread, no turn) has none.
 const chatLaunches = () => fakeRecords<string[]>(join(dir, "fake-state.json"), "launch").filter((argv) => argv.length);
 
-// The chat profile (Ask, Auto) of the last chat app server launched, from its `default_permissions` option.
-function launchedProfile(kind: "chat" | "plan" = "chat") {
-  const argv = chatLaunches().at(-1) ?? [];
-  const chat = /^default_permissions="(lanehouse-[0-9a-f]{16})"$/u.exec(argv.find((part) => part.startsWith("default_permissions=")) ?? "")?.[1];
-  if (!chat) throw new Error(`no Lanehouse profile in ${JSON.stringify(argv)}`);
-  return kind === "chat" ? chat : chat.replace("lanehouse-", "lanehouse-plan-");
-}
-
 test.each([
-  ["plan", { approvalPolicy: "on-request", approvalsReviewer: "user" }, "plan"],
-  ["default", { approvalPolicy: "on-request", approvalsReviewer: "user" }, "chat"],
-  ["auto", { approvalPolicy: "on-request", approvalsReviewer: "auto_review" }, "chat"],
-  ["bypass", { approvalPolicy: "never", approvalsReviewer: "user" }, ":danger-full-access"],
-] as const)("a turn in %s mode reaches the app server with that mode's profile and approvals", async (mode, fields, profile) => {
+  ["plan", "read-only", { type: "readOnly", networkAccess: false }, "on-request", "user"],
+  ["default", "read-only", { type: "readOnly", networkAccess: false }, "on-request", "user"],
+  ["auto", "workspace-write", { type: "workspaceWrite", writableRoots: [], networkAccess: false,
+    excludeTmpdirEnvVar: false, excludeSlashTmp: false }, "on-request", "auto_review"],
+  ["bypass", "danger-full-access", { type: "dangerFullAccess" }, "never", "user"],
+] as const)("a turn in %s mode reaches the app server with its native policy", async (mode, sandbox, sandboxPolicy, approvalPolicy, approvalsReviewer) => {
   const { target, driver } = await chat();
   const chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
@@ -554,70 +582,43 @@ test.each([
   store.write(() => chats.reserve({ ...target, generation, text: "hello", effort: "default" }, crypto.randomUUID())).dispatch?.();
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
   const starts = fakeRecords<Record<string, unknown>>(join(dir, "fake-state.json"), "start");
-  expect(starts).toHaveLength(1);
-  const permissions = profile === "chat" || profile === "plan" ? launchedProfile(profile) : profile;
-  expect(starts[0]).toEqual({ ...fields, permissions });
-  // A profile replaces the legacy sandbox fields, which Codex refuses alongside one.
-  expect(starts[0]).not.toHaveProperty("sandboxPolicy");
+  expect(starts).toEqual([{ approvalPolicy, approvalsReviewer, sandboxPolicy }]);
   const threads = fakeRecords<Record<string, unknown>>(join(dir, "fake-state.json"), "thread");
-  expect(threads).toMatchObject([{ method: "thread/start", cwd: root, permissions }]);
-  expect(threads[0]).not.toHaveProperty("sandbox");
+  expect(threads).toMatchObject([{ method: "thread/start", cwd: root, sandbox, approvalPolicy, approvalsReviewer }]);
+  expect(threads[0]).not.toHaveProperty("permissions");
 });
 
-test("a Codex chat's app server starts in the Lanehouse profile, MCP off, no login shell, the env allowlist", async () => {
+test("a Codex chat retains the shell environment allowlist and login shell guard", async () => {
   const { target } = await running("hello");
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  expect(isolationFor).toEqual([root]);
   const [argv, ...more] = chatLaunches();
   expect(more).toEqual([]);
-  const chat = launchedProfile();
-  const plan = launchedProfile("plan");
   expect(argv).toEqual([
-    "-c", `default_permissions="${chat}"`,
-    "-c", `permissions.${chat}.filesystem={":root"="read", ":project_roots"={"."="write"}, ":tmpdir"="write", ":slash_tmp"="write", ` +
-      `"/home/u/.lanehouse-pilot"="deny", "/home/u/.ssh"="deny"}`,
-    "-c", `permissions.${chat}.network={enabled=false}`,
-    "-c", `permissions.${plan}.filesystem={":root"="read", "/home/u/.lanehouse-pilot"="deny", "/home/u/.ssh"="deny"}`,
-    "-c", `permissions.${plan}.network={enabled=false}`,
     "-c", "allow_login_shell=false",
     "-c", `shell_environment_policy.inherit="all"`,
     "-c", "shell_environment_policy.ignore_default_excludes=true",
     "-c", "shell_environment_policy.experimental_use_profile=false",
     "-c", `shell_environment_policy.include_only=[${CODEX_SHELL_ENV.map((name) => `"${name}"`).join(", ")}]`,
-    "-c", `mcp_servers.node_repl={enabled=false, command="false"}`,
-    "--disable", "shell_snapshot", "--disable", "apps",
+    "--disable", "shell_snapshot",
   ]);
 });
 
-test("a resumed thread names the new app server's profile, never the old one's", async () => {
+test("a resumed thread sets the native mode from the next send", async () => {
   const { target, driver } = await chat();
   const first = driver();
   const { generation } = await until(() => first.view({ ...target, watchId: "w" }), (shown) => shown.state === "ready");
   store.write(() => first.reserve({ ...target, generation, text: "one", effort: "default" }, crypto.randomUUID())).dispatch?.();
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
-  const before = launchedProfile();
   await first.close();
+  store.write(() => store.put({ entity: "session", value: { ...store.get("session", target.sessionId)!, chatSettings: { mode: "auto" } } }));
   const second = driver();
   const next = await until(() => second.view({ ...target, watchId: "w2" }), (shown) => shown.state === "ready");
   store.write(() => second.reserve({ ...target, generation: next.generation, text: "two", effort: "default" }, crypto.randomUUID())).dispatch?.();
   await until(() => fakeRecords(join(dir, "fake-state.json"), "start"), (all) => all.length === 2);
-  const after = launchedProfile();
-  expect(after).not.toBe(before);
   const threads = fakeRecords<Record<string, unknown>>(join(dir, "fake-state.json"), "thread");
-  expect(threads.map(({ method, permissions }) => [method, permissions])).toEqual([["thread/start", before], ["thread/resume", after]]);
-  expect(threads[1]).not.toHaveProperty("sandbox");
-});
-
-test("a chat whose isolation cannot be read starts no app server and its message fails", async () => {
-  isolation = () => { throw new Error("Lanehouse could not read /x/config.toml to turn off its MCP servers"); };
-  const { target } = await running("hello");
-  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => !!outcome && outcome !== "running");
-  expect(store.conversations.get(target.agentId)?.outcome).not.toBe("completed");
-  // The transcript reader (FAKE_WHO "reader") may start for the room's model list and history whenever the view asks:
-  // it runs no thread and no command, so it is not a chat and needs no isolation. Whether it has started by now is
-  // timing (CI started it, the Mac did not), so only the chat's own app server is checked: it never started.
-  expect(fakeRecords<string>(join(dir, "fake-state.json"), "init").filter((who) => who !== "reader")).toEqual([]);
-  expect(chatLaunches()).toEqual([]);
+  expect(threads.map(({ method, sandbox, approvalsReviewer }) => [method, sandbox, approvalsReviewer])).toEqual([
+    ["thread/start", "read-only", "user"], ["thread/resume", "workspace-write", "auto_review"],
+  ]);
 });
 
 test("a chat whose app server failed to initialize starts a fresh one for the next message", async () => {

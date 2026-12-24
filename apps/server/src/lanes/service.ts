@@ -38,12 +38,11 @@ function sameFolder(folder: string, other: string | undefined) {
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
 type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" |
-  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess">;
+  "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "runningChatMode">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
 // `tasks` is the folder for a Codex lane message too long for its prompt.
 const context = { canControl: () => false };
-const FULL_ACCESS_SEND_REFUSED = "A sandboxed chat cannot send messages to a Full access lane. The user can send from the page.";
 const fail = (code: Extract<AgentReply, { ok: false }>["code"], text: string): AgentReply => ({ ok: false, code, text });
 
 // The lane verbs, one function each. The agent CLI reaches them through the agent API; the browser reaches the
@@ -280,17 +279,21 @@ export class LaneService implements AgentVerbs {
         const now = this.scope(agentId);
         if (!now.ok || now.scope.projectId !== projectId || page?.isActive?.() === false || isCurrent?.() === false) return "FORBIDDEN";
         const current = this.chatMode(agentId);
-        if (page?.mode === undefined && page?.draftMode === "bypass" && current !== "bypass") return "STALE_REQUEST";
-        const inherited = current === "bypass" ? (atRequest === "bypass" ? current : "default") : current;
-        mode = page?.mode ?? page?.draftMode ?? (codex || inherited === "bypass" ? inherited : undefined);
+        if (page?.mode === undefined) {
+          if (page?.draftMode !== undefined && page.draftMode !== current) return "STALE_REQUEST";
+          if (current !== atRequest && current !== "plan") return "STALE_REQUEST";
+        }
+        mode = page?.mode ?? current;
       },
       opened: (result) => {
         if (result.agentId) this.store.lanes.saveLink({ agentId: result.agentId, parentAgentId: agentId,
           projectId, provider: "claude", role: args.role, taskFile: args.task ?? null,
           startedAt: new Date().toISOString() });
-        const session = (checked || mode) && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
+        const implicitAsk = mode === "default" && !codex && page?.mode === undefined && page?.draftMode === undefined;
+        const savedMode = implicitAsk ? undefined : mode;
+        const session = (checked || savedMode) && result.sessionId ? this.store.get("session", result.sessionId) : undefined;
         if (session) this.store.put({ entity: "session", value: { ...session,
-          chatSettings: { ...(checked?.settings ?? session.chatSettings), ...(mode && { mode }) } } });
+          chatSettings: { ...(checked?.settings ?? session.chatSettings), ...(savedMode && { mode: savedMode }) } } });
         if (checked?.models && result.agentId) this.commands.laneOpened(result.agentId, checked.models);
       },
     });
@@ -306,7 +309,8 @@ export class LaneService implements AgentVerbs {
       return { reply: failed("Could not open the lane chat", opened), refused: opened };
     }
     const lane = this.lane(laneId)!;
-    const sent = await this.send_(lane, first, page ? page.isActive : () => isCurrent?.() !== false && this.canPrompt(agentId, lane, atRequest));
+    const sent = await this.send_(lane, first, page?.mode !== undefined ? page.isActive
+      : () => page?.isActive?.() !== false && isCurrent?.() !== false && this.chatMode(agentId) === mode);
     const where = `worktree: ${lane.worktreeRoot}`;
     if (sent.status !== "accepted" && sent.status !== "applied") {
       // No lane may stay in `starting` with no turn: a lane whose first message is refused is closed again.
@@ -366,11 +370,9 @@ export class LaneService implements AgentVerbs {
   }
 
   async send(agentId: string, laneRef: string, text: string, isCurrent?: () => boolean): Promise<AgentReply> {
-    const atRequest = this.chatMode(agentId);
     const found = this.find(agentId, laneRef);
     if (!found.ok) return found.reply;
     const { lane } = found;
-    if (!this.canPrompt(agentId, lane, atRequest)) return this.refuseFullAccessSend(agentId);
     await this.reconcile(lane.link.agentId);
     const stale = this.recheck(agentId, lane);
     if (stale) return stale;
@@ -382,21 +384,12 @@ export class LaneService implements AgentVerbs {
       return fail("BUSY", `lane ${short(lane.link.agentId)} is ${state}: run lanehouse lane wait first`);
     }
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
-    let accessRefused = false;
-    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) &&
-      !(accessRefused ||= !this.canPrompt(agentId, lane, atRequest)));
-    if (sent.code === "FORBIDDEN" && accessRefused) return this.refuseFullAccessSend(agentId);
+    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane));
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
     if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
     // The caller answered the lane, so its held report is not sent to it.
     this.heard(lane.link.agentId, agentId, this.store.lanes.link(lane.link.agentId));
     return { ok: true, text: `sent to lane ${short(lane.link.agentId)}` };
-  }
-
-  private refuseFullAccessSend(agentId: string) {
-    const caller = this.store.get("agent", agentId);
-    if (caller) this.commands.chatNotice({ agentId, sessionId: caller.sessionId }, FULL_ACCESS_SEND_REFUSED);
-    return fail("FAILED", FULL_ACCESS_SEND_REFUSED);
   }
 
   // `signal` aborts when the waiting command is gone: nobody hears this wait any more.
@@ -610,13 +603,9 @@ export class LaneService implements AgentVerbs {
   private chatMode(agentId: string): ChatPermissionMode | undefined {
     const agent = this.store.get("agent", agentId);
     if (!agent) return;
-    const mode = this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode;
+    const mode = this.commands.runningChatMode(agentId) ??
+      this.commands.chatView({ sessionId: agent.sessionId, agentId, watchId: agentId })?.settings?.mode ?? "default";
     return mode === "bypass" && !this.commands.canInheritFullAccess(agentId) ? "default" : mode;
-  }
-
-  private canPrompt(caller: string, lane: Lane, atRequest: ChatPermissionMode | undefined) {
-    return this.store.get("session", lane.sessionId)?.chatSettings?.mode !== "bypass" ||
-      (atRequest === "bypass" && this.chatMode(caller) === "bypass");
   }
 
   private lane(laneId: string): Lane | undefined {
@@ -917,8 +906,7 @@ export class LaneService implements AgentVerbs {
       const target = { sessionId: agent.sessionId, agentId: to };
       const reportTurnId = link.reportTurnId!;
       const sent = this.wakes.get(to)?.get(laneId) ?? 0;
-      const allowed = () => this.store.lanes.link(laneId)?.reportTurnId === reportTurnId && this.hears(link) === to && (!this.store.lanes.link(to) ||
-        this.store.get("session", agent.sessionId)?.chatSettings?.mode !== "bypass" || link.reportAccess === "full");
+      const allowed = () => this.store.lanes.link(laneId)?.reportTurnId === reportTurnId && this.hears(link) === to;
       // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
       if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
       const { outcome } = this.store.conversations.get(to) ?? {};

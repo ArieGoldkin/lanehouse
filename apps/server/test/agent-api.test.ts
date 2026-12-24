@@ -39,7 +39,7 @@ test("only an agent's own token is accepted: none, a wrong one and the launch to
   expect(await ok.json()).toEqual({ ok: true, text: "chat" });
 });
 
-test("a sandboxed lead cannot prompt a Full access lane, and the user still can", async () => {
+test("a lead in Ask can prompt a Full access lane it controls", async () => {
   const lead = await world.openChat("Lead");
   await world.say(lead, "hi");
   await world.setLead(lead, null);
@@ -54,19 +54,14 @@ test("a sandboxed lead cannot prompt a Full access lane, and the user still can"
   });
   using db = new Database(join(world.dir, "lanehouse.sqlite"));
   db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings.mode', 'bypass') WHERE id = ?", [lane.sessionId]);
-  const refused = world.io(lead);
-  expect(await runAgentCli(["lane", "send", id, "Agent message"], refused)).toBe(EXIT.error);
-  expect(refused.stderr.join(" ")).toContain("Full access");
-  await world.wire(async (peer, serverLaunchId) => {
-    const shown = await world.view(peer, lane);
-    expect(await peer.command({ ...command("chat.send", { ...lane, generation: shown.generation, effort: "default", text: "User message" }),
-      serverLaunchId })).toMatchObject({ status: "accepted" });
-  });
+  const sent = world.io(lead);
+  expect(await runAgentCli(["lane", "send", id, "Agent message"], sent)).toBe(EXIT.ok);
+  expect(await runAgentCli(["lane", "wait", id, "--timeout", "10"], world.io(lead))).toBe(EXIT.ok);
 });
 
-test("switching a page chat to Full access revokes its old sandboxed bearer and uses a different file", async () => {
+test("switching a page chat to Full access invalidates the old bearer in the same file", async () => {
   const chat = await world.openChat();
-  const first = await world.say(chat, "sandboxed");
+  const first = await world.say(chat, "Ask");
   world.fake.save(first.options.sessionId!, world.root, []);
   const oldFile = first.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
   const oldToken = await readFile(oldFile, "utf8");
@@ -78,11 +73,11 @@ test("switching a page chat to Full access revokes its old sandboxed bearer and 
   expect((await post({ verb: "role" }, `Bearer ${oldToken}`)).status).toBe(401);
   const second = await world.say(chat, "Full access");
   const newFile = second.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
-  expect(newFile).not.toBe(oldFile);
+  expect(newFile).toBe(oldFile);
   expect((await post({ verb: "role" }, `Bearer ${await readFile(newFile, "utf8")}`)).status).toBe(200);
 });
 
-test("a sandboxed lead cannot request Full access in the agent API, from the CLI, or in a draft", async () => {
+test("a lead in Ask cannot request Full access in the agent API, from the CLI, or in a draft", async () => {
   const lead = await world.openChat("Lead");
   await world.say(lead, "hi");
   await world.setLead(lead, null);

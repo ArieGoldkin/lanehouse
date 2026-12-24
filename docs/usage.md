@@ -208,12 +208,18 @@ message, or the task file's name.
 
 ## Chats
 
-**Access mode.** Claude and Codex chats you start default to **Full access**, like an agent you run in your terminal.
-The agent can use your logins and network, and a bad instruction in a file or web page can use that access, including
-access to Lanehouse's state folder. Choose **Ask permissions** or another sandboxed mode in the model and mode menu.
-This browser remembers your last chat mode per project. **New lane** opens in Full access. A lead's draft shows the
-access it inherited, and you can change the mode before starting it. Full access lanes can work unattended and can
-commit their own work. See [Full access](isolation.md#full-access) for details.
+**Access mode.** Claude and Codex chats you start default to **Full access**. Use the model and mode menu to
+choose another mode. Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user
+setting turns off bypass, Claude reviews risky steps in Auto and the chat tells you why.
+
+Codex **Ask permissions** uses its built-in read-only mode with approvals on request. **Plan** is read-only.
+**Auto** uses workspace write and Codex's automatic review. These built-in limits include restricted network access
+and writes to `.git`. **Full access** uses Codex's unrestricted mode. Lanehouse commits a restricted Codex lane's work
+when it reports DONE.
+
+This browser remembers your last chat mode per project. **New lane** opens in Full access. An agent-started lane
+inherits the starter's mode. A lead's draft shows its inherited mode and lets you choose a different one before
+starting it.
 
 **Model and effort.** Every new Claude chat, lead and lane starts on Opus 5.5 at medium effort, chosen by Lanehouse
 itself; your Claude Code settings are not read or changed for it. Where Claude's model list has no `opus` (another

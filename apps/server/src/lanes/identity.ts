@@ -8,7 +8,7 @@ import type { StateStore } from "../store.ts";
 export const TOKEN_FILE_ENV = "LANEHOUSE_AGENT_TOKEN_FILE";
 // The folder with the `lanehouse` shim; the Claude port puts it first on the chat's PATH.
 export const BIN_ENV = "LANEHOUSE_BIN";
-// The server's loopback address, for a chat that cannot read launch.json.
+// The server's loopback address for a chat's lane commands.
 export const SERVER_URL_ENV = "LANEHOUSE_URL";
 
 // The LANEHOUSE_URL part of a chat's env, Claude or Codex: only an http address on this machine's loopback, so the
@@ -39,11 +39,6 @@ export class AgentIdentities {
     return join(this.directory, `${agentId}${fullAccess ? ".full" : ""}.token`);
   }
 
-  private currentFile(agentId: string) {
-    const agent = this.store.get("agent", agentId);
-    return this.tokenFile(agentId, !!agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode === "bypass");
-  }
-
   revoke(agentId: string) {
     this.store.lanes.dropIdentity(agentId);
     for (const fullAccess of [false, true]) {
@@ -55,7 +50,7 @@ export class AgentIdentities {
   // The token file for this agent, written on its first process start. A later process start in the same launch
   // reuses it only while its digest matches and the file and folder are still private (0600 in 0700).
   ensureToken(agentId: string): string {
-    const path = this.currentFile(agentId);
+    const path = this.tokenFile(agentId);
     const saved = this.store.lanes.identityDigest(agentId);
     const current = saved && this.private(path) && this.readToken(path);
     if (current && tokenDigest(current) === saved) return path;
@@ -66,18 +61,24 @@ export class AgentIdentities {
   // request), so a token from an earlier launch is refused. A running agent keeps working: the CLI reads the file
   // on each call. An identity whose new token cannot be written is dropped, so its old token is refused too.
   rotate() {
-    for (const agentId of this.store.lanes.openIdentities()) {
-      try {
-        this.writeToken(agentId);
-      } catch (error) {
-        console.warn(`Lanehouse could not renew chat ${agentId}'s identity: ${error instanceof Error ? error.message : String(error)}`);
-        this.revoke(agentId);
-      }
+    for (const agentId of this.store.lanes.openIdentities()) this.renew(agentId);
+  }
+
+  renew(agentId: string) {
+    if (!this.store.lanes.identityDigest(agentId)) return;
+    try {
+      this.writeToken(agentId);
+    } catch (error) {
+      console.warn(`Lanehouse could not renew chat ${agentId}'s identity: ${error instanceof Error ? error.message : String(error)}`);
+      this.revoke(agentId);
+      return;
     }
+    try { rmSync(this.tokenFile(agentId, true), { force: true }); }
+    catch { /* A token from an older launch no longer has a matching digest. */ }
   }
 
   private writeToken(agentId: string): string {
-    const path = this.currentFile(agentId);
+    const path = this.tokenFile(agentId);
     const token = randomBytes(32).toString("base64url");
     privateUmask(() => {
       mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -141,7 +142,6 @@ export function withAgentIdentity(port: ClaudePort, identities: AgentIdentities)
     query: (input) => port.query({ ...input, options: { ...input.options,
       env: { ...input.options.env, ...safeEnvironment(identities, input.owner.agentId) } } }),
     auth: (cwd) => port.auth(cwd),
-    ...(port.startRefusal && { startRefusal: (cwd: string) => port.startRefusal!(cwd) }),
     ...(port.plansDir && { plansDir: () => port.plansDir!() }),
     settingsSetCompactWindow: (cwd, model) => port.settingsSetCompactWindow(cwd, model),
     history: port.history,

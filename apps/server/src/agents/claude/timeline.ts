@@ -202,9 +202,17 @@ export class Timeline {
     else this.entries.delete(id);
   }
 
-  notice(text: string, turnId?: string): ChatEntry {
+  notice(text: string, turnId?: string, before?: string): ChatEntry {
     const entry: ChatEntry = { id: crypto.randomUUID(), role: "notice", text, turnId, at: this.timestamp(), streaming: false };
     this.put(entry);
+    if (before && this.entries.has(before)) {
+      const rows = this.rows;
+      this.entries.clear();
+      for (const row of rows) {
+        if (row.id === before) this.entries.set(entry.id, entry);
+        if (row.id !== entry.id) this.entries.set(row.id, row);
+      }
+    }
     return entry;
   }
 
