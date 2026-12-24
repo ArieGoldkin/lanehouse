@@ -24,7 +24,13 @@ export const REVIEW_DRAFT_PREFIX = "lanehouse.review.draft.";
 const MAX_PENDING_SENDS = 32;
 // The server falls back to this length when even the newest row exceeds the view byte limit.
 const TRUNCATED_PROMPT_LENGTH = 6_000;
-const markdown = new MarkdownIt({ html: false, linkify: false, breaks: true }).disable("image");
+// linkify turns a full web address into a link; not a bare name such as README.md, whose ending is also a web ending.
+const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true }).disable("image");
+markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false });
+for (const schema of ["ftp:", "//", "mailto:"]) markdown.linkify.add(schema, null);
+// As written, but as it is sent when the host could be a lookalike or a character hides or turns the text.
+markdown.normalizeLinkText = (href) => /^https?:\/\/[!-~]+$/iu.test(href.split("/", 3).join("/")) && !/[\p{C}\p{Z}]/u.test(href)
+  ? href : markdown.normalizeLink(href);
 const WEB_LINK = /^(https?:\/\/|mailto:)/i;
 // A path on this Mac, with no scheme and no host, and maybe a line. The page cannot open it, so it shows as the link's
 // name. It has a slash, so code such as `handlers[name](event)` stays as written.
@@ -39,6 +45,8 @@ markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => 
     token.attrs = [["title", markdown.utils.lib.mdurl.decode(href)]];
     return renderer.renderToken(tokens, index, options);
   }
+  // A link's text can say anything: its address is one hover away.
+  token.attrSet("title", href);
   token.attrSet("rel", "noopener noreferrer");
   token.attrSet("target", "_blank");
   return renderer.renderToken(tokens, index, options);
@@ -57,7 +65,9 @@ export function plainMessage(text: string) {
 // A finished reply over 1600 characters shows its first 1400 until opened. The rendered text is cached by this shown text.
 export function longReply(entry: Pick<ChatEntry, "text" | "streaming">) { return !entry.streaming && entry.text.length > 1600; }
 export function shownText(entry: Pick<ChatEntry, "text" | "streaming">, expanded: boolean) {
-  return longReply(entry) && !expanded ? entry.text.slice(0, 1400) + "…" : entry.text;
+  if (!longReply(entry) || expanded) return entry.text;
+  // Never half of a web address: that would be a link to another place.
+  return entry.text.slice(0, 1400).replace(/https?:\/\/[^\s"<>\u3000-\u303f\uff00-\uffef]*$/iu, "") + "…";
 }
 
 // One streamed chunk changes one entry, so the HTML of every other entry is kept by id and its shown text.

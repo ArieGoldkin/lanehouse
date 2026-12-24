@@ -54,8 +54,44 @@ test("a link to a file on this Mac shows its name, with the path in its tooltip;
   // Code in a sentence is not a link.
   expect(renderMessage("handlers[name](event)").trim()).toBe("<p>handlers[name](event)</p>");
   expect(renderMessage('[a](/x"onmouseover="b)')).not.toContain('"onmouseover="');
-  expect(renderMessage("[a](https://example.com)")).toContain('<a href="https://example.com" rel="noopener noreferrer" target="_blank">a</a>');
+  expect(renderMessage("[a](https://example.com)")).toContain('<a href="https://example.com" title="https://example.com" rel="noopener noreferrer" target="_blank">a</a>');
   for (const href of ["javascript:alert(1)", "file:///lanes/x", "//example.com/x", "data:text/html,x"]) {
     expect(renderMessage(`[a](${href})`)).toBe(`<p>[a](${href})</p>\n`);
   }
+});
+
+test("a plain web address in a reply is a link that says where it goes", () => {
+  const link = (address: string, shown = address) =>
+    `<a href="${address}" title="${address}" rel="noopener noreferrer" target="_blank">${shown}</a>`;
+  expect(renderMessage("See https://example.com/a?b=1.")).toBe(`<p>See ${link("https://example.com/a?b=1")}.</p>\n`);
+  expect(renderMessage("(http://127.0.0.1:4173/)")).toBe(`<p>(${link("http://127.0.0.1:4173/")})</p>\n`);
+  // The text of a written link can say anything: the address is one hover away.
+  expect(renderMessage("[docs](https://example.com/x)")).toContain(`title="https://example.com/x"`);
+  expect(renderMessage("[docs](https://example.com/x 'https://bank.example')")).toContain(`title="https://example.com/x"`);
+  // Everything else reads as it was written.
+  expect(renderMessage("https://example.com/users/{id}")).toContain(">https://example.com/users/{id}</a>");
+  expect(renderMessage("https://example.com/\u05e9\u05dc\u05d5\u05dd")).toContain(">https://example.com/\u05e9\u05dc\u05d5\u05dd</a>");
+  // Characters that hide or turn text show in their encoded form, and so does a lookalike host.
+  expect(renderMessage("https://example.com/a\u202eb")).not.toContain("\u202e");
+  expect(renderMessage("https://ex\u0430mple.com/")).toContain(">https://xn--exmple-4nf.com/</a>");
+});
+
+test("only a full web address becomes a link by itself", () => {
+  for (const text of ["README.md", "example.com", "www.example.com", "me@example.com", "//example.com/a", "ftp://example.com/a",
+    "file:///tmp/a", "javascript:alert(1)", "`https://example.com`"]) {
+    expect([text, renderMessage(text).includes("<a ")]).toEqual([text, false]);
+  }
+  expect(renderMessage("```\nhttps://example.com\n```")).not.toContain("<a ");
+});
+
+test("a long reply is not cut inside a web address", () => {
+  const address = `https://example.com/${"a".repeat(60)}`;
+  const text = `${"word ".repeat(272)}${address} ${"more ".repeat(80)}`;
+  expect(text.slice(0, 1400)).toContain("https://example.com/");
+  expect(text.slice(0, 1400)).not.toContain(address);
+  expect(shownText({ text, streaming: false }, false)).not.toContain("https://");
+  expect(shownText({ text: "x".repeat(2000), streaming: false }, false)).toBe("x".repeat(1400) + "…");
+  // Text without spaces keeps its words: only the address that was cut goes.
+  const json = JSON.stringify({ items: Array.from({ length: 60 }, (_, id) => ({ id, url: `https://example.com/item/${id}` })) });
+  expect(shownText({ text: json, streaming: false }, false).length).toBeGreaterThan(1350);
 });
