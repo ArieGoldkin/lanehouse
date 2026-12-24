@@ -8,6 +8,6 @@ defineProps<{ unread: boolean }>();
 
 <style scoped>
 .unread-dot {
-  flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  flex: none; width: 8px; height: 8px; border-radius: var(--chats-radius-pill); background: var(--accent);
 }
 </style>

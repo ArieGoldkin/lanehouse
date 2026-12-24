@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from "vue";
-import { ChevronLeft, FileDiff, GitBranch, Maximize, Minimize, PanelRight, Plus, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
+import { computed, nextTick, ref, shallowRef, useId, watch, watchEffect } from "vue";
+import { ChevronLeft, FileDiff, List, Maximize, Minimize, PanelBottom, PanelRight, Rows3, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
 import type { Agent, ChatActivity, ChatProfile, ChatView, Terminal } from "@lanehouse/contracts";
 import TerminalView, { shellStartFailureMessage } from "../TerminalView.vue";
 import type { TerminalFeed } from "../terminal-feed.ts";
@@ -13,6 +13,7 @@ import LaneStartCard from "./LaneStartCard.vue";
 import { draftCard } from "./lane-cards.ts";
 import { lanesStartedBy } from "./lane-rows.ts";
 import ChatActionMenu from "./ChatActionMenu.vue";
+import ChatDetails from "./ChatDetails.vue";
 import { type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
@@ -31,7 +32,7 @@ const props = defineProps<{
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
   // `panel` is true while the work panel shows this chat's changes.
-  changes?: Changes; panel?: boolean; phone?: boolean;
+  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean;
   actions: ActionsForChat;
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
@@ -39,12 +40,13 @@ const props = defineProps<{
   pushLabel?: (chat: Chat) => string | undefined;
 }>();
 const emit = defineEmits<{
-  navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; newLane: [origin: HTMLElement]; openTerminal: []; stopTerminal: [terminal: Terminal];
+  navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; openTerminal: []; stopTerminal: [terminal: Terminal];
   openAgent: [agent: Agent]; peek: [id: string, origin: HTMLElement]; selectTerminal: [id: string]; toggleTower: []; togglePanel: [pressed: boolean]; toggleExpand: [];
   closeLegacy: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
   reviewBack: [path?: string, index?: number];
   push: [chat: Chat, origin: HTMLElement];
+  "update:detailsDocked": [open: boolean];
 }>();
 const header = ref<HTMLElement>();
 const heading = ref<HTMLHeadingElement>();
@@ -107,6 +109,62 @@ const showTerminal = computed(() => !props.chat?.closedAt && activeShell.value &
 const canStopTerminal = computed(() => showTerminal.value &&
   (shell.value?.lifecycle === "running" || shell.value?.lifecycle === "starting"));
 const canOpenShell = computed(() => props.chat && !props.chat.closedAt && !props.agent && !activeShell.value);
+const detailsButton = ref<HTMLButtonElement>();
+const detailsId = useId();
+const detailsOverlay = ref(false);
+const roomWidth = ref(0);
+const detailsAvailable = computed(() => !!props.chat && showChatBody.value && !props.expanded && (!props.split || props.paneFocused));
+const detailsBeside = computed(() => {
+  const roomForCard = 280 + 12;
+  const conversation = showTerminal.value ? 2 * (640 + 2 * 16) : 640 + 2 * 24;
+  return !props.split && !props.phone && roomWidth.value >= roomForCard + conversation;
+});
+const detailsShown = computed(() => detailsAvailable.value && (detailsBeside.value ? props.detailsDocked !== false : detailsOverlay.value));
+const detailsFolder = computed(() => props.chat?.worktreeRow?.checkout ?? props.chat?.worktreeRow?.root ??
+  props.project.worktrees.find(({ id }) => id === props.chat?.worktreeId)?.root ?? props.project.root);
+watch([header, () => props.split, () => props.visible], ([element], _, cleanup) => {
+  if (!element) return;
+  const measure = () => { roomWidth.value = element.clientWidth; };
+  measure();
+  const observer = new ResizeObserver(measure);
+  observer.observe(element, { box: "border-box" });
+  cleanup(() => observer.disconnect());
+}, { flush: "post" });
+watch([() => props.chat?.id, () => props.phone, detailsAvailable, detailsBeside], () => { detailsOverlay.value = false; });
+
+function toggleDetails() {
+  if (!showChatBody.value && leadRoom.value) {
+    showLeadConversation();
+    if (detailsBeside.value) {
+      if (props.detailsDocked === false) emit("update:detailsDocked", true);
+      return;
+    }
+    void nextTick(() => { detailsOverlay.value = true; });
+  } else if (detailsBeside.value) emit("update:detailsDocked", props.detailsDocked === false);
+  else detailsOverlay.value = !detailsOverlay.value;
+}
+watchEffect((cleanup) => {
+  if (!detailsOverlay.value || !detailsShown.value) return;
+  const away = (event: Event) => {
+    const target = event.target;
+    if (target instanceof Element && !detailsButton.value?.contains(target) && !target.closest(".chat-details")) detailsOverlay.value = false;
+  };
+  const escape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented ||
+      (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], .chats-peek'))) return;
+    event.preventDefault();
+    detailsOverlay.value = false;
+    detailsButton.value?.focus({ preventScroll: true });
+  };
+  document.addEventListener("pointerdown", away);
+  document.addEventListener("focusin", away);
+  document.addEventListener("keydown", escape);
+  cleanup(() => {
+    document.removeEventListener("pointerdown", away);
+    document.removeEventListener("focusin", away);
+    document.removeEventListener("keydown", escape);
+  });
+});
 watch(() => props.writeTo !== undefined && props.writeTo === props.chat?.id && showChatBody.value && showConversation.value, async (ready) => {
   if (!ready) return;
   emit("handledWriteTo");
@@ -260,52 +318,53 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <div class="room-title">
         <h2 ref="heading" tabindex="-1" :aria-description="chat?.lane && `Lane ${chat.lane.id.slice(0, 8)}`" :title="chat?.branch"><span class="room-name" :title="chat?.lane && chat.title">{{ chat?.title ?? 'Choose a chat' }}</span><template v-if="chat?.lane">{{ ' ' }}</template><span v-if="chat?.lane"
           class="room-lane-id">{{ chat.lane.id.slice(0, 8) }}</span></h2>
-        <small v-if="chat?.worktree && chat.branch" class="room-branch" data-chat-branch>
-          <GitBranch :size="11" :stroke-width="1.75" aria-hidden="true" /><span>{{ chat.branch }}</span> · {{ worktreeWord(chat.worktreeRow) }}
-        </small>
       </div>
       <span v-if="chat?.lane || agent?.profile === 'codex-chat'" class="room-lane-kind" data-lane-kind>{{ chat?.lane ? laneKind(chat.lane) : "Codex" }}</span>
+      <ChatActionMenu v-if="chat && !phoneTower" :title="chat.title" :actions="actions(chat)"
+        @choose="emit('action', chat.id, $event)" />
     </div>
     <div class="header-actions">
-      <span v-if="chat && !(signedOutChat && status === 'ready')" class="room-status" :data-status="opening ? 'opening' : status" :title="statusLabel">
-        <i class="live-lamp" aria-hidden="true" /><span class="room-status-label">{{ statusLabel }}</span>
+      <span v-if="chat && !(signedOutChat && status === 'ready')" class="room-status" :data-status="opening ? 'opening' : status">
+        <span class="room-status-label">{{ statusLabel }}</span>
       </span>
-      <button v-if="leadRoom && !phoneTower" class="chats-ghost" type="button" aria-label="New lane"
-        aria-haspopup="dialog" :disabled="!live" @click="emit('newLane', $event.currentTarget as HTMLElement)">
-        <Plus :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">New lane</span>
+      <button v-if="leadRoom && !phoneTower" class="chats-ghost" type="button" aria-label="Lanes" title="Lanes"
+        :aria-pressed="leadPanel === 'lanes'" @click="leadPanel = leadPanel === 'lanes' ? 'conversation' : 'lanes'">
+        <Rows3 :size="16" :stroke-width="1.75" aria-hidden="true" />
+      </button>
+      <button v-if="chat && !phoneTower && !expanded && !blockedLegacy" ref="detailsButton" class="chats-ghost"
+        type="button" aria-label="Chat details" title="Chat details" :aria-pressed="detailsShown"
+        :aria-controls="detailsShown ? detailsId : undefined" @click="toggleDetails">
+        <List :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="(showConversation || (showTerminal && shell?.lifecycle === 'running')) && !phoneTower" class="chats-ghost" type="button" aria-label="Open terminal"
-        :disabled="!live || busy" @click="requestTerminal">
-        <TerminalIcon :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Open terminal</span>
+        title="Open terminal" :aria-pressed="showTerminal && showChatBody" :disabled="!live || busy" @click="requestTerminal">
+        <PanelBottom :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
-      <button v-if="canOpenShell && !phoneTower" class="solid chats-ghost" type="button" aria-label="Open shell"
+      <button v-if="canOpenShell && !phoneTower" class="solid chats-ghost" type="button" aria-label="Open shell" title="Open shell"
         :disabled="!live || busy" @click="emit('openTerminal')">
-        <TerminalIcon :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Open shell</span>
+        <TerminalIcon :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <!-- A press leaves the cursor in the message box. -->
       <button v-if="hasChanges(chat)" ref="changesButton" class="chats-ghost" type="button" :aria-label="changesLabel" title="Show or hide what changed ( ] )"
-        aria-keyshortcuts="]" :aria-expanded="!!panel" @mousedown.prevent @click="emit('togglePanel', $event.detail > 0)">
-        <FileDiff :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Changes</span>
+        aria-keyshortcuts="]" :aria-expanded="!!panel" :aria-pressed="!!panel" @mousedown.prevent @click="emit('togglePanel', $event.detail > 0)">
+        <FileDiff :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <!-- The sidebar lists the sessions on a wide screen, but not a chat's agents. -->
-      <button v-if="chat && (phone || chat.agents.length > 1)" class="chats-ghost" type="button" aria-label="Sessions" :aria-expanded="tower" @click="emit('toggleTower')">
-        <PanelRight :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Sessions</span>
+      <button v-if="chat && (phone || chat.agents.length > 1)" class="chats-ghost" type="button" aria-label="Sessions" title="Sessions" :aria-expanded="tower" @click="emit('toggleTower')">
+        <PanelRight :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="!split && (showTerminal || expanded)" class="chats-ghost expand-terminal" type="button" :aria-pressed="expanded"
-        :aria-label="expandLabel" @click="emit('toggleExpand')">
+        :aria-label="expandLabel" :title="expandLabel" @click="emit('toggleExpand')">
         <component :is="expanded ? Minimize : Maximize" :size="14" :stroke-width="1.75" aria-hidden="true" />
-        <span class="room-action-label">{{ expandLabel }}</span>
       </button>
       <button v-if="splitExpand" class="chats-ghost" type="button" :aria-pressed="splitExpand === 'restore'"
         :aria-label="splitExpandLabel" :title="splitExpandLabel" @click="emit('toggleSplitExpand')">
         <component :is="splitExpand === 'restore' ? Minimize : Maximize" :size="14" :stroke-width="1.75" aria-hidden="true" />
       </button>
-      <button v-if="canStopTerminal && shell && phoneTower" class="chats-ghost" type="button" aria-label="Stop terminal"
+      <button v-if="canStopTerminal && shell && phoneTower" class="chats-ghost" type="button" aria-label="Stop terminal" title="Stop terminal"
         :disabled="!live || busy" @click="emit('stopTerminal', shell)">
-        <Square :size="14" :stroke-width="1.75" aria-hidden="true" /><span class="room-action-label">Stop terminal</span>
+        <Square :size="14" :stroke-width="1.75" aria-hidden="true" />
       </button>
-      <ChatActionMenu v-if="chat && !phoneTower" :title="chat.title" :actions="actions(chat)"
-        @choose="emit('action', chat.id, $event)" />
       <button v-if="split" class="chats-ghost close-pane" type="button" aria-label="Close this side" title="Close this side"
         @click="emit('closePane')">
         <X :size="14" :stroke-width="1.75" aria-hidden="true" />
@@ -325,11 +384,6 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       :shared="!chat.worktreeRow?.checkout || !chat.worktreeRow.baseCommit" :path="review.path" :path-key="review.pathKey"
       :refresh="changes?.answers.get(chat.worktreeId)" :live="live" :draft="draft" :draft-agent-id="agent?.id" :can-draft="showConversation"
       :pending="reviewPrompt" @back="leaveReview('back')" @draft="leaveReview('draft')" @pending="leaveReview('pending')" @focusin="reviewFocus" />
-    <div v-if="leadRoom" v-show="showBody" class="lead-room-switch" role="group" aria-label="Lead view" v-bind="paneAttrs">
-      <button class="chats-ghost" type="button" :aria-pressed="leadPanel === 'conversation'"
-        @click="showLeadConversation">Conversation</button>
-      <button class="chats-ghost" type="button" :aria-pressed="leadPanel === 'lanes'" @click="leadPanel = 'lanes'">Lanes</button>
-    </div>
     <LanesView v-if="leadRoom && leadPanel === 'lanes'" v-show="showBody" :project="project" :profiles="profiles" :actions="actions" :live="live" :changes="changes"
       :activity="activities" :read-activity-now="readActivityNow" v-bind="paneAttrs" @open-chat="emit('openChat', $event)" @answer="emit('answer', $event)" @action="(id, action) => emit('action', id, action)"
       :push-label="pushLabel" @push="(chat, origin) => emit('push', chat, origin)" @remove-worktree="emit('removeLaneWorktree', $event)" />
@@ -349,7 +403,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
     <p v-if="showTerminal && shell && !protocol && codexAsks(chat.lane)" v-show="showChatBody" class="codex-asks" role="status" v-bind="paneAttrs">
       <b>Codex asks</b><span>Answer in the terminal below.</span>
     </p>
-    <div v-show="showChatBody && !blockedLegacy" class="room-content" :class="{ 'with-shell': showConversation && showTerminal }" v-bind="paneAttrs">
+    <div v-show="showChatBody && !blockedLegacy" class="room-content"
+      :class="{ 'with-shell': showConversation && showTerminal, 'with-details': detailsShown && detailsBeside }" v-bind="paneAttrs">
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
         :view="chatView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
@@ -378,6 +433,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <div v-if="!showTerminal && !protocol" class="room-empty">
         <p role="status">{{ emptyMessage }}</p>
       </div>
+      <ChatDetails v-if="detailsShown" :id="detailsId" :folder="detailsFolder" :branch="chat.branch"
+        :worktree="chat.worktree ? worktreeWord(chat.worktreeRow) : undefined" :context="chatView?.context" />
     </div>
   </template>
 </template>
@@ -386,12 +443,10 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
 .room-header {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--chats-space-8);
+  gap: var(--chats-space-4);
   flex: none;
-  min-height: var(--chats-room-header-height);
-  padding: var(--chats-space-4) var(--chats-space-24);
-  padding-inline-start: max(var(--thread-gutter), (100% - var(--chat-column)) / 2);
+  height: var(--chats-room-header-height);
+  padding: 0 var(--chats-space-12) 0 var(--chats-space-24);
 }
 .room-identity, .room-breadcrumb {
   display: flex;
@@ -424,13 +479,9 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   background: color-mix(in srgb, var(--amber) 9%, var(--bg)); color: var(--text); font: var(--chats-text-label)/1.4 var(--sans);
 }
 .codex-asks b { color: var(--amber); font-weight: 600; }
-.room-branch {
-  display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; white-space: nowrap;
-  color: var(--muted); font-size: var(--chats-text-small);
-}
-.room-branch span { overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); }
 .room-separator { flex: none; color: var(--muted); }
-.room-header .header-actions { max-width: 100%; }
+.room-header .header-actions { flex: none; flex-wrap: nowrap; }
+.room-header .header-actions .chats-ghost[aria-pressed="true"] { background: var(--hover); color: var(--text); }
 .room-header .solid.chats-ghost {
   min-height: var(--chats-compact-row-height);
   padding-inline: var(--chats-space-4);
@@ -440,31 +491,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   font-size: var(--chats-text-small);
 }
 .room-header .solid.chats-ghost:enabled:hover { background: var(--hover); color: var(--text); }
-.room-status {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--chats-space-4);
-  padding-inline: var(--chats-space-4);
-  color: var(--muted);
-  font-size: var(--chats-text-small);
-}
-.room-header:has(~ .room-content .room-terminal) { padding-inline-start: var(--chats-space-24); }
-.lead-room-switch {
-  display: flex; gap: var(--chats-space-4); flex: none;
-  padding: var(--chats-space-4) var(--thread-gutter);
-  border-block-end: 1px solid var(--line);
-}
-.lead-room-switch button[aria-pressed="true"] { border-color: var(--line); background: var(--active); color: var(--text); }
-.live-lamp {
-  width: var(--chats-lamp-size);
-  height: var(--chats-lamp-size);
-  flex: none;
-  border-radius: var(--chats-radius-pill);
-  background: var(--grey);
-}
-[data-status="ready"] .live-lamp { background: var(--green); }
-[data-status="working"] .live-lamp { background: var(--blue); }
-:is([data-status^="waiting"], [data-status="exited"]) .live-lamp { background: var(--amber); }
+.room-status, .room-status-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .terminal-choices {
   display: flex;
   align-items: center;
@@ -473,28 +500,39 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   color: var(--muted);
   font-size: var(--chats-text-small);
 }
-.terminal-choices select { border: 1px solid var(--input); border-radius: var(--chats-radius-code); }
-.room-content { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.terminal-choices select { border: 1px solid var(--input); border-radius: var(--chats-radius-control); }
+.room-content { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.room-content.with-details {
+  --thread-gutter: var(--chats-space-24);
+  padding-inline-end: calc(var(--chat-details-width) + var(--chats-space-12));
+}
+.room-content .chat-details { position: absolute; z-index: 7; inset-block-start: var(--chats-space-8); inset-inline-end: var(--chats-space-12); }
 .shell-error { margin: 0; padding: var(--chats-space-8) var(--thread-gutter); color: var(--muted); }
 .room-content.with-shell { flex-direction: row; --thread-gutter: var(--chats-space-16); }
 .with-shell .room-terminal { border-inline-start: 1px solid var(--line); }
 @media (max-width: 900px) {
+  /* The media query applies before the room's resize observer delivers the new width. */
+  .room-content.with-details { padding-inline-end: 0; }
+  .room-content.with-details:not(.with-shell) { --thread-gutter: inherit; }
+  .room-content.with-details > .chat-details { display: none; }
   .room-content.with-shell { flex-direction: column; }
   .with-shell .room-terminal { flex: 0 0 36%; border-inline-start: 0; border-block-start: 1px solid var(--line); }
 }
 @media (max-width: 900px) {
-  .room-header, .room-header:has(~ .room-content .room-terminal) { flex-wrap: nowrap; padding-inline: var(--chats-space-16); }
+  .room-header { padding-inline: var(--chats-space-12); }
   .room-identity { flex-basis: 0; }
   .room-header .header-actions { flex-wrap: nowrap; }
-  .room-breadcrumb, .room-separator, .room-action-label { display: none; }
-  .room-status-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .room-breadcrumb, .room-separator { display: none; }
 }
 @media (max-width: 700px) {
   /* Names first: the id is in the heading's description. */
-  .room-lane-id { display: none; }
-  .room-header, .room-header:has(~ .room-content .room-terminal) { gap: var(--chats-space-4); }
+  .room-lane-id, .room-lane-kind { display: none; }
+  .room-header { padding-inline: var(--chats-space-8); }
+  .room-identity { gap: var(--chats-space-4); }
+  .room-identity h2 { gap: 0; }
+  .room-header .header-actions { gap: calc(var(--chats-space-4) / 2); }
+  .room-header .header-actions .expand-terminal { display: none; }
   .room-header .header-actions .chats-ghost,
-  .lead-room-switch button,
   :is(.room-empty, .terminal-choices) :is(button, select),
   .room-terminal :deep(button),
   .conversation :deep(.conversation-composer button) { min-width: 40px; min-height: 40px; }

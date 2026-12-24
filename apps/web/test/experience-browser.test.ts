@@ -7,7 +7,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { pairingLink, visible } from "./browser-fixture.ts";
+import { openSettings, pairingLink, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // The reply announcement, a steady composer, the empty-view button, the Pending label and
@@ -46,7 +46,7 @@ async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => P
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     page.setDefaultTimeout(4_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await run(page, fake, folder);
   } finally {
     await browser?.close();
@@ -63,11 +63,12 @@ const composerBox = (page: Page) => page.locator(".conversation-composer").first
 
 const announcement = (page: Page) => page.locator(".question-announcement").first().evaluate((node) => node.textContent?.trim() ?? "");
 
-test("the empty view opens New chat, and the theme control shows a short label", async () => {
+test("the empty view opens New chat, and Settings shows the current appearance", async () => {
   await withPage(async (page, _fake, folder) => {
-    const theme = page.getByRole("button", { name: /^Theme and palette:/ });
-    expect((await theme.innerText()).trim()).toBe("Theme");
-    expect(await theme.getAttribute("aria-label")).toMatch(/^Theme and palette: \w+, \w+$/);
+    const settings = await openSettings(page);
+    await settings.getByRole("radio", { name: "System", checked: true }).waitFor();
+    await settings.getByRole("radio", { name: "Graphite", checked: true }).waitFor();
+    await settings.getByRole("button", { name: "Close Settings" }).click();
 
     const empty = page.locator(".home-empty");
     await empty.getByText("Open a new chat to get started.", { exact: true }).waitFor();

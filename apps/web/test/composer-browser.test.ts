@@ -7,7 +7,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { openNewChatDialog, pairingLink, visible } from "./browser-fixture.ts";
+import { openNewChatDialog, pairingLink, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // The chat's motion and the round button, in a real browser.
@@ -52,7 +52,7 @@ async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, re
     page.setDefaultTimeout(4_000);
     await page.addInitScript(recordTravel);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     const dialog = await openNewChatDialog(page);
     await dialog.getByLabel("Folder", { exact: true }).fill(folder);
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();

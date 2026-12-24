@@ -37,7 +37,7 @@ function contextKey(event: KeyboardEvent) {
     </ContextMenuContent>
   </ContextMenuRoot>
   <DropdownMenu v-if="!contextOnly && actions.length" v-model:open="dropdown" :modal="false">
-    <DropdownMenuTrigger class="chats-ghost chat-action-trigger" type="button" :aria-label="`Actions for ${title}`">
+    <DropdownMenuTrigger class="chats-ghost chat-action-trigger" type="button" :aria-label="`Actions for ${title}`" :title="`Actions for ${title}`">
       <Ellipsis :size="16" :stroke-width="1.75" aria-hidden="true" />
     </DropdownMenuTrigger>
     <DropdownMenuContent class="chats-popover theme-menu chat-action-menu" align="end" :side-offset="4" :collision-padding="8" loop>

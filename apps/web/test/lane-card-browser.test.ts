@@ -6,7 +6,7 @@ import type { Browser, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
-import { pairingLink, sidebar } from "./browser-fixture.ts";
+import { openNewLaneDialog, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // The Start a lane card in a real browser, on the fake Claude and Codex.
@@ -155,7 +155,7 @@ test("New lane from the palette: a dialog closed by mistake keeps the text, Canc
   expect(new URL(page.url()).hash).toBe(`#/chat/${lane!.sessionId}`);
 }, 60_000);
 
-test("New lane from the lead's header and the + menu is the same form; the lead's thread shows only its own drafts", async () => {
+test("New lane stays in the + menu while Lanes is open and the lead's thread shows only its own drafts", async () => {
   const lead = await leadChat();
   await draft(lead, "--message", "Not this one");
   const page = await open("Lead");
@@ -166,18 +166,17 @@ test("New lane from the lead's header and the + menu is the same form; the lead'
   expect((await world.wire((peer) => world.view(peer, lead))).laneDrafts).toBeUndefined();
 
   await page.getByRole("button", { name: "Lanes", exact: true }).click();
-  const header = page.getByRole("button", { name: "New lane", exact: true });
-  await header.click();
+  expect(await page.locator(".room-header").getByRole("button", { name: "New lane", exact: true }).count()).toBe(0);
+  const plus = page.getByRole("button", { name: "New chat", exact: true }).first();
+  await openNewLaneDialog(page);
   const task = newLane(page).getByRole("textbox", { name: "Task" });
   await task.fill("Half a thought");
   await page.keyboard.press("Escape");
   await newLane(page).waitFor({ state: "detached" });
-  expect(await header.evaluate((button) => button === document.activeElement)).toBe(true);
+  expect(await plus.evaluate((button) => button === document.activeElement)).toBe(true);
   expect(await card.count()).toBe(0);
 
-  const plus = page.getByRole("button", { name: "New chat", exact: true }).first();
-  await plus.click();
-  await page.getByRole("menuitem", { name: /^New lane in / }).click();
+  await openNewLaneDialog(page);
   await task.waitFor();
   expect(await task.inputValue()).toBe("Half a thought");
   expect(await task.evaluate((field) => field === document.activeElement)).toBe(true);
@@ -190,7 +189,7 @@ test("a failed start stays in the dialog; one that fails after the dialog was cl
   await leadChat();
   const page = await open("Lead");
   const dialog = newLane(page);
-  await page.getByRole("button", { name: "New lane", exact: true }).click();
+  await openNewLaneDialog(page);
   await dialog.getByRole("textbox", { name: "Task" }).fill("Fix the bell");
   await dialog.getByRole("radio", { name: "Codex" }).check();
   world.codexReason = "Codex not found";
@@ -209,7 +208,7 @@ test("a failed start stays in the dialog; one that fails after the dialog was cl
   // One that starts after the dialog was closed leaves you where you are.
   world.codexReason = undefined;
   const address = page.url();
-  await page.getByRole("button", { name: "New lane", exact: true }).click();
+  await openNewLaneDialog(page);
   await dialog.getByRole("radio", { name: "Claude" }).check();
   await dialog.getByRole("button", { name: "Start lane" }).evaluate((button: HTMLElement) => {
     button.click();
@@ -218,14 +217,8 @@ test("a failed start stays in the dialog; one that fails after the dialog was cl
   await dialog.waitFor({ state: "detached" });
   await sidebar(page).getByRole("link", { name: "Fix the bell", exact: true }).waitFor();
   // The form is empty again once the page has had the answer.
-  await page.waitForFunction(() => {
-    const button = document.querySelector<HTMLElement>('.room-header [aria-label="New lane"]')!;
-    if (!document.querySelector(".new-lane")) button.click();
-    const task = document.querySelector<HTMLTextAreaElement>(".new-lane textarea");
-    if (task?.value === "") return true;
-    document.querySelector<HTMLElement>(".new-lane-backdrop")?.click();
-    return false;
-  }, undefined, { polling: 200 });
+  await openNewLaneDialog(page);
+  await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".new-lane textarea")?.value === "");
   expect(page.url()).toBe(address);
 }, 60_000);
 
@@ -261,7 +254,7 @@ test("the worktree, model and effort the user picks reach the lane; on a phone t
     await world.wire((peer) => peer.command(command("session.open", { projectRoot: world.root, worktreeRoot: root, profile: "conversation", title: name } as never)));
   }
   const page = await open("Lead");
-  await page.getByRole("button", { name: "New lane", exact: true }).click();
+  await openNewLaneDialog(page);
   const card = newLane(page);
   await card.getByRole("textbox", { name: "Task" }).fill("Pick");
   expect((await card.getByText("Existing:", { exact: true }).boundingBox())!.height).toBeLessThan(24);

@@ -8,7 +8,7 @@ import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { command, WireClient } from "../../server/test/wire-client.ts";
-import { pairingLink, visible } from "./browser-fixture.ts";
+import { pairingLink, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 test("Peek and the Chats list track working Shell without exposing its command", async () => {
@@ -36,7 +36,7 @@ test("Peek and the Chats list track working Shell without exposing its command",
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
 
     peer = new WireClient(server, true);
     const welcome = await peer.open();

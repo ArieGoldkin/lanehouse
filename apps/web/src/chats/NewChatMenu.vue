@@ -80,7 +80,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key, true));
 .new-chat-two { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
 .new-chat-two small, .new-chat-note { color: var(--muted); font-size: var(--chats-text-meta); }
 .new-chat-key { margin-inline-start: auto; font: 500 11px/1.4 var(--mono); color: var(--muted);
-  border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 5px; }
+  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-code); padding: 0 5px; }
 @media (max-width: 640px) {
   .new-chat-menu .item { min-height: 44px; }
   .new-chat-key, .new-chat-note { display: none; }

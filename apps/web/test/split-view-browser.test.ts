@@ -8,7 +8,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { createSession, openNewChatDialog, pairingLink, visible, chooseRowAction, sidebar } from "./browser-fixture.ts";
+import { createSession, openNewChatDialog, pairingLink, visible, chooseRowAction, sidebar, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 async function createChat(page: Page, folder: string, title: string) {
@@ -86,7 +86,7 @@ async function withSplitBrowser(run: (page: Page, fake: FakeClaude, dir: string)
     const page = await context.newPage();
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await run(page, fake, dir);
   } finally {
     await browser?.close();
@@ -354,6 +354,9 @@ test("open beside keeps two conversations live, replaces the other side, and clo
     await leftHeader.getByRole("button", { name: "Close this side" }).click();
     await split.waitFor({ state: "hidden" });
     await chat.getByRole("heading", { name: "Release notes" }).waitFor();
+    if (singleShape.some((classes) => String(classes).includes("with-details"))) {
+      await chat.getByRole("complementary", { name: "Chat details", exact: true }).waitFor();
+    }
     expect(await chat.evaluate((element) => Array.from(element.children, (child) => child.className))).toEqual(singleShape);
     expect(await singleComposer.getAttribute("id")).toBe("conversation-message");
     rightQuery.final("right-after-close", { type: "text", text: "The conversation stays live after the other side closes." });
@@ -504,7 +507,7 @@ test("closing the other pane keeps a send in flight and delivers it once", async
       });
     });
     await page.reload();
-    await visible(page, "Live");
+    await waitForLive(page);
     await chooseRowAction(page, "Sending chat", "Open beside");
     const split = page.getByRole("group", { name: "Two chats side by side" });
     const conversation = split.locator('.room-content[data-chat-pane="1"] .conversation');
@@ -550,7 +553,7 @@ test("split sizes, focus and drafts survive layout changes and reload", async ()
     const leftDraft = "Check the focus order with Tab and Shift+Tab.";
     const rightDraft = "Summarize the changes for the next release.";
     await message(left).fill(leftDraft);
-    await right.locator(".composer-commands:enabled").waitFor();
+    await right.locator(".model-mode-trigger:enabled").waitFor();
     await message(right).fill("/rev");
     await right.getByRole("combobox", { name: "Claude command" }).waitFor();
     expect(await left.getByRole("combobox", { name: "Claude command" }).count()).toBe(0);

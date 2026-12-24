@@ -238,15 +238,15 @@ defineExpose({ focus, containsFocus, hasDraft });
   height: 15px;
   margin-top: 2px;
   border: 1px solid var(--muted);
-  border-radius: 50%;
+  border-radius: var(--chats-radius-pill);
   color: var(--accent-foreground);
 }
-.option-mark.multiple { border-radius: var(--chats-radius-code); }
+.option-mark.multiple { border-radius: var(--chats-radius-control); }
 [aria-pressed="true"] .option-mark { border-color: currentColor; }
 [aria-pressed="true"] .option-mark:not(.multiple)::after {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
+  border-radius: var(--chats-radius-pill);
   background: currentColor;
   content: "";
 }
@@ -262,7 +262,7 @@ kbd {
   flex: none;
   padding-inline: var(--chats-space-4);
   border: 1px solid var(--input);
-  border-radius: var(--chats-radius-code);
+  border-radius: var(--chats-radius-control);
   color: var(--muted);
   font: var(--chats-text-meta) var(--mono);
 }

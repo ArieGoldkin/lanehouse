@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
-import { Bell, BellOff, ChevronLeft, TriangleAlert } from "lucide-vue-next";
+import { ChevronLeft, Settings, TriangleAlert } from "lucide-vue-next";
 import { AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogOverlay, AlertDialogRoot, AlertDialogTitle } from "reka-ui";
 import { BROWSER_SIGNED_OUT_PATH } from "@lanehouse/contracts";
@@ -14,11 +14,10 @@ import ChatsList from "./chats/ChatsList.vue";
 import ChatsPalette from "./chats/ChatsPalette.vue";
 import ChatsPeek from "./chats/ChatsPeek.vue";
 import ChatsRail from "./chats/ChatsRail.vue";
-import ChatsThemeMenu from "./chats/ChatsThemeMenu.vue";
+import SettingsDialog from "./chats/SettingsDialog.vue";
 import ChatsTower from "./chats/ChatsTower.vue";
 import CliCompatibilityNotice from "./chats/CliCompatibilityNotice.vue";
 import HomeView from "./chats/HomeView.vue";
-import Lamp from "./chats/Lamp.vue";
 import NewChatDialog from "./chats/NewChatDialog.vue";
 import NewLaneDialog from "./chats/NewLaneDialog.vue";
 import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
@@ -65,6 +64,10 @@ const terminalFeed = new TerminalFeed(props.runtime);
 const unsubscribe = props.runtime.subscribe((value) => { state.value = value; });
 
 const live = computed(() => state.value.connection === "live");
+const connecting = computed(() => state.value.connection === "connecting" || state.value.connection === "reconnecting");
+const mustReload = computed(() => state.value.connection === "version-mismatch");
+const offline = computed(() => state.value.connection === "unreachable");
+const holderOff = computed(() => problem.value?.code === "TERMINAL_SERVICE_UNAVAILABLE");
 const canCreateChat = computed(() => live.value && !busy.value && !creatingChat.value);
 const statusLabel: Record<ConnectionState, string> = {
   connecting: "Connecting", live: "Live", reconnecting: "Reconnecting",
@@ -128,7 +131,7 @@ function chooseNew(choice: NewChatChoice) {
   });
 }
 
-// New lane, from the + menu, the palette or a lead's room. Its form stays in lane-cards.ts, so a
+// New lane, from the + menu or palette. Its form stays in lane-cards.ts, so a
 // dialog closed by mistake opens again as it was. `origin`: what had the focus, which gets it back.
 const newLane = shallowRef<{ projectId: string; card: LaneCard; origin?: HTMLElement }>();
 const newLaneProject = computed(() => newLane.value && roster.value.projects.get(newLane.value.projectId));
@@ -441,6 +444,11 @@ const needs = computed(() => countChats(roster.value.chats.values()).needs);
 const query = ref("");
 const theme = ref(readThemeChoice());
 const palette = ref(readPaletteChoice());
+const detailsDocked = ref(readPreference("chat-details") !== "closed");
+function setDetailsDocked(open: boolean) {
+  detailsDocked.value = open;
+  writePreference("chat-details", open ? "open" : "closed");
+}
 const collapsed = ref(readPreference("rail") === "true");
 const tower = ref(false);
 // The work panel, for the chat that has the focus. It stays open from lane to lane on a wide screen.
@@ -515,6 +523,16 @@ const besideProject = computed(() => beside.value && roster.value.projects.get(b
 const split = computed(() => !phone.value && !!selected.value && !!besideProject.value && selected.value.id !== besideId.value);
 const roomElement = ref<HTMLElement>();
 const roomWidth = ref(splitMinimum);
+const actionErrorElement = ref<HTMLElement>();
+const actionErrorHeight = ref(0);
+watch(actionErrorElement, (element, _, cleanup) => {
+  const measure = () => { actionErrorHeight.value = element?.getBoundingClientRect().height ?? 0; };
+  measure();
+  if (!element) return;
+  const observer = new ResizeObserver(measure);
+  observer.observe(element, { box: "border-box" });
+  cleanup(() => observer.disconnect());
+}, { flush: "post" });
 const splitRatio = ref(defaultSplitRatio);
 const splitExpanded = ref(false);
 const narrowSplit = computed(() => roomWidth.value < splitMinimum);
@@ -612,7 +630,32 @@ const pageTitle = computed(() => {
   return activeAgent?.mode === "protocol" && chat ? `${chat.title} | Lanehouse` : "Lanehouse";
 });
 watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
-const themeMenu = ref<InstanceType<typeof ChatsThemeMenu>>();
+const settingsOrigin = ref<HTMLButtonElement>();
+const signOutError = ref("");
+function openSettings(event: MouseEvent) {
+  signOutError.value = "";
+  settingsOrigin.value = event.currentTarget as HTMLButtonElement;
+}
+function signOut() {
+  void runAction(async () => {
+    signOutError.value = "";
+    try { await props.runtime.signOut(); }
+    catch (error) { signOutError.value = error instanceof Error ? error.message : "Could not sign out."; }
+  });
+}
+function closeSettings(restore = true) {
+  const origin = settingsOrigin.value;
+  settingsOrigin.value = undefined;
+  if (!restore) return;
+  void nextTick(() => {
+    const visible = (button: HTMLButtonElement | undefined) => button?.getClientRects().length && !button.closest("[inert]");
+    const target = visible(origin) ? origin : [...document.querySelectorAll<HTMLButtonElement>(".settings-gear")].find(visible);
+    target?.focus({ preventScroll: true });
+  });
+}
+watch(() => state.value.connection, (connection) => {
+  if (connection === "signed-out" || connection === "storage-blocked") closeSettings(false);
+});
 const peekPanel = ref<InstanceType<typeof ChatsPeek>>();
 const peekId = ref<string>();
 const peekQuestionTarget = shallowRef<{ sessionId: string; agentId: string; kind: "question" | "approval" }>();
@@ -631,7 +674,6 @@ const { focused, support: notificationSupport, enabled: notificationsEnabled, to
     if (selected.value?.id === sessionId) selectAgent(targetAgent, sessionId);
     openChat(sessionId);
   });
-const notificationLabel = computed(() => notificationsEnabled.value ? "Disable chat notifications" : "Enable chat notifications");
 const peekAgentId = computed(() => peek.value?.agents.find(({ mode }) => mode === "protocol")?.id);
 const peekSummary = shallowRef<ChatPeekView>();
 const disconnectedRoomViews = new WeakSet<ChatView>();
@@ -1193,9 +1235,12 @@ function goHome() {
 function togglePalette(origin?: HTMLElement) {
   if (showPalette.value) { closePalette(); return; }
   const focused = document.activeElement as HTMLElement | null;
-  const themeClosed = themeMenu.value?.dismiss();
-  paletteOrigin = origin ?? (themeClosed || focused === document.body ? undefined : focused) ?? list.value?.paletteButton;
-  showPalette.value = true;
+  const settingsOpener = settingsOrigin.value;
+  if (settingsOpener) closeSettings(false);
+  const returnFocus = settingsOpener ? list.value?.paletteButton ?? settingsOpener : focused;
+  paletteOrigin = origin ?? (returnFocus === document.body ? undefined : returnFocus) ?? list.value?.paletteButton;
+  if (settingsOpener) void nextTick(() => { showPalette.value = true; });
+  else showPalette.value = true;
 }
 
 function closePalette(restore = true) {
@@ -1238,7 +1283,8 @@ function onKey(event: KeyboardEvent) {
   if (command && !event.repeat && (showPalette.value || shortcutAvailable(event))) {
     event.preventDefault();
     togglePalette();
-  } else if (!showPalette.value && panelShortcut(event)) togglePanel();
+  } else if (settingsOrigin.value) return;
+  else if (!showPalette.value && panelShortcut(event)) togglePanel();
   else if (pressed === "Escape" && shortcutAvailable(event)) {
     if (peek.value) closePeek();
     else if (flyer.value) { flyer.value = false; }
@@ -1279,34 +1325,26 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <p class="sr-only" role="status" data-connection-announcement>{{ statusLabel[state.connection] }}</p>
   <div v-if="state.connection === 'signed-out' || state.connection === 'storage-blocked'"
     class="chats-shell recovery-shell" :data-chats-theme="theme" :data-chats-palette="palette">
-    <header class="app-header chats-topbar">
-      <a class="wordmark" :href="routeHref(sessionsRoute)"><BrandMark />Lanehouse</a>
-      <p class="connection" role="status" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
-    </header>
     <main class="recovery">
+      <a class="wordmark" :href="routeHref(sessionsRoute)"><BrandMark />Lanehouse</a>
       <h1>Open Lanehouse</h1>
       <p v-if="state.connection === 'storage-blocked'">
         This browser cannot keep its sign-in. Enable site storage for this address, then follow the sign-in instructions.
       </p>
+      <p class="connection" aria-hidden="true" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
       <p class="recovery-aside"><a :href="BROWSER_SIGNED_OUT_PATH">Open sign-in instructions</a></p>
     </main>
   </div>
 
   <div v-else class="chats-shell" :data-chats-theme="theme" :data-chats-palette="palette">
-    <header class="chats-topbar chats-topbar-live">
-      <a class="wordmark" :href="routeHref(sessionsRoute)" @click.prevent="goHome"><BrandMark />Lanehouse</a>
-      <span class="topbar-divider" aria-hidden="true"></span><span class="topbar-section">{{ onHome ? 'Home' : 'Chats' }}</span>
-      <p class="connection" role="status" :data-connection="state.connection">
-        <Lamp :status="live ? 'ready' : state.connection === 'unreachable' || state.connection === 'version-mismatch' ? 'offline' : 'connecting'" />
-        <span>{{ statusLabel[state.connection] }}</span>
-      </p>
-      <button v-if="state.connection === 'version-mismatch'" type="button" class="shell-ghost"
-        @click="props.runtime.reloadPage()">Reload page</button>
-      <button type="button" class="sign-out shell-ghost" :disabled="!live || busy"
-        @click="runAction(() => props.runtime.signOut())">Sign out</button>
-    </header>
+    <div v-if="offline || mustReload" class="launch-notice">
+      <TriangleAlert :size="16" aria-hidden="true" />
+      <p class="connection" aria-hidden="true" :data-connection="state.connection">{{ statusLabel[state.connection] }}</p>
+      <button v-if="mustReload" type="button" class="shell-ghost" @click="props.runtime.reloadPage()">Reload page</button>
+    </div>
 
     <div v-if="state.pathFallback && !pathNoticeDismissed" class="launch-notice">
       <TriangleAlert :size="16" :stroke-width="1.75" aria-hidden="true" />
@@ -1316,11 +1354,27 @@ onUnmounted(() => {
 
     <CliCompatibilityNotice :notices="state.cliNotices" />
 
+    <div v-if="holderOff || active?.lifecycle === 'unknown'" class="launch-notice service-notice" role="status">
+      <TriangleAlert :size="16" aria-hidden="true" />
+      <div>
+        <p v-if="holderOff" class="runtime-chip" :title="problem?.message">Holder off<span> · {{ problem?.message }}</span></p>
+        <p v-if="active?.lifecycle === 'unknown'" class="runtime-chip" title="This terminal is unavailable">Terminal unknown<span> · This terminal is unavailable</span></p>
+      </div>
+    </div>
+
     <main class="chats-view" :class="{ 'with-rail': showRail, 'phone-list': phoneList }"
-      :data-chats-theme="theme" :data-chats-palette="palette"
+      :data-chats-theme="theme" :data-chats-palette="palette" :data-live="live"
       :style="{ '--list-width': `${expanded ? 0 : showRail ? 52 : listWidth}px`, '--side-width': sideColumn, '--list-grip': showRail || expanded ? '0px' : 'var(--chats-space-8)' }">
+      <p v-if="connecting" class="connection transient-connection" aria-hidden="true" :data-connection="state.connection"
+        :style="{ '--action-error-height': `${phone && peek ? 0 : actionErrorHeight}px` }">
+        {{ statusLabel[state.connection] }}
+      </p>
       <ChatsRail v-if="showRail" :projects="projects" :needs="needs" :at-home="onHome" :hues="hues" :active="project?.id"
-        :folded="autoFolded" :flyout="flyer" @toggle="toggleRail" @home="goHome" @select="(id) => navigate(projectRoute(id))" />
+        :folded="autoFolded" :flyout="flyer" @toggle="toggleRail" @home="goHome" @select="(id) => navigate(projectRoute(id))">
+        <button v-if="!flyer" class="icon-button settings-gear" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" @click="openSettings">
+          <Settings :size="16" aria-hidden="true" />
+        </button>
+      </ChatsRail>
       <ChatsList v-if="!expanded && (!showRail || flyer)" ref="list" v-model:query="query"
         :projects="projects" :needs="needs" :at-home="onHome && !phoneList" :hues="hues" :selected="focusedChat?.id" :opened="openedChats"
         :active="route.kind === 'project' ? route.id : undefined" :guard="listGuard" @select="(id) => navigate(projectRoute(id))"
@@ -1332,20 +1386,15 @@ onUnmounted(() => {
         @open-chat="openChat" @peek="openPeek" @action="chooseChatAction">
         <p v-if="phoneList && problem && !chatDialog" class="action-error" role="alert">{{ problem.message }}</p>
         <template #settings>
-          <div class="chat-settings-controls">
-            <ChatsThemeMenu ref="themeMenu" :theme="theme" :palette="palette" @theme="setTheme" @palette="setPalette" />
-            <button v-if="notificationSupport" class="icon-button notification-setting" type="button"
-              :aria-label="notificationLabel" :title="notificationLabel" @click="toggleNotifications">
-              <Bell v-if="notificationsEnabled" :size="15" :stroke-width="1.75" aria-hidden="true" />
-              <BellOff v-else :size="15" :stroke-width="1.75" aria-hidden="true" />
-            </button>
-          </div>
-          <span v-if="!live && state.connection !== 'version-mismatch'" class="runtime-chip" tabindex="0"
-            :title="statusLabel[state.connection]">Server off</span>
-          <span v-if="problem?.code === 'TERMINAL_SERVICE_UNAVAILABLE'" class="runtime-chip" tabindex="0" :title="problem.message">Holder off</span>
-          <span v-if="active?.lifecycle === 'unknown'" class="runtime-chip" tabindex="0" title="This terminal is unavailable">Terminal unknown</span>
+          <button class="icon-button settings-gear" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" @click="openSettings">
+            <Settings :size="16" aria-hidden="true" />
+          </button>
         </template>
       </ChatsList>
+      <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+        :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
+        @dismiss="closeSettings()" @theme="setTheme" @palette="setPalette" @notifications="toggleNotifications"
+        @reload="props.runtime.reloadPage()" @sign-out="signOut" />
       <PanelGrip v-if="!showRail && !expanded" class="list-grip" label="Resize projects" :value="listWidth" :min="200" :max="360" :initial="272"
         @resize="(width) => { listWidth = width; writePreference('projects-width', String(width)); }" />
 
@@ -1353,7 +1402,7 @@ onUnmounted(() => {
         :style="split && !onePane ? { '--first-chat-width': `${firstWidth}px` } : undefined" :inert="phone && !!peek"
         :role="split ? 'group' : undefined" :aria-label="split ? 'Two chats side by side' : onHome ? 'Home' : 'Chat'"
         @pointerdown.capture="notePaneFocus" @focusin="notePaneFocus">
-        <div v-if="problem && !chatDialog && !phoneList" class="action-error">
+        <div v-if="problem && !chatDialog && !phoneList" ref="actionErrorElement" class="action-error">
           <p role="alert">{{ problem.message }}</p>
           <details v-if="problem.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
         </div>
@@ -1389,7 +1438,8 @@ onUnmounted(() => {
               :split-expand="split && (!narrowSplit || splitExpanded) ? (splitExpanded ? 'restore' : 'expand') : undefined"
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
               :push-label="pushLabel" @push="openPush"
-              @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @new-lane="openNewLane(pane.project.id, $event)" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
+              :details-docked="detailsDocked" @update:details-docked="setDetailsDocked"
+              @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"
               @review-back="(path, ordinal) => backFromReview(pane.chat?.id, path, ordinal)"
               @focus-other="moveToOtherPane" @toggle-split-expand="toggleSplitExpand(index)"
@@ -1557,7 +1607,7 @@ onUnmounted(() => {
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {
   position: fixed; z-index: 31; inset: 20vh 0 auto; width: min(440px, calc(100% - 32px));
-  margin-inline: auto; padding: var(--chats-space-16); font-size: var(--chats-text-label);
+  margin-inline: auto; padding: var(--chats-space-16); border-radius: var(--chats-radius-bubble); font-size: var(--chats-text-label);
 }
 .lead-confirm h2 { font-size: var(--chats-text-base); }
 .lead-confirm p { margin-block: var(--chats-space-8) var(--chats-space-16); overflow-wrap: anywhere; }

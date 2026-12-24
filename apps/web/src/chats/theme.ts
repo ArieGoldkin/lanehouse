@@ -1,5 +1,5 @@
 /**
- * The Chats theme menu's two choices, each stored per browser and guarded and validated like the layout:
+ * Two appearance choices, each stored per browser and guarded and validated like the layout:
  * anything unreadable, unknown or refused reads the default, and a refused write keeps the choice for this
  * visit only. Theme: System (follow the OS), Light or Dark. Palette: one of six.
  */
@@ -38,8 +38,3 @@ export const writePaletteChoice = (choice: PaletteChoice, storage?: Pick<Storage
 /** The choice as the menu and the button show it. */
 export const themeWord = (choice: ThemeChoice) => THEME_WORD[choice]
 export const paletteWord = (choice: PaletteChoice) => PALETTE_WORD[choice]
-
-/** The button's accessible name: both current choices (the menu it opens says the rest). */
-export function pickerButtonName(theme: ThemeChoice, palette: PaletteChoice): string {
-  return `Theme and palette: ${THEME_WORD[theme]}, ${PALETTE_WORD[palette]}`
-}

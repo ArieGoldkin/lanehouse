@@ -19,8 +19,12 @@ question or approval. Then come
 **Working** and **Finished**. Finished holds DONE lanes, and any other chat whose last reply you have not read; it is
 not part of the number. Other idle chats are only in the sidebar. A direct link to a chat, a reload and Back still open
 that chat. After a restart, opening either chat of a split brings both back. To return to Home, click **Home** in
-the sidebar or **Lanehouse** at the top, or choose Home in the command palette. On a phone, the arrow at the top of Home
+the sidebar or its **Lanehouse** mark, or choose Home in the command palette. On a phone, the arrow at the top of Home
 opens the list of projects and chats.
+
+The **Settings** gear at the foot of the sidebar or collapsed rail opens theme, colour, chat notifications,
+connection status and **Sign out**. On a phone the gear is in the Projects list. Connection warnings stay visible
+while you navigate. If the page and server use different versions, choose **Reload page**.
 
 The command palette (Ctrl+K or Cmd+K) also starts a chat with Claude Code or Codex, or a lane, as the **+** menu does.
 
@@ -167,6 +171,11 @@ terminal and Close…. A plain terminal has Close… too: it stops the terminal,
 The chat stays usable, and closing it stops its shell after confirmation if anything is still running.
 To sign in again, run `claude auth login` or `codex login` in the shell, then retry your message.
 
+The chat's top bar puts its **⋯** menu next to its name. **Chat details** shows the folder and, where available, the
+branch, worktree state, context use and compaction point. The card opens beside the chat when there's room, and
+your choice to show or hide it there is shared across chats. In split view and on narrow screens, open it as an
+overlay from the same button. Press Escape, click outside, or move focus away to dismiss it.
+
 The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
 elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.
 
@@ -247,7 +256,8 @@ compaction point. Until that message, the context ring in the composer still sho
 model applies from your next message". Click the ring for the model, the sign-in and the token counts.
 
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
-it would open the keyboard. The composer has one round button: it sends, stops the reply, or queues your message behind it.
+it would open the keyboard. Type **/** in the message box for commands. The model, effort and mode control sits next to the
+microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 After its meaning changes it ignores clicks for half a second, and Enter is ignored for as long after a Stop, so a late
 click or key never does the wrong thing; your text stays in the box. While you type during a reply, **Stop** is in the
 line above the box. Queued messages wait above the box in dashed bubbles. **Edit** takes one back into the box, with its
@@ -293,7 +303,7 @@ A lane that another lane started is one step in under it, in the sidebar and in 
 two go by the more urgent of them. Once its parent closes, it moves to the top level and still says where it
 came from. Its questions and approvals come to you, never to its parent.
 
-The lead's chat has a **Conversation | Lanes** switch. **Lanes** is a table of the project's open lanes, in
+The lead's chat has a **Lanes** button in its top bar. Press it again to return to the conversation. **Lanes** opens a table of the project's open lanes, in
 the sidebar's order and with its phrases: the lane, what it waits on (with its result path and Copy, and
 for a Codex lane the short commit Lanehouse made), what it changed (files and lines, or `not read` when git could not
 say), its agent, and one button. The button is **Answer** for a question or an approval, **Close…** for a DONE lane
@@ -306,9 +316,8 @@ there asks before it deletes the folder, asks again if the folder has changes (n
 deletes the branch. It waits while another open chat uses the folder. In the conversation itself, each lane the lead
 started has one row where it started, showing its live state.
 
-**New lane** starts a lane yourself: in the **+** menu (for the open project; on Home, for every project with a lead),
-in the command palette (for any
-project) and at the top of the lead's chat. Lanes need a lead, so a project without one offers only chats. The form is the
+**New lane** starts a lane yourself from the **+** menu (for the open project or, on Home, for every project with a lead)
+or the command palette. Lanes need a lead, so a project without one offers only chats. The form is the
 same one a lead's drafts have in its conversation. Escape or a click outside closes it and keeps what you typed; after a
 reload of the page the name and the task are still there. **Cancel** discards it. If the project gets another lead
 meanwhile, a form set to the lead's own folder goes back

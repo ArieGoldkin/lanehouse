@@ -7,7 +7,7 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { pairingLink, visible , openNewChatDialog } from "./browser-fixture.ts";
+import { pairingLink, visible , openNewChatDialog, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 let webRoot: string | undefined;
@@ -53,7 +53,7 @@ async function withChat(fake: FakeClaude, clock: FakeClock, run: (page: Page) =>
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
     page.setDefaultTimeout(4_000);
     await page.goto(await pairingLink(dir));
-    await visible(page, "Live");
+    await waitForLive(page);
     await openChat(page, folder);
     if (inProject) {
       await page.getByRole("navigation", { name: "Projects" }).getByRole("button", { name: "Chat folder", exact: true }).click();

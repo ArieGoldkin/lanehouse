@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { errors, type Browser, type Page } from "playwright-core";
 import { readHolderLaunch } from "../../../packages/holder-client/src/index.ts";
 import { RealLaunch, eventually } from "../../server/test/real-terminal-fixture.ts";
-import { assertCleanAddress, assertRecovery, createSession, openShellForm, pairingLink, rendered, visible } from "./browser-fixture.ts";
+import { assertCleanAddress, assertRecovery, createSession, openSettings, openShellForm, pairingLink, rendered, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 const control = "You have control";
@@ -29,7 +29,7 @@ async function pair(page: Page, directory: string, hash = "") {
   const address = new URL(await pairingLink(directory));
   address.hash = hash;
   await page.goto(address.href);
-  await visible(page, "Live");
+  await waitForLive(page);
   await assertCleanAddress(page);
   if (hash) expect(new URL(page.url()).hash).toBe(hash);
 }
@@ -125,8 +125,9 @@ smoke("Chats keeps two real shells across switch, resize and reload", async (bro
     await typeLine(first, 'printf "%s-%s\\n" "$kept" switch');
     await rendered(first, "sprout-switch");
     await screenshot(first, "desktop", "light");
-    await first.getByRole("button", { name: /^Theme and palette:/ }).click();
-    await first.getByRole("menuitemradio", { name: "Dark" }).click();
+    const settings = await openSettings(first);
+    await settings.getByRole("radio", { name: "Dark", exact: true }).check();
+    await settings.getByRole("button", { name: "Close Settings" }).click();
     expect(await first.locator(".chats-view").getAttribute("data-chats-theme")).toBe("dark");
     await screenshot(first, "desktop", "dark");
 
@@ -180,9 +181,10 @@ smoke("Chats hands shell control from desktop to a read-only phone", async (brow
       if (typeof payload === "string" && payload.includes('"op":"terminal.input"')) inputFrames++;
     }));
     await pair(second, launch.directory, "#/chats");
-    await second.getByRole("heading", { name: "Projects", level: 1 }).waitFor();
+    const projects = second.getByRole("complementary", { name: "Projects and chats" });
+    await projects.waitFor();
     expect(await second.locator(".terminal-view").count()).toBe(0);
-    await second.getByRole("complementary", { name: "Projects and chats" }).getByRole("link", { name: title }).click();
+    await projects.getByRole("link", { name: title }).click();
     await visible(second, "Read-only · Another viewer has control");
     await rendered(second, "Handoff ready");
     await rendered(second, "sprout-reload");
@@ -345,7 +347,7 @@ smoke("an open browser shows recovery after a server kill and reattaches to the 
     await assertNoCredentials(page, [first.token, next.token, token, (await (await refreshed).json()).token]);
     await typeLine(page, 'printf "%s-%s\\n" "$retained" after');
     await rendered(page, "retained-after");
-    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await (await openSettings(page)).getByRole("button", { name: "Sign out", exact: true }).click();
     await visible(page, "Signed out");
     expect(await page.evaluate(() => localStorage.getItem("lanehouse.page-proof"))).toBeNull();
     await page.reload();

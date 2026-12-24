@@ -343,7 +343,7 @@ const editorIsAttached = computed(() => {
 .review-line.hunk, .review-line.notice { color: var(--muted); background: var(--panel); }
 .review-line.added { background: color-mix(in srgb, var(--green) 16%, var(--bg)); }
 .review-line.deleted { background: color-mix(in srgb, var(--red) 16%, var(--bg)); }
-.line-plus { opacity: 0; justify-self: center; line-height: 1.25; padding: 0 var(--chats-space-4); border-radius: var(--chats-radius-code); background: var(--accent); color: var(--on-accent); }
+.line-plus { opacity: 0; justify-self: center; line-height: 1.25; padding: 0 var(--chats-space-4); border-radius: var(--chats-radius-control); background: var(--accent); color: var(--on-accent); }
 .review-line:hover .line-plus, .line-plus:focus-visible { opacity: 1; }
 .review-note { margin: var(--chats-space-4) var(--chats-space-12) var(--chats-space-4) 3.75rem; padding: var(--chats-space-8);
   border: 1px solid var(--line); border-radius: var(--chats-radius-control); background: var(--panel); color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anywhere; }

@@ -102,13 +102,17 @@ function leaveWithTab() {
   <DropdownMenu v-model:open="open" :modal="false">
     <DropdownMenuTrigger type="button" class="chats-ghost model-mode-trigger" :disabled="disabled"
       :aria-label="`Model and mode: ${triggerLabel}`" @keydown.capture="guardMenuKeys">
-      <span class="model-name">{{ triggerModel }}</span>
-      <template v-if="effort !== 'default'"><span aria-hidden="true">·</span>{{ effortLabels[effort] }}</template>
-      <span aria-hidden="true">·</span>{{ modeLabel }}
-      <ChevronDown :size="12" :stroke-width="1.75" aria-hidden="true" />
+      <span class="trigger-line">
+        <span class="trigger-name"><span class="model-name">{{ triggerModel }}</span><span class="model-separator" aria-hidden="true">·</span></span>
+        <span class="trigger-options">
+          <template v-if="effort !== 'default'"><span>{{ effortLabels[effort] }}</span><span aria-hidden="true">·</span></template>
+          <span>{{ modeLabel }}</span>
+          <ChevronDown :size="12" :stroke-width="1.75" aria-hidden="true" />
+        </span>
+      </span>
     </DropdownMenuTrigger>
     <DropdownMenuContent class="chats-popover theme-menu model-mode-menu" :class="{ 'effort-menu': effortLevels.length }"
-      side="top" :side-offset="6" align="start" loop
+      side="top" :side-offset="4" align="end" loop
       :aria-labelledby="undefined" aria-label="Model and mode" @open-auto-focus="focusCheckedMenuItem"
       @keydown.capture="guardMenuKeys" @keydown.tab="leaveWithTab" @keydown.esc.stop.prevent="open = false">
       <DropdownMenuRadioGroup :model-value="model" aria-label="Model">
@@ -153,9 +157,16 @@ function leaveWithTab() {
 
 <style scoped>
 .chats-view .model-mode-trigger {
-  flex: 0 1 auto; min-width: 0; max-width: min(100%, 280px); justify-content: start; white-space: nowrap;
+  flex: 0 1 auto; min-width: 0; max-width: min(100%, 320px); white-space: normal; text-align: end;
 }
 .model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-mode-trigger .model-name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.trigger-name, .trigger-options { display: inline-flex; align-items: center; gap: var(--chats-space-4); }
+.trigger-line { display: flex; justify-content: end; flex-wrap: wrap; min-width: 0; column-gap: var(--chats-space-12); overflow: clip; }
+.trigger-name { position: relative; min-width: 0; }
+.trigger-options { white-space: nowrap; }
+/* Clip the dot at the right edge when the model has a line to itself. */
+.model-separator { position: absolute; inset-inline-start: calc(100% + var(--chats-space-4)); inset-block-end: 0; }
 .model-mode-note { margin: 0; padding-bottom: 6px; }
 .mode-two { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
 .mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
@@ -165,7 +176,7 @@ function leaveWithTab() {
   margin: 2px 0 6px 28px; padding: 2px; border-radius: var(--chats-radius-control); background: var(--hover);
 }
 .effort-level {
-  padding: 6px 7px; border-radius: 6px; color: var(--muted); font: 500 12px/1 var(--sans); white-space: nowrap; cursor: pointer;
+  padding: 6px 7px; border-radius: var(--chats-radius-control); color: var(--muted); font: 500 12px/1 var(--sans); white-space: nowrap; cursor: pointer;
 }
 .effort-level:hover { color: var(--text); }
 .effort-level[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow); }

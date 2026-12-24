@@ -38,12 +38,12 @@ const models = computed(() => props.leadModels ?? props.profiles.find(({ id }) =
 .new-lane {
   position: fixed; inset: 0; z-index: 31; display: grid; gap: var(--chats-space-16); align-content: start; width: min(560px, calc(100% - 32px));
   height: fit-content; max-height: calc(100% - 32px); margin: auto; padding: 20px; overflow: auto; outline: none;
-  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow);
+  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow);
 }
 h2 { font: 600 17px/1.3 var(--sans); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 @media (max-width: 700px) {
   .new-lane {
-    inset: auto 0 0; width: 100%; margin: 0; padding: 20px 16px max(20px, env(safe-area-inset-bottom)); border-radius: 14px 14px 0 0;
+    inset: auto 0 0; width: 100%; margin: 0; padding: 20px 16px max(20px, env(safe-area-inset-bottom)); border-radius: var(--chats-radius-bubble) var(--chats-radius-bubble) 0 0;
   }
   .new-lane :deep(button) { min-height: 40px; }
 }

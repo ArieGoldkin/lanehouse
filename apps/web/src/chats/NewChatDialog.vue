@@ -226,7 +226,7 @@ function wrapTab(event: KeyboardEvent) {
   margin: auto;
   padding: 0;
   border: 1px solid var(--line-strong);
-  border-radius: 14px;
+  border-radius: var(--chats-radius-bubble);
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 22px 70px var(--shadow);
@@ -250,7 +250,7 @@ input {
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border-radius: var(--chats-radius-surface);
   background: var(--panel);
   color: var(--text);
 }
@@ -266,7 +266,7 @@ a { justify-self: start; }
     width: 100%;
     max-width: 100%;
     margin: 0;
-    border-radius: 14px 14px 0 0;
+    border-radius: var(--chats-radius-bubble) var(--chats-radius-bubble) 0 0;
   }
   form { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
 }

@@ -66,11 +66,13 @@
   --chats-text-title: 15px;
   --chats-leading: 1.5;
   --chat-column: 46rem;
+  --chat-details-width: 280px;
 
   --chats-space-4: 4px;
   --chats-space-8: 8px;
   --chats-space-12: 12px;
   --chats-space-16: 16px;
+  --chats-space-20: 20px;
   --chats-space-24: 24px;
   --chats-room-header-height: 52px;
   --chats-compact-row-height: 28px;
@@ -78,8 +80,8 @@
   --chats-composer-blur: 12px;
   --chats-radius-swatch: 2px;
   --chats-radius-code: 4px;
-  --chats-radius-control: 6px;
   --chats-radius-surface: 8px;
+  --chats-radius-control: var(--chats-radius-surface);
   --chats-radius-bubble: 16px;
   --chats-radius-pill: 999px;
 

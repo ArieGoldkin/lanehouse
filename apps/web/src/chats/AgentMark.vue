@@ -21,7 +21,7 @@ defineProps<{ status: ChatGroup; done?: boolean }>();
 .agent-mark { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
 .agent-mark :deep(.status-dot) { width: 7px; height: 7px; }
 .mark-ring {
-  width: 15px; height: 15px; border-radius: 50%;
+  width: 15px; height: 15px; border-radius: var(--chats-radius-pill);
   background: conic-gradient(color-mix(in srgb, var(--blue) 28%, transparent) 20%, var(--blue) 65%);
   mask: radial-gradient(farthest-side, transparent calc(100% - 2.75px), #000 calc(100% - 2.25px));
   animation: mark-turn 0.9s linear infinite;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ChatGroup } from "./model.ts";
 
-defineProps<{ status: "ready" | "connecting" | "offline" | ChatGroup; dot?: boolean }>();
+defineProps<{ status: ChatGroup; dot?: boolean }>();
 </script>
 
 <template>
@@ -10,7 +10,7 @@ defineProps<{ status: "ready" | "connecting" | "offline" | ChatGroup; dot?: bool
 
 <style scoped>
 [data-lamp-status="needs"] {
-  width: 7px; height: 7px; border-color: var(--amber); border-radius: 1px;
+  width: 7px; height: 7px; border-color: var(--amber); border-radius: var(--chats-radius-swatch);
   background: var(--amber); transform: rotate(45deg);
 }
 [data-lamp-status="working"] {
