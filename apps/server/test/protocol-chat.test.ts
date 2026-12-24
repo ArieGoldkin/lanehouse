@@ -3084,12 +3084,14 @@ test("a restart for a new window waits while the CLI runs its own turn", async (
   expect(query.closed).toBe(false);
   query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
 
-  // A task's report starts the CLI's own turn before its running state can arrive.
+  // The task report can arrive ahead of the CLI's running state. The running state keeps the process warm.
   query.emit({ type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done" });
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
   await tick();
   const turn2 = await sendText("Turn 2");
   await answer(query, "r2", turn2);
   expect(query.closed).toBe(false);
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
 
   // A bare turn the CLI starts by itself (a Monitor event has no task_notification) opens with init.
   query.emit({ type: "system", subtype: "init", cwd: root, model: "claude-opus-5-5" });
@@ -5960,9 +5962,9 @@ test("a queued warm prompt is not ended by the result of the CLI's own turn and 
   const waiting = await view(peer, (frame) => frame.turn?.outcome === "running" &&
     frame.entries.some(({ id, streaming }) => id === request.commandId && streaming) && frame.entries.some(({ text }) => text === "finished."));
   expect(waiting.entries.some(({ text }) => text === "finished.")).toBe(true);
-  query.echo(prompt);
   query.emit(lifecycle(request.commandId, "started"));
   query.init();
+  query.echo(prompt);
   expect(await settle(peer, request.commandId)).toMatchObject({ status: "applied" });
   query.partial({ type: "message_start" });
   query.final("banana", { type: "text", text: "banana" });

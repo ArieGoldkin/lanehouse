@@ -6,6 +6,8 @@ import type { Options, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { projectHistory } from "../src/agents/claude/timeline.ts";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
+import { laneState } from "../src/lanes/report.ts";
+import { LaneService } from "../src/lanes/service.ts";
 import { StateStore } from "../src/store.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import recordings from "./fixtures/background-wake.json";
@@ -23,6 +25,7 @@ const saved = (name: keyof typeof recordings, nativeId = session) => recordings[
   ...row, session_id: nativeId, parent_agent_id: null,
 })) as SessionMessage[];
 const defaultNotice = "Background work finished.";
+const taskNotice = 'Background task finished: "Check the fixture".';
 const monitorNotice = "A watched command reported something.";
 
 let dir: string;
@@ -59,6 +62,7 @@ function emit(query: FakeQuery, frames: ReturnType<typeof events>) {
 }
 
 async function open(name: keyof typeof recordings, through: number) {
+  const index = fake.queries.length;
   const { result } = await commands.run(command("session.open", { projectRoot: root, profile: "conversation" }), context);
   const target = { agentId: result!.agentId!, sessionId: result!.sessionId! };
   const watchId = crypto.randomUUID();
@@ -68,12 +72,24 @@ async function open(name: keyof typeof recordings, through: number) {
   }, id), serverLaunchId: launchId }, context);
   const frames = events(name);
   expect((await run("Initial prompt", frames[0]!.value.uuid as string)).status).toBe("accepted");
-  const query = await fake.liveQuery(0);
+  const query = await fake.liveQuery(index);
   const prompt = (await query.nextPrompt())!;
   emit(query, frames.slice(1, through));
   await drain();
   const nativeId = query.options.sessionId!;
   return { target, view, run, query, frames, prompt, nativeId };
+}
+
+async function ready(check: () => boolean) {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return;
+    await Bun.sleep(10);
+  }
+  expect(check()).toBe(true);
+}
+
+function promptState(query: FakeQuery, id: string, state: string) {
+  query.emit({ type: "command_lifecycle", command_uuid: id, state });
 }
 
 test("recorded background wake shows a tool approval, live status and an unread reply", async () => {
@@ -83,7 +99,7 @@ test("recorded background wake shows a tool approval, live status and an unread 
   await drain();
   expect(view().turn?.outcome).toBe("running");
   expect(store.get("agent", target.agentId)?.activeTurnId).toBe(view().turn?.id);
-  expect(view().entries.filter((row) => row.role === "notice").map((row) => row.text)).toEqual(["Check the fixture finished."]);
+  expect(view().entries.filter((row) => row.role === "notice").map((row) => row.text)).toEqual([taskNotice]);
   const { input, tool, toolUseID } = frames[22]!.value;
   const approval = query.options.canUseTool!(tool as string, input as Record<string, unknown>, {
     signal: new AbortController().signal, toolUseID,
@@ -145,7 +161,7 @@ test("recorded wake absorbs the already pushed message exactly once and shows th
   emit(query, frames.slice(14, 25));
   await drain();
   expect(store.receipt(id)?.receipt.status).toBe("accepted");
-  expect(view().entries.some(({ text }) => text === "Check the fixture finished.")).toBe(true);
+  expect(view().entries.some(({ text }) => text === taskNotice)).toBe(true);
   emit(query, frames.slice(25));
   await drain();
   const rows = view().entries;
@@ -182,7 +198,7 @@ test("recorded Stop closes a wake with held input before the held prompt can sta
   emit(query, frames.slice(45, 66));
   await drain();
   const turnId = view().turn!.id;
-  expect(view().entries.some(({ text }) => text === "Check the fixture finished.")).toBe(true);
+  expect(view().entries.some(({ text }) => text === taskNotice)).toBe(true);
   expect(await commands.run({ ...command("chat.interrupt", { ...target, generation: view().generation, turnId }),
     serverLaunchId: launchId }, context)).toMatchObject({ status: "applied" });
   expect(query.closed).toBe(true);
@@ -204,9 +220,29 @@ test.each([
     commandId: messages[0]!.uuid, turnId: messages[0]!.uuid, outcome: "completed",
   }, Date.now, () => new Map()).rows;
   expect(rows.filter((row) => row.role === "user").some((row) => row.text.includes("<task-notification>"))).toBe(false);
-  const notices = rows.filter((row) => row.role === "notice" && [defaultNotice, "Check the fixture finished.", monitorNotice].includes(row.text));
+  const notices = rows.filter((row) => row.role === "notice" && [defaultNotice, taskNotice, monitorNotice].includes(row.text));
   expect(notices).toHaveLength(count);
   if (count) expect(notices[0]?.id).toBe(marker?.uuid);
+});
+
+test.each(["failed", "stopped"])("a %s task uses the same notice live and in saved history", async (status) => {
+  const { view, query, frames, nativeId } = await open("approval", 15);
+  const notification = frames.find(({ value }) => value.subtype === "task_notification")!;
+  notification.value.status = status;
+  emit(query, frames.slice(15, 22));
+  await drain();
+  const expected = `Background task ${status}: "Check the fixture".`;
+  expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([expected]);
+
+  const messages = saved("approval", nativeId);
+  const marker = messages.find((row) => "origin" in row)!;
+  const message = marker.message as { content: string };
+  marker.message = { ...message, content: message.content.replace('" completed', `" ${status}`) };
+  const rows = projectHistory(messages, 0, {
+    agentId: "fixture", nativeId, stopped: 0, stopReason: null, delivered: 1,
+    commandId: messages[0]!.uuid, turnId: messages[0]!.uuid, outcome: "completed",
+  }, Date.now, () => new Map()).rows;
+  expect(rows.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([expected]);
 });
 
 test("paging can match the live notice by either recorded task when a saved page starts in the batch", () => {
@@ -259,4 +295,177 @@ test("a question belongs to a wake and Stop completes it without an idle frame",
   expect(await stop).toMatchObject({ status: "applied" });
   expect(await question).toMatchObject({ behavior: "deny" });
   expect(view().turn?.outcome).toBe("cancelled");
+});
+
+test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)("an unheard lane report after a wake with %s", async (ending) => {
+  const lead = await open("approval", 15);
+  const lane = await open("approval", 15);
+  const projectId = store.get("session", lane.target.sessionId)!.projectId;
+  const leadChoice = await commands.run(command("project.set_lead", { projectId, sessionId: lead.target.sessionId,
+    expectedSessionId: null }), context);
+  expect(leadChoice.status).toBe("applied");
+  const service = new LaneService(store, commands, launchId);
+  try {
+    store.write(() => store.lanes.saveLink({ agentId: lane.target.agentId, projectId, parentAgentId: lead.target.agentId,
+      provider: "claude", role: "build", taskFile: null, startedAt: new Date(clock.now()).toISOString() }));
+    expect((await lead.run("Keep working", Bun.randomUUIDv7())).status).toBe("accepted");
+    lead.query.echo((await lead.query.nextPrompt())!);
+    expect((await lane.run("Do the work", Bun.randomUUIDv7())).status).toBe("accepted");
+    lane.query.echo((await lane.query.nextPrompt())!);
+    lane.query.final("first-report", { type: "text", text: "STATUS: DONE original report" });
+    lane.query.result();
+    const report = () => store.lanes.link(lane.target.agentId)!;
+    await ready(() => report().reportLine === "STATUS: DONE original report");
+    const originalId = report().reportTurnId;
+    emit(lane.query, lane.frames.slice(15, 20));
+    lane.query.final("wake-report", { type: "text", text: ending === "new STATUS" ? "STATUS: CHECKPOINT newer report" : "Nothing to do." });
+    await ready(() => lane.view().turn?.outcome === "running");
+    if (ending === "restart") {
+      service.stop();
+      await commands.close();
+      store.close();
+      start();
+      await commands.recover();
+      const restored = new LaneService(store, commands, launchId);
+      try {
+        await restored.recover();
+        expect(report().reportTurnId).toBe(originalId);
+        expect(store.lanes.unheard()).toContain(lane.target.agentId);
+        expect(laneState(store.lanes.facts(lane.target.agentId)!)).toBe("reported");
+      } finally { restored.stop(); }
+      return;
+    }
+    const stop = ending === "stopped" ? commands.run({ ...command("chat.interrupt", {
+      ...lane.target, generation: lane.view().generation, turnId: lane.view().turn!.id,
+    }), serverLaunchId: launchId }, context) : undefined;
+    if (stop) await ready(() => lane.query.interrupts === 1);
+    lane.query.emit({ type: "result", subtype: ending === "failed" || stop ? "error_during_execution" : "success",
+      ...(stop && { terminal_reason: "aborted_tools" }) });
+    lane.query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+    if (stop) expect((await stop).status).toBe("applied");
+    await ready(() => lane.view().turn?.outcome !== "running");
+    const line = ending === "new STATUS" ? "STATUS: CHECKPOINT newer report" : "STATUS: DONE original report";
+    await ready(() => report().reportLine === line && laneState(store.lanes.facts(lane.target.agentId)!) === "reported");
+    if (ending !== "new STATUS") expect(report().reportTurnId).toBe(originalId);
+    expect(report().heardTurnId).not.toBe(report().reportTurnId);
+
+    lead.query.final("lead-answer", { type: "text", text: "Ready" });
+    lead.query.result();
+    const prompt = (await lead.query.nextPrompt())!;
+    expect(prompt.message.content).toContain(line);
+    lead.query.echo(prompt);
+    lead.query.result();
+    await ready(() => report().heardTurnId === report().reportTurnId);
+    expect(lead.view().entries.filter(({ role, text }) => role === "user" && text.includes(line))).toHaveLength(1);
+  } finally { service.stop(); }
+});
+
+test("a bare task notification cannot hold a quiet process through 100 clock steps", async () => {
+  const { query } = await open("approval", 15);
+  query.emit({ type: "system", subtype: "task_notification", task_id: "foreground", status: "completed" });
+  await drain();
+  for (let step = 0; step < 100; step++) clock.advance(60_000);
+  expect(query.closed).toBe(true);
+});
+
+test("a cancelled held send leaves its wake open for approval and a reply", async () => {
+  const { target, view, query, frames, run } = await open("approval", 15);
+  const id = Bun.randomUUIDv7();
+  expect((await run("Keep this draft", id)).status).toBe("accepted");
+  await query.nextPrompt();
+  emit(query, frames.slice(15, 22));
+  promptState(query, id, "cancelled");
+  await ready(() => store.receipt(id)?.receipt.status !== "accepted");
+  expect(view().turn?.outcome).toBe("running");
+  const { input, tool, toolUseID } = frames[22]!.value;
+  const approval = query.options.canUseTool!(tool as string, input as Record<string, unknown>, {
+    signal: new AbortController().signal, toolUseID,
+  } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+  await drain();
+  const request = view().approvals?.[0];
+  expect(request).toBeDefined();
+  expect(await commands.run({ ...command("approval.decide", { ...target, generation: view().generation,
+    requestId: request!.id, revision: request!.revision, decision: "allow_once" }), serverLaunchId: launchId }, context))
+    .toMatchObject({ status: "applied" });
+  expect(await approval).toMatchObject({ behavior: "allow" });
+  emit(query, frames.slice(23));
+  await ready(() => view().turn?.outcome === "completed");
+});
+
+test("a late subagent cannot attach its approval to an empty wake", async () => {
+  const { view, query } = await open("approval", 15);
+  const ended = view().turn!.id;
+  query.init();
+  await ready(() => view().turn?.outcome === "running");
+  const decision = await query.options.canUseTool!("Write", { file_path: join(root, "fixture.txt"), content: "fixture" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_late_subagent", agentID: "aaaaaaaaaaaaaaaa",
+  } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+  const message = "Subagent tool declined because the main turn ended.";
+  expect(decision).toMatchObject({ behavior: "deny", message });
+  expect(view().entries).toContainEqual(expect.objectContaining({ role: "notice", text: message, turnId: ended }));
+  expect(view().approvals ?? []).toEqual([]);
+});
+
+test("an empty wake after a refused send restores the last ended binding", async () => {
+  const { target, view, query, frames, run } = await open("approval", 15);
+  const previous = store.conversations.get(target.agentId)!;
+  const id = Bun.randomUUIDv7();
+  expect((await run("Keep this draft", id)).status).toBe("accepted");
+  await query.nextPrompt();
+  emit(query, frames.slice(15, 20));
+  promptState(query, id, "cancelled");
+  query.emit({ type: "result", subtype: "success", num_turns: 0 });
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await drain();
+  expect(store.receipt(id)?.receipt.status).toBe("outcome_unknown");
+  expect(store.conversations.get(target.agentId)).toMatchObject({ turnId: previous.turnId, outcome: "completed" });
+  expect(view().status.value).toBe("ready");
+});
+
+test("a settings refusal settles the send while its wake still answers", async () => {
+  const { view, query, frames, run } = await open("approval", 15);
+  const applying = Promise.withResolvers<void>();
+  const mode = Promise.withResolvers<never>();
+  query.setPermissionMode = async () => { applying.resolve(); return mode.promise; };
+  query.emit({ type: "system", subtype: "status", permissionMode: "plan", status: null });
+  await drain();
+  const id = Bun.randomUUIDv7();
+  expect((await run("Keep this draft", id)).status).toBe("accepted");
+  await applying.promise;
+  emit(query, frames.slice(15, 22));
+  await ready(() => view().entries.some(({ text }) => text === taskNotice));
+  mode.reject(new Error("Fixture refused requested settings"));
+  await ready(() => store.receipt(id)?.receipt.status !== "accepted");
+  expect(store.receipt(id)?.receipt.status).toBe("rejected");
+  expect(view().turn?.outcome).toBe("running");
+  emit(query, frames.slice(23));
+  await ready(() => view().turn?.outcome === "completed");
+});
+
+test.each(["blocked", "answered"] as const)("an empty wake hands the held prompt back before it is %s", async (ending) => {
+  const { view, query, frames, run } = await open("twoTasks", 19);
+  const id = Bun.randomUUIDv7();
+  expect((await run("Held message", id)).status).toBe("accepted");
+  const prompt = (await query.nextPrompt())!;
+  emit(query, frames.slice(19, 28));
+  promptState(query, id, "started");
+  query.init();
+  if (ending === "answered") {
+    query.echo(prompt);
+    query.final("held-answer", { type: "text", text: "The held answer" });
+  }
+  query.result();
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await drain();
+  expect(store.receipt(id)?.receipt.status).toBe(ending === "blocked" ? "rejected" : "applied");
+  expect(view().turn?.outcome).toBe(ending === "blocked" ? "failed" : "completed");
+  expect(view().entries.some(({ text }) => text === defaultNotice || text === monitorNotice)).toBe(false);
+});
+
+test("an established wake result settles if the provider never sends idle", async () => {
+  const { view, query, frames } = await open("monitor", 58);
+  emit(query, frames.slice(58, -1));
+  await drain();
+  clock.advance(600_000);
+  expect(view().turn?.outcome).toBe("completed");
 });

@@ -60,6 +60,7 @@ The SDK chat driver checks for live background work before closing a quiet proce
 for up to one hour after the most recent turn that did work. A background wake uses the same chat turn and request
 machinery. The driver matches a user prompt folded into that wake by its command ID. On reload, the transcript's
 notification boundary becomes a short wake notice above the saved reply and steps.
+A lane keeps its previous report across a standalone wake unless the wake produces a new STATUS line.
 What keeps a chat away from your logins and from other chats is in [isolation.md](isolation.md).
 
 **Lanes.** Each chat's agent gets a token file of its own, and the `lanehouse` command in a Claude chat uses it to call

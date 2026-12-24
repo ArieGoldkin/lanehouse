@@ -251,6 +251,7 @@ A quiet chat that still has background work stays open past five minutes and sho
 wakes the chat, you see what woke it, its reply and its steps. **Stop**, approvals and questions work as they do for a
 reply you started. New messages can wait in the queue. A wake with a reply or a step starts the idle timers again. After
 an hour without work, the chat says when it closes with tasks still running.
+An unheard lane report stays queued for its lead through a standalone wake without a new STATUS line.
 
 Stopping Lanehouse while a reply streams interrupts the reply first, so a Claude chat still shows its text after the next
 start. The stop waits for this at most 2 seconds. Codex replies are interrupted too, but whether Codex keeps their text is

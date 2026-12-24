@@ -26,6 +26,13 @@ export const QUESTION_TOOL = "AskUserQuestion";
 const WAIT_ONLY_TOOLS = new Set([QUESTION_TOOL, "WaitForMcpServers"]);
 export const BACKGROUND_WAKE = "Background work finished.";
 export const MONITOR_WAKE = "A watched command reported something.";
+
+export function backgroundTaskNotice(status: unknown, description: string | undefined) {
+  const verb = status === "failed" || status === "stopped" ? status : "finished";
+  if (description) return `Background task ${verb}: "${description}".`;
+  return verb === "finished" ? BACKGROUND_WAKE : `Background task ${verb}.`;
+}
+
 // The text Lanehouse returns to Claude when the user declines; a saved error result with it was a decline.
 export const DECLINED = "The user declined to answer these questions.";
 export type HistoryAnchor = { offset: number; uuid: string };
@@ -624,8 +631,9 @@ export function projectHistory(
         }
         endTurn();
         const key = label(origin.runId);
-        const task = label(/^<summary>Background command "([^"\r\n]+)" (?:completed|failed|stopped)\b/mu.exec(text)?.[1]);
-        wake = { source, at, key, text: task ? `${task} finished.` : key ? BACKGROUND_WAKE : MONITOR_WAKE };
+        const summary = /^<summary>Background command "([^"\r\n]+)" (completed|failed|stopped)\b/mu.exec(text);
+        wake = { source, at, key, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
+          : key ? BACKGROUND_WAKE : MONITOR_WAKE };
         historyTurn = (index === lastWake ? binding.turnId : undefined) ?? item.uuid;
         matchedCurrent ||= historyTurn === binding.turnId;
         needsInterruptNotice = followsInterrupt = false;
