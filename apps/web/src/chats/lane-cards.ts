@@ -104,10 +104,8 @@ export async function startCard(runtime: ClientRuntime, card: LaneCard): Promise
     return outcome.result?.sessionId;
   }
   card.starting = false;
-  if (outcome.code === "STALE_REQUEST" && draftId && !modePicked && mode === "bypass") {
-    card.mode = "default";
-    card.modePicked = true;
-    card.problem = "The lead is now sandboxed. Review the lane mode and try again.";
+  if (outcome.code === "STALE_REQUEST" && draftId && !modePicked) {
+    card.problem = "The lead's mode changed. Choose a mode for this lane and try again.";
     return;
   }
   if (projectId) keepTyped(projectId, card);

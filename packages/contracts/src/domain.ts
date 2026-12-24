@@ -42,7 +42,7 @@ export const WorktreeSchema = v.strictObject({
   baseRef: v.optional(LabelSchema), baseCommit: v.optional(GitCommitSchema),
   createdAt: v.optional(TimestampSchema), state: v.optional(WorktreeStateSchema),
 });
-// `bypass` is Codex only (Full access: no sandbox and no asks); a Claude chat refuses it and never lists it.
+// `bypass` is the saved Full access selection for either agent.
 export const ChatPermissionModeSchema = v.picklist(["default", "acceptEdits", "plan", "auto", "bypass"]);
 // Claude Code's effort levels (SDK EffortLevel). A model reports which of them it takes.
 export const EffortLevelSchema = v.picklist(["low", "medium", "high", "xhigh", "max"]);

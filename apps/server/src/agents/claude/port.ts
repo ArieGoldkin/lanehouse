@@ -29,14 +29,8 @@ export interface ClaudePort {
     options: Options;
     owner: { agentId: string; generation: string };
     exited(): void;
-    // The chat's project root from Lanehouse's store: the only source of a lane's git common dir write grant.
-    projectRoot?: string;
-    fullAccess?: true;
   }): QueryHandle;
   auth(cwd: string): Promise<AuthStatus>;
-  // Why a chat in cwd must not start or take a message (a settings file sets
-  // sandbox.excludedCommands), naming the file and key; undefined when it may.
-  startRefusal?(cwd: string): string | undefined;
   // Folder where Claude Code writes plan files (default ~/.claude/plans). Read only, for plan review.
   plansDir?(): string | undefined;
   // Whether an explicit Claude Code setting (user, project or local) chooses the compaction window for

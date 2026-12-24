@@ -8,7 +8,7 @@ import {
 import { ConversationState } from "./agents/conversation-state.ts";
 import { KEPT_LANE_WORKTREE, LaneState } from "./lanes/lane-state.ts";
 import { readStoredChatSettings } from "./agents/claude/settings.ts";
-import { FULL_ACCESS_REVISION } from "./roles/notices.ts";
+import { NATIVE_MODE_REVISION, roleReceiptMarker } from "./roles/notices.ts";
 import { migrate } from "./migrations.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 import { privateStateFile, privateUmask } from "./owner.ts";
@@ -261,8 +261,8 @@ export class StateStore {
     const previous = this.db.query<{ agentId: string | null; revision: number }, [string]>(
       "SELECT agent_id AS agentId, revision FROM project_leads WHERE project_id = ?").get(projectId);
     if (previous?.agentId && previous.agentId !== agentId) {
-      const access = (this.roleTold(previous.agentId)?.revision ?? 0) >= FULL_ACCESS_REVISION ? FULL_ACCESS_REVISION : 0;
-      this.saveRoleTold(previous.agentId, { role: "lead", projectId, revision: previous.revision + access });
+      const marker = roleReceiptMarker(this.roleTold(previous.agentId)?.revision ?? 0);
+      this.saveRoleTold(previous.agentId, { role: "lead", projectId, revision: previous.revision + marker });
     }
     // Make, replace and stop each bump the revision; a stop keeps the row with no agent so the count goes on.
     if (agentId === null) {
@@ -298,6 +298,14 @@ export class StateStore {
     return this.db.query<{ role: "none" | "lead" | "lane"; projectId: string | null; revision: number }, [string]>(
       "SELECT role, project_id AS projectId, revision FROM protocol_chat_role_told WHERE agent_id = ?",
     ).get(agentId) ?? undefined;
+  }
+
+  recordNativeMode(agentId: string) {
+    const told = this.roleTold(agentId) ?? { role: "none" as const, projectId: null, revision: 0 };
+    const marker = roleReceiptMarker(told.revision);
+    if (marker !== NATIVE_MODE_REVISION) {
+      this.saveRoleTold(agentId, { ...told, revision: told.revision - marker + NATIVE_MODE_REVISION });
+    }
   }
 
   // With `expected`, saves only if the record is still what was read then (null: no record), and returns whether it

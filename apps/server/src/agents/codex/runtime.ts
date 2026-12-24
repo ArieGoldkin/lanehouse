@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import * as v from "valibot";
-import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, ErrorCode, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import type { Binding, CurrentBinding } from "../conversation-state.ts";
@@ -10,8 +10,8 @@ import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
 import { AppServer } from "./app-server.ts";
 import { CodexTimeline, toolEntryId } from "./timeline-map.ts";
-import { codexPermissions, codexTrustArgs } from "./permissions.ts";
-import { CODEX_FULL_ACCESS, codexIsolationArgs, codexProfileFor, codexProfiles, type CodexIsolation, type CodexProfiles } from "./isolation.ts";
+import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
+import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
 import { APPROVAL_QUEUE_FULL, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
@@ -33,8 +33,6 @@ const ACTIVE = "Codex chat";
 // stops.
 export type CodexRuntime = CoreRuntime & {
   server: AppServer;
-  // The Lanehouse permission profiles this app server was started with; each thread and turn names one.
-  profiles: CodexProfiles;
   map: CodexTimeline;
   // The thread this process has loaded (started or resumed).
   threadId?: string;
@@ -67,8 +65,6 @@ export type CodexOptions = {
   args?: readonly string[];
   // The env an app server runs with: a chat's with its agent identity; with no agent id, none (the peek reader).
   env(agentId?: string): Record<string, string>;
-  // What a chat in this folder is isolated from (isolation.ts), read as its app server starts.
-  isolation(cwd: string): CodexIsolation;
   // Whether this Codex passed the version check (version.ts).
   supported(): boolean;
 };
@@ -134,6 +130,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   protected available() {
     return this.codex.supported();
+  }
+
+  protected nativeModeNotice(mode: ChatSettings["mode"]) {
+    if (mode !== "bypass") return "This chat now uses Codex's own limits for this mode.";
   }
 
   protected async load(room: Room, cwd: string) {
@@ -244,20 +244,18 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (room.state === "error" || !this.workspace(target) || !await this.verifyWorkspace(cwd)) {
       return this.finish(room, "failed", reject("UNAVAILABLE"));
     }
-    const old = room.runtime;
-    const fullAccess = turn.settings?.mode === "bypass";
-    // Resume the thread with current role instructions when the access changes.
-    if (old?.threadId && old.fullAccess !== fullAccess) await this.release(room, old, true);
     if (!this.active(room, turn) || turn.interrupt) return;
     const runtime = await this.runtime(room, cwd);
     await this.thread(room, runtime, cwd, turn);
     if (!this.active(room, turn) || turn.interrupt) return;
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
     runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
+    const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
+    runtime.fullAccess = sandbox === "danger-full-access";
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
       ...named,
-      ...this.mode(room, runtime, turn).turn,
+      approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
     turn.submitted = true;
     if (named.model || named.effort) runtime.thread = { ...runtime.thread, ...named, left: true };
@@ -312,14 +310,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   // The chat's mode as app-server fields, from the table the Codex lane uses too (permissions.ts). A turn uses the
   // settings the core captured when it accepted the send, so a mode changed while the turn starts applies to the next one.
-  private mode(room: Room, runtime: CodexRuntime, turn?: Turn) {
+  private mode(room: Room, turn?: Turn) {
     const agent = this.store.get("agent", room.binding.agentId);
     const mode = turn ? turn.settings?.mode : agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode;
-    const { approvalPolicy, reviewer } = codexPermissions(mode);
-    // A profile id in place of a sandbox, for the thread and for each turn; Full access is Codex's own
-    // profile, outside isolation.
-    const permissions = codexProfileFor(mode, runtime.profiles);
-    return { permissions, turn: { approvalPolicy, approvalsReviewer: reviewer, permissions } };
+    const { sandbox, approvalPolicy, reviewer } = codexPermissions(mode);
+    return { sandbox, approvalPolicy, approvalsReviewer: reviewer };
   }
 
   // Codex keeps the model and effort a turn names for the thread's later turns. So on Default a
@@ -456,23 +451,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       else if (!model(settings.model)?.effortLevels?.includes(target.effort)) return { receipt: reject("INVALID_COMMAND") };
       else settings.effort = target.effort;
     } else {
-      if ((room.turn || room.runtime) && (target.mode === "bypass") !== (settings.mode === "bypass")) {
+      if (room.turn && target.mode !== (settings.mode ?? "default")) {
         return { receipt: reject("SESSION_BUSY") };
       }
       settings.mode = target.mode;
     }
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
     return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
-  }
-
-  async closeForAccessChange(target: Configure): Promise<ErrorCode | undefined> {
-    if (!("mode" in target) || !this.workspace(target)) return;
-    const room = this.rooms.get(target.agentId);
-    const before = this.store.get("session", target.sessionId)?.chatSettings?.mode;
-    if (!room || room.generation !== target.generation || (before === "bypass") === (target.mode === "bypass")) return;
-    if (room.turn) return "SESSION_BUSY";
-    if (room.runtime) await this.release(room, room.runtime, true);
-    if (room.runtime) return "UNAVAILABLE";
   }
 
   // The model and effort a new Codex lane starts with, checked against Codex's list once it has been read. Before
@@ -572,15 +557,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private async runtime(room: Room, cwd: string) {
     if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime;
     const timeline = room.timeline;
-    // Profiles with ids no project file can name, MCP off, no login shell and an env allowlist. A
-    // folder whose isolation cannot be read throws here, so the chat does not start without it.
-    const profiles = codexProfiles();
-    const isolation = codexIsolationArgs(this.codex.isolation(cwd), profiles);
     const runtime: CodexRuntime = {
-      initialized: false, map: new CodexTimeline(timeline), requests: new Map(), changes: new Map(), cwd, profiles, thread: { left: false }, config: {},
+      initialized: false, map: new CodexTimeline(timeline), requests: new Map(), changes: new Map(), cwd, thread: { left: false }, config: {},
       server: new AppServer({
         command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
-        args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...isolation],
+        args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...CODEX_SHELL_ARGS],
         onNotification: (method, params) => this.event(room, runtime, method, params),
         onRequest: (method, params, id) => this.request(room, runtime, method, params, id),
         onExit: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime); },
@@ -610,11 +591,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // resume, so Codex always has the current one; it counts as told once Codex took it.
   private async thread(room: Room, runtime: CodexRuntime, cwd: string, turn?: Turn) {
     if (runtime.threadId) return;
-    const { permissions } = this.mode(room, runtime, turn);
-    runtime.fullAccess = permissions === CODEX_FULL_ACCESS;
+    const mode = this.mode(room, turn);
+    runtime.fullAccess = mode.sandbox === "danger-full-access";
     const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
     const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
-    const fields = { cwd, permissions, ...(notice && { developerInstructions: notice.text }) };
+    const fields = { cwd, ...mode, ...(notice && { developerInstructions: notice.text }) };
     if (room.binding.delivered) {
       // After an abrupt server exit, the previous app server can still be saving after stdin closes.
       // Codex refuses resume until that process releases its writer.

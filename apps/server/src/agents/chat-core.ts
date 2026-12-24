@@ -13,7 +13,7 @@ import type { ChatClock } from "./claude/port.ts";
 import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
 import { approvalPageText, type approvalReview, type ApprovalBody } from "./claude/approvals.ts";
-import type { Told } from "../roles/notices.ts";
+import { roleReceiptMarker, type Told } from "../roles/notices.ts";
 import { questionItems, limit, Timeline, type HistoryAnchor, type KeptNotice, type LastReply } from "./claude/timeline.ts";
 
 // The chat core: a room per chat, its turn, the queue, asks (approvals and questions), Stop, the view and its
@@ -105,6 +105,7 @@ export type Turn = {
   settings?: ChatSettings;
   approvals?: true;
   preparingFresh?: true;
+  nativeModeNotice?: string;
   // The saved question this prompt answers; removed only once the prompt is delivered.
   recovered?: SavedQuestion;
   freshAdmissionGeneration?: string;
@@ -150,6 +151,7 @@ export type Room<R, Res> = {
   roleChecked?: true;
   cwd?: string;
   generation: string;
+  modeChange?: { from: NonNullable<ChatSettings["mode"]> | null; to: NonNullable<ChatSettings["mode"]>; awaitingBypass?: true };
   revision: number;
   state: ChatView["state"];
   message?: string;
@@ -256,6 +258,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         else this.store.conversations.finish(agent.id, turnId, "cancelled");
         if (confirmed && commandId) {
           this.confirmDelivery(binding, this.store.receipt(commandId)?.chatTitle);
+          if (!binding.delivered) this.store.recordNativeMode(agent.id);
           this.store.conversations.removeAnswered(commandId);
         }
         // The agent has this queued message, so it is not sent again.
@@ -725,11 +728,18 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       !!room.stopsPending;
   }
 
+  // Null means the provider reports a mode that a lane cannot inherit.
+  runningMode(agentId: string, _atLaneStart = false): ChatSettings["mode"] | null {
+    const turn = this.rooms.get(agentId)?.turn;
+    return turn ? turn.settings?.mode ?? "default" : undefined;
+  }
+
   reserve(target: Send, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
     if (!room) return { receipt: reject("NOT_FOUND") };
+    if (room.modeChange) return { receipt: reject("SESSION_BUSY") };
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return { receipt: reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS") };
@@ -746,6 +756,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       settings: this.store.get("session", target.sessionId)?.chatSettings,
       // A lane's report is not what this chat is about.
       title: reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
+    if (room.binding.delivered && !roleReceiptMarker(this.store.roleTold(space.agent.id)?.revision ?? 0)) {
+      turn.nativeModeNotice = this.nativeModeNotice(turn.settings?.mode);
+    }
     if (intent) return this.reserveFresh!(room, target, space.cwd, turn, intent);
     this.store.conversations.start(space.agent.id, turn.id, commandId);
     // So a restart that finds this prompt in the transcript removes the question with the confirmation.
@@ -836,7 +849,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (room.queue.items.find(({ turnId }) => !turnId)?.id !== target.itemId) return reject("STALE_REQUEST");
     if (!room.queue.paused) return { status: "applied" };
     // The stopped turn has not ended yet, so its end would pause the queue again.
-    if (room.turn?.interrupt || room.runtime?.closing || room.stopsPending) return reject("SESSION_BUSY");
+    if (room.turn?.interrupt || room.runtime?.closing || room.stopsPending || room.modeChange) return reject("SESSION_BUSY");
     // The level is the one the user sees when they act, so a head refused for its level can go at another one.
     this.setQueue(room, room.queue.items.map((item) => item.id === target.itemId ? { ...item, effort: target.effort } : item));
     if (room.turn) {
@@ -878,7 +891,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   // After a completed turn, the next queued message starts unless the queue is paused or a Stop is still checked.
   protected advance(room: Room<R, Res>) {
-    if (room.queue && !room.queue.paused && !room.turn && !room.stopsPending) this.admitHead(room);
+    if (room.queue && !room.queue.paused && !room.turn && !room.stopsPending && !room.modeChange) this.admitHead(room);
   }
 
   // A Stop finished its checks. An accepted one pauses the queue (also when its turn already ended); when the last
@@ -1147,6 +1160,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     turn.applied = true;
     this.store.write(() => {
       this.confirmDelivery(room.binding, turn.title);
+      this.store.recordNativeMode(room.binding.agentId);
       this.updateReceipt(turn.commandId, { status: "applied" });
       if (turn.recovered) this.store.conversations.removeRequest(turn.recovered.id);
       this.store.conversations.dropDelivered(turn.id);
@@ -1154,6 +1168,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     this.dropAdmitted(room, turn);
     if (turn.recovered) this.settleRecovered(room, turn.recovered, "answered");
     room.binding.delivered = 1;
+    if (turn.nativeModeNotice && !turn.preparingFresh) room.timeline.notice(turn.nativeModeNotice, turn.id, turn.commandId);
     room.timeline.settlePrompt(turn.commandId, true);
     if (room.status.value !== "working" || room.status.source !== "protocol") this.observe(room, "working");
   }
@@ -1341,6 +1356,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"] };
   // End the agent's process for this room.
   protected abstract release(room: Room<R, Res>, runtime: R, preserveGeneration?: boolean, unconfirmed?: string): Promise<void>;
+  protected abstract nativeModeNotice(mode: ChatSettings["mode"]): string | undefined;
 
   // Optional: only an agent that has the feature provides it.
   // Fresh context (a new session in the same chat).

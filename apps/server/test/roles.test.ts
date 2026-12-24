@@ -6,7 +6,7 @@ import type { HookInput, Options, SDKUserMessage } from "@anthropic-ai/claude-ag
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
 import { dueNotice, isUserPrompt, renderLane, renderLead, renderLeadEnded, type Role, type Told } from "../src/roles/notices.ts";
-import { CLAUDE_LIMITS_TEXT, LANE_TEXT, LANEHOUSE_CONTRACT, LEAD_ENDED_TEXT, LEAD_TEXT } from "../src/roles/texts.ts";
+import { LANE_TEXT, LANEHOUSE_CONTRACT, LEAD_ENDED_TEXT, LEAD_TEXT } from "../src/roles/texts.ts";
 import { FakeQuery } from "./fake-claude.ts";
 
 const none: Role = { kind: "none" };
@@ -56,19 +56,19 @@ test("the lane text names its role, project, lead and worktree, says it is a cha
 });
 
 // The Codex lane hears that Lanehouse commits for it; the Claude lane's text is exactly what it was before that.
-const CLAUDE_LANE_BEFORE_S2 = "## Lanehouse role: build lane\nYou are a build lane in project \"app\", started by its lead \"Lead\". Work only in /w/lane-1.\nYou run as a chat inside Lanehouse, not as a plain terminal.\nThis notice replaces any earlier Lanehouse role notice in this conversation.\n- Your lead's messages arrive as your next message. You cannot start lanes.\n- End a turn that finishes the task, or needs your lead, with a last line\n  `STATUS: <WORD> <one line>`, where WORD is DONE, CHECKPOINT or BLOCKED, or your own project word,\n  after a `Result: <path>` line if you wrote a result file.\n- Tool approvals and questions go to the user in the app; wait for them.";
+const CLAUDE_LANE_BEFORE_S2 = "## Lanehouse role: build lane\nYou are a build lane in project \"app\", started by its lead \"Lead\". Work only in /w/lane-1.\nYou run as a chat inside Lanehouse, not as a plain terminal.\nThis notice replaces any earlier Lanehouse role notice in this conversation.\n- Your lead's messages arrive as your next message. You cannot start lanes.\n- End a turn that finishes the task, or needs your lead, with a last line\n  `STATUS: <WORD> <one line>`, where WORD is DONE, CHECKPOINT or BLOCKED, or your own project word,\n  after a `Result: <path>` line if you wrote a result file.\n- Tool approvals and questions go to the user in the app; wait for them.\n- Push or merge only if the user asks.";
 
-test("a Codex lane is told not to run git commit, as Lanehouse commits on STATUS: DONE; a Claude lane's text is unchanged", () => {
+test("a Codex role explains commits in either mode and Claude keeps its existing role text", () => {
   const lane = { role: "build", root: "/x/app", lead: "Lead", worktree: "/w/lane-1" };
   expect(renderLane(lane)).toBe(CLAUDE_LANE_BEFORE_S2);
   expect(renderLane({ ...lane, codex: false })).toBe(CLAUDE_LANE_BEFORE_S2);
   const codex = renderLane({ ...lane, codex: true });
-  expect(codex).toBe(`${CLAUDE_LANE_BEFORE_S2}\n- Do not run git commit: Lanehouse commits your worktree when you end a turn with STATUS: DONE.`);
+  expect(codex).toBe(`${CLAUDE_LANE_BEFORE_S2}\n- In Full access, commit your own work. In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.`);
 });
 
 // Lanehouse says only what it alone knows. No person's name, no reply style, no house rules.
 test("no Lanehouse text names a person or sets a reply style", () => {
-  for (const text of [LANEHOUSE_CONTRACT, CLAUDE_LIMITS_TEXT, LEAD_TEXT, LEAD_ENDED_TEXT, LANE_TEXT]) {
+  for (const text of [LANEHOUSE_CONTRACT, LEAD_TEXT, LEAD_ENDED_TEXT, LANE_TEXT]) {
     expect(text).not.toMatch(/How you reply|flattery|Lead with the answer|Needs from you|bottom up/iu);
   }
 });
@@ -78,14 +78,6 @@ test("the lead-ended text says who leads now or that it was stopped in the app",
     .toContain("You no longer lead project \"demo-app\" (revision 2; it was stopped in the app).");
   expect(renderLeadEnded({ root: "/x/demo-app", revision: 3, newLead: "Plan \"the\"\nbatch" }))
     .toContain("(revision 3; \"Plan the batch\" leads it now)");
-});
-
-test("a Claude chat hears what its sandbox keeps from it, and the way out", () => {
-  const text = CLAUDE_LIMITS_TEXT.replace(/\s+/gu, " ");
-  for (const said of ["ssh keys", "code host logins", "you cannot push a branch", "commands to run", "switch this chat to Full access",
-    "Do not try it or look for a way around it"]) {
-    expect(text).toContain(said);
-  }
 });
 
 test("the contract says only that the chat is in Lanehouse, how roles arrive, and that the project wins", () => {
@@ -132,9 +124,7 @@ test("chats get CTK_CONTRACT=off and the same options whether or not a plugin is
     const { env: a, spawnClaudeCodeProcess: _a, ...restWithout } = without;
     const { env: b, spawnClaudeCodeProcess: _b, ...restWith } = withPlugin;
     expect({ ...a, HOME: "" }).toEqual({ ...b, HOME: "" });
-    // The isolation settings name each HOME's own paths; with HOME taken out, the options match.
-    const homeless = (options: object, home: string) => JSON.parse(JSON.stringify(options).replaceAll(home, "<HOME>"));
-    expect(homeless(restWithout, withoutPlugin)).toEqual(homeless(restWith, withPluginHome));
+    expect(restWithout).toEqual(restWith);
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }

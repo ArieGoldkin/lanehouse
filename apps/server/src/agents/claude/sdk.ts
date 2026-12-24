@@ -5,8 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { detachedGroupStopper } from "../../process-group.ts";
 import type { AuthStatus, ClaudePort, QueryClose, QueryHandle } from "./port.ts";
 import type { ClaudeProcesses } from "./process.ts";
-import { claudeHome, settingsSetCompactWindow } from "./compact-settings.ts";
-import { chatIsolation, excludedCommandsRefusal, ISOLATION_KEYS, mcpServerNames } from "./isolation.ts";
+import { settingsSetCompactWindow } from "./compact-settings.ts";
 import { serverUrlEnvironment, TOKEN_FILE_ENV } from "../../lanes/identity.ts";
 
 const AUTH_DEADLINE_MS = 2500;
@@ -34,11 +33,8 @@ export class InstalledClaude implements ClaudePort {
     private readonly processes: ClaudeProcesses,
     private readonly options: {
       loginShellPath?: string; environment?: NodeJS.ProcessEnv; loadSdk?: () => InstalledSdk;
-      // The server's own address, once it listens: a chat's `lanehouse` CLI reaches it through LANEHOUSE_URL,
-      // since the chat cannot read launch.json.
+      // The loopback address for the chat's lane commands.
       serverUrl?: () => string | undefined;
-      // Tests point this at a scratch folder; by default the system's managed folder is read (keys and names only).
-      managedDir?: string;
     } = {},
   ) {
     this.environment = options.environment ?? process.env;
@@ -87,77 +83,24 @@ export class InstalledClaude implements ClaudePort {
     return join(home && isAbsolute(home) ? home : homedir(), ".claude", "plans");
   }
 
-  // Why a chat in cwd must not start, naming the settings file and key; undefined when it may.
-  startRefusal(cwd: string) {
-    return excludedCommandsRefusal(this.cliEnvironment(), cwd, this.options.managedDir);
-  }
-
-  private cliEnvironment() {
-    return { ...this.environment, HOME: this.home() };
-  }
-
-  private home() {
-    const home = this.environment.HOME;
-    return home && isAbsolute(home) ? home : homedir();
-  }
-
-  // The isolated launch uses flag-layer settings, no MCP, and refusals for what would undo it.
-  // A catalog or model probe (no tools) gets the same settings; only a chat that can run tools is refused for
-  // sandbox.excludedCommands, as the runtime refuses it before it gets here.
-  private isolate(options: Options, projectRoot?: string): Pick<Options, "settings" | "disallowedTools" | "strictMcpConfig" | "sandbox"> {
-    // With no cwd the CLI runs in this process's folder, so that is the folder to isolate.
-    const cwd = options.cwd ?? process.cwd();
-    if (!isAbsolute(cwd)) throw new Error("Lanehouse runs a Claude chat only in an absolute folder");
-    if (options.permissionMode === "bypassPermissions" || options.allowDangerouslySkipPermissions) {
-      throw new Error("Lanehouse runs no Claude chat outside its isolation");
-    }
-    // --mcp-config and --strict-mcp-config both exit 1 beside a managed-mcp.json, and MCP is off anyway.
-    if (options.strictMcpConfig || Object.keys(options.mcpServers ?? {}).length > 0) {
-      throw new Error("Lanehouse Claude chats run with no MCP servers");
-    }
-    if (options.settings !== undefined && (typeof options.settings !== "object" || options.settings === null)) {
-      throw new Error("Lanehouse passes Claude chat settings as an object");
-    }
-    const probe = Array.isArray(options.tools) && options.tools.length === 0;
-    const refusal = probe ? undefined : this.startRefusal(cwd);
-    if (refusal) throw new Error(refusal);
-    const environment = this.cliEnvironment();
-    const token = options.env?.[TOKEN_FILE_ENV];
-    const isolation = chatIsolation({
-      stateDir: this.processes.stateDir, home: environment.HOME, claudeHome: claudeHome(environment)!, cwd,
-      ...(token && isAbsolute(token) && { tokenFile: token }), plansDir: this.plansDir(), projectRoot,
-      mcpServerNames: mcpServerNames(environment, cwd, this.options.managedDir),
-    });
-    return {
-      settings: { ...options.settings, ...isolation.settings },
-      disallowedTools: [...new Set([...options.disallowedTools ?? [], ...isolation.disallowedTools])],
-      strictMcpConfig: false,
-      // The SDK's own sandbox option would be merged under these settings; the settings carry it whole instead.
-      sandbox: undefined,
-    };
-  }
-
   private serverUrl(env: Options["env"]) {
     return serverUrlEnvironment(env?.[TOKEN_FILE_ENV] ? this.options.serverUrl?.() : undefined);
   }
 
-  query({ prompt, options, owner, exited, projectRoot, fullAccess }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
+  query({ prompt, options, owner, exited }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
     const sdk = this.requireSdk();
     const location = this.resolveExecutable();
     if (!location) throw new Error("Claude CLI unavailable");
     let spawned: ReturnType<ClaudeProcesses["spawn"]> | undefined;
     let closing: Promise<QueryClose> | undefined;
-    if (fullAccess && (!options.allowDangerouslySkipPermissions ||
-        !options.cwd || !isAbsolute(options.cwd) || options.persistSession === false)) {
-      throw new Error("Invalid Full access launch");
-    }
-    const isolation = fullAccess ? undefined : this.isolate(options, projectRoot);
+    if (!isAbsolute(options.cwd ?? process.cwd())) throw new Error("Lanehouse runs a Claude chat only in an absolute folder");
     // The installed SDK implements getSettings but this version omits it from Query's declaration.
     const query: SdkQuery & Pick<QueryHandle, "getSettings"> = sdk.query({
       prompt,
       options: {
         ...options,
-        ...isolation,
+        // Cold catalogue discovery needs native metadata but must never start configured MCP servers.
+        ...(options.persistSession === false && { extraArgs: { ...options.extraArgs, "safe-mode": null } }),
         pathToClaudeCodeExecutable: location.executable,
         // CTK_CONTRACT=off: Lanehouse gives its chats their contract, so a plugin that adds its own at the session's
         // start leaves it out when it reads this. A plain value: without such a plugin nothing reads it.
@@ -177,18 +120,8 @@ export class InstalledClaude implements ClaudePort {
       supportedModels: query.supportedModels?.bind(query),
       getSettings: query.getSettings?.bind(query),
       setModel: (model) => query.setModel(model),
-      setPermissionMode: (mode) => {
-        if (!fullAccess && mode === "bypassPermissions") {
-          return Promise.reject(new Error("Changing access requires a new Claude process"));
-        }
-        return query.setPermissionMode(mode);
-      },
-      // A live change never carries an isolation key: the CLI would replace it whole (isolation.ts).
-      applyFlagSettings: (settings) => {
-        const owned = ISOLATION_KEYS.filter((key) => Object.hasOwn(settings, key));
-        if (owned.length) return Promise.reject(new Error(`Lanehouse keeps ${owned.join(", ")} fixed for a running chat`));
-        return query.applyFlagSettings(settings);
-      },
+      setPermissionMode: (mode) => query.setPermissionMode(mode),
+      applyFlagSettings: (settings) => query.applyFlagSettings(settings),
       accountInfo: () => query.accountInfo(),
       interrupt: () => query.interrupt(),
       getContextUsage: (options) => query.getContextUsage(options),

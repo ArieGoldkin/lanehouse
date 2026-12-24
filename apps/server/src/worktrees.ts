@@ -1240,8 +1240,8 @@ async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GI
   }
   // Git reads config.worktree itself, after this check, and no option stops it (measured on git 2.54:
   // -c extensions.worktreeConfig=false is ignored). A file that changed while git ran means this call may have run with
-  // keys Lanehouse never saw: its result is not used. Only the lane's sandbox can close that window (it may not write
-  // config.worktree). A file gone afterwards is fine: worktree remove deletes the lane's git dir with it.
+  // keys Lanehouse never saw, so its result is not used. A file gone afterwards is fine because worktree remove
+  // deletes the lane's git dir with it.
   const changed = configs.find(({ path, text }) => {
     const now = readText(path);
     return now !== undefined && now !== text;

@@ -20,7 +20,7 @@ const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: 
 const open = ref(false);
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
-  ["default", "Ask", "Edits this worktree; asks you before anything else."],
+  ["default", "Ask", "Reads this worktree; asks you before anything else."],
   ["acceptEdits", "Accept edits", "Edits this worktree; asks you before anything else."],
   ["plan", "Plan", "Reads this worktree."],
   ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
@@ -145,7 +145,7 @@ function leaveWithTab() {
       <DropdownMenuSeparator class="separator" />
       <p v-if="stillRunsNote" class="group-name model-mode-note" role="status" data-still-runs>{{ stillRunsNote }}</p>
       <p class="group-name model-mode-note" aria-live="polite">
-        {{ pending ? "Saving…" : "Applies from your next message, in this chat only." }}
+        {{ pending ? "Saving…" : "These settings apply to this chat only." }}
       </p>
     </DropdownMenuContent>
   </DropdownMenu>

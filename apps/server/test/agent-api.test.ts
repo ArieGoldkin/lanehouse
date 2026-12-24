@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { readFile } from "node:fs/promises";
+import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
+import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { PROTOCOL_VERSION } from "../../../packages/contracts/src/wire.ts";
 import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
@@ -39,7 +40,7 @@ test("only an agent's own token is accepted: none, a wrong one and the launch to
   expect(await ok.json()).toEqual({ ok: true, text: "chat" });
 });
 
-test("a sandboxed lead cannot prompt a Full access lane, and the user still can", async () => {
+test("a lead in Ask can prompt a Full access lane it controls", async () => {
   const lead = await world.openChat("Lead");
   await world.say(lead, "hi");
   await world.setLead(lead, null);
@@ -54,19 +55,14 @@ test("a sandboxed lead cannot prompt a Full access lane, and the user still can"
   });
   using db = new Database(join(world.dir, "lanehouse.sqlite"));
   db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings.mode', 'bypass') WHERE id = ?", [lane.sessionId]);
-  const refused = world.io(lead);
-  expect(await runAgentCli(["lane", "send", id, "Agent message"], refused)).toBe(EXIT.error);
-  expect(refused.stderr.join(" ")).toContain("Full access");
-  await world.wire(async (peer, serverLaunchId) => {
-    const shown = await world.view(peer, lane);
-    expect(await peer.command({ ...command("chat.send", { ...lane, generation: shown.generation, effort: "default", text: "User message" }),
-      serverLaunchId })).toMatchObject({ status: "accepted" });
-  });
+  const sent = world.io(lead);
+  expect(await runAgentCli(["lane", "send", id, "Agent message"], sent)).toBe(EXIT.ok);
+  expect(await runAgentCli(["lane", "wait", id, "--timeout", "10"], world.io(lead))).toBe(EXIT.ok);
 });
 
-test("switching a page chat to Full access revokes its old sandboxed bearer and uses a different file", async () => {
+test("switching a page chat to Full access invalidates the old bearer in the same file", async () => {
   const chat = await world.openChat();
-  const first = await world.say(chat, "sandboxed");
+  const first = await world.say(chat, "Ask");
   world.fake.save(first.options.sessionId!, world.root, []);
   const oldFile = first.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
   const oldToken = await readFile(oldFile, "utf8");
@@ -78,11 +74,112 @@ test("switching a page chat to Full access revokes its old sandboxed bearer and 
   expect((await post({ verb: "role" }, `Bearer ${oldToken}`)).status).toBe(401);
   const second = await world.say(chat, "Full access");
   const newFile = second.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
-  expect(newFile).not.toBe(oldFile);
+  expect(newFile).toBe(oldFile);
   expect((await post({ verb: "role" }, `Bearer ${await readFile(newFile, "utf8")}`)).status).toBe(200);
 });
 
-test("a sandboxed lead cannot request Full access in the agent API, from the CLI, or in a draft", async () => {
+test.each([["chosen before the wake", true], ["reported by the wake", false]] as const)("a lead's own wake starts a lane in Plan %s", async (_label, chosen) => {
+  const lead = await world.openChat("Lead");
+  const setMode = (mode: "bypass" | "plan") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect((await setMode("bypass")).status).toBe("applied");
+  const query = await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [
+    { task_id: "watch", task_type: "local_bash", description: "Watch tests" },
+  ] });
+  expect(query.modeChanges).toEqual(["bypassPermissions"]);
+  if (chosen) expect((await setMode("plan")).status).toBe("applied");
+  expect(query.modeChanges).toEqual(chosen ? ["bypassPermissions", "plan"] : ["bypassPermissions"]);
+  expect(query.closed).toBe(false);
+
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, lead);
+    query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, permissionMode: "plan" });
+    query.partial({ type: "message_start" });
+    expect(await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === watchId && frame.turn?.outcome === "running")).toMatchObject({ settings: { mode: "plan" } });
+    const io = world.io(lead);
+    const next = world.fake.queries.length;
+    expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--message", "Plan work"], io)).toBe(EXIT.ok);
+    expect((await world.fake.liveQuery(next)).options.permissionMode).toBe("plan");
+  });
+});
+
+test.each([["plan", "acceptEdits"], ["acceptEdits", "plan"]] as const)("a Claude lane inherits Plan when the saved mode is %s and Claude reports %s", async (saved, reported) => {
+  const lead = await world.openChat("Lead");
+  const query = await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  await world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode: saved }),
+      serverLaunchId })).toMatchObject({ status: "applied" });
+    expect(await peer.command({ ...command("chat.send", { ...lead, generation: shown.generation, text: "Work", effort: "default" }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+    query.echo((await query.nextPrompt())!);
+    query.emit({ type: "system", subtype: "status", status: null, permissionMode: reported });
+    query.final("reported-mode", { type: "text", text: "Working in the reported mode" });
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === shown.watchId && frame.turn?.outcome === "running" && frame.entries.some(({ text }) => text === "Working in the reported mode"));
+  });
+  const next = world.fake.queries.length;
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--message", "Plan work"], world.io(lead))).toBe(EXIT.ok);
+  expect((await world.fake.liveQuery(next)).options.permissionMode).toBe("plan");
+});
+
+test("a Claude wake in a mode Lanehouse cannot inherit refuses an implicit lane start", async () => {
+  const lead = await world.openChat("Lead");
+  const query = await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, lead);
+    query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, permissionMode: "dontAsk" });
+    query.partial({ type: "message_start" });
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === watchId && frame.turn?.outcome === "running");
+  });
+  const io = world.io(lead);
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--message", "Go"], io)).toBe(EXIT.error);
+  expect(await runAgentCli(["lane", "draft", "--role", "build", "--here", "--message", "Go"], io)).toBe(EXIT.error);
+  const list = world.io(lead);
+  expect(await runAgentCli(["lane", "list"], list)).toBe(EXIT.ok);
+  expect(list.stdout).toEqual(["no open lanes"]);
+});
+
+test("a waking lead in Plan cannot start a wider lane while a mode change is pending", async () => {
+  const lead = await world.openChat("Lead");
+  const setMode = (mode: "bypass" | "acceptEdits") => world.wire(async (peer, serverLaunchId) => {
+    const shown = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation: shown.generation, mode }), serverLaunchId });
+  }, true);
+  expect(await setMode("bypass")).toMatchObject({ status: "applied" });
+  const query = await world.say(lead, "Ready");
+  await world.setLead(lead, null);
+  const started = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<{ mode: "acceptEdits" }>();
+  query.setPermissionMode = async () => { started.resolve(); return confirmed.promise; };
+  const changing = setMode("acceptEdits");
+  try {
+    await started.promise;
+    await world.wire(async (peer) => {
+      const { watchId } = await world.view(peer, lead);
+      query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, permissionMode: "plan" });
+      query.partial({ type: "message_start" });
+      expect(await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+        frame.watchId === watchId && frame.turn?.outcome === "running")).toMatchObject({ settings: { mode: "plan" } });
+    });
+    const next = world.fake.queries.length;
+    expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--message", "Go"], world.io(lead))).toBe(EXIT.ok);
+    expect((await world.fake.liveQuery(next)).options.permissionMode).toBe("plan");
+  } finally {
+    confirmed.resolve({ mode: "acceptEdits" });
+    expect(await changing).toMatchObject({ status: "applied" });
+  }
+});
+
+test("a lead in Ask cannot request Full access in the agent API, from the CLI, or in a draft", async () => {
   const lead = await world.openChat("Lead");
   await world.say(lead, "hi");
   await world.setLead(lead, null);
@@ -92,10 +189,29 @@ test("a sandboxed lead cannot request Full access in the agent API, from the CLI
     const io = world.io(lead);
     expect(await runAgentCli(["lane", verb, "--role", "build", "--here", "--message", "Go", "--mode", "bypass"], io)).toBe(EXIT.usage);
   }
+  const io = world.io(lead);
+  expect(await runAgentCli(["lane", "list"], io)).toBe(EXIT.ok);
+  expect(io.stdout).toEqual(["no open lanes"]);
   expect((await post({ verb: "configure", mode: "bypass" }, token)).status).toBe(400);
   expect((await fetch(new URL("/api/ws-ticket", world.launch.url), {
     method: "POST", headers: { origin: new URL(world.launch.url).origin, authorization: token },
   })).status).toBe(401);
+});
+
+test("the CLI uses LANEHOUSE_URL when its launch record is unavailable", async () => {
+  const chat = await world.openChat();
+  await world.say(chat, "Ready");
+  const launchFile = join(world.dir, "launch.json");
+  const moved = join(world.dir, "launch.saved");
+  await rename(launchFile, moved);
+  try {
+    const io = world.io(chat);
+    io.env.LANEHOUSE_URL = world.launch.url;
+    expect(await runAgentCli(["role"], io)).toBe(EXIT.ok);
+    expect(io.stdout).toEqual(["chat"]);
+  } finally {
+    await rename(moved, launchFile);
+  }
 });
 
 test("an oversize or malformed body is refused, and only POST is served", async () => {

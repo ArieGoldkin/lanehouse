@@ -79,6 +79,8 @@ so a token from an earlier launch is refused. A lane ends a turn that finishes, 
 with a line `STATUS: <WORD> <one line>`: DONE, CHECKPOINT or BLOCKED, or its own project word. `lanehouse lane --help`
 lists the exit codes.
 
+A message to a Full access lane runs with that lane's access.
+
 Any word after `STATUS:` is accepted and shown as written. A word that starts with `DONE` counts as done, `BLOCKED`
 as blocked, and every other word (for example `NEEDS_CONTEXT`) as a checkpoint: the lane waits for someone. Lanehouse
 saves a lane's report as soon as its turn ends.
@@ -98,7 +100,7 @@ may be older than the report. A lane whose worktree folder is gone, a lane start
 and a
 repository Lanehouse refuses each get one `git:` line saying so.
 
-**Sandboxed Codex lanes** (`lane start --agent codex`) cannot write `.git`, so they cannot commit. When a Codex lane ends
+**Codex lanes in limited modes** (`lane start --agent codex`) have restricted writes to `.git`. When one of those lanes ends
 a turn with `STATUS: DONE` and its worktree has changes, Lanehouse commits them all to the lane's branch: every file
 not ignored by `.gitignore`, a tool's scratch folders such as `.claude/context/` included, with the STATUS line as the
 message (control characters escaped) and your git identity. It runs `git add -A`, then `git write-tree`,
@@ -208,12 +210,20 @@ message, or the task file's name.
 
 ## Chats
 
-**Access mode.** Claude and Codex chats you start default to **Full access**, like an agent you run in your terminal.
-The agent can use your logins and network, and a bad instruction in a file or web page can use that access, including
-access to Lanehouse's state folder. Choose **Ask permissions** or another sandboxed mode in the model and mode menu.
-This browser remembers your last chat mode per project. **New lane** opens in Full access. A lead's draft shows the
-access it inherited, and you can change the mode before starting it. Full access lanes can work unattended and can
-commit their own work. See [Full access](isolation.md#full-access) for details.
+**Access mode.** Claude and Codex chats you start default to **Full access**. Use the model and mode menu to
+choose another mode. Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user
+setting turns off bypass, Claude reviews risky steps in Auto and the chat tells you why.
+
+Codex **Ask** uses its built-in read-only mode with approvals on request. The menu describes it as
+“Reads this worktree; asks you before anything else.” **Plan** is read-only.
+**Auto** uses workspace write and Codex's automatic review. These built-in limits include restricted network access
+and writes to `.git`. **Full access** uses Codex's unrestricted mode. Lanehouse commits a restricted Codex lane's work
+when it reports DONE.
+Workspace-write turns use Codex's standard writable locations and disabled network access because the turn protocol requires both settings.
+
+This browser remembers your last chat mode per project. **New lane** opens in Full access. An agent-started lane
+inherits the starter's mode. A lead's draft shows its inherited mode and lets you choose a different one before
+starting it.
 
 **Model and effort.** Every new Claude chat, lead and lane starts on Opus 5.5 at medium effort, chosen by Lanehouse
 itself; your Claude Code settings are not read or changed for it. Where Claude's model list has no `opus` (another
@@ -267,8 +277,8 @@ A finished run of steps folds to how long it took. The newest long reply stays o
 ### Approval details and CLI updates
 
 An approval card lists unfamiliar request details and tool options above its buttons. Read those fields before
-choosing **Allow once** or **Approve**. If Lanehouse cannot show every field safely, deny the request. To retry
-the operation with the chat outside the sandbox, wait for the turn to finish or stop it, then switch to **Full access**.
+choosing **Allow once** or **Approve**. If Lanehouse cannot show every field safely, deny the request. If the task
+needs **Full access**, finish or stop the turn before changing the mode.
 
 Long approval details scroll above the decision buttons. When you see **Scroll to review it**, scroll the card
 to read the remaining tool input, permission details and unfamiliar fields.

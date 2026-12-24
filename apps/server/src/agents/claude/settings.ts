@@ -4,7 +4,7 @@ import {
   type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
 
-// Modes a query with Lanehouse isolation can use.
+// The ordinary permission modes the SDK accepts by the same name.
 export function sdkPermissionMode(mode: unknown): Exclude<ChatPermissionMode, "bypass"> {
   return is(ChatPermissionModeSchema, mode) && mode !== "bypass" ? mode : "default";
 }

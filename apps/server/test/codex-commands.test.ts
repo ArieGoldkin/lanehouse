@@ -25,7 +25,7 @@ beforeEach(async () => {
   claude = new FakeClaude();
   service = new CommandService(store, new HolderProjection(store), launchId, {
     claude,
-    codexChat: { command: process.execPath, args: [FAKE], unavailable: () => reason, isolation: () => ({ denied: [], mcpServers: [] }),
+    codexChat: { command: process.execPath, args: [FAKE], unavailable: () => reason,
       env: () => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json") }) },
   });
 });

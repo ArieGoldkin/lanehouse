@@ -136,9 +136,11 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
   expect(await tip(branch)).toBe(fullTip);
   const dirty = await world.wire(async (peer) => (await peer.take("chat.activity")).dirty);
   expect(dirty?.some((agentId) => agentId.startsWith(id))).toBe(true);
-  const threads = fakeRecords<{ developerInstructions?: string; permissions?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
-  expect(threads.at(-1)).toMatchObject({ permissions: ":danger-full-access",
-    developerInstructions: expect.stringContaining("You can commit your work. Push or merge only if the user asks.") });
+  const threads = fakeRecords<{ developerInstructions?: string; sandbox?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
+  const instruction = threads.at(-1);
+  expect(instruction?.sandbox).toBe("danger-full-access");
+  expect(instruction?.developerInstructions ?? "").toContain("In Full access, commit your own work.");
+  expect(instruction?.developerInstructions ?? "").toContain("Push or merge only if the user asks.");
 }, 30_000);
 
 test("a Codex lane ending DONE on a dirty tree gets exactly one commit, its STATUS line as message; the lead hears the sha", async () => {
@@ -149,7 +151,7 @@ test("a Codex lane ending DONE on a dirty tree gets exactly one commit, its STAT
   const first = await wake(lead, 1);
   // Its role notice told it so.
   const threads = fakeRecords<{ developerInstructions?: string }>(join(world.dir, "fake-codex-state.json"), "thread");
-  expect(threads.at(-1)?.developerInstructions).toContain("Do not run git commit: Lanehouse commits your worktree when you end a turn with STATUS: DONE.");
+  expect(threads.at(-1)?.developerInstructions).toContain("In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.");
   expect(first).toContain("ended its turn with: STATUS: DONE ok");
   expect(first).not.toContain("Lanehouse committed");
   expect(first).not.toContain("Lanehouse made no commit");
