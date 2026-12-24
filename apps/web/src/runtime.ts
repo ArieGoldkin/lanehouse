@@ -292,6 +292,29 @@ export class ClientRuntime {
     };
   }
 
+  // Each connection has one Peek slot. Sample on its own connection so neither room watch is replaced.
+  readPeekReply(target: PeekTarget, receive: (text?: string) => void): Cancel {
+    const runtime = this.openBeside();
+    let active = true;
+    const unwatch = runtime.watchPeek(target, (frame) => {
+      if (frame?.state !== "loading") finish(frame?.state === "ready" ? frame.reply?.text ?? "" : undefined);
+    });
+    const timeout = this.schedule(finish, SYNC_TIMEOUT_MS);
+    function cancel() {
+      if (!active) return;
+      active = false;
+      timeout();
+      unwatch();
+      runtime.stop();
+    }
+    function finish(text?: string) {
+      if (!active) return;
+      cancel();
+      receive(text);
+    }
+    return cancel;
+  }
+
   private startPeek() {
     const listener = this.peek;
     if (!listener || listener.watchId || this.state.connection !== "live") return;

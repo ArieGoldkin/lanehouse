@@ -345,6 +345,34 @@ test("Peek isolates targets and revisions and waits for readiness after reconnec
   runtime.stop();
 });
 
+test("a one-time lane reply leaves the main chat and Peek watches in place", async () => {
+  const fixture = harness();
+  const { runtime, sockets, open } = fixture;
+  await startLive(fixture);
+  const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };
+  runtime.watchChat(target, () => {});
+  runtime.watchPeek(target, () => {});
+  const original = [...sockets[0]!.sent];
+  const reply: (string | undefined)[] = [];
+  runtime.readPeekReply(target, (text) => reply.push(text));
+  await flush();
+  const child = open();
+  snapshot(child, 0);
+  await flush();
+  const watch = child.sent.find((frame) => frame.type === "chat.peek.watch")!;
+  const frame = { ...watch, type: "chat.peek.view" as const, generation: crypto.randomUUID() };
+  child.push({ ...frame, revision: 0, state: "loading" });
+  await flush();
+  expect(reply).toEqual([]);
+  child.push({ ...frame, revision: 1, state: "ready", reply: { text: "One result" } });
+  await flush();
+  expect(reply).toEqual(["One result"]);
+  expect(child.sent.filter((value) => value.type === "chat.peek.watch")).toHaveLength(1);
+  expect(child.sent.at(-1)).toEqual({ type: "chat.peek.unwatch", watchId: watch.watchId });
+  expect(sockets[0]!.sent).toEqual(original);
+  runtime.stop();
+});
+
 test("Peek sends a fresh watch after a roster reset on the same socket", async () => {
   const { runtime, open, sockets } = harness();
   const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };

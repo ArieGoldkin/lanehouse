@@ -39,12 +39,16 @@ export function turnElapsedSeconds(startedAt: string, now: number) {
   return Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1_000));
 }
 
-export function workingLabel(activity: ChatActivity | undefined, now: number, surface: "peek" | "row") {
-  if (!activity) return "Working";
-  const elapsed = turnElapsedSeconds(activity.startedAt, now);
+export function workingTime(startedAt: string, now: number, showSeconds: boolean) {
+  const elapsed = turnElapsedSeconds(startedAt, now);
   const minutes = Math.floor(elapsed / 60);
   const seconds = elapsed % 60;
   const duration = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
-  const time = !minutes ? `${seconds}s` : surface === "peek" ? `${duration} ${seconds}s` : duration;
+  return !minutes ? `${seconds}s` : showSeconds ? `${duration} ${seconds}s` : duration;
+}
+
+export function workingLabel(activity: ChatActivity | undefined, now: number, surface: "peek" | "row") {
+  if (!activity) return "Working";
+  const time = workingTime(activity.startedAt, now, surface === "peek");
   return `Working${surface === "peek" ? " for" : ""} ${time}${activity.tool ? ` · ${activity.tool}` : ""}`;
 }

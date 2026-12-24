@@ -3,8 +3,10 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
+import type { ChatView } from "@lanehouse/contracts";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
+import { command } from "../../server/test/wire-client.ts";
 import { pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -15,10 +17,8 @@ let browser: Browser | undefined;
 // One build for the whole file: the tests only read it.
 beforeAll(async () => {
   web = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-lane-under-lane-web-")));
-  const build = Bun.spawn([process.execPath, "--no-env-file", "-e",
-    "const { buildWeb } = await import(Bun.argv[1]); await buildWeb(false, Bun.argv[2]);", new URL("../build.ts", import.meta.url).href, web],
-  { stdout: "ignore", stderr: "inherit" });
-  expect(await build.exited).toBe(0);
+  const { buildWeb } = await import("../build.ts");
+  await buildWeb(false, web);
 }, 60_000);
 afterAll(() => rm(web, { recursive: true, force: true }));
 beforeEach(async () => {
@@ -150,13 +150,22 @@ test("on a phone the child takes the same step in and nothing runs past the scre
 
 // The lanes have short names, models and reports.
 const LONG = "Door test with a name that is far too long for one row of the list";
-async function named() {
+const REPLY = "The door opens without resistance.\nThe latch still needs a second check.";
+async function named(finalWord = "DONE") {
   const models = [{ value: "default", displayName: "Default", resolvedModel: "claude-opus-5-5", description: "" },
     ...[["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"]].map(([value, displayName]) => ({ value: value!, displayName: displayName!,
       description: "", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] as ("low" | "medium" | "high")[] }))];
   world.fake.onQuery = (query) => { Object.assign(query, { supportedModels: async () => models }); };
   const lead = await world.openChat("Lead");
-  await world.say(lead, "Run three lanes.", "Three lanes are running.");
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    const first = world.fake.queries.length;
+    const sent = await peer.command({ ...command("chat.send", { ...lead, generation, text: "Run three lanes.", effort: "default", approvals: true }), serverLaunchId });
+    expect(sent.status).toBe("accepted");
+    await world.reply(lead, "Three lanes are running.", first);
+    await peer.find((frame): frame is ChatView => !(frame instanceof Uint8Array) && frame.type === "chat.view"
+      && frame.turn?.id === sent.result?.turnId && frame.turn?.outcome === "completed");
+  }, true);
   await world.setLead(lead, null);
   const start = async (caller: Chat, name: string, reply: string, ...args: string[]) => {
     const before = world.fake.queries.length;
@@ -170,10 +179,23 @@ async function named() {
   await world.reply(lead, "The bell is done.");
   const door = await start(lead, LONG, "STATUS: NEEDS_CONTEXT child started", "--model", "claude-opus-5-5", "--effort", "medium");
   await world.reply(lead, "The door waits.");
-  const color = await start(door, "Color choice", "STATUS: DONE red");
-  await world.reply(door, "STATUS: DONE red");
-  await world.reply(lead, "The door is red.");
-  return { lead, bell, door, color };
+  await start(door, "Color choice", "STATUS: DONE red");
+  const text = `${REPLY}\nSTATUS: ${finalWord} red`;
+  const newest = await world.reply(door, text);
+  const native = newest.options.sessionId ?? newest.options.resume!;
+  world.fake.save(native, newest.options.cwd ?? world.root, [{
+    type: "assistant", uuid: crypto.randomUUID(), session_id: native, parent_tool_use_id: null, parent_agent_id: null,
+    message: { id: "door-final-reply", role: "assistant", content: [{ type: "text", text }] },
+  }]);
+  if (finalWord === "DONE") await world.reply(lead, "The door is red.");
+  else {
+    // Keep the lead on this delivered report so the next lane report must wait.
+    const query = world.queries.get(lead.agentId)!;
+    const prompt = await query.nextPrompt();
+    expect(prompt?.message.content).toContain(`STATUS: ${finalWord} red`);
+    query.echo(prompt!);
+  }
+  return { lead, bell, door };
 }
 
 test("rows say the name and STATUS, their tooltips the model and effort; a report is a card that opens its lane", async () => {
@@ -202,14 +224,22 @@ test("rows say the name and STATUS, their tooltips the model and effort; a repor
 
   const chat = page.getByRole("region", { name: "Chat", exact: true });
   const reports = chat.locator('[data-role="report"]');
-  expect((await reports.allInnerTexts()).map((text) => text.replace(/\s+/gu, " ").trim())).toEqual([
-    `Report from lane Bell tests ${bell.id} DONE the bell says done`,
-    `Report from lane ${LONG} ${door.id} NEEDS_CONTEXT child started`,
-    `Report from lane ${LONG} ${door.id} DONE red`,
+  expect(await reports.getByRole("button").evaluateAll((buttons) => buttons.map((button) => button.getAttribute("aria-label")))).toEqual([
+    "Report from lane Bell tests, DONE, the bell says done",
+    `Report from lane ${LONG}, NEEDS_CONTEXT, child started`,
+    `Report from lane ${LONG}, DONE, red`,
   ]);
   expect(await chat.locator(".user-message").count()).toBe(1);
   expect(await row("Color choice").getAttribute("aria-description")).toContain(`from ${LONG}`);
+  const older = reports.nth(1);
+  await older.getByRole("button").click();
+  await older.getByText("needs context child started", { exact: true }).waitFor();
+  expect(await older.locator(".lane-reply").count()).toBe(0);
   await reports.first().getByRole("button").click();
+  await reports.first().getByText("done the bell says done", { exact: true }).waitFor();
+  expect(await reports.first().innerHTML()).not.toMatch(/Automatic report|lanehouse lane read/u);
+  await chat.locator('[data-lane-row]').filter({ hasText: "Bell tests" }).getByText("started", { exact: true }).waitFor();
+  await reports.first().getByRole("button", { name: "Open lane", exact: true }).click();
   await chat.getByRole("heading", { name: `Bell tests ${bell.id}`, exact: true }).waitFor();
   // The parent lane's own chat shows its child's report the same way.
   await row(LONG).click();
@@ -222,4 +252,59 @@ test("rows say the name and STATUS, their tooltips the model and effort; a repor
   await page.getByRole("link", { name: "Projects", exact: true }).click();
   await tree.waitFor();
   await fits(390);
+}, 60_000);
+
+test("Details opens the latest report by keyboard, keeps a finishing lane focused and opens it when its report is unavailable", async () => {
+  const { lead } = await named("NEEDS_CONTEXT");
+  const before = world.fake.queries.length;
+  const working = await lane(lead, "Cover the edge");
+  const query = await world.fake.liveQuery(before);
+  const page = await open("Lead");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const dismiss = page.getByRole("button", { name: "Dismiss", exact: true });
+  for (let index = 0; index < 2 && await dismiss.isVisible(); index++) await dismiss.click();
+  const card = page.getByRole("complementary", { name: "Chat details", exact: true });
+  const toggle = page.getByRole("button", { name: "Chat details", exact: true });
+  const report = page.getByRole("button", { name: `Report from lane ${LONG}, NEEDS_CONTEXT, red`, exact: true });
+  const workingButton = card.getByRole("button", { name: /^Lane Cover the edge, working/u });
+  const shots = process.env.LANEHOUSE_FRAME_SHOTS;
+  const capture = async (name: string) => {
+    if (!shots) return;
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.screenshot({ path: join(shots, `lanes-card-${name}-${colorScheme}.png`), animations: "disabled" });
+    }
+  };
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    if (!(await card.isVisible())) await toggle.click();
+    await card.getByText("1 needs you", { exact: true }).waitFor();
+    await workingButton.getByText(/^\d+s$/u).waitFor();
+    expect(await card.getByRole("button", { name: "2 done", expanded: false }).isVisible()).toBe(true);
+    if (width === 390) expect((await workingButton.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    await capture(`${width}-details`);
+    await card.getByRole("button", { name: "2 done", expanded: false }).press("Enter");
+    await card.getByRole("button", { name: `Lane ${LONG}, NEEDS_CONTEXT, red`, exact: true }).press("Enter");
+    await report.and(page.locator(":focus")).waitFor();
+    expect(await report.getAttribute("aria-expanded")).toBe("true");
+    await page.getByText(REPLY, { exact: false }).waitFor();
+    expect(await report.locator("..").innerHTML()).not.toMatch(/Automatic report|lanehouse lane read/u);
+    if (width === 390) expect(await card.isVisible()).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await capture(`${width}-report`);
+    await report.press("Enter");
+  }
+  await toggle.click();
+  await workingButton.focus();
+  const reportTop = async () => (await report.boundingBox())!.y;
+  const anchor = await reportTop();
+  query.final("finish-edge", { type: "text", text: "STATUS: DONE_WITH_CONCERNS Checked." });
+  query.result();
+  const finished = card.getByRole("button", { name: /^Lane Cover the edge, DONE_WITH_CONCERNS/u });
+  await finished.and(page.locator(":focus")).waitFor();
+  expect(await reportTop()).toBeCloseTo(anchor, 0);
+  await card.getByRole("button", { name: "2 done · 1 done with concerns", expanded: true }).waitFor();
+  await finished.press("Enter");
+  await page.locator(".room-title h2").getByText("Cover the edge", { exact: true }).waitFor();
+  expect(await page.locator(".room-title h2").getAttribute("aria-description")).toBe(`Lane ${working.id}`);
 }, 60_000);

@@ -12,9 +12,11 @@ const GLIDE_QUIET_MS = 1000;
 const MOVE = { duration: 220, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" };
 
 export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>, runtime: () => ClientRuntime,
-  pendingPrompt: Readonly<Ref<ChatEntry | undefined>>, laneIds: () => readonly string[] = () => []) {
+  pendingPrompt: Readonly<Ref<ChatEntry | undefined>>, laneIds: () => readonly string[] = () => [],
+  holdPosition: () => boolean = () => false) {
   const thread = ref<HTMLElement>();
   const following = ref(true);
+  const autoFollow = () => following.value && !holdPosition();
   const newReplies = ref(0);
   const older = shallowRef<ChatEntry[]>([]);
   const retained = shallowRef<ChatEntry[]>([]);
@@ -51,7 +53,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const observer = new ResizeObserver(() => {
       width = list.clientWidth;
       height = list.clientHeight;
-      if (following.value && height) jump();
+      if (autoFollow() && height) jump();
     });
     observer.observe(list);
     cleanup(() => observer.disconnect());
@@ -96,8 +98,8 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     retained.value = tail.slice(-MAX_RETAINED_ENTRIES);
   });
   watch(entries, () => {
-    if (following.value) {
-      void nextTick(jump);
+    if (autoFollow()) {
+      void nextTick(() => { if (autoFollow()) jump(); });
       return;
     }
     const list = thread.value;
@@ -115,14 +117,14 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // The scroll position itself changes at once, so following and the scroll anchor never see a move in progress.
   function moveRows() {
     const list = thread.value;
-    if (measured || !list || !baselined || !following.value || hidden() || reducedMotion()) return;
+    if (measured || !list || !baselined || !autoFollow() || hidden() || reducedMotion()) return;
     measured = true;
     // Sent from further up: the chat goes to its end at once, only the message itself travels.
     const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
     const before = new Map(atEnd ? rowElements(list).map((row) => [row, row.getBoundingClientRect().top]) : []);
     void nextTick(() => {
       measured = false;
-      if (!following.value) return;
+      if (!autoFollow()) return;
       endMoves();
       jump();
       const { top, bottom } = list.getBoundingClientRect();
@@ -209,6 +211,14 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     else endMoves();
   }
 
+  function reveal(element: HTMLElement) {
+    stopGlide();
+    endMoves();
+    following.value = false;
+    element.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "instant" });
+    scroll();
+  }
+
   // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
   function glideEnded() {
     if (!gliding) return;
@@ -279,7 +289,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     }
   }
 
-  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder,
+  return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal,
     fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
 }
 

@@ -145,8 +145,10 @@ A Stop still
 under way when Lanehouse restarts counts as the restart. A chat whose last turn was
 stopped or failed gets its reports after a later turn there completes. One lane can send a chat 10 reports in a row;
 after that, its reports only show on screen until you write in that chat, and then the newest one follows. The chat
-shows each report as a card that opens its lane; reports saved by older versions, and a failed or cut turn's message,
-stay ordinary messages.
+shows each report as a row with the lane, state and summary. Open the row to read the full STATUS line. The latest
+report also shows the lane's reply excerpt when available. Choose **Open lane** to go to its chat. Reports saved by
+older versions and messages from failed or cut turns stay
+ordinary messages.
 
 A page left open from an older build reloads. A closed lane stays listed while Lanehouse could still remove its worktree
 (at most 16).
@@ -175,6 +177,10 @@ The chat's top bar puts its **⋯** menu next to its name. **Chat details** show
 branch, worktree state, context use and compaction point. The card opens beside the chat when there's room, and
 your choice to show or hide it there is shared across chats. In split view and on narrow screens, open it as an
 overlay from the same button. Press Escape, click outside, or move focus away to dismiss it.
+
+In the lead's chat, the card starts with **Lanes**, with lanes that need you first, then working and finished lanes.
+Multiple finished lanes fold into one row. Choose a lane to open its latest report already loaded in the lead's chat,
+or to open the lane's chat when that report is unavailable.
 
 The eye on a row opens **Peek**, a card beside the row with the pending question or approval and the last reply; a click
 elsewhere or Escape closes it. From the keyboard, J and K move between the rows and Space opens Peek.
