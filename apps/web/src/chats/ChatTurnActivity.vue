@@ -73,6 +73,9 @@ const separateLabel = computed(() => props.phase === "working" || !!toolLabel.va
 .turn-glyph-spinning { animation: turn-spin 1s steps(12) infinite; }
 .turn-label { overflow: hidden; text-overflow: ellipsis; }
 time { flex: none; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) {
+  .turn-activity :slotted(.turn-stop) { min-width: 40px; min-height: 40px; }
+}
 @keyframes turn-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   .turn-glyph-spinning { animation: none; }
