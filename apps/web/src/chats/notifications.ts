@@ -102,14 +102,14 @@ export function useChatNotifications(
     }
     for (const row of rows) {
       if (row.entity !== "request") continue;
-      const { id, agentId, kind } = row.value;
+      const { id, agentId, kind, programInput } = row.value;
       requests.add(id);
       if (!previousReplies || previousRequests.has(id)) continue;
       const sessionId = agentChats.get(agentId);
       const chatTitle = sessionId && chats.get(sessionId);
       if (sessionId && chatTitle) {
         void show({ eventId: "request:" + id, sessionId,
-          agentId, title: kind === "question" ? "Answer needed" : "Approval needed" }, chatTitle);
+          agentId, title: kind === "question" ? "Answer needed" : programInput ? "Program input" : "Approval needed" }, chatTitle);
       }
     }
   }, { immediate: true });

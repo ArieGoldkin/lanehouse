@@ -36,6 +36,7 @@ export type Chat = Session & {
   dirtyAtDone?: true;
   // Messages wait in its paused queue.
   queuePaused?: true;
+  programInput?: true;
 };
 // A closed lane the server still sends (its worktree can be removed). It has no session in the roster, so it
 // is kept apart from the chats: its row, its worktree, and whether an open chat still uses that folder.
@@ -68,6 +69,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
   const sessions: Session[] = [];
   const agents = new Map<string, Agent[]>();
   const terminals = new Map<string, Terminal[]>();
+  const programsWaiting = new Set<string>();
   const lanes = new Map<string, Lane>();
   const closedLanes: Lane[] = [];
   for (const row of rows) {
@@ -77,6 +79,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       case "session": sessions.push(row.value); break;
       case "agent": collect(agents, row.value); break;
       case "terminal": collect(terminals, row.value); break;
+      case "request": if (row.value.kind === "approval" && row.value.programInput) programsWaiting.add(row.value.agentId); break;
       case "lane": if (row.value.state === "closed") closedLanes.push(row.value); else lanes.set(row.value.sessionId, row.value); break;
     }
   }
@@ -106,6 +109,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       title: protocol ? cleanChatTitle(session.title) || CONVERSATION_PLACEHOLDER_TITLE : session.title,
       agents: chatAgents, terminals: chatTerminals,
       status,
+      ...(protocol && programsWaiting.has(protocol.id) && { programInput: true as const }),
       stopped: stoppedConversation(protocol),
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
       ...(protocol && dirty.includes(protocol.id) && { dirtyAtDone: true as const }),
@@ -362,7 +366,8 @@ export function lanePhrase(chat: Chat, working = "Working"): string {
   const { lane } = chat;
   if (codexAsks(lane)) return CODEX_ASKS_LABEL;
   const request = pendingRequest(chat);
-  if (request) return request.kind === "question" ? "Asks you a question" : "Asks for your approval";
+  if (request) return request.kind === "question" ? "Asks you a question"
+    : chat.programInput ? "Program input needs approval" : "Asks for your approval";
   // What a lane reported, other than DONE, says more than its queue.
   if (chat.queuePaused && activityStatus(chat).group === "idle" && !chat.stopped && !reportAsks(lane)) return "Queue paused";
   switch (lane?.state) {

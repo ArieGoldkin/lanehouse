@@ -1237,7 +1237,7 @@ const commandStatus = computed(() => {
       :sending="questionSending === pendingQuestion.key" :error="questionError?.key === pendingQuestion.key ? questionError.message : undefined"
       @answer="answerQuestion" />
     <ApprovalCard v-else-if="pendingApproval" :key="pendingApproval.key" ref="approvalCard" class="conversation-question"
-      :request="pendingApproval.request" :disabled="!canDecide" :sending="approvalSending" :file-text="approvalText"
+      :request="pendingApproval.request" :disabled="!canDecide" :sending="approvalSending" :file-text="approvalText" :app-server="codex"
       :file-complete="approvalComplete" :units-read="approvalUnits" :read-error="approvalReadError" :error="approvalError"
       @decide="decide" @retry="retryApprovalRead" />
     </Transition>

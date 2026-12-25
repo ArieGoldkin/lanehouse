@@ -87,6 +87,7 @@ export const RequestSummarySchema = v.strictObject({
   id: IdSchema, agentId: IdSchema, turnId: v.optional(IdSchema), generation: IdSchema,
   revision: CursorNumberSchema, kind: v.picklist(["question", "approval"]),
   surface: v.picklist(["terminal", "typed"]),
+  programInput: v.optional(v.literal(true)),
 });
 // A lane (since protocol 25), computed by the server from its chat and its saved report. It is never
 // stored as a row of its own. The lane's chat keeps its session and agent rows; this row points at them.

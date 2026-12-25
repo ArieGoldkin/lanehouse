@@ -17,6 +17,10 @@ process.stdin.on("data", (chunk: string) => {
     if (message.method === undefined) {
       send({ method: "answered", params: { id: message.id, result: message.result, error: message.error } });
       if (message.id === "approve-1" && !withdrawn) approved(message.result as { decision?: string } | undefined);
+      if (typeof message.id === "string" && message.id.startsWith("fixture-")) {
+        record("approval-decision", { id: message.id, result: message.result });
+        nextReview(running!);
+      }
       if (typeof message.id === "string" && message.id.startsWith("approve-queue-")) {
         record("approval-decision", { id: message.id, result: message.result });
       }
@@ -54,6 +58,33 @@ let withdrawn = false;
 // Codex refuses its methods before initialize. While the file FAKE_INIT_FAIL names exists, initialize fails and the
 // process keeps running.
 let initialized = false;
+type ReviewStep = { method?: string; request?: Record<string, unknown>; item?: Record<string, unknown>;
+  replacement?: Record<string, unknown> };
+let reviewSteps: ReviewStep[] = [];
+let reviewIndex = 0;
+
+function nextReview(turnId: string) {
+  const threadId = "thread-1";
+  while (reviewSteps.length) {
+    const { item, method, request, replacement } = reviewSteps.shift()!;
+    if (item) {
+      const completed = item.status !== "inProgress";
+      send({ method: completed ? "item/completed" : "item/started", params: { threadId, turnId, item } });
+      if (completed) {
+        const saved = load();
+        saved.items.push({ turnId, item });
+        save(saved);
+      }
+    }
+    if (request) {
+      send({ id: `fixture-${++reviewIndex}`, method: method ?? "item/commandExecution/requestApproval",
+        params: { threadId, turnId, itemId: "exec-review", startedAtMs: 1, ...request } });
+      if (replacement) send({ method: "item/started", params: { threadId, turnId, item: replacement } });
+      return;
+    }
+  }
+  complete(turnId, "Review finished", load());
+}
 function codex(id: number | string, method: string, params: Record<string, unknown>) {
   const threadId = "thread-1";
   const saved = load();
@@ -117,6 +148,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text.startsWith("Review fixture ")) {
+    running = turnId;
+    reviewSteps = JSON.parse(text.slice("Review fixture ".length));
+    save(saved);
+    return nextReview(turnId);
+  }
   if (text === "Show edit paths.") {
     const root = process.cwd();
     const paths = [`${root}/src/inside.ts`, `${root}-next/outside.ts`];

@@ -15,6 +15,7 @@ const props = defineProps<{
   fileComplete: boolean;
   unitsRead: number;
   readError: boolean;
+  appServer?: boolean;
   error?: string;
 }>();
 const emit = defineEmits<{ decide: [decision: "allow_once" | "deny", reason?: string]; retry: [] }>();
@@ -42,6 +43,9 @@ const facts = computed(() => {
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
 const isPlan = computed(() => summary.value?.kind === "plan");
 const isCommand = computed(() => summary.value?.kind === "command");
+const isInput = computed(() => props.request.tool === "Program input");
+const inputLabel = computed(() => isInput.value ? "Input (quoted)" : "Command");
+const textKind = computed(() => isInput.value ? "input" : "command");
 const commandBlankLines = computed(() => {
   if (summary.value?.kind !== "command") return 0;
   const command = typeof summary.value.command === "string" ? summary.value.command : props.fileText.command;
@@ -111,9 +115,28 @@ defineExpose({ focus, containsFocus });
       :role="isPlan ? 'region' : undefined" :aria-label="isPlan ? 'Plan Markdown' : 'Approval details'">
       <div ref="content" class="approval-content">
         <template v-if="summary?.kind === 'command'">
-          <ApprovalText v-if="typeof summary.command === 'string'" :text="summary.command" label="Command" />
+          <template v-if="summary.runningProgram">
+            <label>Running program</label>
+            <ApprovalText :text="summary.runningProgram" label="Running program" />
+            <p v-if="summary.programSession">Session ID <ApprovalText :text="summary.programSession" inline /></p>
+            <label>{{ inputLabel }}</label>
+          </template>
+          <ApprovalText v-if="typeof summary.command === 'string'" :text="summary.command" :label="inputLabel" />
           <ApprovalText v-else :text="fileText.command ?? summary.command.excerpt"
-            :label="fileText.command === undefined ? 'Command preview' : 'Command'" />
+            :label="inputLabel + (fileText.command === undefined ? ' preview' : '')" />
+          <template v-if="summary.cwd">
+            <label>{{ summary.runningProgram ? 'Launch folder' : 'Working folder' }}</label>
+            <ApprovalText :text="summary.cwd" :label="summary.runningProgram ? 'Launch folder' : 'Working folder'" />
+          </template>
+          <template v-if="summary.permissions?.length">
+            <label>Extra permissions</label>
+            <p v-for="(grant, index) in summary.permissions" :key="index">
+              <template v-if="grant.access === 'network'">Network access</template>
+              <template v-else>{{ grant.access === 'read' ? 'Read' : 'Write' }}
+                <ApprovalText :text="grant.path" inline /> <span>and everything in it</span>
+              </template>
+            </p>
+          </template>
           <ApprovalText v-if="summary.description" :text="summary.description" label="Description" inline />
           <p v-if="summary.background">Run in background.</p>
           <p v-if="summary.sandboxDisabled">Sandbox disabled.</p>
@@ -155,6 +178,7 @@ defineExpose({ focus, containsFocus });
           <label>Reason</label>
           <ApprovalText :text="request.reason" label="Reason" inline />
         </template>
+        <p v-if="request.reasonTruncated">The reason is longer than shown.</p>
         <template v-if="request.blockedPath">
           <label>Blocked path</label>
           <ApprovalText :text="request.blockedPath" label="Blocked path" />
@@ -168,7 +192,7 @@ defineExpose({ focus, containsFocus });
           </template>
         </template>
         <section v-if="hasUnknownFields" :id="fieldsId" :aria-labelledby="fieldsHeading" class="approval-fields">
-          <h4 :id="fieldsHeading">New in Claude Code, not known to Lanehouse</h4>
+          <h4 :id="fieldsHeading">{{ appServer ? 'New request fields' : 'New in Claude Code, not known to Lanehouse' }}</h4>
           <dl v-if="request.unknownFields?.length">
             <div v-for="field in request.unknownFields" :key="field.source + ':' + field.name">
               <dt>{{ field.source === 'input' ? 'Tool option' : 'Request metadata' }} <code>{{ JSON.stringify(field.name) }}</code></dt>
@@ -186,11 +210,11 @@ defineExpose({ focus, containsFocus });
     </div>
     <footer class="approval-footer">
       <p v-if="readError" class="approval-error" role="status">{{ isPlan ? 'Could not read the full plan.'
-        : isCommand ? 'Could not read the full command.' : 'Could not read all file text.' }}</p>
+        : isCommand ? 'Could not read the full ' + textKind + '.' : 'Could not read all file text.' }}</p>
       <p v-else-if="isPlan && !fileComplete" role="status">Reading plan…</p>
       <p v-else-if="!isPlan && parts.length" role="status">
-        {{ fileComplete ? (isCommand ? 'Full command loaded.' : 'All file text loaded.') + (clipped ? ' Scroll to review it.' : '')
-          : (isCommand ? 'Reading command… ' : 'Reading file text… ') + unitsRead + ' / ' + units }}
+        {{ fileComplete ? (isCommand ? 'Full ' + textKind + ' loaded.' : 'All file text loaded.') + (clipped ? ' Scroll to review it.' : '')
+          : (isCommand ? 'Reading ' + textKind + '… ' : 'Reading file text… ') + unitsRead + ' / ' + units }}
       </p>
       <p v-else-if="clipped" role="status">Scroll to review it.</p>
       <p v-if="commandBlankLines > 20" role="status">Contains {{ commandBlankLines }} blank lines in a row.</p>
@@ -203,7 +227,7 @@ defineExpose({ focus, containsFocus });
           {{ labels[action] }}
         </button>
         <button v-if="readError" class="chats-ghost" type="button" :disabled="disabled || sending" @click="emit('retry')">
-          {{ isPlan ? 'Retry plan read' : isCommand ? 'Retry command read' : 'Retry file read' }}
+          {{ isPlan ? 'Retry plan read' : isCommand ? 'Retry ' + textKind + ' read' : 'Retry file read' }}
         </button>
       </div>
       <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>
