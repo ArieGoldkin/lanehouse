@@ -12,7 +12,8 @@ import type { ApprovalOutcome, Binding } from "../conversation-state.ts";
 import {
   APPROVAL_REFUSAL, TOOL_DECLINED, agentToolDescription, approvalExcerpt, approvalRow, approvalToolName, isAgentTool, isReviewableApprovalTool,
 } from "./approvals.ts";
-import type { ClaudePort } from "./port.ts";
+import type { ClaudePort, HistoryRange } from "./port.ts";
+import type { DisplayMessage } from "./compact-history.ts";
 import type { SavedStepOutput } from "../chat-core.ts";
 
 const MAX_MESSAGES = 500;
@@ -352,11 +353,12 @@ export class Timeline {
     this.put({ id, role: "notice", text, turnId, at, streaming: false });
   }
 
-  compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp()) {
+  compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp(), olderReadable = false) {
     if (typeof nativeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(nativeId)) return;
     const id = "compact:" + nativeId;
     if (this.entries.has(id)) return;
-    this.put({ id, role: "notice", text: "Conversation compacted", compaction, turnId, at, streaming: false });
+    const text = olderReadable ? "Conversation compacted · older messages stay readable here" : "Conversation compacted";
+    this.put({ id, role: "notice", text, compaction, turnId, at, streaming: false });
   }
 
   wakeAlias(key: string, id?: string) {
@@ -702,7 +704,8 @@ export async function readHistory(
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>,
   approvals?: ApprovalHistory, plainStop?: (turnId: string) => boolean,
 ) {
-  const saved = await readSavedMessages(port, binding, cwd);
+  const info = await locateHistory(port, binding, cwd);
+  const saved = info ? await displayMessages(port, binding.nativeId, cwd, info.cwd!) : "missing";
   const messages = Array.isArray(saved) ? saved : [];
   const start = Math.max(0, messages.length - MAX_MESSAGES);
   const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals, undefined, plainStop, cwd);
@@ -721,6 +724,14 @@ export async function readHistory(
   const head = messages.at(-1);
   if (head) timeline.historyHead = { offset: messages.length - 1, uuid: head.uuid };
   return timeline;
+}
+
+export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, range?: HistoryRange) {
+  const compacted = await port.history.compacted?.(id, await realpath(savedCwd));
+  if (!compacted) return port.history.messages(id, cwd, range);
+  if (!range) return compacted;
+  const start = range.offset ?? 0;
+  return compacted.slice(start, range.limit === undefined ? undefined : start + range.limit);
 }
 
 async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string, maxBytes = Infinity) {
@@ -817,7 +828,7 @@ function interruptMarker(text: string) {
 }
 
 export function projectHistory(
-  messages: SessionMessage[], start: number, binding: Binding, now: () => number,
+  messages: DisplayMessage[], start: number, binding: Binding, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
   wakeAlias?: (key: string) => string | undefined, plainStop?: (turnId: string) => boolean, cwd?: string,
 ) {
@@ -853,7 +864,10 @@ export function projectHistory(
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);
-    if (item.type === "user") {
+    if (item.type === "system" && item.compaction) {
+      timeline.historySource = source;
+      timeline.compact(item.uuid, item.compaction, historyTurn, at, item.olderReadable);
+    } else if (item.type === "user") {
       timeline.results(message.content, record(item));
       const text = textContent(message.content);
       const origin = wakeOrigin(item);

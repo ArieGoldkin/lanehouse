@@ -8155,6 +8155,76 @@ test("a live, repeated compaction event is one ordered notice and only uses vali
   query.emit(boundary);
   query.final("after", { type: "text", text: "After compaction" });
   const live = await view(peer, (frame) => frame.entries.some(({ text }) => text === "After compaction"));
-  expect(live.entries.map(({ text }) => text)).toEqual(["Hello", "Before compaction", "Conversation compacted", "After compaction"]);
+  expect(live.entries.map(({ text }) => text)).toEqual([
+    "Hello", "Before compaction", "Conversation compacted · older messages stay readable here", "After compaction",
+  ]);
   expect(live.entries.find(({ id }) => id === "compact:" + uuid)?.compaction).toEqual({ beforeTokens: 768002 });
+});
+
+test("a cold chat pages through a saved compaction once and can reach the older messages", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.result();
+  await view(peer, (frame) => frame.turn?.outcome === "completed");
+  const id = query.options.sessionId!;
+  const base = { session_id: id, parent_tool_use_id: null, parent_agent_id: null };
+  const messages = Array.from({ length: 130 }, (_, index) => ({
+    ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: `Prompt ${index}` },
+  }));
+  const marker = { ...base, type: "system" as const, uuid: crypto.randomUUID(), message: undefined,
+    olderReadable: true as const, compaction: { beforeTokens: 768002, afterTokens: 126497 } };
+  fake.save(id, root, messages.slice(26));
+  fake.compactedHistory.set(id, [...messages.slice(0, 26), marker, ...messages.slice(26)]);
+  await launch.stop();
+  await start();
+  const { peer: cold } = await connect();
+  const head = await watch(cold, target);
+  const rows = [...head.entries];
+  let before = head.history?.before;
+  for (let i = 0; i < 10 && before; i++) {
+    cold.send({ type: "chat.history", watchId: head.watchId, before });
+    const page = await cold.take("chat.page");
+    expect(page.gap).toBe(false);
+    const existing = new Set(rows.map((row) => row.id));
+    rows.unshift(...page.entries.filter((row) => !existing.has(row.id)));
+    before = page.history.before;
+  }
+  expect(before).toBeUndefined();
+  expect(rows.filter(({ compaction }) => !!compaction)).toEqual([expect.objectContaining({
+    id: "compact:" + marker.uuid, text: "Conversation compacted · older messages stay readable here", compaction: marker.compaction,
+  })]);
+  expect(rows[0]?.text).toBe("Prompt 0");
+  expect(rows.slice(25, 28).map(({ text }) => text)).toEqual([
+    "Prompt 25", "Conversation compacted · older messages stay readable here", "Prompt 26",
+  ]);
+});
+
+test("a restart during retry and a reached limit clears their transient state and keeps delivery evidence", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  const id = query.options.sessionId!;
+  query.init();
+  query.echo(prompt);
+  fake.save(id, root, [{ uuid: prompt.uuid!, type: "user", session_id: id,
+    parent_tool_use_id: null, parent_agent_id: null, message: prompt.message }]);
+  query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected",
+    rateLimitType: "five_hour", resetsAt: Math.ceil(clock.now() / 1000) + 3600 } });
+  query.emit({ type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, error: "rate_limit",
+    error_status: 429, retry_delay_ms: 30_000 });
+  await view(peer, (frame) => !!frame.retry && !!frame.usageLimit && !!frame.turn?.delivered);
+  await launch.stop();
+  await start();
+  const { peer: cold } = await connect();
+  const reopened = await watch(cold, target);
+  expect(reopened.turn?.outcome).toBe("cancelled");
+  expect(reopened.retry).toBeUndefined();
+  expect(reopened.usageLimit).toBeUndefined();
+  expect(reopened.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["Hello"]);
+  expect(fake.queries).toHaveLength(1);
 });

@@ -28,7 +28,7 @@ import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName 
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
-import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
+import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
 // admitted turns leave room for tools. Held requests use the place they already have.
@@ -374,11 +374,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
 
     try {
-      if (!await locateHistory(this.port, binding, cwd)) return;
+      const info = await locateHistory(this.port, binding, cwd);
+      if (!info?.cwd) return;
       const anchor = "entryId" in cut.at ? await this.resolveHistoryAnchor(binding, cut.at.entryId, cwd) : cut.at;
       if (!anchor) return;
       const start = Math.max(0, anchor.offset - HISTORY_MESSAGES);
-      const saved = await this.port.history.messages(binding.nativeId, cwd, { offset: start, limit: anchor.offset - start + 1 });
+      const saved = await displayMessages(this.port, binding.nativeId, cwd, info.cwd, { offset: start, limit: anchor.offset - start + 1 });
       const last = saved.at(-1);
       if (last?.uuid !== anchor.uuid || last.session_id !== binding.nativeId) return;
       const page = projectHistory(saved, start, binding, this.clock.now,
@@ -1426,7 +1427,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (frame.type === "system" && frame.subtype === "compact_boundary") {
       if (frame.parent_tool_use_id || frame.parent_agent_id || room.turn?.preparingFresh) return true;
       const { pre_tokens, post_tokens } = record(frame.compact_metadata);
-      room.timeline.compact(frame.uuid, compactionCounts(pre_tokens, post_tokens), room.turn?.id, providerTimestamp(frame.timestamp));
+      const older = room.timeline.rows.some(({ role, streaming }) => !streaming && (role === "user" || role === "assistant"));
+      room.timeline.compact(frame.uuid, compactionCounts(pre_tokens, post_tokens), room.turn?.id, providerTimestamp(frame.timestamp), older);
       room.revision++;
       return true;
     }

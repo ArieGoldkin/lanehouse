@@ -1,6 +1,7 @@
 import type { Options, PermissionMode, Query, SDKSessionInfo, SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AuthStatus, ChatClock, ClaudePort, HistoryRange } from "../src/agents/claude/port.ts";
 import { settingsSetCompactWindow } from "../src/agents/claude/compact-settings.ts";
+import type { DisplayMessage } from "../src/agents/claude/compact-history.ts";
 
 export class FakeClock implements ChatClock {
   private timers = new Map<() => void, number>();
@@ -132,6 +133,7 @@ export class FakeClaude implements ClaudePort {
   onProbe?: (query: FakeQuery) => void;
   onQuery?: (query: FakeQuery) => void;
   readonly sessions = new Map<string, { info: SDKSessionInfo; messages: SessionMessage[] }>();
+  readonly compactedHistory = new Map<string, DisplayMessage[]>();
   readonly reads: { id: string; dir: string; options?: HistoryRange }[] = [];
   // Never the real home: tests that need a user settings file set a temp HOME here.
   claudeEnvironment: NodeJS.ProcessEnv = { HOME: "/nonexistent/lanehouse-fake-home" };
@@ -156,6 +158,7 @@ export class FakeClaude implements ClaudePort {
   }
   readonly history = {
     info: async (id: string, _dir: string) => this.sessions.get(id)?.info,
+    compacted: async (id: string) => this.compactedHistory.get(id),
     messages: async (id: string, dir: string, options?: HistoryRange) => {
       this.reads.push(options ? { id, dir, options } : { id, dir });
       const messages = this.sessions.get(id)?.messages ?? [];

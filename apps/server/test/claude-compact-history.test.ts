@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InstalledClaude } from "../src/agents/claude/sdk.ts";
+import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 
 function transcript(partial = true) {
   const sessionId = crypto.randomUUID();
@@ -44,4 +49,74 @@ test.each([true, false])("installed SDK omits the pre-compaction conversation (p
   expect(projected).toBeDefined();
   expect(projected).not.toHaveProperty("subtype");
   expect(projected).not.toHaveProperty("compactMetadata");
+});
+
+async function withTranscript(id: string, records: SessionStoreEntry[],
+  run: (port: InstalledClaude, cwd: string, path: string) => Promise<void>) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-compaction-")));
+  try {
+    const cwd = join(dir, "workspace");
+    const config = join(dir, "agent-data");
+    const folder = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/gu, "-"));
+    await mkdir(cwd, { mode: 0o700 });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const path = join(folder, id + ".jsonl");
+    await writeFile(path, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    const port = new InstalledClaude(new ClaudeProcesses(dir), { environment: { CLAUDE_CONFIG_DIR: config } });
+    await run(port, cwd, path);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test.each([true, false])("cold history restores order and counts across a compaction (preserved segment %s)", async (partial) => {
+  const { sessionId, start, reply, kept, before, boundary, attachment, after, end, records } = transcript(partial);
+  // The logical parent isn't necessarily the line immediately above the boundary.
+  records.splice(4, 0, ...Array.from({ length: 10 }, () => ({ ...attachment, uuid: crypto.randomUUID(),
+    parentUuid: before.uuid, attachment: { type: "example", value: "é".repeat(4096) } })));
+  await withTranscript(sessionId, records, async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid, after.uuid, end.uuid]);
+    expect(history?.[4]).toMatchObject({ type: "system", olderReadable: true, compaction: { beforeTokens: 768002, afterTokens: 126497 } });
+    expect(await port.history.compacted?.(sessionId, cwd)).toBe(history);
+  });
+});
+
+test("a last saved boundary appears after the older conversation", async () => {
+  const { sessionId, start, reply, kept, before, boundary, records } = transcript();
+  await withTranscript(sessionId, records.slice(0, 6), async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid]);
+    expect(history?.at(-1)).toMatchObject({ olderReadable: true });
+  });
+});
+
+test("repeated boundaries stay in native order across a long transcript", async () => {
+  const first = transcript();
+  const second = transcript();
+  const prepend = Array.from({ length: 10_380 }, () => ({ ...first.attachment,
+    uuid: crypto.randomUUID(), parentUuid: first.start.uuid, attachment: { type: "example" } }));
+  const again = second.records.map((entry) => ({ ...entry, sessionId: first.sessionId,
+    ...(entry.uuid === second.start.uuid && { parentUuid: first.end.uuid }) }));
+  const foreign = { ...second.boundary, uuid: crypto.randomUUID(), logicalParentUuid: first.end.uuid };
+  const side = { ...first.boundary, uuid: crypto.randomUUID(), logicalParentUuid: first.end.uuid, isSidechain: true };
+  await withTranscript(first.sessionId, [...prepend, ...first.records, foreign, side, ...again], async (port, cwd) => {
+    const history = await port.history.compacted?.(first.sessionId, cwd);
+    expect(history?.filter(({ compaction }) => !!compaction).map(({ uuid }) => uuid))
+      .toEqual([first.boundary.uuid, second.boundary.uuid]);
+    expect(history?.filter(({ type }) => type !== "system")).toHaveLength(12);
+    expect(history?.[0]?.uuid).toBe(first.start.uuid);
+    expect(history?.at(-1)?.uuid).toBe(second.end.uuid);
+  });
+});
+
+test("a transcript symlink cannot be used to extend saved history", async () => {
+  const { sessionId, records } = transcript();
+  await withTranscript(sessionId, records, async (port, cwd, path) => {
+    const other = join(cwd, "other.jsonl");
+    await writeFile(other, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    await rm(path);
+    await symlink(other, path);
+    expect(await port.history.compacted?.(sessionId, cwd)).toBeUndefined();
+  });
 });
