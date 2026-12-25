@@ -16,9 +16,10 @@ export function terminalIdFromHash(hash: string) {
   return /^#\/terminal\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(hash)?.[1]?.toLowerCase();
 }
 
-const chatLocation = /^#\/(chat|project)\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+const chatLocation = /^#\/(chat|project)\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(\/lanes)?$/i;
 
 export const chatRoute = (id: string) => `#/chat/${id}`;
+export const lanesRoute = (id: string) => `${chatRoute(id)}/lanes`;
 export const projectRoute = (id: string) => `#/project/${id}`;
 
 export function chatsRoute(hash: string) {
@@ -27,7 +28,8 @@ export function chatsRoute(hash: string) {
   if (legacy) return { kind: "terminal", id: legacy } as const;
   const match = chatLocation.exec(hash);
   if (match?.[1] && match[2]) {
-    return { kind: match[1].toLowerCase() === "chat" ? "chat" : "project", id: match[2].toLowerCase() } as const;
+    const kind = match[1].toLowerCase() === "chat" ? "chat" : "project";
+    if (!match[3] || kind === "chat") return { kind, id: match[2].toLowerCase(), ...(match[3] && { lanes: true }) } as const;
   }
   return { kind: hash && hash !== sessionsRoute && hash !== "#/welcome" ? "missing" : "home", id: undefined } as const;
 }

@@ -6,6 +6,7 @@ import { chatRoute, listRoute, routeHref } from "../routes.ts";
 import { arrangeChats, lanePhrase, pendingRequest, type Chat, type ArrangedGroup } from "./model.ts";
 import { workingLabel } from "./working-activity.ts";
 import Lamp from "./Lamp.vue";
+import LaneStoppedNotice from "./LaneStoppedNotice.vue";
 import { guardClick, type RowGuard } from "./row-moves.ts";
 
 // The first screen. What needs you, from every project, then what works on its own, then what is done.
@@ -22,8 +23,8 @@ const headline = computed(() => {
   const noun = needs.every(({ lane }) => lane) ? "lane" : "chat";
   return needs.length === 1 ? `1 ${noun} needs you` : `${needs.length} ${noun}s need you`;
 });
-const sections = computed(() => ([["needs", "Needs you"], ["working", "Working"], ["finished", "Finished"]] as const)
-  .map(([group, label]) => ({ group, label, chats: groups.value[group] }))
+const sections = computed(() => ([["needs", "Needs you"], ["working", "Working"], ["finished", "Finished"], ["idle", "Chats"]] as const)
+  .map(([group, label]) => ({ group, label, chats: group === "idle" ? groups.value.idle.filter((chat) => chat.stoppedLanes) : groups.value[group] }))
   .filter(({ group, chats }) => group === "working" || chats.length));
 
 // As in the sidebar: a click meant for the row that was here a moment ago does nothing.
@@ -63,7 +64,7 @@ function follow(event: MouseEvent, go: () => void) {
         <ul v-else>
           <li v-for="chat in section.chats" :key="chat.id" :data-place="chat.id">
             <Lamp v-if="section.group === 'working'" class="home-mark" status="working" />
-            <component :is="icon(section.group, chat)" v-else class="home-mark" :size="16" :stroke-width="1.75" aria-hidden="true" />
+            <component :is="icon(section.group, chat)" v-else-if="section.group !== 'idle'" class="home-mark" :size="16" :stroke-width="1.75" aria-hidden="true" />
             <a class="home-open" :href="routeHref(chatRoute(chat.id))" @click="follow($event, () => emit('open', chat.id))">
               <span class="home-title">{{ chat.title }}</span>
               <span class="home-line"><span class="home-phrase">{{ phrase(chat) }}</span> · {{ chat.projectLabel }}</span>
@@ -72,6 +73,7 @@ function follow(event: MouseEvent, go: () => void) {
               :aria-label="`Answer ${chat.title}`" @click="emit('answer', chat)">Answer</button>
             <button v-else-if="pushLabel?.(chat)" class="home-answer" type="button" aria-haspopup="dialog"
               @click="emit('push', chat, $event.currentTarget as HTMLElement)">{{ pushLabel(chat) }}</button>
+            <LaneStoppedNotice v-if="chat.stoppedLanes" class="home-stops" :stopped="chat.stoppedLanes" @open="emit('open', $event)" />
           </li>
         </ul>
       </section>
@@ -95,7 +97,8 @@ li {
 .home-mark { justify-self: center; color: var(--amber); }
 .home-mark[data-lamp-status="working"] { width: 14px; height: 14px; }
 [data-home-group="finished"] .home-mark.lucide-check { color: var(--green); }
-.home-open { display: grid; min-width: 0; border-radius: var(--chats-radius-control); }
+.home-open { grid-column: 2; display: grid; min-width: 0; border-radius: var(--chats-radius-control); }
+.home-stops { grid-column: 2; }
 .home-title { font-weight: 500; overflow-wrap: anywhere; }
 .home-open:hover .home-title { text-decoration: underline; text-underline-offset: 3px; }
 .home-line { font-size: var(--chats-text-label); overflow-wrap: anywhere; }

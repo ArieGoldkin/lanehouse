@@ -1426,6 +1426,7 @@ onUnmounted(() => {
           :first-width="firstWidth" :max-first-width="maxFirstWidth" :one-pane="onePane" @resize="splitRatio = $event" v-slot="{ index }">
           <template v-for="pane in [roomPanes[index]]" :key="index">
             <ChatRoom v-if="pane" :ref="setRoomRef[index]" v-bind="pane"
+              :lanes-requested="route.kind === 'chat' && route.id === pane.chat?.id && route.lanes"
               :question-target="peekQuestionTarget" @handled-question-target="peekQuestionTarget = undefined"
               :write-to="writeTo" @handled-write-to="writeTo = undefined"
               :activity="index === primarySlot ? agentActivity : state.activity?.find(({ agentId }) => agentId === pane.agent?.id)"

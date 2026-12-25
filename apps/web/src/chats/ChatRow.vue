@@ -8,6 +8,7 @@ import AgentIcon from "./AgentIcon.vue";
 import AgentMark from "./AgentMark.vue";
 import ChatActionMenu from "./ChatActionMenu.vue";
 import UnreadBadge from "./UnreadBadge.vue";
+import LaneStoppedNotice from "./LaneStoppedNotice.vue";
 import type { ChatAction, ChatActionId } from "./chat-actions.ts";
 import { agentSettings } from "./effort.ts";
 import { workingLabel } from "./working-activity.ts";
@@ -25,7 +26,7 @@ const props = defineProps<{
   signedOut?: boolean;
   activity?: ChatActivity; readActivityNow?: () => number;
 }>();
-const emit = defineEmits<{ open: []; peek: [origin: HTMLElement]; action: [action: ChatActionId] }>();
+const emit = defineEmits<{ open: []; openLane: [id: string]; peek: [origin: HTMLElement]; action: [action: ChatActionId] }>();
 
 const agent = computed(() => chatAgent(props.chat));
 // The agents with a mark of their own; everything else runs in a terminal.
@@ -84,11 +85,13 @@ function onOpen(event: MouseEvent) {
       @click="emit('peek', $event.currentTarget as HTMLElement)">
       <Eye :size="16" :stroke-width="1.75" aria-hidden="true" />
     </button>
+    <LaneStoppedNotice v-if="chat.stoppedLanes" class="row-stops" :stopped="chat.stoppedLanes" @open="emit('openLane', $event)" />
   </li>
 </template>
 
 <style scoped>
 .chat-item { position: relative; list-style: none; }
+.row-stops { padding: 0 var(--chats-space-8) 6px 32px; }
 .chat-row {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 1px var(--chats-space-8);
   min-width: 0; padding: 7px var(--chats-space-8) 7px 22px; border: 1px solid transparent; border-radius: var(--chats-radius-surface);

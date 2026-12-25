@@ -19,7 +19,11 @@ import type { SavedStepOutput } from "../chat-core.ts";
 const MAX_MESSAGES = 500;
 const MAX_ENTRY_CHARS = 16_000;
 // `text` is cut to 16k characters for display; `full` is the whole message, for reading a report at its end.
-export type LastReply = { text: string; full: string; at?: string; turnId?: string };
+export type LastReply = {
+  text: string; full: string; at?: string; turnId?: string; messageId?: string; position?: number;
+  reported?: Pick<LastReply, "text" | "position">;
+};
+export type ReportReplyRef = { turnId: string; messageId?: string };
 const MAX_LIVE_ENTRIES = 100;
 const MAX_TOOL_PREVIEW = 1200;
 export const PEEK_HISTORY_FILE_BYTES = 16 * 1024 * 1024;
@@ -59,6 +63,15 @@ function activityToolLabel(name: string | undefined) {
 
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+export function internalSavedUser(item: SessionMessage) {
+  if (item.type !== "user") return false;
+  const { isCompactSummary, isCompletedLocalCommand } = record(item);
+  if (isCompactSummary === true) return true;
+  if (isCompletedLocalCommand !== true) return false;
+  const text = textContent(record(item.message).content);
+  return claudePromptText(text) === text;
 }
 
 export function textContent(content: unknown): string {
@@ -671,23 +684,26 @@ export class Timeline {
   // The last assistant message after the last user message: its text blocks joined ("" when it has none), and the
   // turn it belongs to, so a caller can tell a reply of the current turn from one of an earlier turn whose later
   // history is missing. Undefined when neither is known.
-  lastReply(onlyTurn?: string): LastReply | undefined {
+  lastReply(onlyTurn?: string, onlyMessage?: string): LastReply | undefined {
     const entries = [...this.entries.values()];
     const parts: string[] = [];
     let message: string | undefined;
     let at: string | undefined;
     let turnId: string | undefined;
+    let position: number | undefined;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index]!;
       if (onlyTurn && entry.turnId !== onlyTurn) continue;
-      if (entry.role === "user") {
+      if (entry.role === "user" && !onlyMessage) {
         turnId ??= entry.turnId;
         break;
       }
       if (entry.role !== "assistant" || entry.streaming) continue;
       const id = entry.id.slice(0, entry.id.lastIndexOf(":"));
+      if (onlyMessage && id !== onlyMessage) continue;
       if (message !== undefined && id !== message) break;
       message = id;
+      position ??= index;
       at ??= entry.at;
       turnId ??= entry.turnId;
       parts.unshift(entry.text);
@@ -695,7 +711,7 @@ export class Timeline {
     const text = parts.join("\n\n").trim();
     const whole = message !== undefined && this.fullText?.id === message
       ? [...this.fullText.blocks].sort(([a], [b]) => a - b).map(([, part]) => part).join("\n\n").trim() : text;
-    return text || turnId ? { text: text.slice(0, MAX_ENTRY_CHARS), full: whole, at, turnId } : undefined;
+    return text || turnId ? { text: text.slice(0, MAX_ENTRY_CHARS), full: whole, at, turnId, messageId: message, position } : undefined;
   }
 }
 
@@ -714,7 +730,7 @@ export async function readHistory(
   if (peek.state === "unavailable") timeline.peekHistoryReason = "HISTORY_LIMIT";
   if (saved === "missing" && binding.commandId) timeline.peekHistoryReason = "HISTORY_UNAVAILABLE";
   timeline.hasSavedHistory = messages.some((item) => {
-    if (!belongsToHistory(item, binding.nativeId) || record(item).isSynthetic === true) return false;
+    if (!belongsToHistory(item, binding.nativeId) || record(item).isSynthetic === true || internalSavedUser(item)) return false;
     const text = textContent(record(item.message).content).trim();
     if (item.type === "user") return !!text && !interruptMarker(text);
     return item.type === "assistant" && !!text && isPeekFinal(item) && !isInterruptPlaceholder(item.message);
@@ -799,7 +815,7 @@ function savedPeek(messages: SessionMessage[], binding: Binding): ChatPeekSummar
   let reply: ChatPeekReply | undefined;
   for (let index = start; index < messages.length; index++) {
     const item = messages[index]!;
-    if (!belongsToHistory(item, binding.nativeId)) continue;
+    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
     const message = record(item.message);
     if (item.type === "user") {
       const text = textContent(message.content);
@@ -845,14 +861,14 @@ export function projectHistory(
     }
   }
   const timeline = new Timeline(now, toolUseIds.length ? approvals?.(toolUseIds) : undefined, cwd);
-  const cancelled = interrupted(messages.filter((item) => item.type === "user").map((item) => item.uuid));
+  const cancelled = interrupted(messages.filter((item) => item.type === "user" && !internalSavedUser(item)).map((item) => item.uuid));
   let matchedCurrent = false;
   let historyTurn: string | undefined;
   let needsInterruptNotice = false;
   let followsInterrupt = false;
   let wake: { source: HistoryAnchor; at?: string; key?: string; text: string; id?: string } | undefined;
   const lastWake = standalone && binding.commandId === null
-    ? messages.findLastIndex((item) => wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
+    ? messages.findLastIndex((item) => !internalSavedUser(item) && wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
   const endTurn = () => {
     if (!historyTurn) return;
     if (needsInterruptNotice) timeline.stopTools(historyTurn, undefined, false);
@@ -860,7 +876,7 @@ export function projectHistory(
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
   for (const [index, item] of messages.entries()) {
-    if (!belongsToHistory(item, binding.nativeId)) continue;
+    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);

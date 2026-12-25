@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
@@ -516,6 +516,24 @@ test("lane read shows a Codex lane's head commit, its diff against the base, and
   const head = (await tip(branch)).slice(0, base.length);
   expect(evidence((await lanehouse(lead, "lane", "read", id)).out)).toEqual([
     `head: ${head} STATUS: DONE ok`, `diff: 2 files changed, 2 insertions(+) since main (${base})`, "tree: clean"]);
+}, 30_000);
+
+test("scratch on its own makes no automatic commit and lane read says what was excluded", async () => {
+  const lead = await leadInGitProject();
+  const { id, worktree, branch } = await codexLane(lead);
+  await wake(lead, 1);
+  const before = await tip(branch);
+  for (const path of [".claude/context", ".claude/continuity"]) {
+    await mkdir(join(worktree, path), { recursive: true });
+    await writeFile(join(worktree, path, "scratch.md"), "scratch\n");
+  }
+  expect((await lanehouse(lead, "lane", "send", id, "again")).code).toBe(EXIT.ok);
+  expect(await wake(lead, 2)).not.toContain("Lanehouse committed");
+  expect(await tip(branch)).toBe(before);
+  const read = await lanehouse(lead, "lane", "read", id);
+  expect(read.out).toContain("\ntree: clean\n");
+  expect(read.out).toContain("\nscratch: untracked files under .claude/context/ or .claude/continuity/ left out.\n");
+  expect(await readFile(join(worktree, ".claude/context/scratch.md"), "utf8")).toBe("scratch\n");
 }, 30_000);
 
 test("lane read shows a Claude lane's evidence in the same words", async () => {

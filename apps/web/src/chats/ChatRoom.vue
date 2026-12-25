@@ -28,6 +28,7 @@ const props = defineProps<{
   runtime: ClientRuntime; draft?: Draft; activity?: ChatActivity;
   viewing?: boolean; visit?: number; split?: boolean; paneFocused?: boolean; idSuffix?: string; paneIndex?: number;
   phoneBackChat?: Chat; splitBack?: string; splitExpand?: "expand" | "restore";
+  lanesRequested?: boolean;
   questionTarget?: { sessionId: string; agentId: string; kind: "question" | "approval" };
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
@@ -200,9 +201,10 @@ watch(() => props.draft?.awaiting?.turnId, () => {
 });
 watch(() => props.chat?.id, () => {
   review.value = undefined;
-  leadPanel.value = "conversation";
 });
-watch(leadRoom, () => { leadPanel.value = "conversation"; });
+watch([() => props.chat?.id, leadRoom, () => props.lanesRequested], ([, lead, requested]) => {
+  leadPanel.value = lead && requested ? "lanes" : "conversation";
+}, { immediate: true });
 watch([() => props.questionTarget, chatView, showBody, leadPanel], ([target, view, visible, panel]) => {
   if (!target || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
   if (review.value) {
@@ -284,6 +286,11 @@ function showLeadConversation() {
   leadPanel.value = "conversation";
 }
 
+function toggleLanes() {
+  if (leadPanel.value === "lanes" && props.lanesRequested && props.chat) emit("navigate", chatRoute(props.chat.id));
+  leadPanel.value = leadPanel.value === "lanes" ? "conversation" : "lanes";
+}
+
 function openReview(path?: string, index?: number, pathKey?: string) {
   review.value = { path, index, pathKey };
   void nextTick(() => reviewView.value?.focusStart());
@@ -336,7 +343,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         <span class="room-status-label">{{ statusLabel }}</span>
       </span>
       <button v-if="leadRoom && !phoneTower" class="chats-ghost" type="button" aria-label="Lanes" title="Lanes"
-        :aria-pressed="leadPanel === 'lanes'" @click="leadPanel = leadPanel === 'lanes' ? 'conversation' : 'lanes'">
+        :aria-pressed="leadPanel === 'lanes'" @click="toggleLanes">
         <Rows3 :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="chat && !phoneTower && !expanded && !blockedLegacy" ref="detailsButton" class="chats-ghost"

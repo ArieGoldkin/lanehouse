@@ -205,6 +205,7 @@ function keep(chat: Chat): Kept {
   const { id } = chat;
   const row: Kept = { chat, actions, handlers: {
     onOpen: () => emit("openChat", id), onPeek: (origin: HTMLElement) => emit("peek", id, origin),
+    onOpenLane: (laneId: string) => emit("openChat", laneId),
     onAction: (action: ChatActionId) => emit("action", id, action), onAnimationend: (event: AnimationEvent) => settled(event, id),
   } };
   kept.set(id, row);

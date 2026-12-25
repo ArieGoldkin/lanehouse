@@ -298,7 +298,14 @@ function registeredFor(projectRoot: string, checkout: string) {
  * dirty. Lanehouse never writes to .gitignore or the shared info/exclude to hide them: worktrees share that file.
  */
 const TOOL_OWNED_PATHS = [".claude/context/", ".claude/continuity/"];
-const byTool = ({ code, path }: { code: string; path: string }) => code === "??" && TOOL_OWNED_PATHS.some((prefix) => path.startsWith(prefix));
+const byTool = ({ code, path }: { code: string; path: string }) =>
+  code === "??" && TOOL_OWNED_PATHS.some((prefix) => path.startsWith(prefix));
+
+function scratchDirectories(checkout: string) {
+  const directoryOrMissing = (path: string) => lstatSync(join(checkout, path), { throwIfNoEntry: false })?.isDirectory() !== false;
+  // Check each parent first and strip the trailing slash so lstat inspects a link itself.
+  return TOOL_OWNED_PATHS.filter((path) => directoryOrMissing(dirname(path)) && directoryOrMissing(path.slice(0, -1)));
+}
 
 /** Read-only checks for explicit removal, also used before a lead stops a lane. */
 export async function checkWorktreeRemoval(worktree: Worktree, projectRoot: string, force = false, signal?: AbortSignal, reads = newReads()) {
@@ -344,7 +351,7 @@ export type LaneCommit = { state: "committed"; commit: string; branch: string; f
   | { state: "clean" } | { state: "refused" | "unsure"; reason: string };
 
 /**
- * Commits all of a Codex lane's changes to its branch, which the lane cannot do itself (its sandbox
+ * Commits a Codex lane's work to its branch, which the lane cannot do itself (its sandbox
  * denies `.git`). Only in a worktree Lanehouse made, on the lane's own branch, and only through checkoutGit, so it
  * gets the pinned git dir and common dir, no hook, no fsmonitor and the link refusal. A submodule or nested
  * repository makes no commit (Lanehouse never runs git inside one). The commit is never signed: the server has no terminal
@@ -406,7 +413,7 @@ async function commitLaneOrRefuse(worktree: Worktree, projectRoot: string, messa
   if (first) return refuse(first);
   const status = await run(["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty"]);
   if (status.code !== 0) return refuse(`git status failed: ${shortDetail(status.stderr)}`);
-  const entries = statusEntries(status.stdout);
+  const entries = statusEntries(status.stdout).filter((entry) => !byTool(entry));
   const unmerged = entries.filter(({ code }) => UNMERGED.has(code)).map(({ path }) => path);
   if (unmerged.length) return refuse(`the worktree has unmerged paths (${unmerged.slice(0, 3).map(visibleName).join(", ")}).`);
   // Nothing to commit is no refusal, whatever else the folder holds or whoever owns it.
@@ -425,12 +432,20 @@ async function commitLaneOrRefuse(worktree: Worktree, projectRoot: string, messa
   const old = await run(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (old.code !== 0) return refuse(`Lanehouse could not read the branch ${branch}.`);
   const parent = old.stdout.trim();
-  const added = await run(["add", "-A"], ADD_MS);
+  const scratchExclusions = scratchDirectories(checkout).map((path) => `:(exclude,top,literal)${path}`);
+  const added = await run(["add", "-A", "--", ".", ...scratchExclusions], ADD_MS);
   if (added.code !== 0) return refuse(`git add failed: ${shortDetail(added.stderr) || "no reason given"}`);
   // Read again: one read would otherwise serve up to 5 minutes, and a hook added to the config meanwhile would run.
   reads = newReads();
   const second = await unsafe();
   if (second) return refuse(`${second} It changed while Lanehouse added the files.`);
+  // Stage tracked edits and deletions in the same folders, even if a hook creates more scratch while git runs.
+  const tracked = scratchDirectories(checkout).filter((prefix) => entries.some(({ path }) => path.startsWith(prefix)));
+  if (tracked.length) {
+    const updated = await run(["add", "-u", "--", ...tracked], ADD_MS);
+    if (updated.code !== 0) return refuse(`git add failed: ${shortDetail(updated.stderr) || "no reason given"}`);
+    reads = newReads();
+  }
   const tree = await run(["write-tree"]);
   if (tree.code !== 0) return refuse(`git write-tree failed: ${shortDetail(tree.stderr) || "no reason given"}`);
   // A change gone before git add leaves the parent's tree; no empty commit.
@@ -512,14 +527,16 @@ export async function laneEvidence(worktree: Worktree | undefined, projectRoot: 
     // Git's own reason, since a failed diff is not always a missing base (a timeout, for example).
     const diffLine = diff.code === 0 ? `diff: ${diff.stdout.trim() || "none"} ${since}`
       : `diff: Lanehouse could not compare with the base commit ${from.slice(0, 12)}: ${visibleName(shortDetail(diff.stderr) || "no reason given")}`;
-    const { listed, unchecked } = await settleFilters(run, reads, checkout, statusEntries(status.stdout).filter((entry) => !byTool(entry)));
+    const entries = statusEntries(status.stdout);
+    const { listed, unchecked } = await settleFilters(run, reads, checkout, entries.filter((entry) => !byTool(entry)));
     const paths = listed.map(({ path }) => path);
     const tree = [...(paths.length ? [`dirty, ${dirtyDetail(paths)}`] : unchecked.size ? [] : ["clean"]),
       ...(unchecked.size ? [`${unchecked.size} ${unchecked.size === 1 ? "file" : "files"} not checked (filter)`] : [])].join("; ");
     const busy = IN_PROGRESS.find((name) => existsSync(join(worktreeRepo(projectRoot, checkout).gitDir, name)));
     const kind = busy && { MERGE_HEAD: "a merge", CHERRY_PICK_HEAD: "a cherry-pick", REVERT_HEAD: "a revert", BISECT_LOG: "a bisect" }[busy];
     return [`head: ${sha} ${visibleName([...subject].slice(0, 72).join(""))}${where}`, diffLine,
-      `tree: ${tree}${busy ? `; ${kind ?? "a rebase"} is in progress` : ""}`];
+      `tree: ${tree}${busy ? `; ${kind ?? "a rebase"} is in progress` : ""}`,
+      ...(entries.some(byTool) ? [`scratch: untracked files under ${TOOL_OWNED_PATHS.join(" or ")} left out.`] : [])];
   } catch (error) {
     const reason = error instanceof WorktreeError ? error.detail ?? error.code : "git did not run";
     return [`git: Lanehouse could not read the worktree: ${visibleName(reason)}`];

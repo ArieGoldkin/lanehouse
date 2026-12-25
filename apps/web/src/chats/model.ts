@@ -1,6 +1,7 @@
 import { canRemoveWorktree, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, SETUP_ROLE, statusDescription,
   type Agent, type ChatProfile, type Entity, type Lane, type Project, type Session, type Status, type Terminal, type Worktree } from "@lanehouse/contracts";
 import type { ChatMarks } from "../runtime.ts";
+import { lanesRoute, projectRoute } from "../routes.ts";
 
 // Remove worktree… is offered only for folders Lanehouse created that are there, or were found gone.
 export { canRemoveWorktree };
@@ -29,6 +30,7 @@ export type Chat = Session & {
   laneFrom?: { id: string; title?: string; closed: boolean };
   // How many open lanes this lane started.
   lanesStarted?: number;
+  stoppedLanes?: { lanes: Pick<Lane, "sessionId" | "title">[]; more: string };
   // The last commit Lanehouse made for this lane, short, while the server that made it runs.
   commit?: string;
   dirtyAtDone?: true;
@@ -122,6 +124,13 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
     // By instant, as the lead's thread places them.
     project.lanes.sort((a, b) => compareTimes(a.lane!.startedAt, b.lane!.startedAt) || a.lane!.id.localeCompare(b.lane!.id));
     project.lanes = underParents(project.lanes, openAgents, closedLanes);
+    for (const { lane } of project.lanes) {
+      if (!lane?.stoppedByUser) continue;
+      const hearing = project.lanes.find((chat) => chat.lane?.id === lane.parentAgentId) ?? project.leadChat;
+      if (!hearing) continue;
+      hearing.stoppedLanes ??= { lanes: [], more: project.leadChat ? lanesRoute(project.leadChat.id) : projectRoute(project.id) };
+      hearing.stoppedLanes.lanes.push({ sessionId: lane.sessionId, title: lane.title });
+    }
   }
   // The same rule as the server's guard: an open session whose folder is the lane's folder or inside it.
   // Every open session row counts, also one the chat list leaves out, such as a setup session.

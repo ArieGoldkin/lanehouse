@@ -14,7 +14,7 @@ import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
 import { approvalPageText, type approvalReview, type ApprovalBody } from "./claude/approvals.ts";
 import { roleReceiptMarker, type Told } from "../roles/notices.ts";
-import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply } from "./claude/timeline.ts";
+import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply, type ReportReplyRef } from "./claude/timeline.ts";
 
 // The chat core: a room per chat, its turn, the queue, asks (approvals and questions), Stop, the view and its
 // history pages, and recovery after a restart. A driver subclass runs one kind of agent behind the calls declared
@@ -117,6 +117,7 @@ export type Turn = {
   own?: true;
   waking?: true;
   laneReport?: true;
+  userStop?: true;
   beforeSend?: CurrentBinding;
   beforeWake?: Binding;
   // Plans-folder Write/Edit calls this turn by tool_use id, until their results arrive.
@@ -705,7 +706,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         !room.binding.stopped && !this.store.conversations.handoff(room.binding.agentId)) return ask;
   }
 
-  async interrupt(target: Extract<Command, { op: "chat.interrupt" }>["args"]): Promise<Receipt> {
+  async interrupt(target: Extract<Command, { op: "chat.interrupt" }>["args"], signedInPage?: boolean): Promise<Receipt> {
     // A Stop for the running turn fences the room from before the workspace check until it settles, so a result that
     // arrives during the check cannot let the next message, or a typed one, start. A refused Stop lifts the fence.
     const early = this.rooms.get(target.agentId);
@@ -747,6 +748,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         return reject("SESSION_BUSY");
       }
       settle(true);
+      if (signedInPage) turn.userStop = true;
       return this.stopTurn(room, turn, target.force);
     } catch {
       settle(true);
@@ -1026,13 +1028,19 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   // Read only, for lanes: the text of the chat's last assistant message after its last user message (≤16k
   // characters), from the same history the chat view shows. Loads the chat's history if no view has yet.
-  async lastReply(target: Target): Promise<LastReply | undefined> {
+  async lastReply(target: Target & { report?: ReportReplyRef }): Promise<LastReply | undefined> {
     const space = this.workspace(target);
     const room = space && this.room(space.agent);
     if (!room || this.closed || this.store.conversations.handoff(room.binding.agentId)) return;
     if (!room.loading) this.startLoad(room, space.cwd);
     await room.loading;
-    return room.timeline.lastReply();
+    const latest = room.timeline.lastReply();
+    if (!target.report) return latest;
+    const { messageId, turnId } = target.report;
+    // A recovered standalone wake can inherit the older report's turn ID. A legacy report needs a real prompt anchor.
+    const prompt = room.binding.turnId === turnId && room.binding.commandId;
+    const reported = messageId ? room.timeline.lastReply(undefined, messageId) : prompt ? room.timeline.lastReply(turnId) : undefined;
+    return reported?.text ? { ...(latest ?? reported), reported } : latest;
   }
 
   async forget(sessionId: string) {
@@ -1301,13 +1309,14 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       : this.status("ready", room.runtime?.initialized ? "protocol" : "lifecycle");
     // A failure is unexpected only when no Stop was asked for this turn: a Stop can still end it as failed.
     const reply = outcome === "completed" ? room.timeline.lastReply(turn.own ? turn.id : undefined) : undefined;
-    const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined;
+    const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full, reply) : undefined;
     // Preserve an idle chat's outcome on an unsent capacity refusal. Lanes report the failure unless the
     // refused prompt was itself a lane report, which must remain eligible for automatic delivery.
     const unsent = fallback.code === "CAPACITY" && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
       (turn.laneReport || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
     const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
       ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
+    const userStop = turn.userStop && outcome !== "completed" && !pending && !turn.preparingFresh;
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
       this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id,
         cause: fallback.detail ? { detail: fallback.detail } : "failed" });
@@ -1325,9 +1334,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         if (prior) this.store.conversations.restoreTurn(prior, turn.id);
         else if (!pending) this.store.conversations.finish(room.binding.agentId, turn.id, outcome,
           this.profile === "codex-chat" ? nativeStop?.turnId ?? null : turn.id);
-        if ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted)) {
+        if (prior && turn.own) this.store.lanes.noteWakeStop(room.binding.agentId, userStop ? prior.turnId : null);
+        if ((!prior && userStop) || ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted))) {
           this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
-            report, !!turn.waking);
+            report, { overlap: turn.waking, userStop });
         }
         if (room.usage) this.store.conversations.saveUsage(room.binding.agentId, turn.id, room.usage);
         const agent = this.store.get("agent", room.binding.agentId);

@@ -353,7 +353,7 @@ export class CommandService {
     };
   }
 
-  chatLastReply(target: { sessionId: string; agentId: string }) {
+  chatLastReply(target: Parameters<ClaudeChats["lastReply"]>[0]) {
     return this.chats(target.agentId)?.lastReply(target);
   }
 
@@ -1240,7 +1240,7 @@ export class CommandService {
       return this.setChatRead(command.args);
     }
     if (command.op === "chat.interrupt") {
-      return this.chats(command.args.agentId)?.interrupt(command.args) ?? reject("UNSUPPORTED_OPERATION");
+      return this.chats(command.args.agentId)?.interrupt(command.args, context.signedInPage) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "chat.queue") {
       if (this.removingSessions.has(command.args.sessionId)) return reject("SESSION_BUSY");

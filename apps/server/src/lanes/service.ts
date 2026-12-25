@@ -12,6 +12,7 @@ import { WORKING_AGAIN_TEXT } from "../roles/texts.ts";
 import type { StateStore } from "../store.ts";
 import { checkWorktreeRemoval, commitLane, laneEvidence, readChanges, WorktreeError } from "../worktrees.ts";
 import { jsonSize, type SavedLaneDraft, type UnexpectedEnd } from "../agents/chat-core.ts";
+import type { LastReply } from "../agents/claude/timeline.ts";
 import type { AgentReply, AgentVerbs, StartArgs } from "./api.ts";
 import type { LaneLink, LaneReport } from "./lane-state.ts";
 import { laneState, parseReport, type LaneState } from "./report.ts";
@@ -457,11 +458,15 @@ export class LaneService implements AgentVerbs {
     // read says the evidence may be older than the report.
     const reportTurn = () => this.store.lanes.link(lane.link.agentId)?.reportTurnId;
     let evidence: string[] = [];
-    let reply: Awaited<ReturnType<typeof this.commands.chatLastReply>>;
+    let reply: LastReply | undefined;
+    let readFor: string | undefined;
     for (let tries = 1; ; tries++) {
       const seen = reportTurn();
       evidence = await this.evidence(lane.sessionId);
-      reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: lane.link.agentId });
+      const current = this.report(lane.link.agentId);
+      readFor = current?.reportLine ? current.reportTurnId ?? undefined : undefined;
+      reply = await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: lane.link.agentId,
+        ...(readFor && { report: { turnId: readFor, messageId: current?.reply?.messageId } }) });
       if (reportTurn() === seen) break;
       if (tries === 2) {
         evidence.push("git: this evidence may be older than the report below; read the lane again.");
@@ -472,8 +477,6 @@ export class LaneService implements AgentVerbs {
     if (stale) return stale;
     const link = this.store.lanes.link(lane.link.agentId)!;
     const state = this.state(lane);
-    // The reply is the current turn's, or, once that turn ended without a reply Lanehouse could read, the last
-    // reply text it has.
     const turnId = this.store.conversations.get(link.agentId)?.turnId;
     const current = this.report(link.agentId);
     // A chat lane is named by its agent: a Codex chat lane is codex, as lane start says.
@@ -485,7 +488,18 @@ export class LaneService implements AgentVerbs {
     if (current?.resultPath) lines.push(`result: ${current.resultPath}`);
     const note = this.commitNote(current);
     if (note) lines.push(`commit: ${note}`);
-    if (reply?.text && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
+    const reported = readFor === current?.reportTurnId ? reply?.reported : undefined;
+    if (reported?.text) {
+      lines.push(`reply:\n${reported.text}`);
+      if (reply?.text && reply.position !== undefined && reported.position !== undefined && reply.position > reported.position) {
+        lines.push(`later reply:\n${reply.text}`);
+      }
+    } else if (current?.reply?.text) {
+      lines.push(`reply (saved excerpt):\n${current.reply.text}`);
+      if (reply?.text && reply.messageId && reply.messageId !== current.reply.messageId) {
+        lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
+      }
+    } else if (reply?.text && !current?.reportLine && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
     else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
     else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
@@ -722,7 +736,7 @@ export class LaneService implements AgentVerbs {
           // Only the ended turn's own reply makes its report. When the history does not reach that turn (a restart
           // before the transcript was written, or its rows were evicted), the turn ends without status: never an
           // earlier turn's report, and never a lane stuck in working.
-          const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full)
+          const report = reply?.turnId === binding.turnId ? parseReport(binding.turnId, reply.full, reply)
             : staged ?? { turnId: binding.turnId, report: "NONE" as const, line: null, resultPath: null };
           // Limited Codex lanes need Lanehouse to commit their DONE work. Only the call that saves the report can
           // queue the commit. Report delivery waits for it.
