@@ -140,7 +140,7 @@ const canCompose = computed(() => props.live && !props.readOnly && !freshPending
   canUseConversation.value && turnInterrupt.value !== "stopping" && props.draft.feedback !== "sending");
 const approvalCard = ref<InstanceType<typeof ApprovalCard>>();
 const canDecide = computed(() => props.live && !props.readOnly && !interruptPending.value &&
-  view.value?.state === "ready" && view.value.interrupt !== "stopping");
+  view.value?.state === "ready" && turnInterrupt.value !== "stopping");
 const {
   current: pendingApproval, notice: approvalNotice, error: approvalError, fileText: approvalText,
   fileComplete: approvalComplete, readError: approvalReadError, unitsRead: approvalUnits,
@@ -161,7 +161,7 @@ watch(() => pendingApproval.value?.key, (key) => {
     if (key) focusApproval();
     else if (hadFocus && idleRoomFocus() && !focusQuestion()) {
       // While the reply runs it can ask again: from here the next card takes the focus, and no phone opens its keyboard.
-      if (view.value?.turn?.outcome === "running") conversation.value?.focus({ preventScroll: true });
+      if (running.value) conversation.value?.focus({ preventScroll: true });
       else focusComposer();
     }
   });
@@ -289,8 +289,8 @@ async function answerQuestion(reply: ChatQuestionReply) {
 }
 const canWrite = computed(() => canCompose.value && !running.value && (!pendingQuestion.value || props.rejectedView));
 const recoveredQuestion = computed(() => !!pendingQuestion.value && !!view.value?.turn &&
-  (view.value.turn.outcome !== "running" || pendingQuestion.value.request.turnId !== view.value.turn.id));
-const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && view.value?.turn?.outcome === "running");
+  pendingQuestion.value.request.turnId !== runningTurn.value);
+const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && running.value);
 const workingWithDraft = computed(() => running.value && !!props.draft.text);
 const voice = useDictation((words) => {
   const draft = props.draft.text;
@@ -328,7 +328,7 @@ const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value 
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
 const canQueue = computed(() => running.value && viewMatchesTurn.value && !!view.value?.turn?.delivered &&
-  view.value?.interrupt === "available" && canQueueDraft.value);
+  !interruptPending.value && turnInterrupt.value === "available" && canQueueDraft.value);
 const composerMode = computed((): ComposerMode => {
   const written = !!props.draft.text.trim();
   const interrupt = running.value ? turnInterrupt.value : undefined;
@@ -414,15 +414,13 @@ const pendingPrompt = computed<ChatEntry | undefined>(() => {
   if (feedback === "sending" && awaiting?.text) return { id: awaiting.id, text: awaiting.text, role: "user", streaming: true };
 });
 const turnActivity = computed(() => {
-  const current = view.value;
   const activity = props.activity;
-  if (current?.turn?.outcome === "running" && activity?.agentId === current.agentId &&
-      activity.turnId === current.turn.id) return activity;
+  if (activity && activity.agentId === view.value?.agentId && activity.turnId === runningTurn.value) return activity;
 });
 const turnStart = computed<Pick<ChatActivity, "turnId" | "startedAt"> | undefined>((previous) => {
   if (turnActivity.value) return turnActivity.value;
   // Waiting on user input removes the activity frame, but the turn keeps the same start time.
-  if (view.value?.turn?.outcome === "running" && previous?.turnId === view.value.turn.id) return previous;
+  if (previous?.turnId === runningTurn.value) return previous;
 });
 const activityPhase = computed<TurnActivityPhase | undefined>(() => {
   const current = view.value;
@@ -653,7 +651,7 @@ function trackWork(tools: readonly ChatEntry[], choice: { open: boolean }) {
 // An untouched group stays open while its turn runs, so a run of tools does not close it between tools.
 // A tool seen in the running turn stays in it when history later replaces its turn ID.
 // Off the server, the kept view can say running for a turn that has ended, so only a live view counts.
-const liveTurnId = computed(() => props.live && running.value ? view.value?.turn?.id : undefined);
+const liveTurnId = computed(() => props.live ? runningTurn.value : undefined);
 const liveTurnTools = ref<{ turnId?: string; ids: Set<string> }>({ ids: new Set() });
 watch([liveTurnId, () => view.value?.entries], ([turnId, entries]) => {
   if (!turnId) return;
@@ -999,7 +997,7 @@ async function interrupt(force: boolean) {
   interruptPending.value = true;
   interruptFeedback.value = "";
   const pending = props.draft.awaiting;
-  const prompt = pendingChatPrompt(current);
+  const prompt = viewMatchesTurn.value ? pendingChatPrompt(current) : undefined;
   if (pending && ((prompt && chatPromptCommandId(prompt.id) === pending.id) || current.freshIntentId)) pending.stopRequested = true;
   try {
     const { agentId, generation, sessionId } = current;
@@ -1259,7 +1257,7 @@ const commandStatus = computed(() => {
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
-        <button class="chats-ghost" type="button" :disabled="!live || readOnly || freshPending || view.turn?.outcome === 'running'"
+        <button class="chats-ghost" type="button" :disabled="!live || readOnly || freshPending || running"
           @click="changeFreshContext('cancel')">Cancel</button>
       </div>
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
@@ -1323,7 +1321,7 @@ const commandStatus = computed(() => {
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
           {{ answerDelivery.rejectionDetail || (answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback]) }}
         </span>
-        <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
+        <span v-if="interruptPending || turnInterrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
@@ -1518,9 +1516,11 @@ const commandStatus = computed(() => {
 @media (max-width: 700px) {
   .conversation-activity-row:has(.turn-stop) { flex-basis: 40px; }
   .conversation-activity-row .turn-stop { min-width: 40px; min-height: 40px; }
-  .conversation:has(> .approval-card[data-plan]):has(> .queue-strip) { --waiting-draft-height: 10cqh; }
-  .conversation:has(> .queue-strip) > .approval-card[data-plan] { min-height: 218px; }
-  .conversation:has(> .approval-card[data-plan]):has(> .queue-strip) > .conversation-thread { padding-block: 0; }
+}
+@media (max-width: 700px) and (min-height: 700px) {
+  .conversation:has(> .approval-card[data-plan]) { --waiting-draft-height: 10cqh; }
+  .conversation > .approval-card[data-plan] { min-height: 218px; }
+  .conversation:has(> .approval-card[data-plan]) > .conversation-thread { padding-block: 0; }
   .conversation:has(> .approval-card[data-plan]) > .queue-strip { min-height: 24px; }
   .conversation:has(> .approval-card[data-plan]) > .queue-strip :deep(.queue-list) { min-height: 40px; }
 }

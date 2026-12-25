@@ -136,6 +136,28 @@ async function assertOnScreen(locator: Locator) {
   expect(rect.y + rect.height, await locator.getAttribute("class") ?? undefined).toBeLessThanOrEqual(viewport.height + 1);
 }
 
+async function assertReadablePlan(card: Locator) {
+  const plan = await card.locator(".approval-body").evaluate((body) => {
+    body.scrollTop = 0;
+    const viewport = body.getBoundingClientRect();
+    const card = body.closest(".approval-card")!.getBoundingClientRect();
+    const text = document.createRange();
+    const nodes = document.createTreeWalker(body.querySelector(".conversation-markdown")!, NodeFilter.SHOW_TEXT);
+    const visibleLines = new Set<number>();
+    for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      text.selectNodeContents(node);
+      for (const line of text.getClientRects()) {
+        if (line.top >= Math.max(viewport.top, card.top) && line.bottom <= Math.min(viewport.bottom, card.bottom)) {
+          visibleLines.add(Math.round(line.top));
+        }
+      }
+    }
+    return { lines: visibleLines.size, bodyHeight: viewport.height, cardHeight: card.height };
+  });
+  expect(plan.lines, JSON.stringify(plan)).toBeGreaterThanOrEqual(3);
+}
+
 test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible with a waiting %s", async (kind) => {
   await withPage(async (world) => {
     const { page } = world;
@@ -186,25 +208,7 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await stopChat(page).click({ trial: true });
       if (kind === "plan" && viewport.width === 390) {
         expect((await card.boundingBox())!.height).toBeGreaterThanOrEqual(120);
-        const plan = await card.locator(".approval-body").evaluate((body) => {
-          body.scrollTop = 0;
-          const viewport = body.getBoundingClientRect();
-          const card = body.closest(".approval-card")!.getBoundingClientRect();
-          const text = document.createRange();
-          const nodes = document.createTreeWalker(body.querySelector(".conversation-markdown")!, NodeFilter.SHOW_TEXT);
-          const visibleLines = new Set<number>();
-          for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
-            if (!node.textContent?.trim()) continue;
-            text.selectNodeContents(node);
-            for (const line of text.getClientRects()) {
-              if (line.top >= Math.max(viewport.top, card.top) && line.bottom <= Math.min(viewport.bottom, card.bottom)) {
-                visibleLines.add(Math.round(line.top));
-              }
-            }
-          }
-          return { lines: visibleLines.size, bodyHeight: viewport.height, cardHeight: card.height };
-        });
-        expect(plan.lines, JSON.stringify(plan)).toBeGreaterThanOrEqual(3);
+        await assertReadablePlan(card);
         const scroll = (target: Locator) => target.evaluate((element) => element.scrollHeight > element.clientHeight);
         expect(await scroll(card.locator(".approval-body")) || await scroll(card)).toBe(true);
         expect(await scroll(page.locator(".queue-list")) || await scroll(page.locator(".queue-strip"))).toBe(true);
@@ -223,8 +227,33 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       }
       await screenshots(page, `68-${kind}`);
     }
+    if (kind === "plan") {
+      await page.setViewportSize({ width: 390, height: 508 });
+      expect(await page.locator(".queue-item").count()).toBe(3);
+      expect((await messageBox(page).inputValue()).split("\n")).toHaveLength(18);
+      await assertOnScreen(page.locator(".composer-button"));
+    }
   });
 }, 60_000);
+
+test("recheck B3 a phone plan without a queue shows three complete lines", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Plan without queue");
+    await page.getByRole("button", { name: "Open terminal", exact: true }).click();
+    await shell(page).waitFor();
+    const query = await startTurn(world);
+    await messageBox(page).fill(Array.from({ length: 18 }, (_, i) => `Draft line ${i + 1}`).join("\n"));
+    const card = await proposePlan(world, query, longPlan);
+    await page.setViewportSize(viewportSizes[0]!);
+    expect(await page.locator(".queue-strip").count()).toBe(0);
+    await assertReadablePlan(card);
+    await assertOnScreen(page.locator(".composer-button"));
+    await assertOnScreen(stopChat(page));
+    await page.getByRole("button", { name: "Stop terminal", exact: true }).click({ trial: true });
+  });
+}, 25_000);
 
 test("#69 plan paragraphs and lists wrap beside individually scrollable code and tables", async () => {
   await withPage(async (world) => {
@@ -288,6 +317,39 @@ async function watchWire(page: Page, hooks: {
 const refusal = "This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.";
 const invalidText = "Raw data that must stay off screen";
 const badView = (view: ChatView) => ({ ...view, entries: [{ text: invalidText.repeat(800) }] });
+
+test("recheck B1 an accepted Stopping view clears when completion views are refused", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    let acceptedStopping = false;
+    const stoppingFrame = Promise.withResolvers<void>();
+    const connections = await watchWire(page, { receive(frame, deliver) {
+      if (frame.type === "chat.view") {
+        if (acceptedStopping) return deliver(badView(frame));
+        if (frame.interrupt === "stopping") {
+          acceptedStopping = true;
+          stoppingFrame.resolve();
+        }
+      }
+      deliver(frame);
+    } });
+    await enterApp(world);
+    await createChat(world, "Finishing Stop");
+    const query = await startTurn(world);
+    const interrupt = Promise.withResolvers<undefined>();
+    query.interruptResponse = interrupt.promise;
+    await stopChat(page).click();
+    await stoppingFrame.promise;
+    const stopping = page.locator(".composer-actions").getByText("Stopping…", { exact: true });
+    await stopping.waitFor();
+    interrupt.resolve(undefined);
+    query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
+    await visible(page, refusal);
+    await stopping.waitFor({ state: "hidden" });
+    expect(await stopChat(page).count()).toBe(0);
+    expect(connections()).toBe(1);
+  });
+}, 25_000);
 
 test("review A1 a turn that ends during refusal clears Stop and Enter sends once", async () => {
   await withPage(async (world) => {
