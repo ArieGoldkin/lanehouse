@@ -10,7 +10,8 @@ export const PERMISSIONS_APPROVAL = "item/permissions/requestApproval";
 type Fields = Record<string, unknown>;
 type CommandSummary = Extract<ChatApprovalSummary, { kind: "command" }>;
 type Grant = NonNullable<CommandSummary["permissions"]>[number];
-export type RunningProgram = { command: string; sessionId?: string };
+// A null command keeps the identity of a launch whose command cannot fit on the card.
+export type RunningProgram = { command: string | null; sessionId?: string };
 
 const commonFields = ["itemId", "approvalId", "turnId", "threadId", "startedAtMs", "reason", "grantRoot"];
 const commandFields = ["kind", "environmentId", "networkApprovalContext", "command", "cwd", "additionalPermissions",
@@ -53,9 +54,13 @@ function pathText(value: unknown): value is string {
   return typeof value === "string" && isAbsolute(value) && safeOptional(value, 1024, true);
 }
 
+function grantPath(value: unknown): value is string {
+  return pathText(value) && !value.split("/").includes("..");
+}
+
 function pathSet(value: unknown): Set<string> | false {
   if (value == null) return new Set();
-  return Array.isArray(value) && value.length <= 64 && value.every(pathText) ? new Set(value) : false;
+  return Array.isArray(value) && value.length <= 64 && value.every(grantPath) ? new Set(value) : false;
 }
 
 function grants(profile: unknown): Grant[] | false {
@@ -74,7 +79,7 @@ function grants(profile: unknown): Grant[] | false {
       if (!Array.isArray(entries) || entries.length > 64) return false;
       for (const entry of entries) {
         if (!strictFields(entry, ["path", "access"]) || (entry.access !== "read" && entry.access !== "write") ||
-            !strictFields(entry.path, ["type", "path"]) || entry.path.type !== "path" || !pathText(entry.path.path)) return false;
+            !strictFields(entry.path, ["type", "path"]) || entry.path.type !== "path" || !grantPath(entry.path.path)) return false;
         recorded[entry.access].add(entry.path.path);
       }
     }
@@ -105,12 +110,17 @@ export function commandDetails(event: Fields, chatFolder: string, program?: Runn
   if (kind !== "writeStdin") {
     return { scope, command: typeof command === "string" ? displayedCommand(command, event.commandActions) : command };
   }
-  if (!program || !safeOptional(program.command, 4096)) return { cause: "stdin_program" as const };
   const prefix = typeof command === "string" ? /^write_stdin --session-id ([0-9]{1,20}) /u.exec(command) : null;
-  const input = prefix && typeof command === "string" ? quotedWord(command.slice(prefix[0].length)) : undefined;
+  const word = prefix && typeof command === "string" ? command.slice(prefix[0].length) : "";
+  const input = word && !/[^A-Za-z0-9_@%+=:,./-]/u.test(word) ? word : quotedWord(word);
   if (input === undefined) return { cause: "stdin_input" as const };
-  if (program.sessionId !== undefined && prefix?.[1] !== program.sessionId) return { cause: "stdin_program" as const };
-  return { scope: { ...scope, runningProgram: program.command, programSession: prefix?.[1] }, command: JSON.stringify(input) };
+  const quoted = JSON.stringify(input);
+  if (!program || (program.sessionId !== undefined && prefix?.[1] !== program.sessionId)) {
+    return { cause: "stdin_program" as const, command: quoted };
+  }
+  if (program.command === null) return { cause: "too_large" as const, command: quoted };
+  if (!safeOptional(program.command, 4096)) return { cause: "stdin_program" as const, command: quoted };
+  return { scope: { ...scope, runningProgram: program.command, programSession: prefix?.[1] }, command: quoted };
 }
 
 export function requestReview(method: string, event: Fields, body: ApprovalBody, cause?: ReviewCause): ApprovalBody {
@@ -121,7 +131,8 @@ export function requestReview(method: string, event: Fields, body: ApprovalBody,
   const reason = preview && safeOptional(preview, 512) ? preview : undefined;
   const common = { reason, ...(raw.length > 512 && { reasonTruncated: true as const }) };
   const blocked = (event.grantRoot != null ? "grant_root" : undefined) ?? cause ??
-    (unknown.blocked ? "unknown_field" : undefined) ?? (preview && !reason ? "unsupported_input" : undefined);
+    (unknown.blocked ? "unknown_field" : undefined) ??
+    (event.reason != null && (typeof event.reason !== "string" || !!preview && !reason) ? "unsupported_input" : undefined);
   if (blocked || !body.reviewable) {
     const excerpt = event.kind === "writeStdin" ? undefined : (!body.reviewable && body.excerpt) ||
       approvalExcerpt({ command: event.command }, "Bash");

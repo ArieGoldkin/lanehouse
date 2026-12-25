@@ -100,7 +100,7 @@ export type Ask<R, Res> = Pending<R, Res> & ({
   fromSubagent: boolean;
   row: ChatEntryApproval;
   toolUseID: string;
-  programInput?: true;
+  programInput?: { itemId: string; nativeTurnId?: string; command?: string | null; sessionId?: string };
 });
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
@@ -1152,7 +1152,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         room.revision++;
         this.putStatus(room.binding.agentId, room.status, turn.id);
         if (ask.entryId) {
-          if (ask.kind === "approval") room.timeline.approval(ask.entryId, ask.row, turn.id);
+          if (ask.kind === "approval") room.timeline.approval(ask.entryId, ask.row, turn.id,
+            ask.programInput && { at: ask.askedAt });
           else room.timeline.ask(ask.entryId, { requestId: ask.id, state: "pending", items: questionItems(ask.input) }, turn.id);
         }
         return true;
@@ -1209,7 +1210,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     ask.unbind();
     if (ask.kind === "approval") {
       if (ask.entryId && (state === "allowed" || state === "denied" || state === "cancelled")) {
-        room.timeline.approval(ask.entryId, { ...ask.row, state }, ask.turnId);
+        room.timeline.approval(ask.entryId, { ...ask.row, state }, ask.turnId,
+          ask.programInput && { at: ask.askedAt, decisionOnly: true });
       }
     } else if (ask.entryId && (state === "answered" || state === "declined" || state === "cancelled")) {
       room.timeline.ask(ask.entryId, { requestId: ask.id, state, items }, ask.turnId);

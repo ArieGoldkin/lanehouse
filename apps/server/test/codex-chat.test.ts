@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { projectChats } from "../../web/src/chats/model.ts";
 import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
@@ -891,6 +891,8 @@ const stdinRequest = { kind: "writeStdin", environmentId: "local", approvalId: "
   command: "write_stdin --session-id 68296 'exit\n'", commandActions: [{ type: "unknown", command: "write_stdin" }],
   availableDecisions: ["accept", "decline", "cancel"] };
 const writePath = { access: "write", path: { type: "path", path: "/sample/out" } };
+const runningItem = { type: "commandExecution", id: "exec-review", command: wrapped,
+  commandActions: [{ command: script }], status: "inProgress", processId: "68296" };
 
 test("a different folder and every extra grant are reviewed before plain accept", async () => {
   const { target, chats, view } = await running(fixture([{ request: { ...commandRequest, cwd: "/sample/work",
@@ -923,9 +925,19 @@ test("the chat folder, null options and empty extra permissions keep the ordinar
   expect(card).not.toHaveProperty("summary.permissions");
 });
 
+test("a working folder with parent traversal stays visible even when it resolves to the chat folder", async () => {
+  const cwd = root + "/../" + basename(root);
+  const { view } = await running(fixture([{ request: { ...commandRequest, cwd } }]));
+  const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
+  expect(card).toMatchObject({ reviewable: true, summary: { cwd } });
+});
+
 const mixedScript = "echo \"it's\" 'a $HOME test'\n" + marker + "\n";
 const mixedWrapper = "/bin/zsh -c \"echo \\\"it's\\\" 'a \"'$HOME test'\"'\n" + marker + "\n\"";
 const earlierMarker = "echo a\n" + marker + "\necho b\n";
+const continuedMarker = "printf 'sample\\" + "\n'\n" + marker + "\n";
+const continuedWrapper = "/bin/sh -c '" + continuedMarker.replaceAll("'", "'\\''") + "'";
+const openQuoteMarker = 'printf "sample\n' + marker + "\n";
 test.each([
   ["verified mixed quoting", mixedWrapper, mixedScript, mixedScript.slice(0, mixedScript.lastIndexOf(marker))],
   ["verified bash", wrapped.replace("/bin/zsh", "/bin/bash"), script, "printf sample\n"],
@@ -937,6 +949,8 @@ test.each([
   ["active expansion", '/bin/sh -c "printf $USER"', "printf $USER", '/bin/sh -c "printf $USER"'],
   ["marker-like raw text", script, script, script],
   ["marker inside a here-document", "/bin/sh -c 'cat <<EOF\n" + marker + "\n'", "cat <<EOF\n" + marker + "\n", "cat <<EOF\n" + marker + "\n"],
+  ["marker after a quoted backslash-newline", continuedWrapper, continuedMarker, continuedMarker],
+  ["marker inside an open quote", "/bin/sh -c '" + openQuoteMarker + "'", openQuoteMarker, openQuoteMarker],
 ])("approval command preserves the actual script for %s", async (_, command, action, expected) => {
   const { view } = await running(fixture([{ request: { ...commandRequest, command, commandActions: [{ command: action }] } }]));
   const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
@@ -964,6 +978,14 @@ test.each([
   ["scan depth", { additionalPermissions: { fileSystem: { globScanMaxDepth: 2 } } }, "extra_permissions"],
   ["future permission", { additionalPermissions: { network: { enabled: true, extra: true } } }, "extra_permissions"],
   ["disagreement", { additionalPermissions: { fileSystem: { write: ["/sample/other"], entries: [writePath] } } }, "extra_permissions"],
+  ["a parent component in a legacy grant", { additionalPermissions: { fileSystem: {
+    write: ["/sample/in/../.."],
+  } } }, "extra_permissions"],
+  ["a parent component in a typed grant", { additionalPermissions: { fileSystem: {
+    entries: [{ access: "read", path: { type: "path", path: "/sample/../out" } }],
+  } } }, "extra_permissions"],
+  ["an object as reason", { reason: { detail: "read or write" } }, "unsupported_input"],
+  ["an object as approval ID", { approvalId: { value: "request-1" } }, "unsupported_input"],
   ["unshowable field", { futureOption: "x".repeat(513) }, "unknown_field"],
   ["unknown program", stdinRequest, "stdin_program"],
 ])("a request with %s has no Allow, including through a direct decision", async (_, fields, cause) => {
@@ -984,12 +1006,97 @@ test.each([
 test.each([
   ["a different session", { ...stdinRequest, command: "write_stdin --session-id 72345 'exit\n'" }, "stdin_program"],
   ["an unparseable input", { ...stdinRequest, command: "write_stdin --session-id 68296 \"$INPUT\"" }, "stdin_input"],
+  ["multiple bare words", { ...stdinRequest, command: "write_stdin --session-id 68296 y no" }, "stdin_input"],
+  ["a bare shell expression", { ...stdinRequest, command: "write_stdin --session-id 68296 y;no" }, "stdin_input"],
 ])("a known launch is deny-only for %s", async (_, request, cause) => {
   const item = { type: "commandExecution", id: "exec-review", command: wrapped, commandActions: [{ command: script }],
     status: "inProgress", processId: "68296" };
   const { view } = await running(fixture([{ item, request }]));
   const card = (await until(view, (shown) => !!shown.approvals?.length)).approvals![0]!;
   expect(card).toMatchObject({ tool: "Program input", reviewable: false, cause, actions: ["deny"] });
+});
+
+test.each([
+  ["one bare word", "y", "y"],
+  ["a quote and trailing spaces", "\"it's ok   \"", "it's ok   "],
+  ["Ctrl-C", "'\x03'", "\x03"],
+])("the recorded %s input is shown whole and can be allowed", async (_, literal, expected) => {
+  const { target, chats, view } = await running(fixture([{ item: runningItem, request: { ...stdinRequest,
+    command: "write_stdin --session-id 68296 " + literal } }]));
+  const shown = await until(view, (value) => !!value.approvals?.length);
+  const card = shown.approvals![0]!;
+  expect(card).toMatchObject({ tool: "Program input", reviewable: true, summary: { command: JSON.stringify(expected) } });
+  expect(await chats.decide({ ...target, generation: shown.generation, requestId: card.id, revision: card.revision,
+    decision: "allow_once" })).toMatchObject({ status: "applied" });
+  await until(view, (value) => value.turn?.outcome === "completed");
+  expect(fakeRecords(join(dir, "fake-state.json"), "approval-decision")).toEqual([{ id: "fixture-1", result: { decision: "accept" } }]);
+});
+
+test("a known launch that exceeds the review limit is deny-only with the size explanation", async () => {
+  const { view } = await running(fixture([{ item: { ...runningItem, command: "a".repeat(4200) }, request: stdinRequest }]));
+  const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
+  expect(card).toMatchObject({ reviewable: false, cause: "too_large", actions: ["deny"] });
+});
+
+test.each([undefined, "nested-1"])("launch metadata survives an accepted command callback with approval ID %j", async (approvalId) => {
+  const { target, chats, view } = await running(fixture([
+    { item: runningItem, request: { ...commandRequest, approvalId, command: "printf another" } },
+    { request: { ...stdinRequest, command: "write_stdin --session-id 72345 'exit\n'" } },
+    { request: { ...stdinRequest, approvalId: "input-correct" } },
+  ]));
+  const current = async (previous?: string) => (await until(view, (value) =>
+    !!value.approvals?.some(({ id }) => id !== previous))).approvals![0]!;
+  const decide = (card: Awaited<ReturnType<typeof current>>, decision: "allow_once" | "deny") =>
+    chats.decide({ ...target, generation: view().generation, requestId: card.id, revision: card.revision, decision });
+  const nested = await current();
+  expect(await decide(nested, "allow_once")).toMatchObject({ status: "applied" });
+  const wrong = await current(nested.id);
+  expect(wrong).toMatchObject({ reviewable: false, cause: "stdin_program", actions: ["deny"] });
+  expect(await decide(wrong, "deny")).toMatchObject({ status: "applied" });
+  expect(await current(wrong.id)).toMatchObject({ reviewable: true, summary: { runningProgram: "printf sample\n" } });
+});
+
+test("a repeated event for the same running command and session does not stale an open input card", async () => {
+  const { target, chats, view } = await running(fixture([{ item: runningItem, request: stdinRequest, replacement: runningItem }]));
+  const shown = await until(view, (value) => !!value.approvals?.length);
+  const card = shown.approvals![0]!;
+  expect(await chats.decide({ ...target, generation: shown.generation, requestId: card.id, revision: card.revision,
+    decision: "allow_once" })).toMatchObject({ status: "applied" });
+});
+
+test.each(["live", "reopened"])("allowed and denied %s input rows are finished and show their shortened input", async (display) => {
+  const long = "a".repeat(500);
+  const summary = '"' + long.slice(0, 399);
+  const { target, chats, view, driver } = await running(fixture([
+    { item: runningItem, request: { ...stdinRequest, command: "write_stdin --session-id 68296 '" + long + "'" } },
+    { request: { ...stdinRequest, approvalId: "input-2" } },
+    { request: { ...stdinRequest, approvalId: "input-3" } },
+  ]));
+  const read = async (previous?: string) => (await until(view, (value) =>
+    !!value.approvals?.some(({ id }) => id !== previous))).approvals![0]!;
+  const decide = (card: Awaited<ReturnType<typeof read>>, decision: "allow_once" | "deny") =>
+    chats.decide({ ...target, generation: view().generation, requestId: card.id, revision: card.revision, decision });
+  const allow = await read();
+  expect(await decide(allow, "allow_once")).toMatchObject({ status: "applied" });
+  const deny = await read(allow.id);
+  expect(await decide(deny, "deny")).toMatchObject({ status: "applied" });
+  const last = await read(deny.id);
+  const expected = [
+    { id: allow.entryId, streaming: false, approval: { state: "allowed", summary, shortened: true }, tool: { status: "succeeded" } },
+    { id: deny.entryId, streaming: false, approval: { state: "denied", summary: '"exit\\n"' }, tool: { status: "failed" } },
+  ];
+  const inputRows = (shown: ReturnType<typeof view>) => shown.entries.filter(({ id }) => id === allow.entryId || id === deny.entryId);
+  if (display === "live") expect(inputRows(view())).toMatchObject(expected);
+  expect(await decide(last, "deny")).toMatchObject({ status: "applied" });
+  await until(view, (value) => value.turn?.outcome === "completed");
+  if (display === "live") {
+    expect(inputRows(view())).toMatchObject(expected);
+    return;
+  }
+  await chats.close();
+  const reopened = driver();
+  const history = await until(() => reopened.view({ ...target, watchId: "reopen-input" }), (value) => value.state === "ready");
+  expect(inputRows(history)).toMatchObject(expected);
 });
 
 test("an input approval cannot authorize a replacement launch with the same item and command", async () => {
@@ -1052,4 +1159,38 @@ test.each([
   const { view } = await running(fixture([{ item, method, request }]));
   const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
   expect(card).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
+});
+
+test("reopening and paging a split turn shows every recorded input decision once", async () => {
+  const { target, chats, view, driver } = await running("First turn");
+  const firstTurn = (await until(view, (shown) => shown.turn?.outcome === "completed")).turn!.id;
+  const replies = Array.from({ length: 98 }, (_, index) => ({ item: {
+    type: "agentMessage", id: "line-" + index, text: "Sample reply " + index, completedAtMs: 2,
+  } }));
+  store.write(() => chats.reserve({ ...target, generation: view().generation, effort: "default",
+    text: fixture([{ item: runningItem, request: stdinRequest }, { request: { ...stdinRequest, approvalId: "input-2" } }, ...replies]) },
+  crypto.randomUUID())).dispatch?.();
+  const saved: string[] = [];
+  for (let index = 0; index < 2; index++) {
+    const shown = await until(view, (value) => !!value.approvals?.length && !saved.includes(value.approvals[0]!.entryId!));
+    const card = shown.approvals![0]!;
+    saved.push(card.entryId!);
+    expect(await chats.decide({ ...target, generation: shown.generation, requestId: card.id, revision: card.revision,
+      decision: "allow_once" })).toMatchObject({ status: "applied" });
+  }
+  await until(view, (shown) => shown.turn?.outcome === "completed" && shown.turn.id !== firstTurn);
+  await chats.close();
+  const reopened = driver();
+  const watch = { ...target, watchId: "split-input-history" };
+  const history = await until(() => reopened.view(watch), (shown) => shown.state === "ready");
+  const ids = history.entries.map(({ id }) => id);
+  expect(ids).toContain(saved[1]);
+  expect(ids).not.toContain(saved[0]);
+  for (let before = history.history?.before, page = 0; before && page < 4; page++) {
+    const older = await reopened.historyPage({ ...watch, before });
+    expect(older?.gap).toBe(false);
+    ids.unshift(...older!.entries.map(({ id }) => id));
+    before = older?.history.before;
+  }
+  expect(ids.filter((id) => saved.includes(id))).toEqual(saved);
 });

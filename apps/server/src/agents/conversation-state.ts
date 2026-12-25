@@ -3,6 +3,10 @@ import type { ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, SentEff
 
 export type BindingStopReason = "conversation_reset" | "workspace_changed" | "session_changed";
 export type ApprovalOutcome = "pending" | "allowed" | "denied" | "cancelled";
+export type ProgramInputResult = {
+  id: string; at: string; summary?: string; shortened?: true; state: "allowed" | "denied";
+};
+const inputResultPrefix = (turnId: string) => `input-result:${JSON.stringify(turnId)}`;
 export type SavedQuestion = ChatQuestionRequest & {
   agentId: string;
   nativeId: string;
@@ -204,6 +208,27 @@ export class ConversationState {
        WHERE agent_id = ? AND native_id = ? AND tool_use_id IN (SELECT value FROM json_each(?))`,
     ).all(binding.agentId, binding.nativeId, JSON.stringify(toolUseIds));
     return new Map(rows.map(({ id, outcome }) => [id, outcome]));
+  }
+
+  // Stdin has no separate provider history item. Save its bounded row preview under a distinct key in the
+  // existing approval table. Older readers only look up their own tool IDs.
+  saveProgramInput(binding: Binding, turnId: string, result: ProgramInputResult) {
+    const { state, ...preview } = result;
+    this.db.run("INSERT INTO protocol_tool_approvals VALUES (?, ?, ?, ?)",
+      [binding.agentId, binding.nativeId, `${inputResultPrefix(turnId)}:${JSON.stringify(preview)}`, state]);
+  }
+
+  programInputs(binding: Binding, turnIds: string[]) {
+    const prefixes = Object.fromEntries(turnIds.map((id) => [id, inputResultPrefix(id)]));
+    const rows = this.db.query<{ turnId: string; preview: string; state: ProgramInputResult["state"] }, [string, string, string]>(`
+      SELECT turns.key AS turnId, substr(tool_use_id, length(turns.value) + 2) AS preview, outcome AS state
+      FROM json_each(?) AS turns JOIN protocol_tool_approvals
+        ON tool_use_id >= turns.value || ':' AND tool_use_id < turns.value || ';'
+      WHERE agent_id = ? AND native_id = ? ORDER BY protocol_tool_approvals.rowid
+    `).all(JSON.stringify(prefixes), binding.agentId, binding.nativeId);
+    return Map.groupBy(rows.map(({ turnId, preview, state }) => ({
+      ...JSON.parse(preview) as Omit<ProgramInputResult, "state">, turnId, state,
+    })), ({ turnId }) => turnId);
   }
 
   // Replaces the chat's whole queue (ten messages at most), so its rows are always exactly the queue.

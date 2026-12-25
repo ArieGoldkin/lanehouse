@@ -3,7 +3,7 @@ import * as v from "valibot";
 import type { ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
-import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
+import type { ApprovalOutcome, Binding, CurrentBinding, ProgramInputResult } from "../conversation-state.ts";
 import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
@@ -62,14 +62,13 @@ export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text
 type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
-const inputRecipients = new WeakMap<Ask, { itemId: string; program: RunningProgram }>();
 
 function rememberProgram(runtime: CodexRuntime, itemId: string, command: unknown, processId?: unknown) {
   runtime.programs.delete(itemId);
-  if (typeof command !== "string" || !command.trim() || command.length > 4096) return;
+  if (typeof command !== "string" || !command.trim()) return;
   if (runtime.programs.size >= 64) runtime.programs.delete(runtime.programs.keys().next().value!);
   const sessionId = typeof processId === "string" && /^\d+$/u.test(processId) ? processId : undefined;
-  runtime.programs.set(itemId, { command, sessionId });
+  runtime.programs.set(itemId, { command: command.length <= 4096 ? command : null, sessionId });
 }
 
 function codexWindowKind(minutes: unknown): ChatUsageLimit["kind"] {
@@ -111,17 +110,30 @@ export function diffSide(diff: string, side: "-" | "+") {
 // A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
 // oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
-function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page: string | null, after = -1,
-  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string> }) {
+type SavedDecisions = {
+  approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>;
+  interrupted(ids: string[]): ReadonlySet<string>;
+  programInputs(turns: string[]): ReadonlyMap<string, ProgramInputResult[]>;
+  olderTurn(cursor: string): Promise<unknown>;
+};
+
+async function replayPage(replay: CodexTimeline, listed: Record<string, unknown>,
+  [page, after, beforeInput = 0]: [string | null, number, number?], saved?: SavedDecisions) {
   const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
-  const more = typeof listed.nextCursor === "string" ? 1 : 0;
+  const cursor = typeof listed.nextCursor === "string" ? listed.nextCursor : undefined;
   const { timeline } = replay;
   const outcomes = saved?.approvals(items.map(({ item }) => record(item).id).filter((id): id is string => typeof id === "string"));
-  const stopped = saved?.interrupted(items.map(({ turnId }) => turnId).filter((id): id is string => typeof id === "string"));
+  const turns = [...new Set(items.map(({ turnId }) => turnId).filter((id): id is string => typeof id === "string"))];
+  const stopped = saved?.interrupted(turns);
+  const inputs = saved?.programInputs(turns);
+  const oldest = items.at(-1)?.turnId;
+  // Input rows follow their turn's first native item. At a page boundary, look back one item to avoid duplicates.
+  const olderTurn = cursor && typeof oldest === "string" && inputs?.has(oldest) ? await saved?.olderTurn(cursor) : undefined;
   let count = 0;
-  for (let index = items.length - 1; index > after; index--) {
+  for (let index = items.length - 1; index > after || (index === after && beforeInput > 0); index--) {
     const entry = items[index]!;
-    timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
+    const offset = items.length - 1 - index + Number(!!cursor);
+    timeline.historySource = { offset, uuid: JSON.stringify([page, index]) };
     const item = record(entry.item);
     const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
     const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
@@ -131,6 +143,16 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
       const id = toolEntryId(String(item.id));
       const tool = timeline.rows.find((row) => row.id === id)?.tool;
       if (tool) timeline.approval(id, { tool: tool.name, state: "denied", summary: tool.inputSummary }, turnId);
+    }
+    const previous = index + 1 < items.length ? items[index + 1]!.turnId : cursor ? olderTurn ?? oldest : undefined;
+    if (turnId && previous !== turnId) {
+      for (const [position, input] of (inputs?.get(turnId) ?? []).entries()) {
+        const slot = position + 1;
+        if (index === after && slot >= beforeInput) break;
+        timeline.historySource = { offset: offset + slot, uuid: JSON.stringify([page, index, slot]) };
+        timeline.approval(input.id, { tool: "Program input", state: input.state, summary: input.summary, shortened: input.shortened },
+          turnId, { at: input.at, decisionOnly: true });
+      }
     }
     count++;
   }
@@ -186,7 +208,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
-        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd), listed, null, -1, this.savedDecisions(room.binding)) > 0;
+        timeline.hasSavedHistory = await replayPage(new CodexTimeline(timeline, cwd), listed,
+          [null, -1], this.savedDecisions(room.binding, runtime.server)) > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -204,10 +227,16 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
   }
 
-  private savedDecisions(binding: Binding) {
+  private savedDecisions(binding: Binding, server: AppServer): SavedDecisions {
     return {
       approvals: (ids: string[]) => this.store.conversations.approvals(binding, ids),
       interrupted: (ids: string[]) => this.store.conversations.interruptedTurns(binding.agentId, ids),
+      programInputs: (turns) => this.store.conversations.programInputs(binding, turns),
+      olderTurn: async (cursor) => {
+        const page = record(await server.request("thread/items/list", { threadId: binding.nativeId, cursor,
+          sortDirection: "desc", limit: 1 }, REQUEST_MS).catch(() => undefined));
+        return Array.isArray(page.data) ? record(page.data[0]).turnId : undefined;
+      },
     };
   }
 
@@ -240,18 +269,19 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     let anchor: unknown;
     try { anchor = cut.at && "uuid" in cut.at ? JSON.parse(cut.at.uuid) : undefined; } catch {}
     if (!runtime?.threadId || runtime.closing || !Array.isArray(anchor)) return;
-    const [page, index] = anchor as [unknown, unknown];
-    if ((page !== null && typeof page !== "string") || typeof index !== "number") return;
+    const [page, index, beforeInput] = anchor as [unknown, unknown, unknown];
+    if ((page !== null && typeof page !== "string") || typeof index !== "number" ||
+        (beforeInput !== undefined && typeof beforeInput !== "number")) return;
     const list = (cursor: string | null) => runtime.server.request("thread/items/list", { threadId: binding.nativeId,
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
     const replay = new CodexTimeline(timeline, cwd);
     const listed = await list(page);
-    const saved = this.savedDecisions(binding);
+    const saved = this.savedDecisions(binding, runtime.server);
     let outputPage = page;
-    if (!replayPage(replay, listed, page, index, saved) && typeof listed.nextCursor === "string") {
+    if (!await replayPage(replay, listed, [page, index, beforeInput], saved) && typeof listed.nextCursor === "string") {
       outputPage = listed.nextCursor;
-      replayPage(replay, await list(outputPage), outputPage, -1, saved);
+      await replayPage(replay, await list(outputPage), [outputPage, -1], saved);
     }
     if (outputPage) {
       for (const row of timeline.rows) {
@@ -274,7 +304,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       const listed = record(await server.request("thread/items/list",
         { threadId: binding.nativeId, sortDirection: "desc", limit: PEEK_ITEMS }, REQUEST_MS));
       const timeline = new Timeline(this.clock.now);
-      replayPage(new CodexTimeline(timeline, cwd), listed, null);
+      await replayPage(new CodexTimeline(timeline, cwd), listed, [null, -1]);
       if (!await this.verifyWorkspace(cwd)) return unavailable;
       return { state: "ready", reply: timeline.latestReply };
     } catch {
@@ -378,12 +408,23 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (!room || !ask) return reject("STALE_REQUEST");
     const outcome = target.decision === "allow_once" ? "allowed" : "denied";
     if (target.reason !== undefined || (outcome === "allowed" && !ask.body.reviewable)) return reject("INVALID_COMMAND");
-    const recipient = inputRecipients.get(ask);
-    if (outcome === "allowed" && recipient && ask.runtime.programs.get(recipient.itemId) !== recipient.program) {
+    const recipient = ask.programInput;
+    const current = recipient && ask.runtime.programs.get(recipient.itemId);
+    if (outcome === "allowed" && recipient &&
+        (!current || current.command !== recipient.command || current.sessionId !== recipient.sessionId)) {
       return reject("STALE_REQUEST");
     }
     try {
-      if (!this.store.write(() => this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome))) {
+      if (!this.store.write(() => {
+        const saved = this.store.conversations;
+        if (!saved.settleApproval(room.binding, ask.toolUseID, outcome)) return false;
+        if (recipient?.nativeTurnId && ask.entryId) {
+          const { summary, shortened } = ask.row;
+          saved.saveProgramInput(room.binding, recipient.nativeTurnId,
+            { id: ask.entryId, at: ask.askedAt, summary, shortened, state: outcome });
+        }
+        return true;
+      })) {
         return reject("STALE_REQUEST");
       }
     } catch {
@@ -456,8 +497,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (method === COMMAND_APPROVAL) {
       const details = commandDetails(event, runtime.cwd, program);
       cause = details.cause;
+      input = { command: details.command };
       if (!cause) {
-        input = { command: details.command };
         ({ body: review, file } = approvalReview("Bash", input, {}));
         review = review.reviewable && review.summary.kind === "command"
           ? { ...review, tool, summary: { ...review.summary, ...details.scope } } : { ...review, tool };
@@ -484,18 +525,19 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     });
     if (!body) return { decision: "decline" };
     const answer = Promise.withResolvers<CodexAnswer>();
+    const nativeTurnId = runtime.codexTurn ?? (typeof event.turnId === "string" ? event.turnId : undefined);
     const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve,
-      ...(stdin && { programInput: true }),
-      unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, stdin ? {} : input, "pending"), requestId: identity.id },
+      ...(stdin && { programInput: { itemId, nativeTurnId, ...program } }),
+      unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
       file: body.reviewable ? file : undefined };
-    if (program) inputRecipients.set(ask, { itemId, program });
     if (this.hold(room, ask, turn, new AbortController().signal) !== "held") {
       room.timeline.refuseTool(identity.entryId!, APPROVAL_REFUSAL.unrecorded);
       return { decision: "decline" };
     }
     runtime.requests.set(String(requestId), ask.id);
     const result = await answer.promise.finally(() => runtime.requests.delete(String(requestId)));
-    if ("decision" in result && result.decision === "accept" && method === COMMAND_APPROVAL && !stdin) {
+    if ("decision" in result && result.decision === "accept" && method === COMMAND_APPROVAL && !stdin &&
+        !hasApprovalId && !runtime.programs.has(itemId)) {
       rememberProgram(runtime, itemId, input.command);
     }
     return { decision: "decision" in result ? result.decision : "decline" };

@@ -33,6 +33,8 @@ const icon = computed(() => failure.value ? outcomeMark[failure.value.kind] : ru
 const canReadOutput = computed(() => !!(props.entry.tool?.omittedLines || props.entry.tool?.partial));
 const hasDetails = computed(() => !!(props.entry.text || props.entry.tool?.command || props.entry.tool?.output || canReadOutput.value));
 const toolName = computed(() => props.entry.approval?.tool ?? props.entry.tool?.name);
+const inputDecision = computed(() => toolName.value === "Program input" &&
+  (approvalState.value === "allowed" || approvalState.value === "denied"));
 const isAgentTool = computed(() => toolName.value === "Agent" || toolName.value === "Task");
 const agentSummary = computed(() => props.entry.approval ? props.entry.approval.summary : props.entry.tool?.inputSummary);
 const title = computed(() => props.entry.tool?.description
@@ -74,7 +76,7 @@ function toggle(event: MouseEvent) {
         <span v-if="failure" class="step-reason">{{ failure.reason }}</span>
       </span>
       <span v-if="approvalState" class="tool-status" :data-approval-state="approvalState">{{ approvalStatus[approvalState] }}{{ entry.approval?.automatic ? " · reviewed automatically" : "" }}</span>
-      <span v-if="entry.tool && (running || entry.tool.status !== 'running') && !(describedFailure && entry.tool.status === 'failed')" class="tool-status"
+      <span v-if="entry.tool && !inputDecision && (running || entry.tool.status !== 'running') && !(describedFailure && entry.tool.status === 'failed')" class="tool-status"
         :class="{ 'sr-only': !entry.approval && !isAgentTool && !subagent }"
         :data-tool-status="entry.tool.status">{{ toolStatus[entry.tool.status] }}</span>
       <time v-if="entry.at" :datetime="entry.at" :title="timeLabel"
