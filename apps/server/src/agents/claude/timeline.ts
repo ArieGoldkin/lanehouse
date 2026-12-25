@@ -4,7 +4,7 @@ import { isAbsolute, relative } from "node:path";
 import { safeParse } from "valibot";
 import {
   CHAT_ACTIVITY_TOOL_UNITS, CHAT_PEEK_REPLY_UNITS, COMMAND_NAME, IdSchema, TimestampSchema, type ChatEntry, type ChatEntryQuestion,
-  type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
+  type ChatCompaction, type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
 } from "../../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../../lanes/report-prompt.ts";
 import { isWithinWorkspace } from "../../workspace.ts";
@@ -12,7 +12,8 @@ import type { ApprovalOutcome, Binding } from "../conversation-state.ts";
 import {
   APPROVAL_REFUSAL, TOOL_DECLINED, agentToolDescription, approvalExcerpt, approvalRow, approvalToolName, isAgentTool, isReviewableApprovalTool,
 } from "./approvals.ts";
-import type { ClaudePort } from "./port.ts";
+import type { ClaudePort, HistoryRange } from "./port.ts";
+import type { DisplayMessage } from "./compact-history.ts";
 import type { SavedStepOutput } from "../chat-core.ts";
 
 const MAX_MESSAGES = 500;
@@ -350,6 +351,14 @@ export class Timeline {
 
   wakeNotice(id: string, text: string, turnId: string | undefined, at = this.timestamp()) {
     this.put({ id, role: "notice", text, turnId, at, streaming: false });
+  }
+
+  compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp(), olderReadable = false) {
+    if (typeof nativeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(nativeId)) return;
+    const id = "compact:" + nativeId;
+    if (this.entries.has(id)) return;
+    const text = olderReadable ? "Conversation compacted · older messages stay readable here" : "Conversation compacted";
+    this.put({ id, role: "notice", text, compaction, turnId, at, streaming: false });
   }
 
   wakeAlias(key: string, id?: string) {
@@ -695,7 +704,8 @@ export async function readHistory(
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>,
   approvals?: ApprovalHistory, plainStop?: (turnId: string) => boolean,
 ) {
-  const saved = await readSavedMessages(port, binding, cwd);
+  const info = await locateHistory(port, binding, cwd);
+  const saved = info ? await displayMessages(port, binding.nativeId, cwd, info.cwd!) : "missing";
   const messages = Array.isArray(saved) ? saved : [];
   const start = Math.max(0, messages.length - MAX_MESSAGES);
   const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals, undefined, plainStop, cwd);
@@ -714,6 +724,14 @@ export async function readHistory(
   const head = messages.at(-1);
   if (head) timeline.historyHead = { offset: messages.length - 1, uuid: head.uuid };
   return timeline;
+}
+
+export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, range?: HistoryRange, allowSdkFallback = true) {
+  const compacted = await port.history.compacted?.(id, await realpath(savedCwd));
+  if (!compacted) return allowSdkFallback ? port.history.messages(id, cwd, range) : [];
+  if (!range) return compacted;
+  const start = range.offset ?? 0;
+  return compacted.slice(start, range.limit === undefined ? undefined : start + range.limit);
 }
 
 async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string, maxBytes = Infinity) {
@@ -735,8 +753,8 @@ export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: s
 export async function readStepResult(port: ClaudePort, binding: Binding, cwd: string,
   toolUseId: string): Promise<SavedStepOutput | undefined> {
   const info = await locateHistory(port, binding, cwd);
-  if (!info?.cwd || !info.fileSize || info.fileSize > PEEK_HISTORY_FILE_BYTES) return;
-  const messages = await port.history.messages(binding.nativeId, cwd);
+  if (!info?.cwd || !info.fileSize) return;
+  const messages = await displayMessages(port, binding.nativeId, cwd, info.cwd, undefined, info.fileSize <= PEEK_HISTORY_FILE_BYTES);
   let toolName: string | undefined;
   for (const item of messages) {
     if (!belongsToHistory(item, binding.nativeId)) continue;
@@ -810,7 +828,7 @@ function interruptMarker(text: string) {
 }
 
 export function projectHistory(
-  messages: SessionMessage[], start: number, binding: Binding, now: () => number,
+  messages: DisplayMessage[], start: number, binding: Binding, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
   wakeAlias?: (key: string) => string | undefined, plainStop?: (turnId: string) => boolean, cwd?: string,
 ) {
@@ -846,7 +864,10 @@ export function projectHistory(
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);
-    if (item.type === "user") {
+    if (item.type === "system" && item.compaction) {
+      timeline.historySource = source;
+      timeline.compact(item.uuid, item.compaction, historyTurn, at, item.olderReadable);
+    } else if (item.type === "user") {
       timeline.results(message.content, record(item));
       const text = textContent(message.content);
       const origin = wakeOrigin(item);

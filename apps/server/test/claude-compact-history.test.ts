@@ -1,0 +1,186 @@
+import { expect, spyOn, test } from "bun:test";
+import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
+import { appendFile, mkdir, mkdtemp, open, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InstalledClaude } from "../src/agents/claude/sdk.ts";
+import { ClaudeProcesses } from "../src/agents/claude/process.ts";
+
+function transcript(partial = true) {
+  const sessionId = crypto.randomUUID();
+  const timestamp = "2026-05-10T12:00:00.000Z";
+  const base = { sessionId, timestamp, isSidechain: false };
+  const message = (type: "user" | "assistant", text: string, parentUuid: string | null) => {
+    const uuid = crypto.randomUUID();
+    return { ...base, type, uuid, parentUuid, message: { id: uuid, role: type, content: [{ type: "text", text }] } };
+  };
+  const start = message("user", "Earlier prompt", null);
+  const reply = message("assistant", "Earlier reply", start.uuid);
+  const kept = message("user", "Preserved prompt", reply.uuid);
+  const before = message("assistant", "Preserved reply", kept.uuid);
+  const uuid = crypto.randomUUID();
+  const boundary = { ...base, type: "system", subtype: "compact_boundary", uuid, parentUuid: null,
+    logicalParentUuid: before.uuid, level: "info", content: "Provider metadata",
+    compactMetadata: { trigger: "auto", preTokens: 768002, postTokens: 126497, cumulativeDroppedTokens: 641505,
+      durationMs: 147, precomputed: true, ...(partial && {
+        preservedSegment: { headUuid: kept.uuid, anchorUuid: uuid, tailUuid: before.uuid },
+        preservedMessages: { anchorUuid: uuid, uuids: [kept.uuid, before.uuid], allUuids: [kept.uuid, before.uuid] },
+      }) } };
+  const attachment = { ...base, type: "attachment", uuid: crypto.randomUUID(), parentUuid: uuid,
+    attachment: { type: "compact" } };
+  const after = message("user", "Later prompt", attachment.uuid);
+  const end = message("assistant", "Later reply", after.uuid);
+  return { sessionId, start, reply, kept, before, boundary, attachment, after, end,
+    records: [start, reply, kept, before, boundary, attachment, after, end] };
+}
+
+function sessionStore(entries: SessionStoreEntry[]) {
+  return { append: async () => { throw new Error("A history read cannot write a transcript"); }, load: async () => entries };
+}
+
+test.each([true, false])("installed SDK omits the pre-compaction conversation (preserved segment %s)", async (partial) => {
+  const { sessionId, start, reply, kept, before, boundary, after, end, records } = transcript(partial);
+  const options = { dir: import.meta.dir, sessionStore: sessionStore(records) };
+  const plain = await getSessionMessages(sessionId, options);
+  expect(plain.map(({ uuid }) => uuid)).toEqual(partial ? [kept.uuid, before.uuid, after.uuid, end.uuid] : [after.uuid, end.uuid]);
+  expect(plain.some(({ uuid }) => uuid === start.uuid || uuid === reply.uuid)).toBe(false);
+  const withSystem = await getSessionMessages(sessionId, { ...options, includeSystemMessages: true });
+  const projected = withSystem.find(({ uuid }) => uuid === boundary.uuid);
+  expect(projected).toBeDefined();
+  expect(projected).not.toHaveProperty("subtype");
+  expect(projected).not.toHaveProperty("compactMetadata");
+});
+
+async function withTranscript(id: string, records: SessionStoreEntry[],
+  run: (port: InstalledClaude, cwd: string, path: string) => Promise<void>) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-compaction-")));
+  try {
+    const cwd = join(dir, "workspace");
+    const config = join(dir, "agent-data");
+    const folder = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/gu, "-"));
+    await mkdir(cwd, { mode: 0o700 });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const path = join(folder, id + ".jsonl");
+    await writeFile(path, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    const port = new InstalledClaude(new ClaudeProcesses(dir), { environment: { CLAUDE_CONFIG_DIR: config } });
+    await run(port, cwd, path);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test.each([true, false])("cold history restores order and counts across a compaction (preserved segment %s)", async (partial) => {
+  const { sessionId, start, reply, kept, before, boundary, attachment, after, end, records } = transcript(partial);
+  // The logical parent isn't necessarily the line immediately above the boundary.
+  records.splice(4, 0, ...Array.from({ length: 10 }, () => ({ ...attachment, uuid: crypto.randomUUID(),
+    parentUuid: before.uuid, attachment: { type: "example", value: "é".repeat(4096) } })));
+  await withTranscript(sessionId, records, async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid, after.uuid, end.uuid]);
+    expect(history?.[4]).toMatchObject({ type: "system", olderReadable: true, compaction: { beforeTokens: 768002, afterTokens: 126497 } });
+    expect(await port.history.compacted?.(sessionId, cwd)).toBe(history);
+  });
+});
+
+test.each(["attachment", "meta"])("a last saved boundary appears after its non-displayed %s parent", async (kind) => {
+  const { sessionId, start, reply, kept, before, boundary, attachment, records } = transcript();
+  const internal = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid,
+    ...(kind === "meta" && { type: "user", isMeta: true, message: { role: "user", content: "Internal prompt" } }) };
+  boundary.logicalParentUuid = internal.uuid;
+  await withTranscript(sessionId, [...records.slice(0, 4), internal, boundary, attachment], async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid]);
+    expect(history?.at(-1)).toMatchObject({ olderReadable: true });
+  });
+});
+
+test("the provider's ordered preserved list can reconnect rows with a shared raw parent", async () => {
+  const { sessionId, start, reply, kept, before, boundary, after, end, records } = transcript();
+  before.parentUuid = reply.uuid;
+  const native = await getSessionMessages(sessionId, { dir: import.meta.dir, sessionStore: sessionStore(records) });
+  expect(native.map(({ uuid }) => uuid)).toEqual([kept.uuid, before.uuid, after.uuid, end.uuid]);
+  await withTranscript(sessionId, records, async (port, cwd) => {
+    const withOlder = await port.history.compacted?.(sessionId, cwd);
+    expect(withOlder?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid, after.uuid, end.uuid]);
+  });
+});
+
+test("repeated boundaries stay in native order across a long transcript", async () => {
+  const first = transcript();
+  const second = transcript();
+  const prepend = Array.from({ length: 10_380 }, () => ({ ...first.attachment,
+    uuid: crypto.randomUUID(), parentUuid: first.start.uuid, attachment: { type: "example" } }));
+  const again = second.records.map((entry) => ({ ...entry, sessionId: first.sessionId,
+    ...(entry.uuid === second.start.uuid && { parentUuid: first.end.uuid }) }));
+  const foreign = { ...second.boundary, uuid: crypto.randomUUID(), logicalParentUuid: first.end.uuid };
+  const side = { ...first.boundary, uuid: crypto.randomUUID(), logicalParentUuid: first.end.uuid, isSidechain: true };
+  await withTranscript(first.sessionId, [...prepend, ...first.records, foreign, side, ...again], async (port, cwd) => {
+    const history = await port.history.compacted?.(first.sessionId, cwd);
+    expect(history?.filter(({ compaction }) => !!compaction).map(({ uuid }) => uuid))
+      .toEqual([first.boundary.uuid, second.boundary.uuid]);
+    expect(history?.filter(({ type }) => type !== "system")).toHaveLength(12);
+    expect(history?.[0]?.uuid).toBe(first.start.uuid);
+    expect(history?.at(-1)?.uuid).toBe(second.end.uuid);
+  });
+});
+
+test("a transcript symlink cannot be used to extend saved history", async () => {
+  const { sessionId, records } = transcript();
+  await withTranscript(sessionId, records, async (port, cwd, path) => {
+    const other = join(cwd, "other.jsonl");
+    await writeFile(other, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    await rm(path);
+    await symlink(other, path);
+    expect(await port.history.compacted?.(sessionId, cwd)).toBeUndefined();
+  });
+});
+
+test.each(["append", "rewrite"] as const)("review F6: a transcript %s during reading", async (change) => {
+  const { sessionId, start, end, boundary, records } = transcript();
+  await withTranscript(sessionId, records, async (port, cwd, path) => {
+    const witness = await open(path);
+    const prototype: { stat(): Promise<Stats> } = Object.getPrototypeOf(witness);
+    await witness.close();
+    const uuid = crypto.randomUUID();
+    const added = { ...end, uuid, parentUuid: end.uuid, message: { ...end.message, id: uuid } };
+    const stat = prototype.stat;
+    let changed = false;
+    const spy = spyOn(prototype, "stat").mockImplementation(async function (this: typeof prototype) {
+      const result = await stat.call(this);
+      if (!changed) {
+        changed = true;
+        if (change === "append") await appendFile(path, JSON.stringify(added) + "\n");
+        else {
+          await writeFile(path, records.map((row) => JSON.stringify(row).replace("Earlier prompt", "Altered prompt")).join("\n") + "\n");
+          await utimes(path, 1, 1);
+        }
+      }
+      return result;
+    });
+    try {
+      const first = await port.history.compacted?.(sessionId, cwd);
+      expect(changed).toBe(true);
+      if (change === "rewrite") expect(first).toBeUndefined();
+      else {
+        expect(first?.[0]?.uuid).toBe(start.uuid);
+        expect(first?.some(({ uuid }) => uuid === boundary.uuid)).toBe(true);
+        expect(first?.at(-1)?.uuid).toBe(end.uuid);
+        expect((await port.history.compacted?.(sessionId, cwd))?.at(-1)?.uuid).toBe(added.uuid);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+test("review F7: one record just over 8 MiB keeps the older messages and boundary", async () => {
+  const { sessionId, start, before, attachment, boundary, records } = transcript();
+  const large = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid,
+    attachment: { type: "example", payload: "x".repeat(8 * 1024 * 1024 + 1) } };
+  await withTranscript(sessionId, [...records.slice(0, 4), large, ...records.slice(4)], async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.[0]?.uuid).toBe(start.uuid);
+    expect(history?.find(({ uuid }) => uuid === boundary.uuid)?.olderReadable).toBe(true);
+  });
+});

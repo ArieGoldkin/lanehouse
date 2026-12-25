@@ -1,7 +1,7 @@
 import type {
   Agent, ChatActivity, ChatApprovalPage, ChatApprovalRequest, ChatAuth, ChatEntry, ChatEntryApproval, ChatEntryQuestion,
   ChatPage, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
-  ChatModel, ChatSettings, ChatStepOutputPage, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
+  ChatModel, ChatRetry, ChatSettings, ChatStepOutputPage, ChatUsageLimit, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
 } from "../../../../packages/contracts/src/index.ts";
 import { CHAT_APPROVAL_PAGE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_STEP_OUTPUT_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
   LABEL_MAX_LENGTH, slashCommandTreatment } from "../../../../packages/contracts/src/index.ts";
@@ -105,6 +105,7 @@ export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "deni
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
 
 export type Turn = {
+  retry?: ChatRetry;
   id: string;
   commandId: string;
   // The effort the chat showed when this prompt was sent; it goes out at exactly this level or not at all.
@@ -189,6 +190,8 @@ export type Room<R, Res> = {
   modelDiscoveryFailed?: boolean;
   context?: ChatView["context"];
   usage?: ChatUsage;
+  usageLimit?: ChatUsageLimit;
+  usageLimitTurnId?: string;
   history: { revision: string; cursors: Map<string, HistoryCut> };
   loading?: Promise<void>;
   // A failed load that may be tried again: by a watch this room has not seen yet (the browser
@@ -361,8 +364,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     }
     const pending = publicRequests(room);
     const queue = publicQueue(room);
+    const retry = room.turn?.interrupt ? undefined : room.turn?.retry;
+    const usageLimit = this.liveUsageLimit(room);
     const fixed = jsonSize(pending) + (queue ? jsonSize(queue) : 0) + (models ? jsonSize(models) : 0) +
-      (selectedModel ? jsonSize(selectedModel) : 0);
+      (selectedModel ? jsonSize(selectedModel) : 0) + jsonSize({ retry, usageLimit }) - 2;
     // Pending questions and approvals come first: drafts that would push the view past its frame wait until those are
     // answered, or the room would get no view at all.
     const drafts = room.laneDrafts?.map(({ taskFile: _taskFile, ...draft }) => draft);
@@ -383,6 +388,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       generation: room.generation, revision: room.revision, state, status: room.status, auth: room.auth,
       turn: turnId && outcome ? { id: turnId, outcome, usage: room.usage,
         ...(room.turn?.id === turnId && (room.turn.delivered || room.turn.waking) && { delivered: true as const }) } : undefined,
+      retry,
+      usageLimit,
       freshIntentId: room.binding.freshIntentId ?? undefined,
       canRecoverFresh: canRecoverFresh ? true : undefined,
       // A send tries a failed load again, so the browser and a lane send may make one.
@@ -409,6 +416,16 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         : canRecoverFresh ? bindingStopMessage(room.binding.stopReason, true)
         : room.message ?? (state === "error" ? "Saved conversation unavailable. Start a new chat to continue." : undefined),
     };
+  }
+
+  protected liveUsageLimit(room: Room<R, Res>) {
+    const limit = room.usageLimit;
+    if (limit && (limit.resetsAtMs ?? Infinity) > this.clock.now()) return limit;
+  }
+
+  protected setUsageLimit(room: Room<R, Res>, limit?: ChatUsageLimit) {
+    room.usageLimit = limit;
+    room.usageLimitTurnId = limit ? room.turn?.id : undefined;
   }
 
   activity(): ChatActivity[] {
@@ -1261,6 +1278,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     source?: "lost" | "result", pending?: Turn, nativeStop?: NativeStop) {
     const turn = room.turn;
     if (!turn) return;
+    if (outcome === "completed" && room.usageLimit && room.usageLimit.resetsAtMs === undefined && room.usageLimitTurnId !== turn.id) {
+      this.setUsageLimit(room);
+    }
     const keepWake = pending?.own === true;
     // A turn the stop of the server cuts stays running in the store, so the next start finds it cut by a restart,
     // not by a Stop the user gave.

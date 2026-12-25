@@ -8076,3 +8076,229 @@ test("git.probe answers over the socket with the folder's git state and respects
   reader.send({ type: "git.probe", probeId: denied, projectRoot: root });
   expect(await reader.take("git.probe.result")).toEqual({ type: "git.probe.result", probeId: denied, state: "unavailable" });
 });
+
+test.each(["reply", "stop", "failure", "exit"] as const)("an announced long retry survives the idle deadline and clears on %s", async (end) => {
+  const { peer, send, target, welcome } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const running = await view(peer, (frame) => frame.turn?.delivered === true);
+  const retry = { type: "system", subtype: "api_retry", error: "overloaded", error_status: 529,
+    attempt: 3, max_retries: 10, retry_delay_ms: 15 * 60_000, uuid: crypto.randomUUID() };
+  query.emit(retry);
+  const waiting = await view(peer, (frame) => !!frame.retry);
+  expect(waiting.status.value).toBe("working");
+  expect(waiting.interrupt).toBe("available");
+  expect(waiting.retry).toMatchObject({ turnId: running.turn!.id, reason: "overloaded",
+    attempt: 3, maxAttempts: 10, retryAtMs: clock.now() + 15 * 60_000 });
+  query.emit({ type: "system", subtype: "future_frame", session_id: crypto.randomUUID(), data: "private" });
+  clock.advance(10 * 60_000 + 1);
+  const other = await connect();
+  expect((await watch(other.peer, target)).retry).toEqual(waiting.retry);
+  expect(query.closed).toBe(false);
+  if (end === "stop") {
+    const stopped = peer.command({ ...command("chat.interrupt", { ...target, generation: waiting.generation,
+      turnId: waiting.turn!.id }), serverLaunchId: welcome.serverLaunchId });
+    expect((await view(peer, (frame) => frame.interrupt === "stopping")).retry).toBeUndefined();
+    query.emit({ ...retry, attempt: 4 });
+    query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
+    expect(await stopped).toMatchObject({ status: "applied" });
+  } else if (end === "reply") {
+    query.final("resumed", { type: "text", text: "Resumed answer" });
+    expect((await view(peer, (frame) => frame.entries.some(({ text }) => text === "Resumed answer"))).retry).toBeUndefined();
+    query.result();
+  } else if (end === "exit") query.exit();
+  else query.result(true);
+  expect((await view(peer, (frame) => !!frame.turn && frame.turn.outcome !== "running")).retry).toBeUndefined();
+});
+
+test("review F1: a new attempt after Claude starts thinking gets a fresh long retry", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const running = await view(peer, (frame) => !!frame.turn?.delivered);
+  const retry = { type: "system", subtype: "api_retry", error: "overloaded", attempt: 1, max_retries: 10 };
+  query.emit({ ...retry, retry_delay_ms: 1000 });
+  const first = await view(peer, (frame) => !!frame.retry);
+  clock.advance(1500);
+  query.partial({ type: "message_start", message: { id: "thinking", content: [] } });
+  query.partial({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+  expect((await view(peer, (frame) => frame.revision > first.revision)).retry).toBeUndefined();
+  query.emit({ ...retry, retry_delay_ms: 15 * 60_000 });
+  const second = await view(peer, (frame) => frame.revision > first.revision && !!frame.retry);
+  expect(second.retry).toMatchObject({ attempt: 1, retryAtMs: clock.now() + 15 * 60_000 });
+  expect(second.retry?.key).not.toBe(first.retry?.key);
+  clock.advance(11 * 60_000);
+  const rewatch = await watch((await connect()).peer, target);
+  expect(rewatch.turn).toMatchObject({ id: running.turn!.id, outcome: "running" });
+});
+
+test("review F2: Claude clears a limit without a reset only after a later successful turn", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } });
+  const reached = await view(peer, (frame) => !!frame.usageLimit);
+  query.result(true);
+  expect((await view(peer, (frame) => frame.turn?.outcome === "failed")).usageLimit).toEqual(reached.usageLimit);
+  const later = await peer.command(send("Try again"));
+  query.echo((await query.nextPrompt())!);
+  query.final("reply", { type: "text", text: "Recovered" });
+  query.result();
+  expect((await view(peer, (frame) => frame.turn?.id === later.result?.turnId && frame.turn?.outcome === "completed")).usageLimit)
+    .toBeUndefined();
+});
+
+test.each([
+  ["compaction", { type: "system", subtype: "compact_boundary", uuid: crypto.randomUUID() }],
+  ["usage limit", { type: "rate_limit_event", rate_limit_info: { status: "allowed" } }],
+  ["unknown frame", { type: "system", subtype: "future_activity" }],
+] as const)("review F5: same-session %s renews Claude idle time", async (_, activity) => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  await view(peer, (frame) => !!frame.turn?.delivered);
+  clock.advance(9 * 60_000);
+  query.emit(activity);
+  await drain();
+  clock.advance(2 * 60_000);
+  expect((await watch((await connect()).peer, target)).turn?.outcome).toBe("running");
+});
+
+test("review F4: pre-compaction output uses the recovered history on a large transcript", async () => {
+  const nativeId = crypto.randomUUID();
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  fake.save(nativeId, root, [], 40 * 1024 * 1024);
+  fake.compactedHistory.set(nativeId, [
+    { ...base, type: "assistant", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_use", id: "before", name: "Read" }] } },
+    { ...base, type: "user", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_result", tool_use_id: "before",
+      content: "Complete output before compaction" }] } },
+    { ...base, type: "system", uuid: crypto.randomUUID(), message: undefined, compaction: { beforeTokens: 10 } },
+  ]);
+  expect(await readStepResult(fake, { agentId: crypto.randomUUID(), nativeId, delivered: 1, stopped: 0, stopReason: null,
+    commandId: null, turnId: null, outcome: null }, root, "before")).toEqual({ text: "Complete output before compaction" });
+});
+
+test("a usage rejection survives the result, and an allowed warning clears it without preventing a send", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  await view(peer, (frame) => frame.turn?.delivered === true);
+  const resetsAt = Math.ceil(clock.now() / 1000) + 3600;
+  const rate = (status: string) => query.emit({ type: "rate_limit_event", uuid: crypto.randomUUID(),
+    rate_limit_info: { status, rateLimitType: "five_hour", resetsAt } });
+  rate("allowed_warning");
+  query.final("answer", { type: "text", text: "First part" });
+  expect((await view(peer, (frame) => frame.entries.some(({ text }) => text === "First part"))).usageLimit).toBeUndefined();
+  rate("rejected");
+  const reached = await view(peer, (frame) => !!frame.usageLimit);
+  expect(reached.usageLimit).toEqual({ kind: "five_hour", resetsAtMs: resetsAt * 1000 });
+  expect(reached.status.value).toBe("working");
+  query.result(true);
+  expect((await view(peer, (frame) => frame.turn?.outcome === "failed")).usageLimit).toEqual(reached.usageLimit);
+  expect((await peer.command(send("During the limit"))).status).toBe("accepted");
+  expect((await query.nextPrompt())?.message.content).toBe("During the limit");
+  rate("allowed_warning");
+  expect((await view(peer, (frame) => frame.revision > reached.revision && !frame.usageLimit)).usageLimit).toBeUndefined();
+});
+
+test("a live, repeated compaction event is one ordered notice and only uses validated counts", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.final("before", { type: "text", text: "Before compaction" });
+  const uuid = crypto.randomUUID();
+  const boundary = { type: "system", subtype: "compact_boundary", uuid,
+    compact_metadata: { trigger: "auto", pre_tokens: 768002, post_tokens: -1 } };
+  query.emit(boundary);
+  query.emit(boundary);
+  query.final("after", { type: "text", text: "After compaction" });
+  const live = await view(peer, (frame) => frame.entries.some(({ text }) => text === "After compaction"));
+  expect(live.entries.map(({ text }) => text)).toEqual([
+    "Hello", "Before compaction", "Conversation compacted · older messages stay readable here", "After compaction",
+  ]);
+  expect(live.entries.find(({ id }) => id === "compact:" + uuid)?.compaction).toEqual({ beforeTokens: 768002 });
+});
+
+test("a cold chat pages through a saved compaction once and can reach the older messages", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.result();
+  await view(peer, (frame) => frame.turn?.outcome === "completed");
+  const id = query.options.sessionId!;
+  const base = { session_id: id, parent_tool_use_id: null, parent_agent_id: null };
+  const messages = Array.from({ length: 130 }, (_, index) => ({
+    ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: `Prompt ${index}` },
+  }));
+  const marker = { ...base, type: "system" as const, uuid: crypto.randomUUID(), message: undefined,
+    olderReadable: true as const, compaction: { beforeTokens: 768002, afterTokens: 126497 } };
+  fake.save(id, root, messages.slice(26));
+  fake.compactedHistory.set(id, [...messages.slice(0, 26), marker, ...messages.slice(26)]);
+  await launch.stop();
+  await start();
+  const { peer: cold } = await connect();
+  const head = await watch(cold, target);
+  const rows = [...head.entries];
+  let before = head.history?.before;
+  for (let i = 0; i < 10 && before; i++) {
+    cold.send({ type: "chat.history", watchId: head.watchId, before });
+    const page = await cold.take("chat.page");
+    expect(page.gap).toBe(false);
+    const existing = new Set(rows.map((row) => row.id));
+    rows.unshift(...page.entries.filter((row) => !existing.has(row.id)));
+    before = page.history.before;
+  }
+  expect(before).toBeUndefined();
+  expect(rows.filter(({ compaction }) => !!compaction)).toEqual([expect.objectContaining({
+    id: "compact:" + marker.uuid, text: "Conversation compacted · older messages stay readable here", compaction: marker.compaction,
+  })]);
+  expect(rows[0]?.text).toBe("Prompt 0");
+  expect(rows.slice(25, 28).map(({ text }) => text)).toEqual([
+    "Prompt 25", "Conversation compacted · older messages stay readable here", "Prompt 26",
+  ]);
+});
+
+test("a restart during retry and a reached limit clears their transient state and keeps delivery evidence", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  const id = query.options.sessionId!;
+  query.init();
+  query.echo(prompt);
+  fake.save(id, root, [{ uuid: prompt.uuid!, type: "user", session_id: id,
+    parent_tool_use_id: null, parent_agent_id: null, message: prompt.message }]);
+  query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected",
+    rateLimitType: "five_hour", resetsAt: Math.ceil(clock.now() / 1000) + 3600 } });
+  query.emit({ type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, error: "rate_limit",
+    error_status: 429, retry_delay_ms: 30_000 });
+  await view(peer, (frame) => !!frame.retry && !!frame.usageLimit && !!frame.turn?.delivered);
+  await launch.stop();
+  await start();
+  const { peer: cold } = await connect();
+  const reopened = await watch(cold, target);
+  expect(reopened.turn?.outcome).toBe("cancelled");
+  expect(reopened.retry).toBeUndefined();
+  expect(reopened.usageLimit).toBeUndefined();
+  expect(reopened.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["Hello"]);
+  expect(fake.queries).toHaveLength(1);
+});

@@ -1,5 +1,5 @@
 import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import { exitFailure, label, stepCommand, stepFailure, stepPath, stepTitle, type Timeline } from "../claude/timeline.ts";
+import { exitFailure, label, stepCommand, stepFailure, stepPath, stepText, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -78,7 +78,7 @@ export class CodexTimeline {
   }
 
   // An item started or completed. `replay` items come from saved history, where user messages are shown too.
-  item(value: unknown, turnId?: string, replay = false, stopped = false) {
+  item(value: unknown, turnId?: string, replay = false, stopped = false, completed = false) {
     const item = record(value) as Item;
     const id = typeof item.id === "string" ? item.id : undefined;
     if (!id) return;
@@ -87,7 +87,8 @@ export class CodexTimeline {
       if (itemOutcome(item)) this.unfinishedSteps.delete(entry);
       else this.unfinishedSteps.add(entry);
     }
-    const at = typeof item.startedAtMs === "number" ? new Date(item.startedAtMs).toISOString() : undefined;
+    const at = typeof item.startedAtMs === "number" && item.startedAtMs >= 0 && item.startedAtMs <= 253402300799999
+      ? new Date(item.startedAtMs).toISOString() : undefined;
     switch (item.type) {
       case "userMessage": {
         if (!replay) return;
@@ -135,7 +136,9 @@ export class CodexTimeline {
         return;
       }
       case "contextCompaction":
-        if (item.completedAtMs) this.timeline.notice("Codex compacted the conversation's context.", turnId);
+        if (completed || typeof item.completedAtMs === "number" || replay && item.completedAtMs === undefined) {
+          this.timeline.compact(id, {}, turnId, at);
+        }
         return;
       // reasoning, plan, sleep and the rest are turn activity, not entries.
     }
@@ -161,7 +164,7 @@ export class CodexTimeline {
 
   error(params: unknown, turnId?: string) {
     const { error, willRetry } = record(params);
-    const message = text(record(error).message).slice(0, 500);
+    const message = stepText(text(record(error).message)).replace(/\s+/gu, " ").trim().slice(0, 500).toWellFormed();
     if (message && willRetry !== true) this.timeline.notice(`Codex reported an error: ${message}`, turnId);
   }
 }

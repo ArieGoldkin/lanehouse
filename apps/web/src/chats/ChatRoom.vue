@@ -548,4 +548,10 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   .room-terminal :deep(button),
   .conversation :deep(.conversation-composer button) { min-width: 40px; min-height: 40px; }
 }
+@media (max-width: 700px) and (min-height: 700px) {
+  /* Leave room for the waiting card and notice above the terminal. */
+  .with-shell:has(> .conversation > :is(.question-deck, .approval-card)):has(> .conversation > .chat-usage-limit) > .room-terminal {
+    flex-basis: calc(36% - 60px);
+  }
+}
 </style>

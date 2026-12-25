@@ -164,7 +164,12 @@ export const ChatStepOutputPageSchema = v.variant("state", [
     totalBytes: v.optional(CursorNumberSchema) }),
   v.strictObject({ ...stepOutputPageFields, state: v.literal("unavailable") }),
 ]);
-export const ChatEntrySchema = v.strictObject({
+const ChatCompactionSchema = v.strictObject({
+  beforeTokens: v.optional(CursorNumberSchema),
+  afterTokens: v.optional(CursorNumberSchema),
+});
+
+export const ChatEntrySchema = v.pipe(v.strictObject({
   id: EntryIdSchema,
   role: v.picklist(["user", "assistant", "notice", "tool", "session_boundary"]),
   text: v.pipe(v.string(), v.maxLength(16000)),
@@ -189,10 +194,11 @@ export const ChatEntrySchema = v.strictObject({
   })),
   question: v.optional(ChatEntryQuestionSchema),
   approval: v.optional(ChatEntryApprovalSchema),
+  compaction: v.optional(ChatCompactionSchema),
   // This message is a lane's automatic report, which Lanehouse wrote. `lane` is the first 8 characters of its id.
   report: v.optional(v.strictObject({ lane: v.pipe(v.string(), v.regex(/^[0-9a-f]{8}$/u)),
     title: v.pipe(v.string(), v.maxLength(120)), word: filled(240), line: v.pipe(v.string(), v.maxLength(240)) })),
-});
+}), v.check(({ compaction, role, streaming }) => !compaction || role === "notice" && !streaming));
 // New segments namespace timeline rows. Prompt command IDs remain the receipt identity.
 export function chatPromptCommandId(id: string) {
   return id.replace(/^\d+:/u, "");
@@ -238,6 +244,25 @@ export const FULL_ACCESS_REVIEW_DESCRIPTION = {
   settings: "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your settings turned off running without checks.",
 } as const;
 
+export const CHAT_MAX_EPOCH_MS = 253402300799999;
+const chatEpochMs = v.pipe(CursorNumberSchema, v.maxValue(CHAT_MAX_EPOCH_MS));
+const chatRetryCount = v.pipe(CursorNumberSchema, v.minValue(1), v.maxValue(10_000));
+const ChatRetrySchema = v.pipe(v.strictObject({
+  turnId: IdSchema,
+  key: IdSchema,
+  reason: v.picklist(["overloaded", "rate_limited", "no_response", "connection", "server_error", "temporary"]),
+  retryAtMs: v.optional(chatEpochMs),
+  attempt: v.optional(chatRetryCount),
+  maxAttempts: v.optional(chatRetryCount),
+}), v.check(({ attempt, maxAttempts }) => attempt === undefined
+  ? maxAttempts === undefined : maxAttempts !== undefined && attempt <= maxAttempts));
+
+const ChatUsageLimitSchema = v.strictObject({
+  kind: v.picklist(["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included",
+    "overage", "workspace_usage", "workspace_credits", "usage"]),
+  resetsAtMs: v.optional(chatEpochMs),
+});
+
 export const ChatViewSchema = v.strictObject({
   accessReview: v.optional(v.picklist(["policy", "settings"])),
   type: v.literal("chat.view"),
@@ -253,6 +278,8 @@ export const ChatViewSchema = v.strictObject({
   turn: v.optional(v.strictObject({
     id: IdSchema, outcome: ChatTurnOutcomeSchema, usage: v.optional(ChatUsageSchema), delivered: v.optional(v.literal(true)),
   })),
+  retry: v.optional(ChatRetrySchema),
+  usageLimit: v.optional(ChatUsageLimitSchema),
   model: v.optional(v.strictObject({ configured: v.optional(LabelSchema), actual: v.optional(LabelSchema) })),
   settings: v.optional(ChatSettingsSchema),
   availableModels: v.optional(v.pipe(v.array(ChatModelSchema), v.maxLength(CHAT_MODEL_LIMIT))),
@@ -325,6 +352,9 @@ export type ChatActivity = v.InferOutput<typeof ChatActivitySchema>;
 export type ChatActivityFrame = v.InferOutput<typeof ChatActivityFrameSchema>;
 
 export type ChatEntry = v.InferOutput<typeof ChatEntrySchema>;
+export type ChatCompaction = v.InferOutput<typeof ChatCompactionSchema>;
+export type ChatRetry = v.InferOutput<typeof ChatRetrySchema>;
+export type ChatUsageLimit = v.InferOutput<typeof ChatUsageLimitSchema>;
 export type ChatView = v.InferOutput<typeof ChatViewSchema>;
 export type ChatProfile = v.InferOutput<typeof ChatProfileSchema>;
 export type ChatAuth = v.InferOutput<typeof ChatAuthSchema>;

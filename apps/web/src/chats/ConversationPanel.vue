@@ -22,6 +22,9 @@ import ComposerButton, { useHold, type ComposerMode } from "./ComposerButton.vue
 import ChatModelModeMenu from "./ChatModelModeMenu.vue";
 import { shownEffort } from "./effort.ts";
 import ChatTurnActivity from "./ChatTurnActivity.vue";
+import ChatRetryLine from "./ChatRetryLine.vue";
+import ChatUsageLimit from "./ChatUsageLimit.vue";
+import ChatCompactionLine from "./ChatCompactionLine.vue";
 import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
 import QuestionDeck from "./QuestionDeck.vue";
@@ -1161,7 +1164,7 @@ const commandStatus = computed(() => {
         {{ loadingOlder ? 'Loading older messages…' : 'Load older messages' }}
       </button>
       <!-- Lane rows show even before the lead's transcript has an entry. -->
-      <ol v-if="shownRows.length" class="conversation-messages" aria-label="Messages" @animationend="enterEnded" @animationcancel="enterEnded">
+      <ol v-if="shownRows.length || (!rejectedView && view?.retry)" class="conversation-messages" aria-label="Messages" @animationend="enterEnded" @animationcancel="enterEnded">
         <li v-for="row in shownRows" :key="rowKey(row)" class="conversation-entry" :class="{ 'chats-enter': freshId(row) }"
           :data-enter="freshId(row) ? enterKind(row) : undefined" :data-fresh-id="freshId(row)"
           :data-entry-id="row.kind === 'lane' ? undefined : row.id" :data-lane-row="row.kind === 'lane' ? row.lane.id.slice(0, 8) : undefined"
@@ -1197,6 +1200,7 @@ const commandStatus = computed(() => {
               report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)"
               @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
+            <ChatCompactionLine v-else-if="row.entry.compaction" :entry="row.entry" />
             <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
               :entry="row.entry" :time-label="timeLabel(row.entry.at)"
               v-bind="row.entry.role === 'assistant' ? { html: rendered.get(row.entry.id), copied: copied === row.entry.id } : {}"
@@ -1207,6 +1211,7 @@ const commandStatus = computed(() => {
             <p v-else class="conversation-banner" role="status">{{ row.entry.text }}</p>
           </template>
         </li>
+        <ChatRetryLine v-if="!rejectedView && view?.retry" :retry="view.retry" :codex="codex" :limit-reset-at="view.usageLimit?.resetsAtMs" />
       </ol>
       <!-- The lead room's Start a lane cards. -->
       <div v-if="$slots.cards" class="conversation-cards"><slot name="cards" /></div>
@@ -1254,6 +1259,7 @@ const commandStatus = computed(() => {
         </button>
       </Transition>
     </div>
+    <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>

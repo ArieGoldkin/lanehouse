@@ -88,3 +88,26 @@ test("CLI compatibility notices carry bounded plain text and can be cleared", ()
   expect(safeParse(ServerMessageSchema, { type: "cli.compatibility", notices: [{ ...notice, message: "x".repeat(701) }] }).success)
     .toBe(false);
 });
+
+test("protocol 40 bounds retry, limit and compaction in chat views and history pages", () => {
+  const target = { watchId: id, agentId: id, sessionId: id };
+  const compaction = { id: "compact:1", role: "notice", text: "Conversation compacted", streaming: false,
+    compaction: { beforeTokens: 768002, afterTokens: 0 } };
+  const retry = { turnId: id, key: id, reason: "overloaded", retryAtMs: 253402300799999, attempt: 3, maxAttempts: 10 };
+  const usageLimit = { kind: "five_hour", resetsAtMs: 1798212000000 };
+  const view = { type: "chat.view", ...target, generation: id, revision: 1, status: agent.status,
+    state: "ready", entries: [compaction], truncated: false, turn: { id, outcome: "running" }, retry, usageLimit };
+  expect(PROTOCOL_VERSION).toBe(40);
+  expect(safeParse(ServerMessageSchema, view).success).toBe(true);
+  for (const change of [{ attempt: 0 }, { attempt: 11 }, { maxAttempts: 10001 }, { maxAttempts: undefined },
+    { retryAtMs: 253402300800000 }, { reason: "raw provider prose" }, { payload: "unknown" }]) {
+    expect(safeParse(ServerMessageSchema, { ...view, retry: { ...retry, ...change } }).success).toBe(false);
+  }
+  expect(safeParse(ServerMessageSchema, { ...view, usageLimit: { ...usageLimit, resetsAtMs: -1 } }).success).toBe(false);
+  const page = { type: "chat.page", ...target, before: id, history: { revision: id }, entries: [compaction], gap: false };
+  expect(safeParse(ServerMessageSchema, page).success).toBe(true);
+  for (const entry of [{ ...compaction, streaming: true }, { ...compaction, role: "assistant" },
+    { ...compaction, compaction: { beforeTokens: Number.MAX_SAFE_INTEGER + 1 } }]) {
+    expect(safeParse(ServerMessageSchema, { ...page, entries: [entry] }).success).toBe(false);
+  }
+});

@@ -145,6 +145,47 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     }
     return complete(turnId, "Oversized reply " + payload, saved);
   }
+  if (text === "hang with retry") {
+    send({ method: "error", params: { threadId, turnId: "older-turn", willRetry: true,
+      error: { message: "Unrelated", codexErrorInfo: "serverOverloaded" } } });
+    send({ method: "error", params: { threadId, turnId, willRetry: true,
+      error: { message: "Provider details", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } });
+    send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default",
+      rateLimitReachedType: "rate_limit_reached", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1980000000 } } } });
+    send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default", primary: null } } });
+  }
+  if (text === "compact context") {
+    const item = { type: "contextCompaction", id: "compact-item" };
+    send({ method: "item/started", params: { threadId, turnId, item } });
+    send({ method: "item/completed", params: { threadId, turnId, item } });
+    saved.items.push({ turnId, item });
+  }
+  if (text === "quota denied") {
+    const error = { message: "Quota refused", codexErrorInfo: "usageLimitExceeded" };
+    send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    save(saved);
+    return;
+  }
+  if (text === "hang reasoning") {
+    send({ method: "error", params: { threadId, turnId, willRetry: true, error: { message: "Retry", codexErrorInfo: "serverOverloaded" } } });
+    send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id: "reason", summary: [], content: [] } } });
+    send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "first", toModel: "second" } });
+  }
+  if (text.includes("quota fixture")) {
+    const primary = { usedPercent: text.includes("healthy") ? 5 : 100, windowDurationMins: 300, resetsAt: 1980000000 };
+    const snapshot = text.includes("both") ? { rateLimitReachedType: "rate_limit_reached", primary,
+      secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 1980003600 } }
+      : text.includes("workspace") ? (text.includes("healthy") ? { spendControlReached: false }
+        : { rateLimitReachedType: "workspace_member_credits_depleted" })
+        : { primary };
+    send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default", ...snapshot } } });
+    if (text.includes("lost")) {
+      save(saved);
+      setTimeout(() => process.exit(0), 20);
+      return;
+    }
+  }
   // "usage": the thread's token counts, as Codex sends them: `last` is what the context holds now, `total` adds up every
   // request. "usage unknown": a model whose window Codex does not know. "usage late": an earlier turn's event.
   // "usage foreign": another thread's.

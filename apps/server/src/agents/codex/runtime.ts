@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import * as v from "valibot";
-import type { ChatModel, ChatPeekSummary, ChatSettings, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import type { ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
@@ -8,6 +8,7 @@ import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, segmentTail, reject, uncer
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
+import { usageResetMs } from "../claude/waiting.ts";
 import { AppServer } from "./app-server.ts";
 import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
@@ -55,9 +56,24 @@ export type CodexRuntime = CoreRuntime & {
 };
 // What an ask is answered with: an approval decision, or the text that answers a question.
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
-type Room = CoreRoom<CodexRuntime, CodexAnswer>;
+type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
+
+function codexWindowKind(minutes: unknown): ChatUsageLimit["kind"] {
+  if (minutes === 300) return "five_hour";
+  if (minutes === 10_080) return "seven_day";
+  return "usage";
+}
+
+function codexRetryReason(info: unknown): ChatRetry["reason"] {
+  if (info === "serverOverloaded") return "overloaded";
+  if (info === "usageLimitExceeded" || info === "rateLimitExceeded") return "rate_limited";
+  if (info === "internalServerError") return "server_error";
+  if (["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"]
+    .some((reason) => Object.hasOwn(record(info), reason))) return "connection";
+  return "temporary";
+}
 
 export type CodexOptions = {
   command: string;
@@ -97,7 +113,7 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
     const item = record(entry.item);
     const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
     const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
-    replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs }, turnId, true,
+    replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs ?? item.completedAtMs }, turnId, true,
       !!(turnId && stopped?.has(turnId) && outcome !== "denied"));
     if (outcome === "denied" && turnId) {
       const id = toolEntryId(String(item.id));
@@ -689,6 +705,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const event = record(params);
     if (event.threadId !== undefined && event.threadId !== runtime.threadId) return;
     const turnId = turn?.id;
+    const current = !!turn && typeof event.turnId === "string" && event.turnId === runtime.codexTurn;
     if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline, runtime.cwd);
     switch (method) {
       case "turn/started":
@@ -700,10 +717,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         }
         break;
       case "item/agentMessage/delta":
+        if (current && typeof event.delta === "string" && event.delta.length) delete turn.retry;
         runtime.map.delta(event.itemId, event.delta, turnId);
         break;
       case "item/started":
       case "item/completed":
+        if (current && ["agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"]
+          .includes(String(record(event.item).type))) delete turn.retry;
         // A file change's patch, kept for its approval card.
         if (record(event.item).type === "fileChange" && typeof record(event.item).id === "string") {
           const changes = Array.isArray(record(event.item).changes) ? (record(event.item).changes as unknown[]).map(record) : [];
@@ -715,7 +735,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
               moved: record(change.kind).move_path != null })));
         }
         if (turn && !turn.delivered) this.confirm(room, turn);
-        runtime.map.item(event.item, turnId);
+        runtime.map.item(event.item, turnId, false, false, method === "item/completed");
         if (method === "item/completed" && record(event.item).delivery === "async") this.question(room, runtime, record(event.item));
         break;
       // Codex answered a request itself (its automatic review): the card leaves at once.
@@ -731,13 +751,19 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         runtime.map.rerouted(params, turnId);
         break;
       case "error":
-        runtime.map.error(params, turnId);
+        if (event.turnId !== undefined && !current) return;
+        this.codexError(room, runtime, event, current ? turn : undefined);
+        break;
+      case "account/rateLimits/updated":
+        this.rateLimits(room, record(event.rateLimits));
         break;
       case "thread/tokenUsage/updated":
         this.contextUsage(room, runtime, record(event.tokenUsage), event.turnId === runtime.codexTurn ? turn : undefined);
         break;
       case "turn/completed": {
-        const { status: ended, id } = record(event.turn);
+        const { status: ended, id, error } = record(event.turn);
+        if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
+        if (turn && ended === "failed") this.observeQuotaError(room, record(error).codexErrorInfo);
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
           ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
         runtime.codexTurn = undefined;
@@ -751,6 +777,55 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         return;
     }
     room.revision++;
+  }
+
+  private codexError(room: Room, runtime: CodexRuntime, event: Record<string, unknown>, turn?: Turn) {
+    const info = record(event.error).codexErrorInfo;
+    if (turn) this.observeQuotaError(room, info);
+    if (event.willRetry === true) {
+      if (turn && !turn.interrupt) {
+        turn.retry = { turnId: turn.id, key: crypto.randomUUID(), reason: codexRetryReason(info) };
+        this.observe(room, "working");
+      }
+      return;
+    }
+    if (turn) delete turn.retry;
+    if (info !== "usageLimitExceeded") runtime.map.error(event, turn?.id ?? room.turn?.id);
+  }
+
+  private observeQuotaError(room: Room, info: unknown) {
+    if (info !== "usageLimitExceeded" || this.liveUsageLimit(room)) return;
+    delete room.limitId;
+    this.setUsageLimit(room, { kind: "usage" });
+  }
+
+  private rateLimits(room: Room, snapshot: Record<string, unknown>) {
+    const id = typeof snapshot.limitId === "string" && snapshot.limitId.length <= 128 ? snapshot.limitId : undefined;
+    const windows = [record(snapshot.primary), record(snapshot.secondary)].filter(({ usedPercent }) =>
+      typeof usedPercent === "number" && Number.isInteger(usedPercent) && usedPercent >= 0);
+    const exhausted = windows.filter(({ usedPercent }) => (usedPercent as number) >= 100);
+    const reached = snapshot.rateLimitReachedType;
+    if (reached === "rate_limit_reached") {
+      const window = exhausted.length === 1 ? exhausted[0] : windows.length === 1 ? windows[0] : undefined;
+      const resetsAtMs = exhausted.length > 1
+        ? Math.max(...exhausted.map(({ resetsAt }) => usageResetMs(resetsAt) ?? 0)) || undefined : usageResetMs(window?.resetsAt);
+      this.setUsageLimit(room, { kind: codexWindowKind(window?.windowDurationMins), resetsAtMs });
+    } else if (reached === "workspace_owner_credits_depleted" || reached === "workspace_member_credits_depleted") {
+      this.setUsageLimit(room, { kind: "workspace_credits" });
+    } else if (reached === "workspace_owner_usage_limit_reached" || reached === "workspace_member_usage_limit_reached" ||
+        snapshot.spendControlReached === true) {
+      this.setUsageLimit(room, { kind: "workspace_usage" });
+    } else {
+      const kind = room.usageLimit?.kind;
+      const sameWindow = windows.some(({ windowDurationMins }) => codexWindowKind(windowDurationMins) === kind);
+      if (!kind || id !== room.limitId && !(kind === "usage" && room.limitId === undefined)) return;
+      const allowed = kind === "workspace_usage" || kind === "workspace_credits"
+        ? snapshot.spendControlReached === false
+        : exhausted.length === 0 && (kind === "usage" ? windows.length > 0 : sameWindow);
+      if (allowed) this.setUsageLimit(room);
+      return;
+    }
+    room.limitId = id;
   }
 
   // The context meter. `last` is what the context holds now (`total` adds up every request of the thread).

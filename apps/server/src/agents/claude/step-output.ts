@@ -16,14 +16,8 @@ export async function readSpilledStep(config: string, identity: ResultIdentity):
   if (!safeParse(IdSchema, sessionId).success || !safeParse(IdSchema, messageId).success) return;
   try {
     const root = await realpath(config);
-    let project = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-    if (!project) return;
-    if (project.length > 200) {
-      let hash = 0;
-      for (let i = 0; i < cwd.length; i++) hash = (Math.imul(hash, 31) + cwd.charCodeAt(i)) | 0;
-      project = project.slice(0, 200) + "-" + Math.abs(hash).toString(36);
-    }
-    const folder = ["projects", project];
+    const folder = transcriptFolder(cwd);
+    if (!folder) return;
     const transcript = await readRange(root, [...folder, sessionId + ".jsonl"], PEEK_HISTORY_FILE_BYTES, false);
     if (!transcript) return;
     const matches = transcript.text.split("\n").filter((line) => line.includes(messageId)).flatMap((line) => {
@@ -55,7 +49,18 @@ export async function readSpilledStep(config: string, identity: ResultIdentity):
   }
 }
 
-async function openChild(root: string, parts: string[]) {
+export function transcriptFolder(cwd: string) {
+  let project = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (!project) return;
+  if (project.length > 200) {
+    let hash = 0;
+    for (let i = 0; i < cwd.length; i++) hash = (Math.imul(hash, 31) + cwd.charCodeAt(i)) | 0;
+    project = project.slice(0, 200) + "-" + Math.abs(hash).toString(36);
+  }
+  return ["projects", project];
+}
+
+export async function openChild(root: string, parts: string[]) {
   if (process.platform === "darwin") return open(join(root, ...parts), constants.O_NONBLOCK | DARWIN_NOFOLLOW_ANY);
   if (process.platform !== "linux") return;
   // On Linux each lookup is relative to an already opened directory. Only the kernel's fd links are followed.

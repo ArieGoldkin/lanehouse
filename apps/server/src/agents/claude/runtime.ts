@@ -17,6 +17,8 @@ import type { AuthStatus, ChatClock, ClaudePort, QueryHandle } from "./port.ts";
 import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_COMMANDS, providerCatalog, queryCatalogMetadata,
   selectedProviderModel, WorkspaceCommandCatalog, type ClaudeModelCatalog } from "./command-catalog.ts";
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
+import { knownClaudeMessage } from "./sdk-messages.ts";
+import { claudeRetry, claudeUsageLimit, compactionCounts, isRetryProgress } from "./waiting.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
 import { chatPermissionMode, sdkPermissionMode } from "./settings.ts";
 import { APPROVAL_BYTES, APPROVAL_REFUSAL, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent, approvalToolName,
@@ -26,7 +28,7 @@ import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName 
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
-import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
+import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
 // admitted turns leave room for tools. Held requests use the place they already have.
@@ -372,11 +374,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
 
     try {
-      if (!await locateHistory(this.port, binding, cwd)) return;
+      const info = await locateHistory(this.port, binding, cwd);
+      if (!info?.cwd) return;
       const anchor = "entryId" in cut.at ? await this.resolveHistoryAnchor(binding, cut.at.entryId, cwd) : cut.at;
       if (!anchor) return;
       const start = Math.max(0, anchor.offset - HISTORY_MESSAGES);
-      const saved = await this.port.history.messages(binding.nativeId, cwd, { offset: start, limit: anchor.offset - start + 1 });
+      const saved = await displayMessages(this.port, binding.nativeId, cwd, info.cwd, { offset: start, limit: anchor.offset - start + 1 });
       const last = saved.at(-1);
       if (last?.uuid !== anchor.uuid || last.session_id !== binding.nativeId) return;
       const page = projectHistory(saved, start, binding, this.clock.now,
@@ -1314,6 +1317,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       for await (const value of runtime.handle!) {
         if (this.closed || room.runtime !== runtime || runtime.closing) return;
         const frame = record(value);
+        if (!knownClaudeMessage(frame)) {
+          if (runtime.initialized && frame.session_id === room.binding.nativeId) this.watchTurn(room, runtime);
+          continue;
+        }
         if (frame.session_id === room.binding.nativeId && frame.type === "system" && (frame.subtype === "init" || frame.subtype === "status") &&
             !runtime.fullAccess && !room.modeChange?.awaitingBypass && frame.permissionMode === "bypassPermissions") {
           const turn = room.turn;
@@ -1400,6 +1407,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (frame.type === "system" && frame.subtype === "status" && typeof frame.permissionMode === "string") {
           this.recordPermissionMode(room, runtime, frame.permissionMode);
         }
+        if (this.observeWait(room, frame)) {
+          this.watchTurn(room, runtime);
+          continue;
+        }
         this.roleCompactHeard(room, runtime, frame);
         this.frame(room, runtime, frame);
       }
@@ -1407,6 +1418,27 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       // Do not surface provider diagnostics containing paths, credentials or prompt text.
     }
     if (!this.closed && room.runtime === runtime && !runtime.closing) this.lost(room, runtime, true);
+  }
+
+  private observeWait(room: Room, frame: Record<string, unknown>) {
+    if (frame.type === "rate_limit_event") {
+      if (frame.parent_tool_use_id || frame.parent_agent_id) return true;
+      const limit = claudeUsageLimit(frame.rate_limit_info);
+      if (limit !== undefined) {
+        this.setUsageLimit(room, limit ?? undefined);
+        room.revision++;
+      }
+      return true;
+    }
+    if (frame.type === "system" && frame.subtype === "compact_boundary") {
+      if (frame.parent_tool_use_id || frame.parent_agent_id || room.turn?.preparingFresh) return true;
+      const { pre_tokens, post_tokens } = record(frame.compact_metadata);
+      const older = room.timeline.rows.some(({ role, streaming }) => !streaming && (role === "user" || role === "assistant"));
+      room.timeline.compact(frame.uuid, compactionCounts(pre_tokens, post_tokens), room.turn?.id, providerTimestamp(frame.timestamp), older);
+      room.revision++;
+      return true;
+    }
+    return false;
   }
 
   private recordPermissionMode(room: Room, runtime: Runtime, permission: string) {
@@ -1572,7 +1604,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const turn = room.turn;
     if (!turn || turn.preparingFresh || turn.interrupt || room.asks.size) return;
     runtime.timeout?.();
-    runtime.timeout = this.clock.after(TURN_IDLE_MS, () => {
+    runtime.timeout = this.clock.after(TURN_IDLE_MS + this.remainingRetry(turn), () => {
       if (!this.active(room, turn) || room.runtime !== runtime || runtime.closing) return;
       if (runtime.wake?.result) {
         runtime.cliState = "idle";
@@ -1587,7 +1619,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   // The idle limit alone would leave a prompt that a warm provider took but never acknowledged pending for ten minutes.
   private watchDelivery(room: Room, runtime: Runtime, turn: Turn) {
     if (turn.cancelDelivery || turn.interrupt || turn.confirmed || turn.queued || turn.waking || room.asks.size) return;
-    turn.cancelDelivery = this.clock.after(DELIVERY_MS, () => {
+    turn.cancelDelivery = this.clock.after(DELIVERY_MS + this.remainingRetry(turn), () => {
       if (!this.active(room, turn) || turn.interrupt || room.runtime !== runtime || runtime.closing) return;
       room.timeline.notice("Claude did not confirm this message within 15 seconds. It may not have been sent. Send it again to retry.", turn.id);
       this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"));
@@ -1595,7 +1627,26 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     });
   }
 
+  private remainingRetry(turn: Turn) {
+    const now = this.clock.now();
+    return Math.max(0, (turn.retry?.retryAtMs ?? now) - now);
+  }
+
+  private showRetry(room: Room, runtime: Runtime, turn: Turn, frame: Record<string, unknown>) {
+    if (turn.interrupt) return;
+    turn.retry = claudeRetry(frame, turn.id, this.clock.now(), turn.retry);
+    this.observe(room, "working");
+    this.watchTurn(room, runtime);
+    if (this.remainingRetry(turn) && turn.cancelDelivery) {
+      turn.cancelDelivery();
+      delete turn.cancelDelivery;
+      this.watchDelivery(room, runtime, turn);
+    }
+    room.revision++;
+  }
+
   private setAuth(room: Room, { account, ...shown }: AuthStatus) {
+    if (shown.state === "signed_out" || account && room.account && account !== room.account) delete room.usageLimit;
     room.auth = shown;
     room.account = account;
   }
@@ -1745,7 +1796,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const turn = room.turn;
     if (frame.type === "system" && frame.subtype === "session_state_changed") {
-      if (frame.state === "requires_action" && turn) this.observe(room, "waiting");
+      if (frame.state === "requires_action" && turn && !turn.retry) this.observe(room, "waiting");
       else if (frame.state === "running" && turn) this.observe(room, "working");
       else if (frame.state === "idle" && !turn) {
         this.observe(room, "ready");
@@ -1763,6 +1814,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // idle limit above. A Stop in progress keeps the normal path, so the result it causes ends the turn.
     if (!turn.waking && runtime.lifecycle && !turn.confirmed && !turn.interrupt && frame.type !== "command_lifecycle" &&
         frame.uuid !== turn.commandId && !namesPrompt(frame, turn)) return;
+    if (frame.type === "system" && frame.subtype === "api_retry") return this.showRetry(room, runtime, turn, frame);
+    if (turn.retry && isRetryProgress(frame)) {
+      delete turn.retry;
+      this.watchTurn(room, runtime);
+    }
     if (frame.type === "user") {
       const content = record(frame.message).content;
       room.timeline.results(content, frame);

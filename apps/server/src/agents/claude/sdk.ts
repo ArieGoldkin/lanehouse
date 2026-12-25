@@ -8,6 +8,7 @@ import type { ClaudeProcesses } from "./process.ts";
 import { claudeHome, settingsSetCompactWindow } from "./compact-settings.ts";
 import { serverUrlEnvironment, TOKEN_FILE_ENV } from "../../lanes/identity.ts";
 import { readSpilledStep } from "./step-output.ts";
+import { CompactHistory } from "./compact-history.ts";
 
 const AUTH_DEADLINE_MS = 2500;
 const AUTH_BYTES = 8192;
@@ -25,9 +26,14 @@ const sdkModule = () => require("@anthropic-ai/claude-agent-sdk") as InstalledSd
 export class InstalledClaude implements ClaudePort {
   private sdk: InstalledSdk | null | undefined;
   private readonly environment: NodeJS.ProcessEnv;
+  private readonly compactHistory = new CompactHistory();
   readonly history: ClaudePort["history"] = {
     info: (id, dir) => this.requireSdk().getSessionInfo(id, { dir }),
     messages: (id, dir, range) => this.requireSdk().getSessionMessages(id, { dir, ...range }),
+    compacted: async (id, dir) => {
+      const config = claudeHome(this.environment);
+      if (config) return this.compactHistory.read(config, dir, id, this.requireSdk().getSessionMessages);
+    },
     spilledStep: async (identity) => {
       const config = claudeHome(this.environment);
       if (config) return readSpilledStep(config, identity);

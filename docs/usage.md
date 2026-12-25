@@ -172,6 +172,15 @@ terminal and Close…. A plain terminal has Close… too: it stops the terminal,
 The chat stays usable, and closing it stops its shell after confirmation if anything is still running.
 To sign in again, run `claude auth login` or `codex login` in the shell, then retry your message.
 
+While an agent retries a request, the conversation shows why it is waiting. It shows the time and try number when the
+agent supplies them. The chat stays Working, and **Stop** still works. A reached usage limit appears above the message
+box. When the agent supplies a reset time, the notice shows it in your local time. You can still send a message, and the
+agent decides whether it can run. If a limit and a retry overlap, the limit notice takes precedence for the time shown.
+Neither notice by itself puts a chat in **Needs you**.
+
+**Conversation compacted** marks where the agent shortened the context it sends to the model. Token counts appear
+when the agent supplies them.
+
 The chat's top bar puts its **⋯** menu next to its name. **Chat details** shows the folder and, where available, the
 branch, worktree state, context use and compaction point. The card opens beside the chat when there's room, and
 your choice to show or hide it there is shared across chats. In split view and on narrow screens, open it as an
