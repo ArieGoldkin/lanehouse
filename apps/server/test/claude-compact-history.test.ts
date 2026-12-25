@@ -82,12 +82,25 @@ test.each([true, false])("cold history restores order and counts across a compac
   });
 });
 
-test("a last saved boundary appears after the older conversation", async () => {
-  const { sessionId, start, reply, kept, before, boundary, records } = transcript();
-  await withTranscript(sessionId, records.slice(0, 6), async (port, cwd) => {
+test("a last saved boundary appears after its non-displayed parent", async () => {
+  const { sessionId, start, reply, kept, before, boundary, attachment, records } = transcript();
+  const internal = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid };
+  boundary.logicalParentUuid = internal.uuid;
+  await withTranscript(sessionId, [...records.slice(0, 4), internal, boundary, attachment], async (port, cwd) => {
     const history = await port.history.compacted?.(sessionId, cwd);
     expect(history?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid]);
     expect(history?.at(-1)).toMatchObject({ olderReadable: true });
+  });
+});
+
+test("the provider's ordered preserved list can reconnect rows with a shared raw parent", async () => {
+  const { sessionId, start, reply, kept, before, boundary, after, end, records } = transcript();
+  before.parentUuid = reply.uuid;
+  const native = await getSessionMessages(sessionId, { dir: import.meta.dir, sessionStore: sessionStore(records) });
+  expect(native.map(({ uuid }) => uuid)).toEqual([kept.uuid, before.uuid, after.uuid, end.uuid]);
+  await withTranscript(sessionId, records, async (port, cwd) => {
+    const withOlder = await port.history.compacted?.(sessionId, cwd);
+    expect(withOlder?.map(({ uuid }) => uuid)).toEqual([start.uuid, reply.uuid, kept.uuid, before.uuid, boundary.uuid, after.uuid, end.uuid]);
   });
 });
 

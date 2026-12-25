@@ -9,7 +9,7 @@ import { record, textContent } from "./timeline.ts";
 import { compactionCounts } from "./waiting.ts";
 
 export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown };
-type Boundary = { uuid: string; parent?: string; timestamp: unknown; compaction: ChatCompaction };
+type Boundary = { uuid: string; olderAnchor?: string; timestamp: unknown; compaction: ChatCompaction };
 const BLOCK_BYTES = 64 * 1024;
 const RECORD_LIMIT = 8 * 1024 * 1024;
 
@@ -79,21 +79,48 @@ async function readRecords(file: FileHandle, size: number, id: string) {
 }
 
 function joinBoundaries(entries: SessionStoreEntry[], id: string) {
-  const main = new Set<string>();
+  const main = new Map<string, number>();
   const boundaries = new Map<string, Boundary>();
   for (const [index, entry] of entries.entries()) {
     const { uuid, logicalParentUuid, timestamp } = entry;
     if (typeof uuid !== "string" || entry.sessionId !== id || main.has(uuid)) continue;
     if (entry.type === "system" && entry.subtype === "compact_boundary" && is(IdSchema, uuid)) {
-      const { preTokens, postTokens } = record(entry.compactMetadata);
-      const parent = typeof logicalParentUuid === "string" && main.has(logicalParentUuid) ? logicalParentUuid : undefined;
-      boundaries.set(uuid, { uuid, timestamp, parent, compaction: compactionCounts(preTokens, postTokens) });
+      const { preTokens, postTokens, preservedMessages, preservedSegment } = record(entry.compactMetadata);
+      const keep = record(preservedMessages).uuids;
+      const retained = Array.isArray(keep) ? keep : [record(preservedSegment).tailUuid];
+      const joined = entry.parentUuid === null && typeof logicalParentUuid === "string" && main.has(logicalParentUuid)
+        ? linkHistory(entries, main, [logicalParentUuid, ...retained]) : undefined;
+      boundaries.set(uuid, { uuid, timestamp, olderAnchor: joined?.anchor, compaction: compactionCounts(preTokens, postTokens) });
       // Restore the chronological link for display. The SDK can then filter the older rows as it filters the newer ones.
-      if (entry.parentUuid === null && parent) entries[index] = { ...entry, parentUuid: parent, compactMetadata: undefined };
+      if (joined) entries[index] = { ...entry, parentUuid: joined.parent, compactMetadata: undefined };
     }
-    main.add(uuid);
+    main.set(uuid, index);
   }
   return boundaries;
+}
+
+// The provider can preserve rows whose stored parents do not form a single chain.
+// Use only the ancestry of its logical parent and the main-transcript rows it explicitly preserved.
+function linkHistory(entries: SessionStoreEntry[], main: Map<string, number>, tips: unknown[]) {
+  const included = new Set<number>();
+  for (const tip of tips) {
+    let index = typeof tip === "string" ? main.get(tip) : undefined;
+    while (index !== undefined && !included.has(index)) {
+      included.add(index);
+      const { parentUuid } = entries[index]!;
+      const parent = typeof parentUuid === "string" ? main.get(parentUuid) : undefined;
+      index = parent !== undefined && parent < index ? parent : undefined;
+    }
+  }
+  let parent: string | null = null;
+  let anchor: string | undefined;
+  for (const index of [...included].sort((a, b) => a - b)) {
+    const entry = entries[index]!;
+    if (entry.parentUuid !== parent) entries[index] = { ...entry, parentUuid: parent };
+    parent = entry.uuid!;
+    if (entry.type === "user" || entry.type === "assistant" || entry.subtype === "compact_boundary") anchor = parent;
+  }
+  return { parent, anchor };
 }
 
 function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundary>, id: string) {
@@ -104,7 +131,7 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
     if (row.session_id !== id || row.parent_agent_id || row.parent_tool_use_id) continue;
     const boundary = row.type === "system" ? boundaries.get(row.uuid) : undefined;
     if (boundary && !marked.has(row.uuid)) {
-      shown.push({ ...row, compaction: boundary.compaction, ...(older && boundary.parent && { olderReadable: true }) });
+      shown.push({ ...row, compaction: boundary.compaction, ...(older && boundary.olderAnchor && { olderReadable: true }) });
       marked.add(row.uuid);
     } else if (row.type !== "system") {
       shown.push(row);
@@ -112,8 +139,8 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
     }
   }
   // A compaction followed only by attachments can have no newer message for the SDK to choose as its history tip.
-  for (const { uuid, timestamp, parent, compaction } of boundaries.values()) {
-    if (marked.has(uuid) || !parent || shown.at(-1)?.uuid !== parent) continue;
+  for (const { uuid, timestamp, olderAnchor, compaction } of boundaries.values()) {
+    if (marked.has(uuid) || !olderAnchor || olderAnchor !== shown.at(-1)?.uuid) continue;
     shown.push({ type: "system", uuid, session_id: id, message: undefined, parent_agent_id: null,
       parent_tool_use_id: null, compaction, timestamp, ...(older && { olderReadable: true }) });
   }
