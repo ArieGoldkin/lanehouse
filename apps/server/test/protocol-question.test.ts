@@ -1210,6 +1210,26 @@ test.each(["restored", "picked"] as const)("a %s Auto mode uses Ask for the curr
   expect(session).toMatchObject({ value: { chatSettings: { mode: "default" } } });
 });
 
+test.each(["restored", "picked"] as const)("a %s Auto mode uses Ask while the running model lacks Auto", async (kind) => {
+  const chat = await planAfterMode(kind === "restored" ? "auto" : "default", false, "small");
+  expect(chat.query.options.model).toBe("small");
+  const callback = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(await chat.peer.command({ ...command("chat.configure", { ...chat.target, generation: frame.generation, model: "default" }),
+    serverLaunchId: chat.welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  if (kind === "picked") expect(await pickMode(chat, "auto")).toMatchObject({ status: "applied" });
+
+  const preview = await watch(chat.peer, chat.target);
+  expect(preview.selectedModel?.supportsAutoMode).toBe(true);
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: "default" }] });
+  expect(chat.query.modelChanges).toEqual([]);
+  expect(preview.settings?.mode).toBe("default");
+  expect((await watch(chat.peer, chat.target)).settings?.mode).toBe("default");
+  const session = (await roster()).find((row) => row.entity === "session" && row.value.id === chat.target.sessionId);
+  expect(session).toMatchObject({ value: { chatSettings: { model: "default", mode: "default" } } });
+});
+
 test.each(["refused", "stopped"] as const)("a %s plan drops the mode picked for it", async (ending) => {
   const chat = await planAfterMode("default");
   let query = chat.query;

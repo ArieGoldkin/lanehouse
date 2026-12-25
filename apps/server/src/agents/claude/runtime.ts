@@ -513,8 +513,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const permitted = MODE_ACCESS[earlier] < MODE_ACCESS[limit] ? earlier : limit;
       if (MODE_ACCESS[wanted] > MODE_ACCESS[permitted]) wanted = permitted;
     }
-    const model = selectedProviderModel(this.availableModels(room, cwd), this.store.get("session", sessionId)?.chatSettings?.model);
-    return chatPermissionMode({ mode: wanted === "plan" ? "default" : wanted }, model);
+    const catalog = this.availableModels(room, cwd);
+    const chosen = selectedProviderModel(catalog, this.store.get("session", sessionId)?.chatSettings?.model);
+    const mode = chatPermissionMode({ mode: wanted === "plan" ? "default" : wanted }, chosen);
+    return chatPermissionMode({ mode }, selectedProviderModel(catalog, room.runtime?.model));
   }
 
   private async confirmPlanAccess(room: Room, runtime: Runtime, cwd: string, sessionId: string, current: () => boolean) {
