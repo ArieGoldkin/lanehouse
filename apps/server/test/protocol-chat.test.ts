@@ -8251,8 +8251,13 @@ test("a cold chat pages through a saved compaction once and can reach the older 
   }));
   const marker = { ...base, type: "system" as const, uuid: crypto.randomUUID(), message: undefined,
     olderReadable: true as const, compaction: { beforeTokens: 768002, afterTokens: 126497 } };
-  fake.save(id, root, messages.slice(26));
-  fake.compactedHistory.set(id, [...messages.slice(0, 26), marker, ...messages.slice(26)]);
+  const summary = "This session is being continued from a previous conversation.";
+  const output = "<local-command-stdout>Mode changed</local-command-stdout>";
+  const user = (content: string) => ({ ...messages[0]!, uuid: crypto.randomUUID(), message: { content } });
+  const internal = [{ ...user(summary), isCompactSummary: true }, { ...user(output), isCompletedLocalCommand: true }];
+  const prompts = [user(summary), user(output)];
+  fake.save(id, root, [...internal, ...prompts, ...messages.slice(26)]);
+  fake.compactedHistory.set(id, [...messages.slice(0, 26), marker, ...internal, ...prompts, ...messages.slice(26)]);
   await launch.stop();
   await start();
   const { peer: cold } = await connect();
@@ -8272,9 +8277,30 @@ test("a cold chat pages through a saved compaction once and can reach the older 
     id: "compact:" + marker.uuid, text: "Conversation compacted · older messages stay readable here", compaction: marker.compaction,
   })]);
   expect(rows[0]?.text).toBe("Prompt 0");
-  expect(rows.slice(25, 28).map(({ text }) => text)).toEqual([
-    "Prompt 25", "Conversation compacted · older messages stay readable here", "Prompt 26",
+  expect(rows.slice(25, 30).map(({ text }) => text)).toEqual([
+    "Prompt 25", "Conversation compacted · older messages stay readable here", summary, output, "Prompt 26",
   ]);
+  expect(rows.filter(({ text }) => text === summary || text === output).map(({ id }) => id)).toEqual(prompts.map(({ uuid }) => uuid));
+});
+
+test("saved internal user messages leave Peek and the last reply on the real answer", async () => {
+  const nativeId = crypto.randomUUID();
+  const binding = { agentId: crypto.randomUUID(), nativeId, commandId: null, turnId: null, outcome: null,
+    delivered: 0, stopped: 0, stopReason: null };
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const user = (text: string) => ({ ...base, uuid: crypto.randomUUID(), type: "user" as const, message: { content: text } });
+  const assistant = (text: string) => ({ ...base, uuid: crypto.randomUUID(), type: "assistant" as const,
+    message: { id: crypto.randomUUID(), content: [{ type: "text", text }] } });
+  const real = [user("A question"), assistant("A real reply")];
+  const internal = [
+    { ...user("This session is being continued from a previous conversation."), isCompactSummary: true },
+    { ...user("<local-command-stdout>Mode changed</local-command-stdout>"), isCompletedLocalCommand: true },
+  ];
+  const transcript = [...real, user("[Request interrupted by user]"), ...internal, assistant("No response requested.")];
+  fake.save(nativeId, root, transcript);
+  const { readHistory, readPeekHistory } = await import("../src/agents/claude/timeline.ts");
+  expect((await readHistory(fake, binding, root, clock.now, () => new Map())).lastReply()?.text).toBe("A real reply");
+  expect(await readPeekHistory(fake, binding, root)).toMatchObject({ state: "ready", reply: { text: "A real reply" } });
 });
 
 test("a restart during retry and a reached limit clears their transient state and keeps delivery evidence", async () => {

@@ -61,6 +61,11 @@ export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
+export function internalSavedUser(item: SessionMessage) {
+  const { isCompactSummary, isCompletedLocalCommand } = record(item);
+  return item.type === "user" && (isCompactSummary === true || isCompletedLocalCommand === true);
+}
+
 export function textContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -714,7 +719,7 @@ export async function readHistory(
   if (peek.state === "unavailable") timeline.peekHistoryReason = "HISTORY_LIMIT";
   if (saved === "missing" && binding.commandId) timeline.peekHistoryReason = "HISTORY_UNAVAILABLE";
   timeline.hasSavedHistory = messages.some((item) => {
-    if (!belongsToHistory(item, binding.nativeId) || record(item).isSynthetic === true) return false;
+    if (!belongsToHistory(item, binding.nativeId) || record(item).isSynthetic === true || internalSavedUser(item)) return false;
     const text = textContent(record(item.message).content).trim();
     if (item.type === "user") return !!text && !interruptMarker(text);
     return item.type === "assistant" && !!text && isPeekFinal(item) && !isInterruptPlaceholder(item.message);
@@ -799,7 +804,7 @@ function savedPeek(messages: SessionMessage[], binding: Binding): ChatPeekSummar
   let reply: ChatPeekReply | undefined;
   for (let index = start; index < messages.length; index++) {
     const item = messages[index]!;
-    if (!belongsToHistory(item, binding.nativeId)) continue;
+    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
     const message = record(item.message);
     if (item.type === "user") {
       const text = textContent(message.content);
@@ -845,14 +850,14 @@ export function projectHistory(
     }
   }
   const timeline = new Timeline(now, toolUseIds.length ? approvals?.(toolUseIds) : undefined, cwd);
-  const cancelled = interrupted(messages.filter((item) => item.type === "user").map((item) => item.uuid));
+  const cancelled = interrupted(messages.filter((item) => item.type === "user" && !internalSavedUser(item)).map((item) => item.uuid));
   let matchedCurrent = false;
   let historyTurn: string | undefined;
   let needsInterruptNotice = false;
   let followsInterrupt = false;
   let wake: { source: HistoryAnchor; at?: string; key?: string; text: string; id?: string } | undefined;
   const lastWake = standalone && binding.commandId === null
-    ? messages.findLastIndex((item) => wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
+    ? messages.findLastIndex((item) => !internalSavedUser(item) && wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
   const endTurn = () => {
     if (!historyTurn) return;
     if (needsInterruptNotice) timeline.stopTools(historyTurn, undefined, false);
@@ -860,7 +865,7 @@ export function projectHistory(
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
   for (const [index, item] of messages.entries()) {
-    if (!belongsToHistory(item, binding.nativeId)) continue;
+    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);

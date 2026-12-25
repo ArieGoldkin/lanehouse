@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { is } from "valibot";
 import { IdSchema, type ChatCompaction } from "../../../../../packages/contracts/src/index.ts";
 import { openChild, transcriptFolder } from "./step-output.ts";
-import { record, textContent } from "./timeline.ts";
+import { internalSavedUser, record, textContent } from "./timeline.ts";
 import { compactionCounts } from "./waiting.ts";
 
 export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown };
@@ -142,7 +142,7 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
       marked.add(row.uuid);
     } else if (row.type !== "system") {
       shown.push(row);
-      older ||= !!textContent(record(row.message).content).trim() && record(row).isSynthetic !== true;
+      older ||= !internalSavedUser(row) && !!textContent(record(row.message).content).trim() && record(row).isSynthetic !== true;
     }
   }
   // A compaction followed only by attachments can have no newer message for the SDK to choose as its history tip.

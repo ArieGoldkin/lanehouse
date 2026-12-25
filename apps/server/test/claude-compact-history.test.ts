@@ -106,6 +106,18 @@ test("the provider's ordered preserved list can reconnect rows with a shared raw
   });
 });
 
+test("a provider-marked summary alone does not make older conversation readable", async () => {
+  const { sessionId, start, boundary, attachment, after, end } = transcript(false);
+  const summary = { ...start, isCompactSummary: true };
+  boundary.logicalParentUuid = summary.uuid;
+  await withTranscript(sessionId, [summary, boundary, attachment, after, end], async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.[0]).toMatchObject({ uuid: summary.uuid, isCompactSummary: true });
+    expect(history?.find(({ uuid }) => uuid === boundary.uuid)).toMatchObject({ compaction: { beforeTokens: 768002 } });
+    expect(history?.find(({ uuid }) => uuid === boundary.uuid)).not.toHaveProperty("olderReadable");
+  });
+});
+
 test("repeated boundaries stay in native order across a long transcript", async () => {
   const first = transcript();
   const second = transcript();
