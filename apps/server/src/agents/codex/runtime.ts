@@ -764,7 +764,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "turn/completed": {
         const { status: ended, id, error } = record(event.turn);
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
-        if (turn && ended === "failed" && record(error).codexErrorInfo === "usageLimitExceeded" && !room.usageLimit) {
+        if (turn && ended === "failed" && record(error).codexErrorInfo === "usageLimitExceeded" && !this.liveUsageLimit(room)) {
           room.usageLimit = { kind: "usage" };
         }
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
@@ -784,7 +784,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   private codexError(room: Room, runtime: CodexRuntime, event: Record<string, unknown>, turn?: Turn) {
     const info = record(event.error).codexErrorInfo;
-    if (turn && info === "usageLimitExceeded" && !room.usageLimit) {
+    if (turn && info === "usageLimitExceeded" && !this.liveUsageLimit(room)) {
       room.usageLimit = { kind: "usage" };
     }
     if (event.willRetry === true) {

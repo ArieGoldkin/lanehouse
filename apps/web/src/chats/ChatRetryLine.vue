@@ -5,7 +5,7 @@ import type { ChatRetry } from "@lanehouse/contracts";
 
 const props = defineProps<{ retry?: ChatRetry; codex?: boolean; limitResetAt?: number }>();
 const now = ref(Date.now());
-const announcement = ref("");
+const announcement = ref<{ id: string; text: string }>();
 const agent = computed(() => props.codex ? "Codex" : "Claude");
 const reason = computed(() => {
   switch (props.retry?.reason) {
@@ -34,13 +34,15 @@ watch(() => [props.retry?.retryAtMs, props.limitResetAt], ([at], _, onCleanup) =
   onCleanup(() => clearInterval(timer));
 }, { immediate: true });
 watch(() => props.retry?.key, (key) => {
-  announcement.value = key ? [reason.value, "Trying again.", count.value].filter(Boolean).join(" ") : "";
+  announcement.value = key ? { id: key, text: [reason.value, "Trying again.", count.value].filter(Boolean).join(" ") } : undefined;
 }, { flush: "post" });
 </script>
 
 <template>
   <li :class="{ 'retry-inactive': !retry }">
-    <span class="sr-only" aria-live="polite" aria-atomic="true" data-retry-announcement>{{ announcement }}</span>
+    <span class="sr-only" aria-live="polite" aria-atomic="true" data-retry-announcement>
+      <span v-if="announcement" :key="announcement.id">{{ announcement.text }}</span>
+    </span>
     <p v-if="retry" class="chat-retry-line">
       <RefreshCw :size="14" aria-hidden="true" />
       <span>{{ reason }} {{ seconds ? `Trying again in ${seconds}s` : "Trying again…" }}</span>

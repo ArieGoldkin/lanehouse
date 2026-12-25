@@ -85,7 +85,7 @@ for (const width of [390, 1280]) for (const theme of ["light", "dark"] as const)
       const prompt = (await query.nextPrompt())!;
       expect(prompt.message.content).toBe("Read the previous report.");
       expect(sends).toEqual([true]);
-      query.init();
+      query.emit({ type: "system", subtype: "init", cwd: root, claude_code_version: "2.1.358" });
       query.echo(prompt);
       query.final("first", { type: "text", text: "The report is ready." });
       query.emit({ type: "system", subtype: "compact_boundary", uuid: crypto.randomUUID(),
@@ -148,7 +148,11 @@ for (const width of [390, 1280]) for (const theme of ["light", "dark"] as const)
       query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
       await retry.waitFor({ state: "detached" });
       await limit.waitFor();
-      await page.clock.fastForward(tomorrow.getTime() - date.getTime() + 5_000);
+      const midnight = new Date(tomorrow);
+      midnight.setUTCHours(0, 0, 0, 0);
+      await page.clock.fastForward(midnight.getTime() - await page.evaluate(() => Date.now()) + 500);
+      await limit.getByText("It opens again at 16:20.", { exact: true }).waitFor();
+      await page.clock.fastForward(tomorrow.getTime() - await page.evaluate(() => Date.now()) + 500);
       await limit.waitFor({ state: "detached" });
     } finally {
       await context.close();

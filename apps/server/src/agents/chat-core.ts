@@ -364,7 +364,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const pending = publicRequests(room);
     const queue = publicQueue(room);
     const retry = room.turn?.interrupt ? undefined : room.turn?.retry;
-    const usageLimit = room.usageLimit;
+    const usageLimit = this.liveUsageLimit(room);
     const fixed = jsonSize(pending) + (queue ? jsonSize(queue) : 0) + (models ? jsonSize(models) : 0) +
       (selectedModel ? jsonSize(selectedModel) : 0) + jsonSize({ retry, usageLimit }) - 2;
     // Pending questions and approvals come first: drafts that would push the view past its frame wait until those are
@@ -415,6 +415,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         : canRecoverFresh ? bindingStopMessage(room.binding.stopReason, true)
         : room.message ?? (state === "error" ? "Saved conversation unavailable. Start a new chat to continue." : undefined),
     };
+  }
+
+  protected liveUsageLimit(room: Room<R, Res>) {
+    const limit = room.usageLimit;
+    if (limit && (limit.resetsAtMs ?? Infinity) > this.clock.now()) return limit;
   }
 
   activity(): ChatActivity[] {

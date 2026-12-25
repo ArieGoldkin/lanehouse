@@ -77,7 +77,8 @@ test("a message runs a Codex turn: the reply shows, the turn completes, and the 
 
 test("Codex publishes structured retry and quota notices without inventing a retry time or count", async () => {
   const { target, driver } = await chat();
-  const chats = driver();
+  const clock = new FakeClock(1979999999000);
+  const chats = driver(clock);
   const view = () => chats.view({ ...target, watchId: "waiting" });
   const { generation } = await until(view, (shown) => shown.state === "ready");
   const accepted = store.write(() => chats.reserve({ ...target, generation, text: "hang with retry", effort: "default" }, crypto.randomUUID()));
@@ -91,6 +92,12 @@ test("Codex publishes structured retry and quota notices without inventing a ret
   const stopped = await until(view, (shown) => shown.turn?.outcome === "cancelled");
   expect(stopped.retry).toBeUndefined();
   expect(stopped.usageLimit).toEqual(waiting.usageLimit);
+  clock.advance(1001);
+  expect(view().usageLimit).toBeUndefined();
+  store.write(() => chats.reserve({ ...target, generation: view().generation, text: "quota denied", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  const denied = await until(view, (shown) => shown.turn?.outcome === "failed");
+  expect(denied.usageLimit).toEqual({ kind: "usage" });
 });
 
 test("Codex renders one completed compaction with the same identity in cold history", async () => {

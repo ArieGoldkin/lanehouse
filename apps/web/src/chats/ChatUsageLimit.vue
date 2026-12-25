@@ -17,7 +17,10 @@ watch(() => props.limit?.resetsAtMs, (at, _, onCleanup) => {
   function check(resetAt: number) {
     now.value = Date.now();
     const remaining = resetAt - now.value;
-    if (remaining > 0) timer = setTimeout(() => check(resetAt), Math.min(remaining, 2_147_483_647));
+    if (remaining <= 0) return;
+    const midnight = new Date(now.value);
+    midnight.setHours(24, 0, 0, 0);
+    timer = setTimeout(() => check(resetAt), Math.min(remaining, midnight.getTime() - now.value));
   }
   check(at);
   onCleanup(() => clearTimeout(timer));

@@ -160,6 +160,13 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     send({ method: "item/completed", params: { threadId, turnId, item } });
     saved.items.push({ turnId, item });
   }
+  if (text === "quota denied") {
+    const error = { message: "Quota refused", codexErrorInfo: "usageLimitExceeded" };
+    send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    save(saved);
+    return;
+  }
   // "usage": the thread's token counts, as Codex sends them: `last` is what the context holds now, `total` adds up every
   // request. "usage unknown": a model whose window Codex does not know. "usage late": an earlier turn's event.
   // "usage foreign": another thread's.
