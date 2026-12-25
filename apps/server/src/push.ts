@@ -29,7 +29,8 @@ export class PushRefusal extends Error {
   constructor(message: string, readonly hidden = false) { super(message); }
 }
 type PushOptions = { worktree: Worktree; projectRoot: string; stateDirectory: string; expected: PushPreview; form: PushForm;
-  signal: AbortSignal; checkOnly?: boolean; updateOnly?: boolean; existingRequest?: () => number | undefined; environment?: Record<string, string> };
+  signal: AbortSignal; checkOnly?: boolean; updateOnly?: boolean; allowCreate?: boolean; existingRequest?: () => number | undefined;
+  environment?: Record<string, string> };
 type Git = ReturnType<typeof gitForPush>;
 type GitResult = Awaited<ReturnType<Git["local"]>>;
 type Setting = { scope: string; source: string; key: string; value: string; implicit?: true };
@@ -252,10 +253,11 @@ export async function countPushCommits(worktree: Worktree, projectRoot: string, 
 export async function requestTarget(worktree: Worktree, root: string, environment: NodeJS.ProcessEnv, signal: AbortSignal) {
   const { git, branch } = localGit(worktree, root, environment, signal);
   const { host, web } = await addressOf(git, true);
+  if (host === "github" && new URL(web).host !== "github.com") return;
   const tip = await git.local(["rev-parse", "--verify", "--quiet", ref(branch) + "^{commit}"]);
   const commit = one(tip.stdout);
-  if (tip.code === 0 && SHA.test(commit) && (host !== "github" || new URL(web).host === "github.com"))
-    return { host, web, branch, commit };
+  if (tip.code !== 0 || !SHA.test(commit)) refuse("Could not read the lane's recorded commit.");
+  return { host, web, branch, commit };
 }
 
 type RemoteState = { tip?: string; request?: number; target: string };
@@ -290,10 +292,11 @@ function remoteState(result: GitResult, preview: PushPreview): RemoteState {
   return { tip, target: advertised[target], request: matched.length === 1 ? matched[0]![0] : undefined };
 }
 
-function pushed(preview: PushPreview, form: PushForm, request?: number, opened?: boolean): PushResult {
+function pushed(preview: PushPreview, form: PushForm, request?: number, opened?: boolean, allowCreate = true): PushResult {
   const { web, host } = destination(preview.address);
   if (request) return { state: "pushed", request, url: web + (host === "github" ? "/pull/" : "/-/merge_requests/") + request,
     ...(opened && { opened }) };
+  if (!allowCreate) return { state: "pushed" };
   if (host === "gitlab") {
     const query = new URLSearchParams({ "merge_request[source_branch]": preview.branch, "merge_request[target_branch]": preview.target });
     return { state: "pushed", url: web + "/-/merge_requests/new?" + query };
@@ -470,7 +473,8 @@ async function confirm(git: Git, directory: string, options: PushOptions): Promi
   if (signal.aborted) return { state: "unknown" };
   if (listing.timedOut || (listing.code !== 0 && !listing.tooLarge)) return failed(listing);
   const prior = remoteState(listing, expected);
-  if (prior.tip === expected.commit) return pushed(expected, form, options.existingRequest?.() ?? prior.request);
+  const mayCreate = () => options.allowCreate !== false && !options.existingRequest?.();
+  if (prior.tip === expected.commit) return pushed(expected, form, prior.request, false, mayCreate());
   if (prior.tip && (await git.remote(directory, ["merge-base", "--is-ancestor", prior.tip, expected.commit], LOCAL_MS, false)).code !== 0) {
     return { state: "moved" };
   }
@@ -494,7 +498,8 @@ async function confirm(git: Git, directory: string, options: PushOptions): Promi
   if (await current(git, expected.branch) !== expected.commit || now.address !== expected.address) {
     refuse("The commit or Git address changed. Open the push dialog again.");
   }
-  const create = !prior.tip && expected.host === "gitlab" && !options.existingRequest?.();
+  const allowCreate = mayCreate();
+  const create = !prior.tip && expected.host === "gitlab" && allowCreate;
   const result = await git.remote(directory, [...networkFlags, "-c", "push.pushOption=", "-c", "push.negotiate=false",
     "push", "--porcelain", "--no-verify", "--no-mirror", "--no-follow-tags", "--no-signed", "--recurse-submodules=no",
     // A creation review cannot authorize an update if the branch appears after the listing.
@@ -503,7 +508,7 @@ async function confirm(git: Git, directory: string, options: PushOptions): Promi
   if (!result || signal.aborted || result.tooLarge) return { state: "unknown" };
   if (result.code !== 0) return failed(result, true);
   const opened = create ? newRequest(expected, result.stderr) : undefined;
-  return pushed(expected, form, opened ?? options.existingRequest?.() ?? prior.request, !!opened);
+  return pushed(expected, form, opened ?? prior.request, !!opened, allowCreate && mayCreate());
 }
 
 export async function runPush(options: PushOptions): Promise<PushResult> {

@@ -35,7 +35,7 @@ const TERMINAL_CHECK_MS = 3_000;
 const WORKTREE_GRACE_MS = 5_000;
 const PUSH_PREVIEWS = 128;
 const PUSH_PREVIEW_MS = 300_000;
-type PushPreviewSlot = { session: string; worktreeId: string; laneId: string; expires: number; value: PushPreview };
+type PushPreviewSlot = { session: string; worktreeId: string; laneId: string; expires: number; value: PushPreview; allowCreate: boolean };
 type PushRun = { previews: Set<string>; session: string; signature: string; checkOnly: boolean; controller: AbortController; result: Promise<PushResult> };
 type Durable = Extract<Command, { op: "session.open" | "session.close" | "terminal.open" | "agent.start" | "terminal.stop" | "agent.stop"
   | "chat.send" | "chat.configure" | "chat.fresh_context" | "project.set_lead" }>;
@@ -778,9 +778,9 @@ export class CommandService {
     const updateOnly = this.pushed.has(key) && !expected.recreate;
     const checkOnly = frame.action === "check";
     const { review, ...outcome } = await this.sharePush(key, session, frame.previewId, expected, checkOnly, waiting, (signal) => runPush({
-      worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly, existingRequest,
+      worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly, existingRequest, allowCreate: slot.allowCreate,
       form: frame.form ?? { title: expected.title, description: "" },
-    }));
+    }), slot.allowCreate);
     if (!checkOnly && outcome.state === "pushed") this.requests.refresh(laneId);
     if (!review) return outcome;
     this.pushPreviews.delete(frame.previewId);
@@ -788,12 +788,10 @@ export class CommandService {
       { worktree, projectRoot, gone, description: frame.form?.description ?? "", notice: outcome.detail });
   }
 
-  private async showPushPreview(slot: Omit<PushPreviewSlot, "expires">, context: {
+  private async showPushPreview(slot: Omit<PushPreviewSlot, "expires" | "allowCreate">, context: {
     worktree: Worktree; projectRoot: string; gone: AbortSignal; description: string; notice?: string;
   }): Promise<PushResponse> {
     const previewId = crypto.randomUUID();
-    if (this.pushPreviews.size >= PUSH_PREVIEWS) this.pushPreviews.delete(this.pushPreviews.keys().next().value!);
-    this.pushPreviews.set(previewId, { ...slot, expires: performance.now() + PUSH_PREVIEW_MS });
     const { session, value } = slot;
     const { baseCommit: _baseCommit, ...visible } = value;
     const prior = this.pushed.get(this.pushKey(value));
@@ -806,6 +804,9 @@ export class CommandService {
     if (Buffer.byteLength(JSON.stringify(preview)) > CONTROL_FRAME_BYTES - 256) {
       return { state: "refused", detail: "The full push details are too large to show. No settings were truncated." };
     }
+    if (this.pushPreviews.size >= PUSH_PREVIEWS) this.pushPreviews.delete(this.pushPreviews.keys().next().value!);
+    const allowCreate = !preview.existingRequest && !previous?.url && update === undefined;
+    this.pushPreviews.set(previewId, { ...slot, allowCreate, expires: performance.now() + PUSH_PREVIEW_MS });
     return preview;
   }
 
@@ -814,8 +815,8 @@ export class CommandService {
   }
 
   private async sharePush(key: string, session: string, previewId: string, expected: PushPreview, checkOnly: boolean, waiting: () => void,
-    start: (signal: AbortSignal) => Promise<PushResult>): Promise<PushResult> {
-    const signature = JSON.stringify([expected.address, expected.commit, expected.target, expected.baseCommit, expected.loginVersion, expected.recreate]);
+    start: (signal: AbortSignal) => Promise<PushResult>, allowCreate = true): Promise<PushResult> {
+    const signature = JSON.stringify([expected.address, expected.commit, expected.target, expected.baseCommit, expected.loginVersion, expected.recreate, allowCreate]);
     let run = this.pushes.get(key);
     if (run && (run.signature !== signature || (run.checkOnly && !checkOnly))) {
       return { state: "refused", detail: "Another operation for this branch is still running." };

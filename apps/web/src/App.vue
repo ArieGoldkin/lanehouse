@@ -353,14 +353,16 @@ function pushLabel(chat: Chat) {
   if (!live.value || !pushEligible(chat) || !hint) return undefined;
   if (typeof hint === "string") return "Push branch…";
   if (hint.update !== undefined) return `Push ${hint.update} new ${hint.update === 1 ? "commit" : "commits"}`;
-  if (openLaneRequest(chat.lane?.id) || hint.existingRequest) return "Push branch…";
-  if (hint.previous?.request) return `Request ${hint.previous.request}`;
+  const open = openLaneRequest(chat.lane?.id);
+  const number = hint.previous?.request ?? (open && (!open.different || hint.previous?.state === "pushed") ? open.number : undefined);
+  if (number) return `Request ${number}`;
+  if (open) return "Push branch…";
   return hint.host === "github" ? "Open pull request" : "Open merge request";
 }
 
 function openLaneRequest(id?: string) {
   const answer = id && state.value.laneRequests?.get(id);
-  const request = answer && (answer.state === "read" ? answer.request : answer.state === "unavailable" ? answer.last?.request : undefined);
+  const request = answer && answer.state === "read" ? answer.request : undefined;
   return request && (request.state === "Open" || request.state === "Draft") ? request : undefined;
 }
 
@@ -395,7 +397,7 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
   if (!open?.preview || !chat || !pushEligible(chat)) return { state: "refused", detail: "The lane is no longer ready to push." };
   const ids = pushTarget(chat);
   const { commit, target, address, branch } = open.preview;
-  let { previewId } = open.preview;
+  const { previewId } = open.preview;
   if (action === "check") {
     const fresh = await props.runtime.worktreePush({ action: "preview", ...ids, target });
     if (fresh?.state !== "preview" || fresh.commit !== commit || fresh.address !== address || fresh.branch !== branch) {
@@ -404,8 +406,6 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
     if (fresh.loginVersion !== open.preview.loginVersion) {
       return { state: "refused", detail: "The Git login settings changed. Open the push window again." };
     }
-    previewId = fresh.previewId;
-    open.preview.previewId = previewId;
   }
   activePushPreview = previewId;
   try {

@@ -1,12 +1,20 @@
 import type { RequestState } from "../../../packages/contracts/src/index.ts";
 import { readRequests, type Destination } from "./request-hosts.ts";
+import { PushRefusal } from "./push.ts";
 
 type Target = Destination & { branch: string; commit: string };
 type Lane = { id: string; turn?: string; resolve: (signal: AbortSignal) => Promise<Target | undefined> };
-type Slot = { lane: Lane; target?: Target; shown?: RequestState; due: number; retry: number; failures: number };
+type Slot = { lane: Lane; target?: Target; shown?: RequestState; due: number; retry: number; failures: number; readAt?: number };
 type Send = (id: string, result: RequestState) => void;
 const date = (time: number) => new Date(time).toISOString();
 const open = (request?: { state: string }) => request?.state === "Open" || request?.state === "Draft";
+const lastRead = (shown?: RequestState) => shown?.state === "read" ? { checkedAt: shown.checkedAt, request: shown.request } :
+  shown?.state === "unavailable" ? shown.last : undefined;
+
+function wake(slot: Slot, earliest = 0) {
+  slot.due = Math.min(Math.max(slot.due, slot.retry), earliest);
+  if (slot.shown?.state !== "unavailable" || slot.shown.reason !== "limited") slot.retry = 0;
+}
 
 export class RequestStates {
   private readonly pages = new Set<Send>();
@@ -33,7 +41,7 @@ export class RequestStates {
       const slot = this.slots.get(lane.id);
       if (!slot) this.slots.set(lane.id, { lane, due: 0, retry: 0, failures: 0 });
       else {
-        if (slot.lane.turn && slot.lane.turn !== lane.turn) slot.due = 0;
+        if (slot.lane.turn && slot.lane.turn !== lane.turn) wake(slot);
         slot.lane = lane;
       }
     }
@@ -48,8 +56,7 @@ export class RequestStates {
     if (!this.pages.size) return;
     for (const [id, slot] of this.slots) {
       if (laneId && id !== laneId) continue;
-      const earliest = focus && slot.shown?.state === "read" ? Date.parse(slot.shown.checkedAt) + 15_000 : 0;
-      slot.due = Math.min(slot.due, earliest);
+      wake(slot, focus && slot.readAt !== undefined ? slot.readAt + 15_000 : 0);
     }
     queueMicrotask(() => this.tick());
   }
@@ -57,7 +64,7 @@ export class RequestStates {
   existing(web: string, branch: string) {
     for (const { target, shown } of this.slots.values()) {
       if (target?.web !== web || target.branch !== branch) continue;
-      const request = shown?.state === "read" ? shown.request : shown?.state === "unavailable" ? shown.last?.request : undefined;
+      const request = shown?.state === "read" ? shown.request : undefined;
       if (request && open(request)) return { number: request.number, url: request.url };
     }
   }
@@ -75,8 +82,16 @@ export class RequestStates {
   private async run(due: Slot[], signal: AbortSignal) {
     const groups = new Map<string, Slot[]>();
     await Promise.all(due.map(async (slot) => {
-      const target = await slot.lane.resolve(signal).catch(() => undefined);
+      const target = await slot.lane.resolve(signal).catch((error: unknown) => error instanceof PushRefusal && error.hidden ? undefined : "error" as const);
       if (signal.aborted || this.slots.get(slot.lane.id) !== slot) return;
+      if (target === "error") {
+        slot.readAt = this.now();
+        slot.retry = slot.readAt + 120_000;
+        slot.due = 0;
+        if (slot.target) this.publish(slot, { state: "unavailable", reason: "error", host: new URL(slot.target.web).host,
+          last: lastRead(slot.shown), retryAt: date(slot.retry) });
+        return;
+      }
       if (target?.web !== slot.target?.web || target?.branch !== slot.target?.branch) slot.shown = undefined;
       slot.target = target;
       if (!target) return this.publish(slot, { state: "hidden" });
@@ -97,8 +112,7 @@ export class RequestStates {
         const answer = answers?.get(slot.target!.branch) ?? (paused ? { problem: "limited" as const, retryAt: paused } : { problem: "error" as const });
         const now = this.now();
         if (answer.problem) {
-          const last = slot.shown?.state === "read" ? { checkedAt: slot.shown.checkedAt, request: slot.shown.request } :
-            slot.shown?.state === "unavailable" ? slot.shown.last : undefined;
+          const last = lastRead(slot.shown);
           const retry = answer.problem === "offline" || answer.problem === "error" || answer.problem === "limited";
           slot.retry = retry ? Math.max(now + 1000, answer.retryAt ?? now + Math.min(900_000, 30_000 * 2 ** slot.failures++)) : 0;
           if (answer.problem === "limited") this.hostLimits.set(host, Math.max(slot.retry, this.hostLimits.get(host) ?? 0));
@@ -116,6 +130,7 @@ export class RequestStates {
   }
 
   private publish(slot: Slot, result: RequestState) {
+    if (result.state !== "hidden") slot.readAt = this.now();
     slot.shown = result;
     for (const send of this.pages) send(slot.lane.id, result);
   }

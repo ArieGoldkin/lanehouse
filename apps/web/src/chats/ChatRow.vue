@@ -58,7 +58,7 @@ const description = computed(() => {
   const request = answer?.state === "read" ? answer.request : answer?.state === "unavailable" ? answer.last?.request : undefined;
   return [props.leads !== undefined && "Project lead", chat.lane && `Lane ${chat.lane.role} ${chat.lane.id.slice(0, 8)}`,
     laneFromText(chat), phrase.value, lanes.value, ...runsOn.value, request && `#${request.number} ${request.state}`,
-    request?.different && "Not the lane's current commit",
+    request?.different && "Not the lane's current commit", answer?.state === "unavailable" && "Request status unavailable",
     chat.worktree && chat.branch && `worktree ${chat.branch}`, unread.value && "unread reply"].filter(Boolean).join(", ");
 });
 const tooltip = computed(() => [props.chat.title, props.chat.lane?.id.slice(0, 8), phrase.value,

@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 import type { LaneRequest, RequestState } from "../../../packages/contracts/src/index.ts";
 import { spawnGit } from "./worktrees.ts";
+import { prepareStateDirectory } from "./state.ts";
 
 type Raw = Record<string, unknown>;
 type Problem = Extract<RequestState, { state: "unavailable" }>["reason"];
@@ -11,7 +12,10 @@ export type Destination = { host: "github" | "gitlab"; web: string };
 const unknown = "Merge state not known yet";
 const githubWords = { DIRTY: "Conflicts", BLOCKED: "Blocked", BEHIND: "Branch is behind", UNSTABLE: "Checks have not passed" } as const;
 const gitlabWords = { mergeable: "Can merge", conflict: "Conflicts", ci_still_running: "Waiting for checks", ci_must_pass: "Checks have not passed",
-  not_approved: "Needs approval", need_rebase: "Branch is behind", blocked_status: "Blocked", merge_request_blocked: "Blocked", discussions_not_resolved: "Blocked" } as const;
+  status_checks_must_pass: "Checks have not passed", not_approved: "Needs approval", need_rebase: "Branch is behind",
+  blocked_status: "Blocked", merge_request_blocked: "Blocked", discussions_not_resolved: "Blocked",
+  security_policy_violations: "Blocked", requested_changes: "Blocked", locked_paths: "Blocked",
+  jira_association_missing: "Blocked", locked_lfs_files: "Blocked" } as const;
 const record = (value: unknown): Raw | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Raw : undefined;
 
 function request(row: Raw, github: boolean, web: string): Request | undefined {
@@ -39,6 +43,7 @@ function choose(nodes: unknown[], github: boolean, web: string, branch: string) 
   const candidates: Request[] = [];
   for (const node of nodes) {
     const row = record(node);
+    if (row && !github && row.source_project_id == null) continue;
     if (!row || (github ? typeof row.isCrossRepository !== "boolean" : !Number.isSafeInteger(row.source_project_id) ||
         !Number.isSafeInteger(row.target_project_id) || !Number.isSafeInteger(row.project_id) || typeof row.source_branch !== "string")) return;
     if (github ? row.isCrossRepository : row.source_branch !== branch || row.source_project_id !== row.target_project_id ||
@@ -51,12 +56,14 @@ function choose(nodes: unknown[], github: boolean, web: string, branch: string) 
 }
 
 function decode(result: Awaited<ReturnType<typeof spawnGit>>) {
-  const split = /\r?\n\r?\n/u.exec(result.stdout);
-  const head = split ? result.stdout.slice(0, split.index) : "";
-  const status = Number(/^HTTP\/\S+ (\d{3})/u.exec(head)?.[1]);
-  const header = (name: string) => new RegExp("^" + name + ":\\s*(.+)$", "imu").exec(head)?.[1]?.trim();
+  const response = /^HTTP\/\S+ (\d{3})(?:[ \t]|\r?$)/mu.exec(result.stdout);
+  const payload = result.stdout.slice(response?.index ?? 0);
+  const split = /\r?\n\r?\n/u.exec(payload);
+  const head = response && split ? payload.slice(0, split.index) : "";
+  const status = Number(response?.[1]);
+  const header = (name: string) => new RegExp("^" + name + ":[ \\t]*([^\\r\\n]*)", "imu").exec(head)?.[1]?.trim();
   let body: unknown;
-  try { body = JSON.parse(split ? result.stdout.slice(split.index + split[0].length) : result.stdout); } catch {}
+  try { body = JSON.parse(response && split ? payload.slice(split.index + split[0].length) : payload); } catch {}
   const message = result.stderr + (typeof record(body)?.message === "string" ? record(body)?.message : "");
   const time = header("retry-after");
   const reset = (header("x-ratelimit-remaining") ?? header("ratelimit-remaining")) === "0"
@@ -64,10 +71,12 @@ function decode(result: Awaited<ReturnType<typeof spawnGit>>) {
   const retryAt = time ? /^\d+$/u.test(time) ? Date.now() + Number(time) * 1000 : Date.parse(time) : reset;
   const errors = record(body)?.errors;
   const graphqlLimited = Array.isArray(errors) && errors.some((error: unknown) => record(error)?.type === "RATE_LIMITED");
-  const problem: Problem | undefined = status === 429 || status === 403 && (Number.isFinite(retryAt) || /rate limit/iu.test(message)) ? "limited" :
-    result.code === 4 || status === 401 || /not (?:logged in|authenticated)|no account|auth login|no token/iu.test(message) ? "login" :
-    status === 403 || status === 404 ? "access" : /connect|timed out|resolve host|network|no such host/iu.test(message) || result.timedOut ? "offline" :
-    result.tooLarge || !body ? "error" : undefined;
+  const noStatus = !Number.isFinite(status);
+  const problem: Problem | undefined = status === 429 || status === 403 && (graphqlLimited || Number.isFinite(retryAt) || /rate limit/iu.test(message)) ? "limited" :
+    status === 401 || noStatus && (result.code === 4 || /not (?:logged in|authenticated)|unauthenticated|no account|auth login|no token/iu.test(message)) ? "login" :
+    status === 403 || status === 404 ? "access" :
+    noStatus && (/connect|timed out|resolve host|network|no such host/iu.test(message) || result.timedOut) ? "offline" :
+    status >= 400 || result.tooLarge || !body ? "error" : undefined;
   return { body, problem, graphqlLimited, retryAt: Number.isFinite(retryAt) && Math.abs(retryAt) <= 8.64e15 ? retryAt : undefined,
     next: header("x-next-page"), code: result.code };
 }
@@ -80,7 +89,7 @@ async function githubRequests(call: Call, web: string, path: string, branches: s
     const declarations = pending.map((_, i) => `$b${i}:String!,$c${i}:String`).join(",");
     const fields = pending.map((_, i) => `b${i}:pullRequests(headRefName:$b${i},after:$c${i},first:30,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number state isDraft headRefOid isCrossRepository mergeable mergeStateStatus}pageInfo{hasNextPage endCursor}}`).join(" ");
     const variables = pending.flatMap(({ branch, cursor }, i) => ["-f", `b${i}=${branch}`, ...(cursor ? ["-f", `c${i}=${cursor}`] : [])]);
-    const response = await call(["--method", "POST", "-f", `query=query($owner:String!,$repo:String!,${declarations}){viewer{login}repository(owner:$owner,name:$repo){${fields}}}`,
+    const response = await call(["graphql", "--method", "POST", "-f", `query=query($owner:String!,$repo:String!,${declarations}){viewer{login}repository(owner:$owner,name:$repo){${fields}}}`,
       "-f", "owner=" + owner, "-f", "repo=" + repo, ...variables]);
     const data = record(record(response.body)?.data);
     const login = record(data?.viewer)?.login;
@@ -106,14 +115,16 @@ async function gitlabRequests(call: Call, web: string, path: string, branches: s
   let failure: Answer | undefined;
   for (const branch of branches) {
     let newest: Request | undefined;
-    for (let page = 1; !failure; page++) {
+    for (let page = 1; !failure;) {
       const endpoint = `projects/${encodeURIComponent(path)}/merge_requests?scope=all&source_branch=${encodeURIComponent(branch)}&order_by=created_at&sort=desc&per_page=30&page=${page}`;
       const { problem, body, retryAt, next, code } = await call(["--method", "GET", endpoint]);
       if (problem || code || !Array.isArray(body)) { failure = { problem: problem ?? "error", retryAt }; break; }
       const found = choose(body, false, web, branch);
-      if (!found) { failure = { problem: "error" }; break; }
+      if (!found) { answers.set(branch, { problem: "error" }); break; }
       newest ??= found.newest;
-      if (found.open || (!next && body.length < 30)) { answers.set(branch, { request: found.open ?? newest }); break; }
+      const following = next && /^\d+$/u.test(next) ? Number(next) : 0;
+      if (found.open || !Number.isSafeInteger(following) || following <= page) { answers.set(branch, { request: found.open ?? newest }); break; }
+      page = following;
     }
     if (failure) answers.set(branch, failure);
   }
@@ -122,18 +133,20 @@ async function gitlabRequests(call: Call, web: string, path: string, branches: s
 export async function readRequests({ host, web }: Destination, branches: string[], directory: string, source: NodeJS.ProcessEnv, signal: AbortSignal) {
   const url = new URL(web);
   const env = { HOME: source.HOME ?? "", USER: source.USER ?? "", PATH: (source.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter),
-    GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", NO_PROMPT: "1", GLAB_CHECK_UPDATE: "false" };
+    GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GLAB_NO_PROMPT: "1", GLAB_CHECK_UPDATE: "false" };
   const command = env.PATH && Bun.which(host === "github" ? "gh" : "glab", { PATH: env.PATH });
   if (!command) return new Map<string, Answer>(branches.map((branch) => [branch, { problem: "missing" }]));
-  const cwd = await mkdtemp(join(directory, "requests-"));
+  const cwd = join(directory, "request-cli");
   const stop = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
   const call: Call = async (argv) => decode(await spawnGit(cwd, ["api", "--hostname", url.host, "--include", ...argv],
     env, 15_000, stop, undefined, "SIGKILL", 512 * 1024, { detached: true, keepPrefix: false, command }));
   const answers = new Map<string, Answer>();
   try {
+    await prepareStateDirectory(cwd);
+    if ((await readdir(cwd)).length) throw new Error("Request CLI directory is not empty");
     await (host === "github" ? githubRequests : gitlabRequests)(call, web, url.pathname.slice(1), branches, answers);
   } catch {
     for (const branch of branches) if (!answers.has(branch)) answers.set(branch, { problem: "error" });
-  } finally { await rm(cwd, { recursive: true, force: true }); }
+  }
   return answers;
 }

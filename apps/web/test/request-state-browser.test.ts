@@ -71,6 +71,12 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await changes.getByText(/Sign in to GitHub with gh auth login.*Last checked at/u).waitFor();
     await hostLink(changes).waitFor();
     await changes.getByText("Not the lane's current commit", { exact: true }).waitFor();
+    const row = side.getByRole("link", { name: "Fixture lane", exact: true });
+    expect(await row.getAttribute("aria-description")).toContain("Request status unavailable");
+    await changes.getByRole("button", { name: "Open pull request", exact: true }).click();
+    const afterFailure = page.getByRole("dialog", { name: "Open a pull request", exact: true });
+    await afterFailure.getByRole("textbox", { name: "Title" }).waitFor();
+    await afterFailure.getByRole("button", { name: "Cancel" }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     if (!(await changes.isVisible())) await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await hostLink(changes).waitFor();

@@ -76,7 +76,11 @@ test("Home, Lanes and Changes offer the same keyboard-accessible push preview an
     let uncertain = false;
     let remoteChecks = 0;
     let variant: "github" | "gitlab" | "update" | "refusal" = "github";
+    let showRequest: (() => void) | undefined;
     await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      showRequest = () => socket.send(JSON.stringify({ type: "worktree.request.state", laneId: lane.id,
+        result: { state: "read", checkedAt: new Date().toISOString(), request: { number: 17, state: "Open",
+          url: "https://gitlab.com/example/repository/-/merge_requests/17" } } }));
       const upstream = socket.connectToServer();
       upstream.onMessage((message) => {
         const frame = typeof message === "string" ? JSON.parse(message) : undefined;
@@ -232,6 +236,12 @@ test("Home, Lanes and Changes offer the same keyboard-accessible push preview an
     await page.emulateMedia({ colorScheme: "light" });
     await expectCenteredLink(result, closeResult);
     if (shots) await page.screenshot({ path: join(shots, "push-polish-finished-desktop.png"), animations: "disabled" });
+    showRequest?.();
+    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+    await page.locator("[data-home-link]:visible").first().click();
+    const finishedRow = page.getByRole("region", { name: "Finished" });
+    await finishedRow.getByRole("link", { name: /#17.*Open/u }).waitFor();
+    await finishedRow.getByRole("button", { name: "Request 17", exact: true }).waitFor();
   } finally {
     await context.close();
     await world.tearDown();

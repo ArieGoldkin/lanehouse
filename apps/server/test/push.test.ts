@@ -430,15 +430,15 @@ test("GitLab push options send slash-prefixed title and description as plain tex
   expect(last).toContain("--push-option=merge_request.description=Text: /fixture body /fixture next");
 }, 25_000);
 
-test("a known open GitLab request allows pushing the branch without creating another request", async () => {
-  git(root, "remote", "set-url", "origin", gitlab);
-  const expected = await preview();
-  expect(await runPush({ worktree, projectRoot: root, stateDirectory, expected, environment, form,
-    existingRequest: () => 42, signal: AbortSignal.timeout(15_000) })).toEqual({
-    state: "pushed", request: 42, url: "https://gitlab.com/example/group/repo/-/merge_requests/42",
-  });
-  expect(await readFile(calls, "utf8")).not.toContain("merge_request.create");
-}, 25_000);
+for (const [reason, allowCreate, existing] of [["the preview hid creation", false, undefined], ["a fresh read found an open request", true, 42]] as const) {
+  test(`GitLab pushes without creating or saving a request number when ${reason}`, async () => {
+    git(root, "remote", "set-url", "origin", gitlab);
+    const expected = await preview();
+    expect(await runPush({ worktree, projectRoot: root, stateDirectory, expected, environment, form,
+      allowCreate, existingRequest: () => existing, signal: AbortSignal.timeout(15_000) })).toEqual({ state: "pushed" });
+    expect(await readFile(calls, "utf8")).not.toContain("merge_request.create");
+  }, 25_000);
+}
 
 test("cancellation ends the spawned process group and the remote can be checked", async () => {
   const expected = await preview();

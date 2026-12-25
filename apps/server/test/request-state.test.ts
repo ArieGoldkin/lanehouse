@@ -1,6 +1,7 @@
 import { expect, mock, test } from "bun:test";
 import type { RequestState } from "../../../packages/contracts/src/index.ts";
 import { RequestStates } from "../src/request-state.ts";
+import { PushRefusal } from "../src/push.ts";
 import { WireClient } from "./wire-client.ts";
 import { LaneWorld } from "./lane-fixture.ts";
 
@@ -83,6 +84,61 @@ test("a host pause survives removing the lane that received the rate limit", asy
   await wait(() => shown.get("second")?.state === "unavailable");
   expect(reads.mock.calls).toHaveLength(1);
   expect(shown.get("second")).toMatchObject({ reason: "limited", retryAt: new Date(now + 600_000).toISOString() });
+  stop();
+});
+
+test("a local Git failure retains the last reading, loses open authority and retries after two minutes", async () => {
+  let now = Date.now();
+  let refusal: PushRefusal | undefined;
+  const resolve = mock(async () => { if (refusal) throw refusal; return target("lane"); });
+  const reads = mock(async () => new Map([["lane", { request }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", resolve }], () => now, reads);
+  let shown: RequestState | undefined;
+  const stop = states.attach((_, answer) => { shown = answer; });
+  await wait(() => shown?.state === "read");
+  expect(states.existing(web, "lane")?.number).toBe(42);
+  refusal = new PushRefusal("Could not read the branch");
+  states.refresh("lane");
+  await wait(() => shown?.state === "unavailable");
+  expect(shown).toMatchObject({ last: { request: { number: 42 } }, retryAt: new Date(now + 120_000).toISOString() });
+  expect(states.existing(web, "lane")).toBeUndefined();
+  now += 119_999;
+  states.tick();
+  expect(resolve.mock.calls).toHaveLength(2);
+  refusal = new PushRefusal("No configured origin", true);
+  now++;
+  states.tick();
+  await wait(() => shown?.state === "hidden");
+  expect(reads.mock.calls).toHaveLength(1);
+  stop();
+});
+
+test("turn end, page connect and explicit refresh bypass error backoff while focus waits 15 seconds", async () => {
+  let now = Date.now();
+  let turn: string | undefined = "turn";
+  let problem: "offline" | "error" = "offline";
+  let updates = 0;
+  const reads = mock(async () => new Map([["lane", { problem }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", turn, resolve: async () => target("lane") }], () => now, reads);
+  const stop = states.attach(() => { updates++; });
+  await wait(() => updates === 1);
+  problem = "error";
+  turn = undefined;
+  states.sync();
+  await wait(() => updates === 2);
+  const stopSecond = states.attach(() => {});
+  await wait(() => updates === 3);
+  states.refresh("lane");
+  await wait(() => updates === 4);
+  states.refresh(undefined, true);
+  now += 14_999;
+  states.tick();
+  await Bun.sleep(15);
+  expect(reads.mock.calls).toHaveLength(4);
+  now++;
+  states.tick();
+  await wait(() => updates === 5);
+  stopSecond();
   stop();
 });
 
