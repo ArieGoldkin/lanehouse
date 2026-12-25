@@ -755,7 +755,8 @@ test.each([["New terminal", "Open shell"], ["New Claude terminal", "Open Claude 
     await nextTick();
     await filterPalette(host, action);
     const choices = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
-    expect(choices.map((option) => option.textContent?.trim())).toEqual([action]);
+    expect(choices.map((option) => option.textContent?.trim())).toEqual(action === "New terminal"
+      ? [action, "New Claude terminal"] : [action]);
     choices[0]!.click();
     await nextTick();
     expect(command).not.toHaveBeenCalled();
