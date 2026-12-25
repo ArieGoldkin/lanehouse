@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import RequestState from "./RequestState.vue";
+import { computed, inject, type ComputedRef } from "vue";
 import { Eye, SquareTerminal } from "lucide-vue-next";
-import type { ChatActivity, ChatProfile } from "@lanehouse/contracts";
+import type { ChatActivity, ChatProfile, RequestState as RequestReading } from "@lanehouse/contracts";
 import { chatRoute, routeHref } from "../routes.ts";
 import { chatAgent, chatStatus, laneDone, laneFromName, laneFromText, lanePhrase, type Chat } from "./model.ts";
 import AgentIcon from "./AgentIcon.vue";
@@ -50,10 +51,14 @@ const runsOn = computed(() => {
   const name = agent.value ?? "Terminal";
   return settings.value?.startsWith(name) ? [settings.value] : [name, settings.value].filter((word) => word !== undefined);
 });
+const laneRequests = inject<ComputedRef<ReadonlyMap<string, RequestReading> | undefined>>("laneRequests");
 const description = computed(() => {
   const { chat } = props;
+  const answer = chat.lane && laneRequests?.value?.get(chat.lane.id);
+  const request = answer?.state === "read" ? answer.request : answer?.state === "unavailable" ? answer.last?.request : undefined;
   return [props.leads !== undefined && "Project lead", chat.lane && `Lane ${chat.lane.role} ${chat.lane.id.slice(0, 8)}`,
-    laneFromText(chat), phrase.value, lanes.value, ...runsOn.value,
+    laneFromText(chat), phrase.value, lanes.value, ...runsOn.value, request && `#${request.number} ${request.state}`,
+    request?.different && "Not the lane's current commit",
     chat.worktree && chat.branch && `worktree ${chat.branch}`, unread.value && "unread reply"].filter(Boolean).join(", ");
 });
 const tooltip = computed(() => [props.chat.title, props.chat.lane?.id.slice(0, 8), phrase.value,
@@ -78,7 +83,7 @@ function onOpen(event: MouseEvent) {
           <time v-else :datetime="chat.updatedAt">{{ age }}</time></span>
         <span class="row-line"><AgentIcon v-if="marked" class="row-agent" :agent="agent!" /><SquareTerminal v-else class="row-agent"
           :size="13" :stroke-width="1.75" data-agent-icon="Terminal" aria-hidden="true" /><span v-if="phrase" class="row-phrase">{{ phrase }}</span><span v-if="extra" class="row-extra">{{ extra }}</span><code
-          v-if="branch" class="row-extra" data-chat-branch>{{ branch }}</code></span>
+          v-if="branch" class="row-extra" data-chat-branch>{{ branch }}</code><RequestState :lane-id="chat.lane?.id" sidebar /></span>
       </a>
     </ChatActionMenu>
     <button class="icon-button row-peek" type="button" :aria-label="`Peek at ${chat.title}`" title="Peek" data-peek-trigger

@@ -22,7 +22,8 @@ import { compatibilityNotice } from "./agents/claude/compatibility.ts";
 import { CodexChats, type CodexOptions } from "./agents/codex/runtime.ts";
 import type { LaneService } from "./lanes/service.ts";
 import { laneState } from "./lanes/report.ts";
-import { countPushCommits, pushDestinationKey, readPushPreview, runPush, type PushPreview, type PushResult } from "./push.ts";
+import { countPushCommits, pushDestinationKey, readPushPreview, requestTarget, runPush, type PushPreview, type PushResult } from "./push.ts";
+import { RequestStates } from "./request-state.ts";
 import { chatClock, type ChatClock, type ClaudePort } from "./agents/claude/port.ts";
 
 const DAY_MS = 86_400_000;
@@ -89,6 +90,7 @@ export interface CommandOptions {
   // Where New worktree chats get their folders. Without it, new_worktree is unsupported.
   worktreesRoot?: string;
   pushEnvironment?: Record<string, string>;
+  requestEnvironment?: Record<string, string>;
   // Tests shorten the shutdown grace for git worktree commands.
   worktreeGraceMs?: number;
   // What a new Claude chat and lane start on, and what a lane flag left out takes: Lanehouse's default
@@ -124,6 +126,7 @@ export class CommandService {
   private readonly pushPreviews = new Map<string, PushPreviewSlot>();
   private readonly pushes = new Map<string, PushRun>();
   private readonly pushed = new Map<string, { commit: string; target: string; session: string; outcome: PushOutcome }>();
+  readonly requests: RequestStates;
   // Chats whose worktree folder a Remove worktree run is deleting right now.
   private readonly removingSessions = new Set<string>();
   // Worktree folders being removed or rolled back; no chat opens on or under them meanwhile.
@@ -133,6 +136,15 @@ export class CommandService {
     private readonly store: StateStore, private readonly holder: HolderProjection,
     private readonly launchId: string, private readonly options: CommandOptions = {},
   ) {
+    const env = options.requestEnvironment ?? options.pushEnvironment ?? process.env;
+    this.requests = new RequestStates(store.directory, env, () => store.lanes.rows().flatMap((lane) => {
+      const tree = store.get("worktree", lane.worktreeId);
+      const workspace = this.workspaceFor(lane.projectId, lane.worktreeId);
+      if (tree?.origin !== "lanehouse" || tree.state !== "ready" || !workspace || !this.workspaceAllowed(workspace) ||
+          this.removingFolder(workspace)) return [];
+      return [{ id: lane.id, turn: store.get("agent", lane.id)?.activeTurnId,
+        resolve: (signal: AbortSignal) => requestTarget(tree, workspace.projectRoot, env, signal) }];
+    }));
     if (options.claude) this.conversations = new ClaudeChats(store, options.claude, options.chatClock ?? chatClock,
       (target) => this.chatWorkspace(target), async (root) => (await options.chatWorkspaceGate?.(root) ?? true) &&
         (await canonicalDirectory(root).catch(() => undefined)) === root,
@@ -762,12 +774,14 @@ export class CommandService {
     }
     const expected = slot.value;
     const key = this.pushKey(expected);
+    const existingRequest = () => this.requests.existing(pushDestinationKey(expected.address), expected.branch)?.number;
     const updateOnly = this.pushed.has(key) && !expected.recreate;
     const checkOnly = frame.action === "check";
     const { review, ...outcome } = await this.sharePush(key, session, frame.previewId, expected, checkOnly, waiting, (signal) => runPush({
-      worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly,
+      worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly, existingRequest,
       form: frame.form ?? { title: expected.title, description: "" },
     }));
+    if (!checkOnly && outcome.state === "pushed") this.requests.refresh(laneId);
     if (!review) return outcome;
     this.pushPreviews.delete(frame.previewId);
     return this.showPushPreview({ session, worktreeId, laneId, value: review },
@@ -787,7 +801,8 @@ export class CommandService {
       (prior.session === session || prior.outcome.request) ? prior.outcome : undefined;
     const update = !value.recreate && prior?.target === value.target && prior.commit !== value.commit
       ? await countPushCommits(context.worktree, context.projectRoot, prior.commit, value.commit, context.gone) : undefined;
-    const preview = { state: "preview" as const, previewId, ...visible, description: context.description, notice: context.notice, previous, update };
+    const preview = { state: "preview" as const, previewId, ...visible, description: context.description, notice: context.notice, previous, update,
+      existingRequest: this.requests.existing(pushDestinationKey(value.address), value.branch) };
     if (Buffer.byteLength(JSON.stringify(preview)) > CONTROL_FRAME_BYTES - 256) {
       return { state: "refused", detail: "The full push details are too large to show. No settings were truncated." };
     }

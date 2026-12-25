@@ -5,7 +5,7 @@ import {
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
   type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
-  type PushRequest, type PushResponse, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
+  type PushRequest, type PushResponse, type RequestState, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { object, safeParse } from "valibot";
 import { Roster } from "./roster.ts";
@@ -25,6 +25,7 @@ export type RuntimeState = {
   marks?: ChatMarks;
   chatProfiles?: readonly ChatProfile[];
   cliNotices?: readonly CliCompatibilityNotice[];
+  laneRequests?: ReadonlyMap<string, RequestState>;
   pathFallback?: true;
   startingProject?: string;
 };
@@ -111,6 +112,7 @@ export class ClientRuntime {
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
   private readonly pushReads = new Map<string, (result?: PushResponse) => void>();
+  private laneRequests = new Map<string, RequestState>();
   private peek?: PeekListener;
   private chatProfiles?: ChatProfile[];
   private cliNotices?: CliCompatibilityNotice[];
@@ -454,6 +456,10 @@ export class ClientRuntime {
     return this.readWorktree(this.reviewReads, { type: "worktree.review", worktreeId, view, ...(file && { file }) });
   }
 
+  refreshRequests(laneId?: string) {
+    if (this.state.connection === "live") this.send({ type: "worktree.requests.refresh", laneId });
+  }
+
   worktreePush(request: PushInput, waiting?: () => void): Promise<PushResponse | undefined> {
     if (this.state.connection !== "live") return Promise.resolve(undefined);
     const requestId = crypto.randomUUID();
@@ -702,6 +708,7 @@ export class ClientRuntime {
     if (frame.type === "error" && frame.code === "UNSUPPORTED_VERSION") return this.versionMismatch();
     if (frame.type !== "welcome") throw new Error("Expected welcome");
     if (frame.version !== PROTOCOL_VERSION) return this.versionMismatch();
+    if (this.launch !== frame.serverLaunchId) this.laneRequests.clear();
     this.launch = frame.serverLaunchId;
     this.chatProfiles = frame.chatProfiles;
   }
@@ -806,6 +813,11 @@ export class ClientRuntime {
       }
       case "worktree.push.result":
         return this.pushReads.get(frame.requestId)?.(frame.result);
+      case "worktree.request.state":
+        this.laneRequests = new Map(this.laneRequests);
+        if (frame.result.state === "hidden") this.laneRequests.delete(frame.laneId);
+        else this.laneRequests.set(frame.laneId, frame.result);
+        return this.publish(this.state.connection, this.state.rows);
       case "chat.profiles":
         this.chatProfiles = frame.chatProfiles;
         if (this.state.connection === "live") this.publish("live", this.state.rows);
@@ -951,6 +963,7 @@ export class ClientRuntime {
     this.clearReachabilityTimer();
     this.disconnect();
     this.roster.clear();
+    this.laneRequests.clear();
     this.publish(connection);
   }
 
@@ -981,6 +994,7 @@ export class ClientRuntime {
       ...(this.marks && { marks: this.marks }),
       ...(this.chatProfiles && { chatProfiles: this.chatProfiles }),
       ...(this.cliNotices?.length && { cliNotices: this.cliNotices }),
+      ...(this.laneRequests.size && { laneRequests: this.laneRequests }),
       ...(this.pathFallback && { pathFallback: true }),
       ...(this.startingProject && { startingProject: this.startingProject }),
     };

@@ -3,6 +3,7 @@ import { computed, onMounted, ref, shallowRef } from "vue";
 import type { PushForm, PushOutcome, PushResponse } from "@lanehouse/contracts";
 
 const props = defineProps<{ preview?: Extract<PushResponse, { state: "preview" }>; refusal?: string; live: boolean;
+  existing?: { number: number; url: string };
   run: (action: "confirm" | "check", form: PushForm, waiting: () => void) => Promise<PushOutcome | undefined>; cancel: () => void }>();
 const emit = defineEmits<{ dismiss: []; review: [] }>();
 const dialog = ref<HTMLDialogElement>();
@@ -16,7 +17,8 @@ const waiting = ref(false);
 const outcome = shallowRef(props.preview?.previous);
 const github = computed(() => props.preview?.host === "github");
 const update = computed(() => props.preview?.update !== undefined);
-const form = computed(() => props.preview && !update.value && outcome.value?.state !== "pushed");
+const existing = computed(() => props.existing ?? props.preview?.existingRequest);
+const form = computed(() => props.preview && !existing.value && !update.value && outcome.value?.state !== "pushed");
 const remaining = computed(() => props.preview ? props.preview.files - props.preview.fileList.length : 0);
 const loginCommand = computed(() => props.preview?.login?.[props.preview.loginPrimary ?? -1]?.value);
 const uncertain = computed(() => outcome.value?.state === "unknown" || outcome.value?.state === "timed_out");
@@ -61,7 +63,7 @@ async function copy() {
   <dialog ref="dialog" class="push-dialog" aria-labelledby="push-title" @cancel.prevent="close" @keydown="ignoreRepeat">
     <form @submit.prevent>
       <h2 id="push-title" ref="heading" tabindex="-1" autofocus>{{ !preview ? "Push refused" : preview.recreate ? "Create the branch again" : update ?
-        `Push ${preview.update} new ${preview.update === 1 ? "commit" : "commits"}` : github ? "Open a pull request" : "Open a merge request" }}</h2>
+        `Push ${preview.update} new ${preview.update === 1 ? "commit" : "commits"}` : existing ? "Push branch" : github ? "Open a pull request" : "Open a merge request" }}</h2>
       <div class="push-body">
         <p v-if="!preview" role="status">{{ refusal }}</p>
         <template v-else>
@@ -100,7 +102,8 @@ async function copy() {
             <label>Description <textarea v-model="description" maxlength="16000" rows="3" :disabled="working" /></label>
             <label v-if="!github" class="draft"><input v-model="draft" type="checkbox" :disabled="working"> Draft</label>
           </template>
-          <p v-if="github">Opens on GitHub with the account you are signed in to in this browser</p>
+          <a v-if="existing" :href="existing.url" target="_blank" rel="noopener noreferrer">Request #{{ existing.number }}</a>
+          <p v-else-if="github">Opens on GitHub with the account you are signed in to in this browser</p>
         </template>
       </div>
       <footer>
@@ -116,10 +119,10 @@ async function copy() {
         <div class="push-actions">
           <button class="chats-ghost" type="button" @click="close">{{ !preview || outcome?.state === "pushed" ? "Close" : "Cancel" }}</button>
           <button v-if="preview && (!github || outcome?.copy)" class="chats-ghost" type="button" @click="copy">{{ copied ? "Copied" : "Copy" }}</button>
-          <a v-if="outcome?.url" class="solid" :href="outcome.url" target="_blank" rel="noopener noreferrer">{{ linkText }}</a>
+          <a v-if="outcome?.url && !existing" class="solid" :href="outcome.url" target="_blank" rel="noopener noreferrer">{{ linkText }}</a>
           <button v-else-if="preview && outcome?.state !== 'pushed'" class="solid" type="button"
             :disabled="!live || working || outcome?.stale || (!uncertain && form && !title.trim())" @click="act(uncertain ? 'check' : 'confirm')">
-            {{ uncertain ? "Check remote branch" : preview.recreate ? "Create branch again" : update || github ? "Push" : "Push and open" }}
+            {{ uncertain ? "Check remote branch" : preview.recreate ? "Create branch again" : update || github || existing ? "Push" : "Push and open" }}
           </button>
         </div>
       </footer>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RequestState from "./RequestState.vue";
 import { computed, ref, watch } from "vue";
 import type { ChatActivity, ChatProfile } from "@lanehouse/contracts";
 import AgentIcon from "./AgentIcon.vue";
@@ -113,6 +114,7 @@ function since(stamp: string) {
           </td>
           <td role="cell" class="lane-waits">
             <span class="lane-state"><AgentMark :status="chatStatus(row.chat).group" :done="chatStatus(row.chat).group === 'idle' && laneDone(row.lane)" /><span class="lane-phrase">{{ row.phrase }}</span></span>
+            <RequestState :lane-id="row.lane.id" />
             <p v-if="row.chat.commit" class="lane-result" data-lane-commit><span>Committed</span> <code>{{ row.chat.commit }}</code></p>
             <p v-if="row.lane.report?.resultPath" class="lane-result">
               <span>Result</span> <code :title="row.lane.report.resultPath">{{ row.lane.report.resultPath }}</code>
@@ -153,6 +155,7 @@ function since(stamp: string) {
             <span class="lane-id">{{ lane.id.slice(0, 8) }}</span>
             <time v-if="lane.closedAt" :datetime="lane.closedAt">{{ chatAge(lane.closedAt) }}</time>
           </span>
+          <RequestState :lane-id="lane.id" />
           <dl v-if="worktree" class="closed-facts">
             <dt>Branch</dt><dd><code class="closed-branch">{{ worktree.branch }}</code></dd>
             <dt>Folder</dt><dd><code class="closed-folder">{{ worktree.checkout ?? worktree.root }}</code></dd>
@@ -200,7 +203,8 @@ td.lane-changes { font: var(--chats-text-small) var(--mono); }
 .lane-agent :deep(.agent-icon) { vertical-align: -2px; }
 .lane-facts { display: none; }
 .lane-actions > div { display: flex; align-items: center; justify-content: flex-end; gap: var(--chats-space-4); }
-.lane-action, .lane-result :is(code, button), .lane-actions :deep(.chat-action-trigger) { position: relative; z-index: 1; }
+.lane-action, .lane-result :is(code, button), .lane-actions :deep(.chat-action-trigger),
+.lane-waits :deep(.request-state a) { position: relative; z-index: 1; }
 .lane-action {
   min-height: 34px; padding: 0 13px; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-surface);
   background: var(--bg); font: 500 var(--chats-text-label) var(--sans); white-space: nowrap; cursor: pointer;

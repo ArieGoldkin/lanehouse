@@ -1342,12 +1342,12 @@ async function readConfig(cwd: string, repo: Repo | undefined, env: Record<strin
 }
 
 // Argv only, a stripped environment and a deadline, the same way as the git common dir probe.
-async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string,
-  killSignal?: NodeJS.Signals, outputLimit?: number, options?: { detached: boolean; keepPrefix: boolean }): Promise<Git> {
+export async function spawnGit(cwd: string, argv: string[], env: Record<string, string>, timeout: number, abort?: AbortSignal, input?: string,
+  killSignal?: NodeJS.Signals, outputLimit?: number, options?: { detached: boolean; keepPrefix: boolean; command?: string }): Promise<Git> {
   const deadline = AbortSignal.timeout(timeout);
   const signal = abort ? AbortSignal.any([deadline, abort]) : deadline;
   if (options?.detached) signal.throwIfAborted();
-  const child = Bun.spawn(["git", ...argv], {
+  const child = Bun.spawn([options?.command ?? "git", ...argv], {
     cwd, stdin: input === undefined ? "ignore" : new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe",
     signal: options?.detached ? undefined : signal, detached: options?.detached, env, killSignal,
   });
@@ -1360,7 +1360,7 @@ async function spawnGit(cwd: string, argv: string[], env: Record<string, string>
   const stopOutput = () => { overflow.tooLarge = true; if (stopGroup) stopGroup(); else child.kill("SIGKILL"); };
   const output = outputLimit === undefined
     ? Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
-    : Promise.all([limitedGitOutput(child.stdout, outputLimit, stopOutput, options?.keepPrefix ? Infinity : REVIEW_LINES_LIMIT + 1, options?.keepPrefix),
+    : Promise.all([limitedGitOutput(child.stdout, outputLimit, stopOutput, options?.command || options?.keepPrefix ? Infinity : REVIEW_LINES_LIMIT + 1, options?.keepPrefix),
       limitedGitOutput(child.stderr, 8_192, stopOutput)]);
   const code = await child.exited;
   if (stopGroup) {

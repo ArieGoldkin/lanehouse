@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RequestState from "./RequestState.vue";
 import { computed, onUnmounted, watch } from "vue";
 import { Check, ChevronLeft, CircleAlert, CircleHelp } from "lucide-vue-next";
 import type { ChatActivity } from "@lanehouse/contracts";
@@ -73,6 +74,7 @@ function follow(event: MouseEvent, go: () => void) {
               :aria-label="`Answer ${chat.title}`" @click="emit('answer', chat)">Answer</button>
             <button v-else-if="pushLabel?.(chat)" class="home-answer" type="button" aria-haspopup="dialog"
               @click="emit('push', chat, $event.currentTarget as HTMLElement)">{{ pushLabel(chat) }}</button>
+            <RequestState class="home-request" :lane-id="chat.lane?.id" />
             <LaneStoppedNotice v-if="chat.stoppedLanes" class="home-stops" :stopped="chat.stoppedLanes" @open="emit('open', $event)" />
           </li>
         </ul>
@@ -98,7 +100,7 @@ li {
 .home-mark[data-lamp-status="working"] { width: 14px; height: 14px; }
 [data-home-group="finished"] .home-mark.lucide-check { color: var(--green); }
 .home-open { grid-column: 2; display: grid; min-width: 0; border-radius: var(--chats-radius-control); }
-.home-stops { grid-column: 2; }
+.home-stops, .home-request { grid-column: 2; }
 .home-title { font-weight: 500; overflow-wrap: anywhere; }
 .home-open:hover .home-title { text-decoration: underline; text-underline-offset: 3px; }
 .home-line { font-size: var(--chats-text-label); overflow-wrap: anywhere; }
