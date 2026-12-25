@@ -1500,6 +1500,36 @@ test("commitLane commits every change on the lane's branch, with the STATUS line
   expect(git(worktree.checkout!, "status", "--porcelain")).toBe("");
 });
 
+test("an automatic lane commit keeps tracked tool-path changes and leaves scratch in the checkout", async () => {
+  const context = ".claude/context";
+  const continuity = ".claude/continuity";
+  for (const folder of [context, continuity]) await mkdir(join(repo, folder), { recursive: true });
+  await writeFile(join(repo, context, "keep.md"), "before\n");
+  await writeFile(join(repo, continuity, "delete.md"), "before\n");
+  git(repo, "add", "--", context, continuity);
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Track two files");
+  const worktree = await laneWithChange("commit without scratch");
+  const checkout = worktree.checkout!;
+  await writeFile(join(checkout, context, "keep.md"), "after\n");
+  await rm(join(checkout, continuity, "delete.md"));
+  await writeFile(join(checkout, context, "scratch.md"), "scratch\n");
+  await writeFile(join(checkout, continuity, "scratch.md"), "scratch\n");
+  await writeFile(join(checkout, ".claude/context-note.md"), "ordinary work\n");
+  gitHooksForTests.around = async (args, when) => {
+    if (when === "before" && args.includes("add")) await writeFile(join(checkout, context, "late.md"), "late scratch\n");
+  };
+
+  const result = await commitLane(worktree, repo, "STATUS: DONE");
+  expect(result).toMatchObject({ state: "committed", files: 5, added: 2, deleted: 1 });
+  expect(git(checkout, "show", "--name-only", "--format=", "HEAD").split("\n").sort()).toEqual([
+    ".claude/context-note.md", `${context}/keep.md`, `${continuity}/delete.md`, "README.md", "new.txt",
+  ]);
+  expect(git(checkout, "show", `HEAD:${context}/keep.md`)).toBe("after");
+  expect(git(checkout, "status", "--porcelain", "--untracked-files=all").split("\n").sort()).toEqual([
+    `?? ${context}/late.md`, `?? ${context}/scratch.md`, `?? ${continuity}/scratch.md`,
+  ]);
+});
+
 test("commitLane on a clean worktree makes no commit", async () => {
   const { worktree } = await worktreeChat("clean lane");
   const before = git(repo, "rev-parse", `refs/heads/${worktree.branch!}`);

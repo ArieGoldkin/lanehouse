@@ -105,9 +105,9 @@ and a
 repository Lanehouse refuses each get one `git:` line saying so.
 
 **Codex lanes in limited modes** (`lane start --agent codex`) have restricted writes to `.git`. When one of those lanes ends
-a turn with `STATUS: DONE` and its worktree has changes, Lanehouse commits them all to the lane's branch: every file
-not ignored by `.gitignore`, a tool's scratch folders such as `.claude/context/` included, with the STATUS line as the
-message (control characters escaped) and your git identity. It runs `git add -A`, then `git write-tree`,
+a turn with `STATUS: DONE`, Lanehouse commits the lane's changes to its branch with the STATUS line as the message
+(control characters escaped) and your git identity. It stages changed tracked files and new files outside Git's ignore
+rules and the two scratch folders below, then runs `git write-tree`,
 `git commit-tree` and `git update-ref` on the lane's own branch with the branch's old tip as the expected value, so a
 HEAD switched meanwhile cannot take the commit; HEAD, the lane's git folder and other chats are checked again just
 before the branch moves. A change gone before `git add` makes no empty commit. The lane's report then says
@@ -203,9 +203,10 @@ count them all. Names are
 plain text: a control or direction character shows as a code such as `\u{202E}`. When the folder is on another branch
 than the lane's own, or on none, the panel
 says so. The lines of a new file are counted up to 1 MB, for at most 20 MB of new files, and never through a link that
-leads out of the folder; Lanehouse never opens a new env file (`.env*` or `*.env`). Untracked files a plugin's session hooks write
-under `.claude/context/` and `.claude/continuity/` are left out, here and in `lane read`,
-until they are committed: the commit Lanehouse makes for a Codex lane includes them. A folder Lanehouse did not make
+leads out of the folder; Lanehouse never opens a new env file (`.env*` or `*.env`). Untracked files under
+`.claude/context/` and `.claude/continuity/` are treated as scratch. They stay in the worktree, where you can see them in a
+terminal or file browser. Changes and automatic commits leave them out, and `lane read` says when it leaves them out of
+the file counts. Tracked edits and deletions in those folders still count. A folder Lanehouse did not make
 (`--here`, `--worktree <path>`)
 shows only what is not committed, and a folder more than one chat has used says so. The panel is no proof against a lane
 that hides its work, with `git replace` or
