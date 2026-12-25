@@ -35,7 +35,8 @@ import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lea
 import { rememberChatMode } from "./preferences.ts";
 
 const props = defineProps<{
-  view?: ChatView; rejectedView?: boolean; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
+  view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
+  runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   waitingApproval?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -318,13 +319,18 @@ const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value 
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
 const canQueue = computed(() => running.value && !!view.value?.turn?.delivered &&
   view.value?.interrupt === "available" && canQueueDraft.value);
+const shownRunningTurn = computed(() => running.value ? view.value?.turn?.id : undefined);
+// The roster can know a new turn before the chat has an accepted view of it. Use it only to address Stop.
+const runningTurn = computed(() => props.rejectedView && view.value?.state === "ready"
+  ? props.agentTurnId ?? shownRunningTurn.value : shownRunningTurn.value);
 const composerMode = computed((): ComposerMode => {
   const written = !!props.draft.text.trim();
-  const interrupt = running.value ? view.value?.interrupt : undefined;
+  const newTurn = runningTurn.value && runningTurn.value !== shownRunningTurn.value;
+  const interrupt = newTurn ? "available" : running.value ? view.value?.interrupt : undefined;
   if (!interrupt) return written ? "send" : "empty";
   if (interruptPending.value || interrupt === "stopping") return "stopping";
   if (interrupt === "unconfirmed") return "force";
-  return written ? "queue" : "stop";
+  return written && !newTurn ? "queue" : "stop";
 });
 const canStop = computed(() => props.live && !props.readOnly);
 const canPress = computed(() => {
@@ -344,7 +350,6 @@ const { held: enterHeld, hold: holdEnter } = useHold();
 // The small Stop is held when the reply it would stop is another one than a moment ago.
 const { held: stopHeld, hold: holdStop } = useHold();
 let stoppedTurn: string | undefined;
-const runningTurn = computed(() => running.value ? view.value?.turn?.id : undefined);
 watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
   if (before && before === stoppedTurn) holdEnter();
@@ -981,9 +986,10 @@ function voiceKey(event: KeyboardEvent) {
 
 async function interrupt(force: boolean) {
   const current = view.value;
-  if (!props.live || interruptPending.value || current?.turn?.outcome !== "running") return;
+  const turnId = runningTurn.value;
+  if (!props.live || interruptPending.value || !current || !turnId) return;
   focusComposer();
-  stoppedTurn = current.turn.id;
+  stoppedTurn = turnId;
   holdEnter();
   interruptPending.value = true;
   interruptFeedback.value = "";
@@ -991,9 +997,9 @@ async function interrupt(force: boolean) {
   const prompt = pendingChatPrompt(current);
   if (pending && ((prompt && chatPromptCommandId(prompt.id) === pending.id) || current.freshIntentId)) pending.stopRequested = true;
   try {
-    const { agentId, generation, sessionId, turn } = current;
+    const { agentId, generation, sessionId } = current;
     const receipt = await props.runtime.command({
-      op: "chat.interrupt", args: { agentId, generation, sessionId, turnId: turn.id, force },
+      op: "chat.interrupt", args: { agentId, generation, sessionId, turnId, force },
     });
     if (receipt.status === "rejected" && receipt.code !== "NOT_FOUND") {
       interruptFeedback.value = "Could not stop this reply.";
@@ -1493,6 +1499,17 @@ const commandStatus = computed(() => {
   font: var(--chats-text-base)/1.55 var(--sans);
 }
 .conversation-composer .command-input { min-height: 2em; }
+@media (max-width: 900px) {
+  .conversation:has(> :is(.question-deck, .approval-card)) { container-type: size; }
+  .conversation:has(> :is(.question-deck, .approval-card)) .conversation-composer textarea {
+    /* A long draft scrolls inside the editor when a waiting card shares the stacked pane. */
+    max-height: max(3.1em, 18cqh);
+  }
+}
+@media (max-width: 700px) {
+  .conversation-activity-row:has(.turn-stop) { flex-basis: 40px; }
+  .conversation-activity-row .turn-stop { min-width: 40px; min-height: 40px; }
+}
 .command-menu {
   min-width: 0;
   border: 1px solid var(--line);

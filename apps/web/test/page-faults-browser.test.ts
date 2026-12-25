@@ -150,7 +150,8 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await messageBox(page).press("Enter");
       await page.locator(".queue-text").filter({ hasText: `Queued note ${index}` }).waitFor();
     }
-    await messageBox(page).fill("First draft line\nSecond draft line\nThird draft line\nFourth draft line\nFifth draft line");
+    const lines = kind === "plan" ? 18 : 5;
+    await messageBox(page).fill(Array.from({ length: lines }, (_, i) => `Draft line ${i + 1}`).join("\n"));
     let card: Locator;
     let action: Locator;
     if (kind === "plan") {
@@ -174,7 +175,11 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await assertOnScreen(shell(page).locator(".terminal-strip"));
       const composer = (await page.locator(".conversation-composer").boundingBox())!;
       const terminal = (await shell(page).boundingBox())!;
-      if (viewport.width === 390) expect(composer.y + composer.height).toBeLessThanOrEqual(terminal.y + 1);
+      if (viewport.width === 390) {
+        expect(composer.y + composer.height).toBeLessThanOrEqual(terminal.y + 1);
+        const stop = (await stopChat(page).boundingBox())!;
+        expect(Math.min(stop.width, stop.height)).toBeGreaterThanOrEqual(40);
+      }
       else expect(composer.x + composer.width).toBeLessThanOrEqual(terminal.x + 1);
       const stopTerminal = shell(page).getByRole("button", { name: "Stop terminal", exact: true });
       await assertOnScreen(stopTerminal);
@@ -343,6 +348,40 @@ test("#66 a refused first view shows only its guidance and leaves other chats us
   });
 }, 35_000);
 
+test("#66 Stop works when the first update about a running turn is refused", async () => {
+  await withPage(async (world) => {
+    const { page, fake } = world;
+    let refusedTurn: string | undefined;
+    const stopped = Promise.withResolvers<string>();
+    const connections = await watchWire(page, {
+      receive(frame, deliver) {
+        if (frame.type === "chat.view" && frame.turn?.outcome === "running") {
+          refusedTurn = frame.turn.id;
+          return deliver(badView(frame));
+        }
+        deliver(frame);
+      },
+      send(frame) {
+        if (frame.type === "command" && frame.op === "chat.interrupt") stopped.resolve(frame.args.turnId);
+      },
+    });
+    await enterApp(world);
+    await createChat(world, "Starting chat");
+    await messageBox(page).fill("Review the work.");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const query = await fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    await visible(page, refusal);
+    expect(refusedTurn).toBeDefined();
+    await stopChat(page).click();
+    expect(await stopped.promise).toBe(refusedTurn);
+    query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
+    await page.getByText(refusal, { exact: true }).waitFor({ state: "hidden" });
+    expect(connections()).toBe(1);
+  });
+}, 25_000);
+
 test("#66 a rejected older page or Peek shows a local failure on the same connection", async () => {
   await withPage(async (world) => {
     const { page } = world;
@@ -450,7 +489,7 @@ test("#71 Peek hides the raw start of a link cut at the excerpt boundary", async
     await enterApp(world);
     await createChat(world, "Link preview");
     const query = await startTurn(world);
-    query.final("link-preview", { type: "text", text: `Open [the review](https://example.invalid/${"x".repeat(400)}) for the details.` });
+    query.final("link-preview", { type: "text", text: `Open [the review](https://example.invalid/Guide_(topic)/${"x".repeat(400)}) for the details.` });
     query.result();
     await page.getByRole("link", { name: "the review", exact: true }).waitFor();
     await sidebar(page).getByRole("button", { name: "Peek at Link preview", exact: true }).click();

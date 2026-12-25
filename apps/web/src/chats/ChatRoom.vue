@@ -415,7 +415,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       :class="{ 'with-shell': showConversation && showTerminal, 'with-details': detailsShown && detailsBeside }" v-bind="paneAttrs">
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
-        :view="chatView" :rejected-view="rejectedView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
+        :view="chatView" :rejected-view="rejectedView" :agent-turn-id="agent.activeTurnId"
+        :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)">
