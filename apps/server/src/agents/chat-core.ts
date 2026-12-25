@@ -1037,7 +1037,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const latest = room.timeline.lastReply();
     if (!target.report) return latest;
     const { messageId, turnId } = target.report;
-    const reported = messageId ? room.timeline.lastReply(undefined, messageId) : room.timeline.lastReply(turnId);
+    // A recovered standalone wake can inherit the older report's turn ID. A legacy report needs a real prompt anchor.
+    const prompt = room.binding.turnId === turnId && room.binding.commandId;
+    const reported = messageId ? room.timeline.lastReply(undefined, messageId) : prompt ? room.timeline.lastReply(turnId) : undefined;
     return reported?.text ? { ...(latest ?? reported), reported } : latest;
   }
 
