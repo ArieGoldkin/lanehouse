@@ -27,7 +27,7 @@ type BodyField = ChatApprovalPage["field"];
 type FileBody = Partial<Record<Exclude<BodyField, "command">, string>> & { command?: Buffer };
 type Review = Extract<ChatApprovalRequest, { reviewable: true }>;
 type Fallback = Extract<ChatApprovalRequest, { reviewable: false }>;
-type ApprovalContext = Pick<Review, "tool" | "reason" | "blockedPath" | "subagent" | "facts">;
+type ApprovalContext = Pick<Review, "tool" | "reason" | "reasonTruncated" | "blockedPath" | "subagent" | "facts">;
 type UnknownField = NonNullable<Review["unknownFields"]>[number];
 type UnknownName = NonNullable<Fallback["unknownFields"]>[number];
 type FallbackContext = ApprovalContext & Pick<Fallback, "unknownFields" | "moreUnknownFields">;
@@ -36,7 +36,7 @@ export type ApprovalBody = ApprovalContext & (
   Pick<Fallback, "reviewable" | "cause" | "excerpt" | "actions" | "unknownFields" | "moreUnknownFields">
 );
 type ReviewDetails = { summary: ChatApprovalSummary; file?: FileBody };
-type ReviewCause = Fallback["cause"];
+export type ReviewCause = Fallback["cause"];
 
 // Keep tabs, LF and CRLF, and reject characters and mark runs that can obscure plain text.
 const unsafe = /[^\P{Cc}\n\t\r]|\r(?!\n)|[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]|\p{M}{4,}/u;
@@ -135,8 +135,9 @@ function approvalFacts(metadata: v.InferOutput<typeof callbackMetadata>): Approv
 export function fallback(
   common: FallbackContext, cause: ReviewCause, excerpt?: string,
 ): Extract<ApprovalBody, { reviewable: false }> {
-  const { tool, reason, blockedPath, subagent, facts, unknownFields, moreUnknownFields } = common;
+  const { tool, reason, reasonTruncated, blockedPath, subagent, facts, unknownFields, moreUnknownFields } = common;
   return { tool, reason, blockedPath, ...(subagent && { subagent }), reviewable: false, cause,
+    ...(reasonTruncated && { reasonTruncated }),
     ...(facts && { facts }),
     ...(unknownFields?.length && { unknownFields: unknownFields.map(({ source, name }) => ({ source, name })) }),
     ...(moreUnknownFields && { moreUnknownFields }),
@@ -168,8 +169,8 @@ export function approvalDenial(body: ApprovalBody, planFeedback?: string) {
   return `${TOOL_DECLINED} ${reason}${advice}`;
 }
 
-function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<string, unknown>,
-  knownInput: readonly string[], filePlan: boolean) {
+export function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<string, unknown>,
+  knownInput: readonly string[], filePlan: boolean, knownMetadata = (name: string) => Object.hasOwn(callbackMetadata.entries, name)) {
   const fields: UnknownField[] = [];
   const names: UnknownName[] = [];
   const blockedNames: UnknownName[] = [];
@@ -187,7 +188,7 @@ function unknownApprovalFields(metadata: Record<string, unknown>, input: Record<
       if (list.length < limit) list.push(label);
     }
   }
-  collect("metadata", metadata, (name) => Object.hasOwn(callbackMetadata.entries, name));
+  collect("metadata", metadata, knownMetadata);
   collect("input", input, (name) => knownInput.includes(name));
   const shown = [...blockedNames, ...names].slice(0, limit);
   return { fields, names: shown, blocked: count !== fields.length, more: count > shown.length };
@@ -313,7 +314,7 @@ function networkHost(host: string) {
     /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu.test(name) && !/^xn--|^0x[0-9a-f]+$/iu.test(name));
 }
 
-function safeOptional(value: unknown, max: number, singleLine = false) {
+export function safeOptional(value: unknown, max: number, singleLine = false) {
   return value === undefined || (typeof value === "string" && value.length <= max &&
     !unsafe.test(value) && !unsafeFieldCodePoint.test(value) && (!singleLine || !/[\t\n\r]/u.test(value)));
 }
@@ -335,7 +336,7 @@ function filePart(text: string) {
   return { bytes: Buffer.byteLength(text), units: text.length, excerpt: text.slice(0, boundary(text, 400)) };
 }
 
-function boundary(text: string, offset: number) {
+export function boundary(text: string, offset: number) {
   const char = text.charCodeAt(offset);
   return char >= 0xdc00 && char <= 0xdfff ? offset - 1 : offset;
 }

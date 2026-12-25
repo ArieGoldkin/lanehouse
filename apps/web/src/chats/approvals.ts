@@ -22,10 +22,24 @@ export function approvalSummary(request: ChatApprovalRequest) {
   }
 }
 
+const approvalCauses = {
+  too_large: "The request is too long to review here.",
+  unsafe_characters: "The request contains characters that cannot be shown here.",
+  unsupported_input: "This tool or its input cannot be reviewed here.",
+  working_folder: "The working folder cannot be reviewed here.",
+  extra_permissions: "These extra permissions cannot be shown in full.",
+  stdin_program: "The running program could not be identified.",
+  stdin_input: "The full program input could not be shown.",
+  network_context: "This network request cannot be reviewed here.",
+  command_kind: "This command request type cannot be reviewed here.",
+  environment: "This request targets an environment that cannot be reviewed here.",
+  grant_root: "This request asks for write access that can last beyond this edit.",
+  permissions_request: "This permissions request cannot be reviewed here.",
+  unknown_field: "A new request field could not be shown in full.",
+};
+
 export function approvalCause(cause: Extract<ChatApprovalRequest, { reviewable: false }>["cause"]) {
-  if (cause === "too_large") return "The request is too long to review here.";
-  if (cause === "unsafe_characters") return "The request contains characters that cannot be shown here.";
-  return "This tool or its input cannot be reviewed here.";
+  return approvalCauses[cause];
 }
 
 export type ApprovalField = ChatApprovalPage["field"];

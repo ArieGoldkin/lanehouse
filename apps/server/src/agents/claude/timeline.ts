@@ -571,12 +571,13 @@ export class Timeline {
     }, this.timestamp());
   }
 
-  approval(id: string, approval: ChatEntryApproval, turnId: string) {
+  approval(id: string, approval: ChatEntryApproval, turnId: string, decisionOnly = false) {
     const prior = this.entries.get(id);
-    this.trackTool(id, approval.tool, turnId, inactiveApproval(approval));
+    const outcome = decisionOnly && (approval.state === "allowed" ? "succeeded" : approval.state === "denied" ? "failed" : undefined);
+    this.trackTool(id, approval.tool, turnId, !!outcome || inactiveApproval(approval));
     this.put({
-      id, role: "tool", turnId, text: "", at: prior?.at ?? this.timestamp(), streaming: prior?.streaming ?? true,
-      tool: { status: "running", ...prior?.tool, name: approval.tool, inputSummary: approval.summary,
+      id, role: "tool", turnId, text: "", at: prior?.at ?? this.timestamp(), streaming: !outcome && (prior?.streaming ?? true),
+      tool: { status: "running", ...prior?.tool, ...(outcome && { status: outcome }), name: approval.tool, inputSummary: approval.summary,
         command: approval.tool === "Bash" ? prior?.tool?.command ?? stepCommand(approval.summary, 400, approval.shortened) : undefined,
         ...(approval.state === "denied" && !isAgentTool(approval.tool) && { failure: approval.automatic ? stepFailure("refused", "The agent's review refused this.")
           : stepFailure("denied", "You denied this on the approval card.") }) },

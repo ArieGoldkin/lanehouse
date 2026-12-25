@@ -98,7 +98,13 @@ const approvalFilePart = v.strictObject({
 export const ChatApprovalSummarySchema = v.variant("kind", [
   v.strictObject({ kind: v.literal("command"), command: v.union([filled(4096), approvalFilePart]), description: v.optional(bounded(512)),
     timeoutMs: v.optional(v.pipe(CursorNumberSchema, v.maxValue(7_200_000))),
-    background: v.optional(v.boolean()), sandboxDisabled: v.optional(v.boolean()) }),
+    background: v.optional(v.boolean()), sandboxDisabled: v.optional(v.boolean()),
+    cwd: v.optional(filled(1024)), runningProgram: v.optional(filled(4096)),
+    programSession: v.optional(v.pipe(v.string(), v.regex(/^\d{1,20}$/u))),
+    permissions: v.optional(v.pipe(v.array(v.union([
+      v.strictObject({ access: v.picklist(["read", "write"]), path: filled(1024) }),
+      v.strictObject({ access: v.literal("network") }),
+    ])), v.maxLength(64))) }),
   v.strictObject({ kind: v.literal("file_edit"), path: filled(1024), oldText: approvalFilePart,
     newText: approvalFilePart, replaceAll: v.optional(v.boolean()) }),
   v.strictObject({ kind: v.literal("file_write"), path: filled(1024), content: approvalFilePart }),
@@ -108,7 +114,7 @@ export const ChatApprovalSummarySchema = v.variant("kind", [
 ]);
 const approvalFields = {
   ...chatRequestFields, state: v.literal("pending"), tool: filled(128),
-  reason: v.optional(bounded(512)), blockedPath: v.optional(filled(1024)),
+  reason: v.optional(bounded(512)), reasonTruncated: v.optional(v.literal(true)), blockedPath: v.optional(filled(1024)),
   defaultToNo: v.optional(v.literal(true)),
   facts: v.optional(v.strictObject({
     planFloorAskOnly: v.optional(v.literal(true)),
@@ -130,7 +136,9 @@ export const ChatApprovalRequestSchema = v.variant("reviewable", [
       ...unknownApprovalField, value: filled(CHAT_APPROVAL_UNKNOWN_UNITS),
     })), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     actions: v.tuple([v.literal("allow_once"), v.literal("deny")]) }),
-  v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large", "unsafe_characters"]),
+  v.strictObject({ ...approvalFields, reviewable: v.literal(false), cause: v.picklist(["unsupported_input", "too_large", "unsafe_characters",
+    "working_folder", "extra_permissions", "stdin_program", "stdin_input", "network_context", "command_kind",
+    "environment", "grant_root", "permissions_request", "unknown_field"]),
     unknownFields: v.optional(v.pipe(v.array(v.strictObject(unknownApprovalField)), v.maxLength(CHAT_APPROVAL_UNKNOWN_FIELDS))),
     moreUnknownFields: v.optional(v.literal(true)),
     excerpt: v.optional(filled(400)), actions: v.tuple([v.literal("deny")]) }),

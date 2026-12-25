@@ -100,6 +100,7 @@ export type Ask<R, Res> = Pending<R, Res> & ({
   fromSubagent: boolean;
   row: ChatEntryApproval;
   toolUseID: string;
+  programInput?: { itemId: string; command?: string | null; sessionId?: string };
 });
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
@@ -1134,6 +1135,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         this.store.put({ entity: "request", value: {
           id: ask.id, agentId: room.binding.agentId, generation: room.generation, revision: ask.revision,
           kind: ask.kind, surface: "typed",
+          ...(ask.kind === "approval" && ask.programInput && { programInput: true }),
         } });
         if (ask.kind === "question") {
           const { id, revision, turnId, entryId, askedAt, held: { questions, truncated } } = ask;
@@ -1207,7 +1209,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     ask.unbind();
     if (ask.kind === "approval") {
       if (ask.entryId && (state === "allowed" || state === "denied" || state === "cancelled")) {
-        room.timeline.approval(ask.entryId, { ...ask.row, state }, ask.turnId);
+        room.timeline.approval(ask.entryId, { ...ask.row, state }, ask.turnId, !!ask.programInput);
       }
     } else if (ask.entryId && (state === "answered" || state === "declined" || state === "cancelled")) {
       room.timeline.ask(ask.entryId, { requestId: ask.id, state, items }, ask.turnId);

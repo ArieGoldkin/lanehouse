@@ -319,9 +319,11 @@ The newest long reply stays open. Older replies open folded, with **Read full re
 
 ### Approval details and CLI updates
 
-An approval card lists unfamiliar request details and tool options above its buttons. Read those fields before
-choosing **Allow once** or **Approve**. If Lanehouse cannot show every field safely, deny the request. If the task
-needs **Full access**, finish or stop the turn before changing the mode.
+An approval card lists unfamiliar request details and tool options above its buttons. A shell approval also shows a
+working folder that differs from the chat's and any extra read, write, or network permissions. **Program input**
+shows the text going to an already running program and the command that launched it. If Lanehouse cannot show what
+the decision covers, the card explains why and offers **Deny**. If the task needs **Full access**, finish or stop
+the turn before changing the mode.
 
 Long approval details scroll above the decision buttons. When you see **Scroll to review it**, scroll the card
 to read the remaining tool input, permission details and unfamiliar fields.

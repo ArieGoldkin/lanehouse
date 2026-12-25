@@ -59,3 +59,14 @@ test("approval details validate bounded offsets and exact decision commands", ()
   expect(safeParse(ClientMessageSchema, command).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { ...command, args: { ...command.args, decision: "always_allow" } }).success).toBe(false);
 });
+
+test("the approval wire carries command scope, reason previews, and typed refusal causes", () => {
+  const request = { ...identity, tool: "Program input", reviewable: true, reason: "Some reason", reasonTruncated: true,
+    summary: { kind: "command", command: '"exit\\n"', cwd: "/sample/launch", runningProgram: "printf sample",
+      permissions: [{ access: "read", path: "/sample/in" }, { access: "network" }] },
+    actions: ["allow_once", "deny"] };
+  expect(safeParse(ChatApprovalRequestSchema, request).success).toBe(true);
+  expect(safeParse(ChatApprovalRequestSchema, { ...request, summary: { ...request.summary,
+    permissions: [{ access: "write" }] } }).success).toBe(false);
+  expect(safeParse(ChatApprovalRequestSchema, { ...identity, reviewable: false, cause: "grant_root", actions: ["deny"] }).success).toBe(true);
+});

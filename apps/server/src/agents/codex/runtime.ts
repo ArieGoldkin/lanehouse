@@ -4,7 +4,7 @@ import type { ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimi
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
-import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
+import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
@@ -14,8 +14,10 @@ import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
-import { APPROVAL_REFUSAL, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { APPROVAL_BYTES, APPROVAL_REFUSAL, approvalForBudget, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
+import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, displayedCommand, requestReview,
+  type RunningProgram } from "./approvals.ts";
 
 // The Codex driver of the chat core: one app server per chat, its thread id kept as the chat's
 // native id. It covers the turn, its timeline, Stop, release, history, approvals and questions.
@@ -51,6 +53,7 @@ export type CodexRuntime = CoreRuntime & {
   requests: Map<string, string>;
   // File changes by item id, from their item events, for their approval cards.
   changes: Map<string, { path: string; kind: string; diff: string; moved: boolean }[]>;
+  programs: Map<string, RunningProgram>;
   // The chat's folder; Codex may name changed files relative to it.
   cwd: string;
 };
@@ -59,6 +62,14 @@ export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text
 type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
+
+function rememberProgram(runtime: CodexRuntime, itemId: string, command: unknown, processId?: unknown) {
+  runtime.programs.delete(itemId);
+  if (typeof command !== "string" || !command.trim()) return;
+  if (runtime.programs.size >= 64) runtime.programs.delete(runtime.programs.keys().next().value!);
+  const sessionId = typeof processId === "string" && /^\d+$/u.test(processId) ? processId : undefined;
+  runtime.programs.set(itemId, { command: command.length <= 4096 ? command : null, sessionId });
+}
 
 function codexWindowKind(minutes: unknown): ChatUsageLimit["kind"] {
   if (minutes === 300) return "five_hour";
@@ -366,6 +377,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (!room || !ask) return reject("STALE_REQUEST");
     const outcome = target.decision === "allow_once" ? "allowed" : "denied";
     if (target.reason !== undefined || (outcome === "allowed" && !ask.body.reviewable)) return reject("INVALID_COMMAND");
+    const recipient = ask.programInput;
+    const current = recipient && ask.runtime.programs.get(recipient.itemId);
+    if (outcome === "allowed" && recipient &&
+        (!current || current.command !== recipient.command || current.sessionId !== recipient.sessionId)) {
+      return reject("STALE_REQUEST");
+    }
     try {
       if (!this.store.write(() => this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome))) {
         return reject("STALE_REQUEST");
@@ -418,54 +435,70 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const event = record(params);
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
+    if (method !== COMMAND_APPROVAL && method !== EDIT_APPROVAL && method !== PERMISSIONS_APPROVAL) return { decision: "decline" };
+    const stdin = method === COMMAND_APPROVAL && event.kind === "writeStdin";
+    const hasApprovalId = event.approvalId != null;
+    const approvalId = typeof event.approvalId === "string" && event.approvalId.length <= 256 ? event.approvalId : undefined;
+    const identity = this.requestIdentity(turn, stdin ? `stdin:${crypto.randomUUID()}` : itemId, room);
+    const toolUseID = approvalId !== undefined ? `approval:${itemId}:${approvalId}`
+      : hasApprovalId || stdin ? `approval:${identity.id}` : itemId;
+    const tool = stdin ? "Program input" : method === COMMAND_APPROVAL ? "Shell" : method === EDIT_APPROVAL ? "Edit" : "Permissions";
     if (room.asks.size + room.recoveredQuestions.size >= MAX_ASKS) {
       room.timeline.notice(APPROVAL_REFUSAL.queueFull, turn.id);
-      room.timeline.refuseTool(toolEntryId(itemId), APPROVAL_REFUSAL.queueFull, turn.id,
-        method === "item/commandExecution/requestApproval" ? "Shell" : "Tool");
+      room.timeline.refuseTool(identity.entryId!, APPROVAL_REFUSAL.queueFull, turn.id, tool);
       room.revision++;
       return { decision: "decline" };
     }
-    const reason = typeof event.reason === "string" ? event.reason.slice(0, 512) : undefined;
-    let body: ApprovalBody;
+    const program = stdin ? runtime.programs.get(itemId) : undefined;
+    let review: ApprovalBody = fallback({ tool }, "unsupported_input");
     let input: Record<string, unknown> = {};
     let file: ReturnType<typeof approvalReview>["file"];
-    if (method === "item/commandExecution/requestApproval") {
-      input = { command: event.command };
-      const review = approvalReview("Bash", input, reason ? { decisionReason: reason } : {});
-      body = { ...review.body, tool: "Shell" };
-      file = review.file;
-    } else if (method === "item/fileChange/requestApproval" && runtime.changes.get(itemId)?.length === 1) {
+    let cause: Parameters<typeof requestReview>[3];
+    if (method === COMMAND_APPROVAL) {
+      const details = commandDetails(event, runtime.cwd, program);
+      cause = details.cause;
+      input = { command: details.command };
+      if (!cause) {
+        ({ body: review, file } = approvalReview("Bash", input, {}));
+        review = review.reviewable && review.summary.kind === "command"
+          ? { ...review, tool, summary: { ...review.summary, ...details.scope } } : { ...review, tool };
+      }
+    } else if (method === EDIT_APPROVAL && runtime.changes.get(itemId)?.length === 1) {
       // One file: the same reviewable card as Claude's, from the whole change. An add is the new
       // file's text (a write card), a delete the old file's text, an update the two sides of its hunks. A change
       // that cannot be shown in full gets a card that cannot be allowed here: it is denied, or retried in the terminal.
       const [change] = runtime.changes.get(itemId)!;
       const path = resolve(runtime.cwd, change!.path);
-      const metadata = reason ? { decisionReason: reason } : {};
       if (change!.kind === "add") {
         input = { file_path: path, content: change!.diff };
-        ({ body, file } = approvalReview("Write", input, metadata));
+        ({ body: review, file } = approvalReview("Write", input, {}));
       } else if (change!.kind === "delete" || (change!.kind === "update" && !change!.moved && /^@@/mu.test(change!.diff))) {
         input = change!.kind === "delete" ? { file_path: path, old_string: change!.diff, new_string: "" }
           : { file_path: path, old_string: diffSide(change!.diff, "-"), new_string: diffSide(change!.diff, "+") };
-        ({ body, file } = approvalReview("Edit", input, metadata));
-      } else {
-        body = fallback({ tool: "Edit", ...(reason && { reason }) }, "unsupported_input");
+        ({ body: review, file } = approvalReview("Edit", input, {}));
       }
-    } else if (method === "item/fileChange/requestApproval" || method === "item/permissions/requestApproval") {
-      body = fallback({ tool: method === "item/fileChange/requestApproval" ? "Edit" : "Permissions", ...(reason && { reason }) },
-        "unsupported_input");
-    } else return { decision: "decline" };
+    } else if (method === PERMISSIONS_APPROVAL) cause = "permissions_request";
+    const body = approvalForBudget(requestReview(method, event, review,
+      hasApprovalId && approvalId === undefined ? "unsupported_input" : cause), (candidate) => {
+      const card = { ...identity, ...candidate, state: "pending" as const };
+      return jsonSize(card) <= APPROVAL_BYTES && jsonSize(publicRequests(room, undefined, card)) <= PENDING_REQUEST_BYTES;
+    });
+    if (!body) return { decision: "decline" };
     const answer = Promise.withResolvers<CodexAnswer>();
-    const identity = this.requestIdentity(turn, itemId, room);
-    const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID: itemId, body, resolve: answer.resolve,
+    const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve,
+      ...(stdin && { programInput: { itemId, ...program } }),
       unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
       file: body.reviewable ? file : undefined };
     if (this.hold(room, ask, turn, new AbortController().signal) !== "held") {
-      room.timeline.refuseTool(toolEntryId(itemId), APPROVAL_REFUSAL.unrecorded);
+      room.timeline.refuseTool(identity.entryId!, APPROVAL_REFUSAL.unrecorded);
       return { decision: "decline" };
     }
     runtime.requests.set(String(requestId), ask.id);
     const result = await answer.promise.finally(() => runtime.requests.delete(String(requestId)));
+    if ("decision" in result && result.decision === "accept" && method === COMMAND_APPROVAL && !stdin &&
+        !hasApprovalId && !runtime.programs.has(itemId)) {
+      rememberProgram(runtime, itemId, input.command);
+    }
     return { decision: "decision" in result ? result.decision : "decline" };
   }
 
@@ -632,7 +665,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime;
     const timeline = room.timeline;
     const runtime: CodexRuntime = {
-      initialized: false, map: new CodexTimeline(timeline, cwd), requests: new Map(), changes: new Map(), cwd, thread: { left: false }, config: {},
+      initialized: false, map: new CodexTimeline(timeline, cwd), requests: new Map(), changes: new Map(), programs: new Map(),
+      cwd, thread: { left: false }, config: {},
       server: new AppServer({
         command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
         args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...CODEX_SHELL_ARGS],
@@ -722,6 +756,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         break;
       case "item/started":
       case "item/completed":
+        const item = record(event.item);
+        if (item.type === "commandExecution" && typeof item.id === "string") {
+          if (method === "item/completed") runtime.programs.delete(item.id);
+          else if (typeof item.command === "string") {
+            rememberProgram(runtime, item.id, displayedCommand(item.command, item.commandActions), item.processId);
+          }
+        }
         if (current && ["agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"]
           .includes(String(record(event.item).type))) delete turn.retry;
         // A file change's patch, kept for its approval card.
