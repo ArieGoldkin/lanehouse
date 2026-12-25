@@ -9,7 +9,7 @@ import { record, textContent } from "./timeline.ts";
 import { compactionCounts } from "./waiting.ts";
 
 export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown };
-type Boundary = { uuid: string; olderAnchor?: string; timestamp: unknown; compaction: ChatCompaction };
+type Boundary = { uuid: string; parent?: string; timestamp: unknown; compaction: ChatCompaction };
 const BLOCK_BYTES = 64 * 1024;
 const RECORD_LIMIT = 8 * 1024 * 1024;
 
@@ -33,10 +33,10 @@ export class CompactHistory {
       if (cached?.stamp === stamp) return cached.messages;
       const entries = await readRecords(file, before.size, id);
       if (!entries || fingerprint(await file.stat()) !== stamp) return;
-      const boundaries = joinBoundaries(entries, id);
+      const { boundaries, main } = joinBoundaries(entries, id);
       const rows = boundaries.size ? await messages(id, { dir: cwd, includeSystemMessages: true,
         sessionStore: { load: async () => entries, append: async () => { throw new Error("Read-only history"); } } }) : undefined;
-      const result = rows && placeBoundaries(rows, boundaries, id);
+      const result = rows && placeBoundaries(rows, boundaries, id, entries, main);
       this.cache.delete(path);
       this.cache.set(path, { stamp, messages: result });
       if (this.cache.size > 4) this.cache.delete(this.cache.keys().next().value!);
@@ -88,15 +88,21 @@ function joinBoundaries(entries: SessionStoreEntry[], id: string) {
       const { preTokens, postTokens, preservedMessages, preservedSegment } = record(entry.compactMetadata);
       const keep = record(preservedMessages).uuids;
       const retained = Array.isArray(keep) ? keep : [record(preservedSegment).tailUuid];
-      const joined = entry.parentUuid === null && typeof logicalParentUuid === "string" && main.has(logicalParentUuid)
+      const parent = entry.parentUuid === null && typeof logicalParentUuid === "string" && main.has(logicalParentUuid)
         ? linkHistory(entries, main, [logicalParentUuid, ...retained]) : undefined;
-      boundaries.set(uuid, { uuid, timestamp, olderAnchor: joined?.anchor, compaction: compactionCounts(preTokens, postTokens) });
+      boundaries.set(uuid, { uuid, timestamp, parent, compaction: compactionCounts(preTokens, postTokens) });
       // Restore the chronological link for display. The SDK can then filter the older rows as it filters the newer ones.
-      if (joined) entries[index] = { ...entry, parentUuid: joined.parent, compactMetadata: undefined };
+      if (parent) entries[index] = { ...entry, parentUuid: parent, compactMetadata: undefined };
     }
     main.set(uuid, index);
   }
-  return boundaries;
+  return { boundaries, main };
+}
+
+function previousIndex(entries: SessionStoreEntry[], main: Map<string, number>, index: number) {
+  const { parentUuid } = entries[index]!;
+  const parent = typeof parentUuid === "string" ? main.get(parentUuid) : undefined;
+  return parent !== undefined && parent < index ? parent : undefined;
 }
 
 // The provider can preserve rows whose stored parents do not form a single chain.
@@ -107,23 +113,20 @@ function linkHistory(entries: SessionStoreEntry[], main: Map<string, number>, ti
     let index = typeof tip === "string" ? main.get(tip) : undefined;
     while (index !== undefined && !included.has(index)) {
       included.add(index);
-      const { parentUuid } = entries[index]!;
-      const parent = typeof parentUuid === "string" ? main.get(parentUuid) : undefined;
-      index = parent !== undefined && parent < index ? parent : undefined;
+      index = previousIndex(entries, main, index);
     }
   }
   let parent: string | null = null;
-  let anchor: string | undefined;
   for (const index of [...included].sort((a, b) => a - b)) {
     const entry = entries[index]!;
     if (entry.parentUuid !== parent) entries[index] = { ...entry, parentUuid: parent };
     parent = entry.uuid!;
-    if (entry.type === "user" || entry.type === "assistant" || entry.subtype === "compact_boundary") anchor = parent;
   }
-  return { parent, anchor };
+  return parent ?? undefined;
 }
 
-function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundary>, id: string) {
+function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundary>, id: string,
+  entries: SessionStoreEntry[], main: Map<string, number>) {
   const marked = new Set<string>();
   const shown: DisplayMessage[] = [];
   let older = false;
@@ -131,7 +134,7 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
     if (row.session_id !== id || row.parent_agent_id || row.parent_tool_use_id) continue;
     const boundary = row.type === "system" ? boundaries.get(row.uuid) : undefined;
     if (boundary && !marked.has(row.uuid)) {
-      shown.push({ ...row, compaction: boundary.compaction, ...(older && boundary.olderAnchor && { olderReadable: true }) });
+      shown.push({ ...row, compaction: boundary.compaction, ...(older && boundary.parent && { olderReadable: true }) });
       marked.add(row.uuid);
     } else if (row.type !== "system") {
       shown.push(row);
@@ -139,8 +142,12 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
     }
   }
   // A compaction followed only by attachments can have no newer message for the SDK to choose as its history tip.
-  for (const { uuid, timestamp, olderAnchor, compaction } of boundaries.values()) {
-    if (marked.has(uuid) || !olderAnchor || olderAnchor !== shown.at(-1)?.uuid) continue;
+  for (const { uuid, timestamp, parent, compaction } of boundaries.values()) {
+    if (marked.has(uuid) || !parent) continue;
+    let index = main.get(parent);
+    const tail = shown.at(-1)?.uuid;
+    while (index !== undefined && entries[index]!.uuid !== tail) index = previousIndex(entries, main, index);
+    if (index === undefined) continue;
     shown.push({ type: "system", uuid, session_id: id, message: undefined, parent_agent_id: null,
       parent_tool_use_id: null, compaction, timestamp, ...(older && { olderReadable: true }) });
   }

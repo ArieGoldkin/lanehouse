@@ -82,9 +82,10 @@ test.each([true, false])("cold history restores order and counts across a compac
   });
 });
 
-test("a last saved boundary appears after its non-displayed parent", async () => {
+test.each(["attachment", "meta"])("a last saved boundary appears after its non-displayed %s parent", async (kind) => {
   const { sessionId, start, reply, kept, before, boundary, attachment, records } = transcript();
-  const internal = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid };
+  const internal = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid,
+    ...(kind === "meta" && { type: "user", isMeta: true, message: { role: "user", content: "Internal prompt" } }) };
   boundary.logicalParentUuid = internal.uuid;
   await withTranscript(sessionId, [...records.slice(0, 4), internal, boundary, attachment], async (port, cwd) => {
     const history = await port.history.compacted?.(sessionId, cwd);
