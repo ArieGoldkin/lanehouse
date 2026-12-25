@@ -35,7 +35,7 @@ import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lea
 import { rememberChatMode } from "./preferences.ts";
 
 const props = defineProps<{
-  view?: ChatView; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
+  view?: ChatView; rejectedView?: boolean; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   waitingApproval?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -1122,6 +1122,10 @@ const commandStatus = computed(() => {
 <template>
   <section ref="conversation" class="conversation" aria-label="Conversation" tabindex="-1">
     <h3 class="sr-only">Conversation</h3>
+    <p v-if="rejectedView" class="conversation-banner conversation-error" role="alert">
+      This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.
+    </p>
+    <template v-if="!rejectedView || (view && view.state !== 'loading')">
     <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
       {{ codex ? 'Codex is signed out.' : 'Claude Code is signed out.' }}
       Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell, then send your message.
@@ -1334,6 +1338,7 @@ const commandStatus = computed(() => {
         </div>
       </div>
     </form>
+    </template>
   </section>
 </template>
 

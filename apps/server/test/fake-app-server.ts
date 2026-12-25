@@ -117,6 +117,23 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text === "Review oversized items.") {
+    const payload = "oversizedData".repeat(1600);
+    const items = [
+      { type: "commandExecution", id: "oversized-command", command: payload, aggregatedOutput: payload, exitCode: 0 },
+      { type: "fileChange", id: "oversized-edit", changes: [{ path: payload, diff: payload }] },
+      { type: "mcpToolCall", id: "oversized-mcp", server: "ReviewServer".repeat(12), tool: payload },
+      { type: "dynamicToolCall", id: "oversized-dynamic", tool: payload },
+      { type: "webSearch", id: "oversized-web", query: payload, completedAtMs: 2 },
+      { type: "contextCompaction", id: "oversized-compaction", completedAtMs: 2, text: payload },
+    ];
+    for (const item of items) {
+      const completed = { ...item, status: "completed" };
+      send({ method: "item/completed", params: { threadId, turnId, item: completed } });
+      saved.items.push({ turnId, item: completed });
+    }
+    return complete(turnId, "Oversized reply " + payload, saved);
+  }
   // "usage": the thread's token counts, as Codex sends them: `last` is what the context holds now, `total` adds up every
   // request. "usage unknown": a model whose window Codex does not know. "usage late": an earlier turn's event.
   // "usage foreign": another thread's.

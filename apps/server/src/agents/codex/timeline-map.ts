@@ -1,5 +1,5 @@
-import type { ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import { exitFailure, stepCommand, stepFailure, stepTitle, type Timeline } from "../claude/timeline.ts";
+import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
+import { exitFailure, label, stepCommand, stepFailure, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -123,7 +123,8 @@ export class CodexTimeline {
       case "dynamicToolCall": {
         const dynamic = item.type === "dynamicToolCall";
         const failure = itemFailure(item, stopped);
-        this.timeline.toolRow(toolEntryId(id), dynamic ? "Lanehouse" : `${text(item.server)}.${text(item.tool)}`,
+        const name = dynamic ? "Lanehouse" : label(`${text(item.server)}.${text(item.tool)}`, LABEL_MAX_LENGTH) ?? "MCP";
+        this.timeline.toolRow(toolEntryId(id), name,
           dynamic ? text(item.tool) : undefined, failure ? "failed" : status(item.status), undefined, turnId, at, { failure });
         return;
       }
