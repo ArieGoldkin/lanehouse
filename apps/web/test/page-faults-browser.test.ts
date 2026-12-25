@@ -158,7 +158,7 @@ async function assertReadablePlan(card: Locator) {
   expect(plan.lines, JSON.stringify(plan)).toBeGreaterThanOrEqual(3);
 }
 
-test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible with a waiting %s", async (kind) => {
+test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 keeps controls visible with a waiting %s", async (kind) => {
   await withPage(async (world) => {
     const { page } = world;
     await enterApp(world);
@@ -171,11 +171,12 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await messageBox(page).press("Enter");
       await page.locator(".queue-text").filter({ hasText: `Queued note ${index}` }).waitFor();
     }
-    const lines = kind === "plan" ? 18 : 5;
+    const plan = kind === "plan" || kind === "plan with limit";
+    const lines = plan ? 18 : 5;
     await messageBox(page).fill(Array.from({ length: lines }, (_, i) => `Draft line ${i + 1}`).join("\n"));
     let card: Locator;
     let action: Locator;
-    if (kind === "plan") {
+    if (plan) {
       card = await proposePlan(world, query, longPlan);
       action = card.getByRole("button", { name: "Keep planning", exact: true });
     } else if (kind === "approval") {
@@ -189,6 +190,13 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       action = card.getByRole("button", { name: "Skip", exact: true });
     }
     await card.waitFor();
+    const limit = page.locator(".chat-usage-limit");
+    if (kind === "plan with limit") {
+      query.emit({ type: "rate_limit_event", rate_limit_info: {
+        status: "rejected", rateLimitType: "five_hour", resetsAt: Math.floor(Date.now() / 1000) + 25 * 3600,
+      } });
+      await limit.waitFor();
+    }
     for (const viewport of viewportSizes) {
       await page.setViewportSize(viewport);
       await assertOnScreen(page.locator(".conversation-composer"));
@@ -206,12 +214,16 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await assertOnScreen(stopTerminal);
       await stopTerminal.click({ trial: true });
       await stopChat(page).click({ trial: true });
-      if (kind === "plan" && viewport.width === 390) {
+      if (plan && viewport.width === 390) {
         expect((await card.boundingBox())!.height).toBeGreaterThanOrEqual(120);
         await assertReadablePlan(card);
         const scroll = (target: Locator) => target.evaluate((element) => element.scrollHeight > element.clientHeight);
         expect(await scroll(card.locator(".approval-body")) || await scroll(card)).toBe(true);
         expect(await scroll(page.locator(".queue-list")) || await scroll(page.locator(".queue-strip"))).toBe(true);
+      }
+      if (kind === "plan with limit") {
+        await assertOnScreen(limit);
+        expect((await limit.boundingBox())!.y).toBeLessThan(composer.y);
       }
       await page.getByRole("button", { name: "Remove queued message 3", exact: true }).click({ trial: true });
       await action.click({ trial: true });
@@ -221,11 +233,13 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       }
       expect(await action.evaluate((element) => document.activeElement === element)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
-      if (kind === "plan") {
+      if (plan) {
         await card.locator(".approval-body").evaluate((body) => { body.scrollTop = 0; });
         await page.locator(".queue-strip").evaluate((queue) => { queue.scrollTop = 0; });
       }
-      await screenshots(page, `68-${kind}`);
+      if (kind !== "plan with limit" || viewport.width === 390) {
+        await screenshots(page, kind === "plan with limit" ? "68-plan-limit" : `68-${kind}`);
+      }
     }
     if (kind === "plan") {
       await page.setViewportSize({ width: 390, height: 508 });
@@ -317,6 +331,35 @@ async function watchWire(page: Page, hooks: {
 const refusal = "This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.";
 const invalidText = "Raw data that must stay off screen";
 const badView = (view: ChatView) => ({ ...view, entries: [{ text: invalidText.repeat(800) }] });
+
+test("review F3 a refused view hides retry and usage notices while the turn finishes", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    let refuse = false;
+    const connections = await watchWire(page, { receive(frame, deliver) {
+      deliver(frame.type === "chat.view" && refuse ? badView(frame) : frame);
+    } });
+    await enterApp(world);
+    await createChat(world, "Stale waiting notices");
+    const query = await startTurn(world);
+    query.emit({ type: "system", subtype: "api_retry", error: "overloaded", attempt: 1, max_retries: 3, retry_delay_ms: 60_000 });
+    query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } });
+    const retry = page.locator(".chat-retry-line");
+    const limit = page.locator(".chat-usage-limit");
+    await retry.waitFor();
+    await limit.waitFor();
+    refuse = true;
+    query.final("before-completion", { type: "text", text: "The reply resumed." });
+    await visible(page, refusal);
+    const whileRunning = [await retry.count(), await limit.count()];
+    await stopChat(page).click({ trial: true });
+    query.result();
+    await stopChat(page).waitFor({ state: "hidden" });
+    await visible(page, "Review the work.");
+    expect([whileRunning, [await retry.count(), await limit.count()]]).toEqual([[0, 0], [0, 0]]);
+    expect(connections()).toBe(1);
+  });
+}, 25_000);
 
 test("recheck B1 an accepted Stopping view clears when completion views are refused", async () => {
   await withPage(async (world) => {

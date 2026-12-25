@@ -1164,7 +1164,7 @@ const commandStatus = computed(() => {
         {{ loadingOlder ? 'Loading older messages…' : 'Load older messages' }}
       </button>
       <!-- Lane rows show even before the lead's transcript has an entry. -->
-      <ol v-if="shownRows.length || view?.retry" class="conversation-messages" aria-label="Messages" @animationend="enterEnded" @animationcancel="enterEnded">
+      <ol v-if="shownRows.length || (!rejectedView && view?.retry)" class="conversation-messages" aria-label="Messages" @animationend="enterEnded" @animationcancel="enterEnded">
         <li v-for="row in shownRows" :key="rowKey(row)" class="conversation-entry" :class="{ 'chats-enter': freshId(row) }"
           :data-enter="freshId(row) ? enterKind(row) : undefined" :data-fresh-id="freshId(row)"
           :data-entry-id="row.kind === 'lane' ? undefined : row.id" :data-lane-row="row.kind === 'lane' ? row.lane.id.slice(0, 8) : undefined"
@@ -1211,7 +1211,7 @@ const commandStatus = computed(() => {
             <p v-else class="conversation-banner" role="status">{{ row.entry.text }}</p>
           </template>
         </li>
-        <ChatRetryLine v-if="view?.retry" :retry="view.retry" :codex="codex" :limit-reset-at="view.usageLimit?.resetsAtMs" />
+        <ChatRetryLine v-if="!rejectedView && view?.retry" :retry="view.retry" :codex="codex" :limit-reset-at="view.usageLimit?.resetsAtMs" />
       </ol>
       <!-- The lead room's Start a lane cards. -->
       <div v-if="$slots.cards" class="conversation-cards"><slot name="cards" /></div>
@@ -1259,7 +1259,7 @@ const commandStatus = computed(() => {
         </button>
       </Transition>
     </div>
-    <ChatUsageLimit :limit="view?.usageLimit" :codex="codex" />
+    <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
