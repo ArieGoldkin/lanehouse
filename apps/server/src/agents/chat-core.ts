@@ -191,6 +191,7 @@ export type Room<R, Res> = {
   context?: ChatView["context"];
   usage?: ChatUsage;
   usageLimit?: ChatUsageLimit;
+  usageLimitTurnId?: string;
   history: { revision: string; cursors: Map<string, HistoryCut> };
   loading?: Promise<void>;
   // A failed load that may be tried again: by a watch this room has not seen yet (the browser
@@ -420,6 +421,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected liveUsageLimit(room: Room<R, Res>) {
     const limit = room.usageLimit;
     if (limit && (limit.resetsAtMs ?? Infinity) > this.clock.now()) return limit;
+  }
+
+  protected setUsageLimit(room: Room<R, Res>, limit?: ChatUsageLimit) {
+    room.usageLimit = limit;
+    room.usageLimitTurnId = limit ? room.turn?.id : undefined;
   }
 
   activity(): ChatActivity[] {
@@ -1272,6 +1278,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     source?: "lost" | "result", pending?: Turn, nativeStop?: NativeStop) {
     const turn = room.turn;
     if (!turn) return;
+    if (outcome === "completed" && room.usageLimit && room.usageLimit.resetsAtMs === undefined && room.usageLimitTurnId !== turn.id) {
+      this.setUsageLimit(room);
+    }
     const keepWake = pending?.own === true;
     // A turn the stop of the server cuts stays running in the store, so the next start finds it cut by a restart,
     // not by a Stop the user gave.

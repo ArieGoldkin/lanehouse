@@ -67,6 +67,7 @@ export function isRetryProgress(frame: Record<string, unknown>) {
   }
   const event = record(frame.event);
   const delta = record(event.delta);
-  return frame.type === "stream_event" && (event.type === "content_block_start" && record(event.content_block).type === "tool_use" ||
+  return frame.type === "stream_event" && (event.type === "message_start" ||
+    event.type === "content_block_start" && record(event.content_block).type === "tool_use" ||
     event.type === "content_block_delta" && delta.type === "text_delta" && typeof delta.text === "string" && delta.text.length > 0);
 }

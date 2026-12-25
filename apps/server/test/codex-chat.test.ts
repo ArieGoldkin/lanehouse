@@ -100,6 +100,35 @@ test("Codex publishes structured retry and quota notices without inventing a ret
   expect(denied.usageLimit).toEqual({ kind: "usage" });
 });
 
+test.each([
+  ["F1 reasoning", "", "hang reasoning", undefined],
+  ["F2 successful later turn", "quota denied", "hello", undefined],
+  ["F2 healthy snapshot", "quota denied", "hang stream quota fixture healthy", undefined],
+  ["F2 both windows", "", "hang stream quota fixture both", { kind: "usage", resetsAtMs: 1980003600000 }],
+  ["F2 healthy workspace after process replacement", "quota fixture workspace lost", "hang stream quota fixture workspace healthy", undefined],
+] as const)("review %s: Codex clears or updates the notice", async (_, initial, next, expected) => {
+  const { target, driver } = await chat();
+  const chats = driver(new FakeClock(1979999999000));
+  const view = () => chats.view({ ...target, watchId: "waiting" });
+  await until(view, (shown) => shown.state === "ready");
+  const send = (text: string) => {
+    const attempt = store.write(() => chats.reserve({ ...target, generation: view().generation, text, effort: "default" }, crypto.randomUUID()));
+    expect(attempt.receipt.status).toBe("accepted");
+    attempt.dispatch?.();
+    return attempt.receipt.result!.turnId;
+  };
+  if (initial) {
+    const turn = send(initial);
+    const failed = await until(view, (shown) => shown.turn?.id === turn && shown.turn?.outcome === "failed");
+    expect(failed.usageLimit?.kind).toBe(initial.includes("workspace") ? "workspace_credits" : "usage");
+  }
+  const turn = send(next);
+  const seen = await until(view, (shown) => shown.turn?.id === turn && (shown.turn?.outcome === "completed" ||
+    shown.entries.some(({ text }) => text === "Half a reply" || text === "This turn ran on second instead of first.")));
+  expect(seen.retry).toBeUndefined();
+  expect(seen.usageLimit).toEqual(expected);
+});
+
 test("Codex renders one completed compaction with the same identity in cold history", async () => {
   const { target, driver } = await chat();
   const chats = driver();

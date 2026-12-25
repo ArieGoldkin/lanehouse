@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
@@ -132,5 +133,54 @@ test("a transcript symlink cannot be used to extend saved history", async () => 
     await rm(path);
     await symlink(other, path);
     expect(await port.history.compacted?.(sessionId, cwd)).toBeUndefined();
+  });
+});
+
+test.each(["append", "rewrite"] as const)("review F6: a transcript %s during reading", async (change) => {
+  const { sessionId, start, end, boundary, records } = transcript();
+  await withTranscript(sessionId, records, async (port, cwd, path) => {
+    const witness = await open(path);
+    const prototype: { stat(): Promise<Stats> } = Object.getPrototypeOf(witness);
+    await witness.close();
+    const uuid = crypto.randomUUID();
+    const added = { ...end, uuid, parentUuid: end.uuid, message: { ...end.message, id: uuid } };
+    const stat = prototype.stat;
+    let changed = false;
+    const spy = spyOn(prototype, "stat").mockImplementation(async function (this: typeof prototype) {
+      const result = await stat.call(this);
+      if (!changed) {
+        changed = true;
+        if (change === "append") await appendFile(path, JSON.stringify(added) + "\n");
+        else {
+          await writeFile(path, records.map((row) => JSON.stringify(row).replace("Earlier prompt", "Altered prompt")).join("\n") + "\n");
+          await utimes(path, 1, 1);
+        }
+      }
+      return result;
+    });
+    try {
+      const first = await port.history.compacted?.(sessionId, cwd);
+      expect(changed).toBe(true);
+      if (change === "rewrite") expect(first).toBeUndefined();
+      else {
+        expect(first?.[0]?.uuid).toBe(start.uuid);
+        expect(first?.some(({ uuid }) => uuid === boundary.uuid)).toBe(true);
+        expect(first?.at(-1)?.uuid).toBe(end.uuid);
+        expect((await port.history.compacted?.(sessionId, cwd))?.at(-1)?.uuid).toBe(added.uuid);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+test("review F7: one record just over 8 MiB keeps the older messages and boundary", async () => {
+  const { sessionId, start, before, attachment, boundary, records } = transcript();
+  const large = { ...attachment, uuid: crypto.randomUUID(), parentUuid: before.uuid,
+    attachment: { type: "example", payload: "x".repeat(8 * 1024 * 1024 + 1) } };
+  await withTranscript(sessionId, [...records.slice(0, 4), large, ...records.slice(4)], async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history?.[0]?.uuid).toBe(start.uuid);
+    expect(history?.find(({ uuid }) => uuid === boundary.uuid)?.olderReadable).toBe(true);
   });
 });

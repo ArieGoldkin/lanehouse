@@ -726,9 +726,9 @@ export async function readHistory(
   return timeline;
 }
 
-export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, range?: HistoryRange) {
+export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, range?: HistoryRange, allowSdkFallback = true) {
   const compacted = await port.history.compacted?.(id, await realpath(savedCwd));
-  if (!compacted) return port.history.messages(id, cwd, range);
+  if (!compacted) return allowSdkFallback ? port.history.messages(id, cwd, range) : [];
   if (!range) return compacted;
   const start = range.offset ?? 0;
   return compacted.slice(start, range.limit === undefined ? undefined : start + range.limit);
@@ -753,8 +753,8 @@ export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: s
 export async function readStepResult(port: ClaudePort, binding: Binding, cwd: string,
   toolUseId: string): Promise<SavedStepOutput | undefined> {
   const info = await locateHistory(port, binding, cwd);
-  if (!info?.cwd || !info.fileSize || info.fileSize > PEEK_HISTORY_FILE_BYTES) return;
-  const messages = await port.history.messages(binding.nativeId, cwd);
+  if (!info?.cwd || !info.fileSize) return;
+  const messages = await displayMessages(port, binding.nativeId, cwd, info.cwd, undefined, info.fileSize <= PEEK_HISTORY_FILE_BYTES);
   let toolName: string | undefined;
   for (const item of messages) {
     if (!belongsToHistory(item, binding.nativeId)) continue;

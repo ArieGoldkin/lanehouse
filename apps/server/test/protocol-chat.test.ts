@@ -8114,6 +8114,80 @@ test.each(["reply", "stop", "failure", "exit"] as const)("an announced long retr
   expect((await view(peer, (frame) => !!frame.turn && frame.turn.outcome !== "running")).retry).toBeUndefined();
 });
 
+test("review F1: a new attempt after Claude starts thinking gets a fresh long retry", async () => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const running = await view(peer, (frame) => !!frame.turn?.delivered);
+  const retry = { type: "system", subtype: "api_retry", error: "overloaded", attempt: 1, max_retries: 10 };
+  query.emit({ ...retry, retry_delay_ms: 1000 });
+  const first = await view(peer, (frame) => !!frame.retry);
+  clock.advance(1500);
+  query.partial({ type: "message_start", message: { id: "thinking", content: [] } });
+  query.partial({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+  expect((await view(peer, (frame) => frame.revision > first.revision)).retry).toBeUndefined();
+  query.emit({ ...retry, retry_delay_ms: 15 * 60_000 });
+  const second = await view(peer, (frame) => frame.revision > first.revision && !!frame.retry);
+  expect(second.retry).toMatchObject({ attempt: 1, retryAtMs: clock.now() + 15 * 60_000 });
+  expect(second.retry?.key).not.toBe(first.retry?.key);
+  clock.advance(11 * 60_000);
+  const rewatch = await watch((await connect()).peer, target);
+  expect(rewatch.turn).toMatchObject({ id: running.turn!.id, outcome: "running" });
+});
+
+test("review F2: Claude clears a limit without a reset only after a later successful turn", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } });
+  const reached = await view(peer, (frame) => !!frame.usageLimit);
+  query.result(true);
+  expect((await view(peer, (frame) => frame.turn?.outcome === "failed")).usageLimit).toEqual(reached.usageLimit);
+  const later = await peer.command(send("Try again"));
+  query.echo((await query.nextPrompt())!);
+  query.final("reply", { type: "text", text: "Recovered" });
+  query.result();
+  expect((await view(peer, (frame) => frame.turn?.id === later.result?.turnId && frame.turn?.outcome === "completed")).usageLimit)
+    .toBeUndefined();
+});
+
+test.each([
+  ["compaction", { type: "system", subtype: "compact_boundary", uuid: crypto.randomUUID() }],
+  ["usage limit", { type: "rate_limit_event", rate_limit_info: { status: "allowed" } }],
+  ["unknown frame", { type: "system", subtype: "future_activity" }],
+] as const)("review F5: same-session %s renews Claude idle time", async (_, activity) => {
+  const { peer, send, target } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  await view(peer, (frame) => !!frame.turn?.delivered);
+  clock.advance(9 * 60_000);
+  query.emit(activity);
+  await drain();
+  clock.advance(2 * 60_000);
+  expect((await watch((await connect()).peer, target)).turn?.outcome).toBe("running");
+});
+
+test("review F4: pre-compaction output uses the recovered history on a large transcript", async () => {
+  const nativeId = crypto.randomUUID();
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  fake.save(nativeId, root, [], 40 * 1024 * 1024);
+  fake.compactedHistory.set(nativeId, [
+    { ...base, type: "assistant", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_use", id: "before", name: "Read" }] } },
+    { ...base, type: "user", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_result", tool_use_id: "before",
+      content: "Complete output before compaction" }] } },
+    { ...base, type: "system", uuid: crypto.randomUUID(), message: undefined, compaction: { beforeTokens: 10 } },
+  ]);
+  expect(await readStepResult(fake, { agentId: crypto.randomUUID(), nativeId, delivered: 1, stopped: 0, stopReason: null,
+    commandId: null, turnId: null, outcome: null }, root, "before")).toEqual({ text: "Complete output before compaction" });
+});
+
 test("a usage rejection survives the result, and an allowed warning clears it without preventing a send", async () => {
   const { peer, send } = await create();
   await peer.command(send());

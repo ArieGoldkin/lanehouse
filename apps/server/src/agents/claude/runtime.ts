@@ -1317,7 +1317,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       for await (const value of runtime.handle!) {
         if (this.closed || room.runtime !== runtime || runtime.closing) return;
         const frame = record(value);
-        if (!knownClaudeMessage(frame)) continue;
+        if (!knownClaudeMessage(frame)) {
+          if (runtime.initialized && frame.session_id === room.binding.nativeId) this.watchTurn(room, runtime);
+          continue;
+        }
         if (frame.session_id === room.binding.nativeId && frame.type === "system" && (frame.subtype === "init" || frame.subtype === "status") &&
             !runtime.fullAccess && !room.modeChange?.awaitingBypass && frame.permissionMode === "bypassPermissions") {
           const turn = room.turn;
@@ -1404,7 +1407,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (frame.type === "system" && frame.subtype === "status" && typeof frame.permissionMode === "string") {
           this.recordPermissionMode(room, runtime, frame.permissionMode);
         }
-        if (this.observeWait(room, frame)) continue;
+        if (this.observeWait(room, frame)) {
+          this.watchTurn(room, runtime);
+          continue;
+        }
         this.roleCompactHeard(room, runtime, frame);
         this.frame(room, runtime, frame);
       }
@@ -1419,7 +1425,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (frame.parent_tool_use_id || frame.parent_agent_id) return true;
       const limit = claudeUsageLimit(frame.rate_limit_info);
       if (limit !== undefined) {
-        room.usageLimit = limit ?? undefined;
+        this.setUsageLimit(room, limit ?? undefined);
         room.revision++;
       }
       return true;

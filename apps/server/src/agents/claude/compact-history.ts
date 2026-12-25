@@ -11,7 +11,7 @@ import { compactionCounts } from "./waiting.ts";
 export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown };
 type Boundary = { uuid: string; parent?: string; timestamp: unknown; compaction: ChatCompaction };
 const BLOCK_BYTES = 64 * 1024;
-const RECORD_LIMIT = 8 * 1024 * 1024;
+const RECORD_LIMIT = 32 * 1024 * 1024;
 
 const fingerprint = (file: Stats) => [file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs].join(":");
 
@@ -32,7 +32,11 @@ export class CompactHistory {
       const cached = this.cache.get(path);
       if (cached?.stamp === stamp) return cached.messages;
       const entries = await readRecords(file, before.size, id);
-      if (!entries || fingerprint(await file.stat()) !== stamp) return;
+      if (!entries) return;
+      const after = await file.stat();
+      // The read stops at the original size. An append needs a new projection on the next read.
+      const grew = after.ino === before.ino && after.dev === before.dev && after.size > before.size;
+      if (after.nlink !== 1 || !grew && fingerprint(after) !== stamp) return;
       const { boundaries, main } = joinBoundaries(entries, id);
       const rows = boundaries.size ? await messages(id, { dir: cwd, includeSystemMessages: true,
         sessionStore: { load: async () => entries, append: async () => { throw new Error("Read-only history"); } } }) : undefined;

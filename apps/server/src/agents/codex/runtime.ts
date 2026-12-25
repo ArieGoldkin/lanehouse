@@ -47,7 +47,6 @@ export type CodexRuntime = CoreRuntime & {
   turnModel?: string;
   // Codex's own id for the running turn.
   codexTurn?: string;
-  limitId?: string;
   // Held asks by the app server's request id, so Codex can withdraw one (serverRequest/resolved).
   requests: Map<string, string>;
   // File changes by item id, from their item events, for their approval cards.
@@ -57,7 +56,7 @@ export type CodexRuntime = CoreRuntime & {
 };
 // What an ask is answered with: an approval decision, or the text that answers a question.
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
-type Room = CoreRoom<CodexRuntime, CodexAnswer>;
+type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
 
@@ -723,7 +722,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         break;
       case "item/started":
       case "item/completed":
-        if (current && ["agentMessage", "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"]
+        if (current && ["agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"]
           .includes(String(record(event.item).type))) delete turn.retry;
         // A file change's patch, kept for its approval card.
         if (record(event.item).type === "fileChange" && typeof record(event.item).id === "string") {
@@ -756,7 +755,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         this.codexError(room, runtime, event, current ? turn : undefined);
         break;
       case "account/rateLimits/updated":
-        this.rateLimits(room, runtime, record(event.rateLimits));
+        this.rateLimits(room, record(event.rateLimits));
         break;
       case "thread/tokenUsage/updated":
         this.contextUsage(room, runtime, record(event.tokenUsage), event.turnId === runtime.codexTurn ? turn : undefined);
@@ -764,9 +763,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "turn/completed": {
         const { status: ended, id, error } = record(event.turn);
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
-        if (turn && ended === "failed" && record(error).codexErrorInfo === "usageLimitExceeded" && !this.liveUsageLimit(room)) {
-          room.usageLimit = { kind: "usage" };
-        }
+        if (turn && ended === "failed") this.observeQuotaError(room, record(error).codexErrorInfo);
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
           ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
         runtime.codexTurn = undefined;
@@ -784,9 +781,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   private codexError(room: Room, runtime: CodexRuntime, event: Record<string, unknown>, turn?: Turn) {
     const info = record(event.error).codexErrorInfo;
-    if (turn && info === "usageLimitExceeded" && !this.liveUsageLimit(room)) {
-      room.usageLimit = { kind: "usage" };
-    }
+    if (turn) this.observeQuotaError(room, info);
     if (event.willRetry === true) {
       if (turn && !turn.interrupt) {
         turn.retry = { turnId: turn.id, key: crypto.randomUUID(), reason: codexRetryReason(info) };
@@ -798,7 +793,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (info !== "usageLimitExceeded") runtime.map.error(event, turn?.id ?? room.turn?.id);
   }
 
-  private rateLimits(room: Room, runtime: CodexRuntime, snapshot: Record<string, unknown>) {
+  private observeQuotaError(room: Room, info: unknown) {
+    if (info !== "usageLimitExceeded" || this.liveUsageLimit(room)) return;
+    delete room.limitId;
+    this.setUsageLimit(room, { kind: "usage" });
+  }
+
+  private rateLimits(room: Room, snapshot: Record<string, unknown>) {
     const id = typeof snapshot.limitId === "string" && snapshot.limitId.length <= 128 ? snapshot.limitId : undefined;
     const windows = [record(snapshot.primary), record(snapshot.secondary)].filter(({ usedPercent }) =>
       typeof usedPercent === "number" && Number.isInteger(usedPercent) && usedPercent >= 0);
@@ -806,23 +807,25 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const reached = snapshot.rateLimitReachedType;
     if (reached === "rate_limit_reached") {
       const window = exhausted.length === 1 ? exhausted[0] : windows.length === 1 ? windows[0] : undefined;
-      room.usageLimit = { kind: codexWindowKind(window?.windowDurationMins), resetsAtMs: usageResetMs(window?.resetsAt) };
+      const resetsAtMs = exhausted.length > 1
+        ? Math.max(...exhausted.map(({ resetsAt }) => usageResetMs(resetsAt) ?? 0)) || undefined : usageResetMs(window?.resetsAt);
+      this.setUsageLimit(room, { kind: codexWindowKind(window?.windowDurationMins), resetsAtMs });
     } else if (reached === "workspace_owner_credits_depleted" || reached === "workspace_member_credits_depleted") {
-      room.usageLimit = { kind: "workspace_credits" };
+      this.setUsageLimit(room, { kind: "workspace_credits" });
     } else if (reached === "workspace_owner_usage_limit_reached" || reached === "workspace_member_usage_limit_reached" ||
         snapshot.spendControlReached === true) {
-      room.usageLimit = { kind: "workspace_usage" };
+      this.setUsageLimit(room, { kind: "workspace_usage" });
     } else {
       const kind = room.usageLimit?.kind;
       const sameWindow = windows.some(({ windowDurationMins }) => codexWindowKind(windowDurationMins) === kind);
-      if (id !== runtime.limitId || !kind) return;
+      if (!kind || id !== room.limitId && !(kind === "usage" && room.limitId === undefined)) return;
       const allowed = kind === "workspace_usage" || kind === "workspace_credits"
         ? snapshot.spendControlReached === false
-        : !exhausted.length && sameWindow;
-      if (allowed) delete room.usageLimit;
+        : exhausted.length === 0 && (kind === "usage" ? windows.length > 0 : sameWindow);
+      if (allowed) this.setUsageLimit(room);
       return;
     }
-    runtime.limitId = id;
+    room.limitId = id;
   }
 
   // The context meter. `last` is what the context holds now (`total` adds up every request of the thread).
