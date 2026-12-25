@@ -186,3 +186,42 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
     }
   });
 }, 60_000);
+
+test("#69 plan paragraphs and lists wrap beside individually scrollable code and tables", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Review room");
+    await page.getByRole("button", { name: "Open terminal", exact: true }).click();
+    await shell(page).waitFor();
+    const query = await startTurn(world);
+    const body = `# Review plan\n\n${planProse}\n\n- ${planProse}\n\n\x60\x60\x60txt\n${"wideCode".repeat(75)}\n\x60\x60\x60\n\n| Key | Value |\n| --- | --- |\n| Result | ${"wideCell".repeat(75)} |\n`;
+    const card = await proposePlan(world, query, body);
+    for (const viewport of viewportSizes) {
+      await page.setViewportSize(viewport);
+      const size = await card.locator(".approval-body").evaluate((element) => ({
+        inner: element.clientWidth, content: element.scrollWidth,
+      }));
+      expect(size.content).toBeLessThanOrEqual(size.inner + 1);
+      for (const selector of ["p", "li"]) {
+        expect(await card.locator(`.conversation-markdown ${selector}`).first().evaluate((element) => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          const width = element.closest(".approval-body")!.getBoundingClientRect();
+          const lines = [...range.getClientRects()];
+          return lines.length > 1 && lines.every((line) => line.right <= width.right + 1);
+        })).toBe(true);
+      }
+      for (const selector of ["pre", "table"]) {
+        expect(await card.locator(selector).evaluate((element) => {
+          element.scrollLeft = 50;
+          const moved = element.scrollLeft > 0;
+          element.scrollLeft = 0;
+          return moved;
+        })).toBe(true);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+      await screenshots(page, "69-plan");
+    }
+  });
+}, 45_000);

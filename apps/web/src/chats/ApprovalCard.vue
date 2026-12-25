@@ -246,6 +246,7 @@ defineExpose({ focus, containsFocus });
   grid-auto-rows: max-content;
   gap: var(--chats-space-4);
 }
+.approval-content { grid-template-columns: minmax(0, 1fr); }
 .approval-body label { color: var(--muted); font-weight: 500; }
 .approval-with-fields :deep(code.approval-text) { max-block-size: none; overflow: visible; }
 .approval-body p, .approval-footer p { margin: 0; }
