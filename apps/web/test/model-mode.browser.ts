@@ -88,6 +88,7 @@ test("a running Codex chat explains a refused mode change and keeps its selectio
     const editor = page.getByRole("textbox", { name: "Message", exact: true });
     await picker.waitFor();
     await editor.fill("approve this");
+    await page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled")).waitFor();
     await editor.press("Enter");
     await page.getByRole("button", { name: "Allow once", exact: true }).waitFor();
     await picker.click();
@@ -142,11 +143,14 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await page.goto(await pairingLink(dir));
     await waitForLive(page);
     await visible(page, "Open a new chat to get started.");
+    const preference = `lanehouse.chats.mode.${projectRoot}`;
+    await page.evaluate((key) => localStorage.setItem(key, "plan"), preference);
     await openNewChatDialog(page);
     await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
     const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
     const dialog = page.getByRole("dialog", { name: "New chat" });
     const mode = dialog.getByLabel("Mode", { exact: true });
+    await dialog.getByText("Local · not a git repository", { exact: true }).waitFor();
     expect(await mode.inputValue()).toBe("bypass");
     expect(await mode.locator("option").allTextContents()).toEqual(["Full access", "Ask permissions", "Accept edits", "Plan", "Auto"]);
     expect(await dialog.getByText(/runs in|sandbox/iu).count()).toBe(0);
@@ -244,9 +248,12 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     expect(await menu.getByRole("menuitemradio", { name: "Auto", exact: true }).count()).toBe(0);
     await keyboardSelect("Fable 5.2");
     await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Ask permissions" }).and(page.locator(":enabled")).waitFor();
+    const previousPreference = await page.evaluate((key) => localStorage.getItem(key), preference);
+    expect(previousPreference).not.toBe("plan");
     await picker.press("Enter");
     await keyboardSelect("Plan");
-    await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Plan" }).waitFor();
+    await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Plan" }).and(page.locator(":enabled")).waitFor();
+    expect(await page.evaluate((key) => localStorage.getItem(key), preference)).toBe(previousPreference);
     const editor = page.getByRole("textbox", { name: "Message", exact: true });
     await editor.fill("Use both of my choices.");
     await editor.press("Enter");
@@ -296,6 +303,8 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
   const feedback = card.getByRole("textbox", { name: "Feedback for Keep planning (optional)", exact: true });
   await card.getByRole("heading", { name: "Update the theme menu", exact: true }).waitFor();
   await approve.and(page.locator(":enabled")).waitFor();
+  const askMode = page.getByRole("button", { name: "Model and mode: Fable 5.2 · Ask permissions" });
+  await askMode.waitFor();
   const reason = "Check focus return before changing styles.";
   await feedback.fill(reason);
   for (const theme of themes) {
@@ -310,6 +319,11 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
       await page.screenshot({ path: join(output, `plan-${width}-${theme}.png`), animations: "disabled" });
     }
   }
+  await askMode.click();
+  const menu = page.getByRole("menu", { name: "Model and mode" });
+  await menu.getByRole("menuitemradio", { name: /^Accept edits/ }).click();
+  await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Accept edits" }).and(page.locator(":enabled")).waitFor();
+  await page.keyboard.press("Escape");
   await keepPlanning.click();
   expect(await response).toMatchObject({ behavior: "deny", message: `The user declined this tool call. ${reason}` });
   await card.waitFor({ state: "hidden" });
@@ -317,7 +331,11 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
 
   const revised = proposePlan(query, "revised_plan", "## Revised theme menu plan\n\nCheck focus return first.");
   await card.getByRole("heading", { name: "Revised theme menu plan", exact: true }).waitFor();
+  await askMode.waitFor();
   expect(await feedback.inputValue()).toBe("");
+  await page.reload();
+  await waitForLive(page);
+  await card.getByRole("heading", { name: "Revised theme menu plan", exact: true }).waitFor();
   await approve.press("Enter");
   expect(await revised).toMatchObject({
     behavior: "allow", updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }],

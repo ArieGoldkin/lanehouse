@@ -28,10 +28,10 @@ export const chatModeChoices = [
 
 export function projectChatMode(root: string, codex = false): ChatPermissionMode {
   const mode = readPreference("mode." + root);
-  if (!is(ChatPermissionModeSchema, mode)) return "bypass";
+  if (mode === "plan" || !is(ChatPermissionModeSchema, mode)) return "bypass";
   return codex && mode === "acceptEdits" ? "default" : mode;
 }
 
 export function rememberChatMode(root: string, mode: ChatPermissionMode) {
-  writePreference("mode." + root, mode);
+  if (mode !== "plan") writePreference("mode." + root, mode);
 }

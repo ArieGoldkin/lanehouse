@@ -1,9 +1,9 @@
 import { Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
 import { join } from "node:path";
-import { parse } from "valibot";
+import { is, parse } from "valibot";
 import {
-  CONTROL_FRAME_BYTES, EntitySchema, ReceiptSchema,
-  type Change, type Cursor, type Entity, type Lane, type Receipt,
+  ChatPermissionModeSchema, CONTROL_FRAME_BYTES, EntitySchema, ReceiptSchema,
+  type Change, type ChatPermissionMode, type Cursor, type Entity, type Lane, type Receipt,
 } from "../../../packages/contracts/src/index.ts";
 import { ConversationState } from "./agents/conversation-state.ts";
 import { KEPT_LANE_WORKTREE, LaneState } from "./lanes/lane-state.ts";
@@ -32,6 +32,7 @@ const table = {
 
 type EntityType = keyof typeof table;
 type Row<Type extends EntityType> = Extract<Entity, { entity: Type }>["value"];
+type PlanReturn = { mode: ChatPermissionMode; picked?: ChatPermissionMode };
 type LeadBinding = { projectId: string; sessionId: string };
 const openLeads = `
   FROM project_leads leads
@@ -193,7 +194,7 @@ export class StateStore {
     return result;
   }
 
-  put(input: Entity): void {
+  put(input: Entity, planReturn?: PlanReturn): void {
     if (!this.db.inTransaction) throw new Error("Entity writes require a metadata transaction");
     // Outside the try, so this message is not replaced by the generic one below.
     if (input.entity === "lane") throw new Error("A lane is derived, never stored");
@@ -205,7 +206,10 @@ export class StateStore {
     } catch {
       throw new Error("Invalid entity metadata");
     }
-    const body = JSON.stringify(row.value);
+    const savedPlan = row.entity === "session" && row.value.chatSettings?.mode === "plan"
+      ? planReturn ?? this.planReturn(row.value.id) : undefined;
+    const body = JSON.stringify(savedPlan && row.entity === "session"
+      ? { ...row.value, chatSettings: { ...row.value.chatSettings, planReturn: savedPlan } } : row.value);
     const fields = metadataFields(row, body);
     const list = Object.keys(fields);
     this.db.run(`
@@ -217,6 +221,16 @@ export class StateStore {
 
   get<Type extends EntityType>(type: Type, id: string): Row<Type> | undefined {
     return this.select(type, "WHERE id = ?", [id])[0];
+  }
+
+  // Private part of the session JSON, omitted by the chat settings reader used for the roster.
+  planReturn(id: string): PlanReturn | undefined {
+    const saved = this.db.query<{ mode: unknown; picked: unknown }, [string]>(`SELECT
+      json_extract(body, '$.chatSettings.planReturn.mode') AS mode,
+      json_extract(body, '$.chatSettings.planReturn.picked') AS picked FROM sessions WHERE id = ?`).get(id);
+    if (is(ChatPermissionModeSchema, saved?.mode) && saved.mode !== "plan") {
+      return { mode: saved.mode, ...(is(ChatPermissionModeSchema, saved.picked) && { picked: saved.picked }) };
+    }
   }
 
   sessionCount(): number {

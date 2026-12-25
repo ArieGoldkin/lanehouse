@@ -143,6 +143,51 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
   expect(instruction?.developerInstructions ?? "").toContain("Push or merge only if the user asks.");
 }, 30_000);
 
+test("a Full access lane that goes from Plan to DONE reports uncommitted files", async () => {
+  const lead = await leadInGitProject();
+  const leadQuery = world.queries.get(lead.agentId)!;
+  world.fake.save(leadQuery.options.sessionId!, world.root, []);
+  const pick = (chat: Chat, mode: "bypass" | "plan") => world.wire(async (peer, serverLaunchId) => {
+    const ready = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation: ready.generation, mode }), serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+  }, true);
+  await pick(lead, "bypass");
+  const before = world.fake.queries.length;
+  const opened = await world.wire((peer, serverLaunchId) => peer.command({ ...command("lane.start", {
+    leadSessionId: lead.sessionId, role: "build", agent: "claude", worktree: "here", task: "Plan the work", mode: "bypass",
+  }), serverLaunchId }), true);
+  expect(opened.status).toBe("applied");
+  const lane = await world.wire(async (_peer, _id, rows) => {
+    const row = rows.find((row) => row.entity === "lane" && row.value.sessionId === opened.result?.sessionId);
+    if (row?.entity !== "lane") throw new Error("Lane did not open");
+    return { agentId: row.value.id, sessionId: row.value.sessionId };
+  });
+  const query = await world.reply(lane, "Ready to plan", before);
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "completed");
+  await pick(lane, "plan");
+  await world.wire(async (peer, serverLaunchId) => {
+    const ready = await world.view(peer, lane);
+    expect((await peer.command({ ...command("chat.send", { ...lane, generation: ready.generation, text: "Plan and finish", effort: "default",
+      approvals: true }), serverLaunchId })).status).toBe("accepted");
+    query.echo((await query.nextPrompt())!);
+    const approval = query.options.canUseTool!("ExitPlanMode", { plan: "# Plan" }, {
+      signal: new AbortController().signal, toolUseID: "toolu_done_plan", requestId: crypto.randomUUID(),
+    });
+    const pending = await world.view(peer, lane);
+    const request = pending.approvals![0]!;
+    expect((await peer.command({ ...command("approval.decide", { ...lane, generation: pending.generation, requestId: request.id,
+      revision: request.revision, decision: "allow_once" }), serverLaunchId })).status).toBe("applied");
+    expect(await approval).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: "bypassPermissions" }] });
+    await writeFile(join(world.root, "dirty.txt"), "Work to report.\n");
+    query.final("plan-done", { type: "text", text: "STATUS: DONE" });
+    query.result();
+  }, true);
+  const report = await lanehouse(lead, "lane", "wait", lane.agentId, "--timeout", "20");
+  expect(report.out).toContain("STATUS: DONE");
+  expect(report.out).toContain("Files left uncommitted.");
+}, 30_000);
+
 test("a Codex lane ending DONE on a dirty tree gets exactly one commit, its STATUS line as message; the lead hears the sha", async () => {
   const lead = await leadInGitProject();
   const base = await git(world.root, "rev-parse", "HEAD");

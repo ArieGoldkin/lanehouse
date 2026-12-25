@@ -1125,11 +1125,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     };
   }
 
-  protected hold(room: Room<R, Res>, ask: Ask<R, Res>, turn: Turn, signal: AbortSignal): "held" | "duplicate" | "unavailable" {
+  protected hold(room: Room<R, Res>, ask: Ask<R, Res>, turn: Turn, signal: AbortSignal, save?: () => void): "held" | "duplicate" | "unavailable" {
     const priorStatus = room.status;
     try {
       const admitted = this.store.write(() => {
         if (ask.kind === "approval" && !this.store.conversations.registerApproval(room.binding, ask.toolUseID)) return false;
+        save?.();
         this.store.put({ entity: "request", value: {
           id: ask.id, agentId: room.binding.agentId, generation: room.generation, revision: ask.revision,
           kind: ask.kind, surface: "typed",
@@ -1191,6 +1192,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       this.store.write(() => {
         if (ask.kind === "approval" && state === "cancelled") {
           this.store.conversations.settleApproval(room.binding, ask.toolUseID, state);
+        }
+        if (!this.stopping && ask.kind === "approval" && (state === "denied" || state === "cancelled")) {
+          this.discardedApproval?.(room, ask);
         }
         this.store.conversations.removeRequest(ask.id);
         if (status) this.putStatus(room.binding.agentId, status, turn?.id);
@@ -1465,6 +1469,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected saveRoleTold?(room: Room<R, Res>, turn: Turn): void;
   // The answer for an ask cancelled because its turn ended, when it differs from endResult.
   protected endingResult?(room: Room<R, Res>, ask: Ask<R, Res>, turn: Turn, source?: "lost" | "result"): Res | undefined;
+  protected discardedApproval?(room: Room<R, Res>, ask: Extract<Ask<R, Res>, { kind: "approval" }>): void;
   // State a driver keeps per session, forgotten when the session closes.
   protected forgetSession?(sessionId: string): void;
   // The slash-command catalog: forget a workspace's, and close it.

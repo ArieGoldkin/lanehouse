@@ -323,7 +323,7 @@ async function trackSend(runtime: ClientRuntime, draft: Draft, pending: PendingS
     if (draft.awaiting?.id !== id) return;
     recordReceipt(draft, draft.awaiting, outcome);
     if (text && outcome.status !== "applied") restoreText(draft, text);
-    if (outcome.status === "rejected" && outcome.code === "SESSION_BUSY") onBusy?.(text);
+    if (outcome.status === "rejected" && outcome.code === "SESSION_BUSY" && !outcome.detail) onBusy?.(text);
   } catch {
     if (draft.awaiting?.id !== id) return;
     // The server may still be running the send after a disconnect.
@@ -347,6 +347,7 @@ function recordReceipt(draft: Draft, pending: PendingSend, receipt: CommandAck) 
     draft.rejection = receipt.code;
     if (receipt.code === "CAPACITY") draft.rejectionDetail = receipt.detail;
   }
+  if (receipt.code === "SESSION_BUSY" && receipt.detail) draft.rejectionDetail = receipt.detail;
   draft.awaiting = undefined;
 }
 

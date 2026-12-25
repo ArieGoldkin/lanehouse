@@ -41,6 +41,7 @@ const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
 // Give background jobs time to report back without holding a warm slot indefinitely.
 const BACKGROUND_IDLE_MS = 60 * 60_000;
+const BACKGROUND_WAKE_GRACE_MS = 1_000;
 // Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
 const COMPACT_SHARE = 0.8;
 const MIN_COMPACT_WINDOW = 100_000;
@@ -100,7 +101,7 @@ type CommandWatch = Target & { watchId: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
 type Callback = Parameters<CanUseTool>[2];
-type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"] };
+type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"]; planPreview?: ChatSettings["mode"] };
 type Ask = CoreAsk<Runtime, PermissionResult>;
 type Wake = { previous: CurrentBinding; notice?: string; result?: Record<string, unknown>; key?: string; text: string;
   ended?: PromiseWithResolvers<void> };
@@ -136,6 +137,7 @@ type Runtime = {
   backgroundOpen: Map<string, string | undefined>;
   settledTasks?: Map<string, string | undefined>;
   wakeTasks?: Map<string, string>;
+  wakeGraceUntil?: number;
   wake?: Wake;
   lastBinding?: CurrentBinding;
   approvals?: true;
@@ -243,9 +245,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const selectedModel = selected && withWindow(selected);
     const wakeMode = room.runtime?.permissionMode && room.turn?.waking && (room.turn.own || !room.turn.delivered)
       ? liveMode(room.runtime) : undefined;
-    const selectedSettings = savedSettings?.mode === "auto"
+    const afterPlan = savedSettings?.mode === "plan" && this.waitingPlan(room) ? this.planMode(room, sessionId, cwd) : undefined;
+    const preview = afterPlan === "bypass" && !room.runtime?.bypassEnabled ? "default" : afterPlan;
+    if (preview !== room.planPreview) {
+      room.planPreview = preview;
+      room.revision++;
+    }
+    const selectedSettings = preview ? { ...savedSettings, mode: preview } : savedSettings?.mode === "auto"
       ? { ...savedSettings, mode: chatPermissionMode(savedSettings, selectedModel) } : savedSettings;
-    const settings = wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
+    const settings = !preview && wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
     return { models, selectedModel, settings, accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
   }
 
@@ -417,14 +425,30 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return reject("FORBIDDEN");
     }
     if (isActive?.() === false || this.closed || this.recoveryBlocked?.()) return reject("UNAVAILABLE");
-    const room = this.rooms.get(space.agent.id);
+    const room: Room | undefined = this.rooms.get(space.agent.id);
     const ask = room && this.liveApproval(room, target);
     if (!room || !ask) return reject("STALE_REQUEST");
     const plan = ask.body.reviewable && ask.body.summary.kind === "plan";
-    const applyPlanMode = plan && !ask.runtime.fullAccess;
+    const applyPlanMode = plan && (!ask.runtime.fullAccess || ask.runtime.permissionMode === "plan");
+    if (plan && room.modeChange) return reject("SESSION_BUSY");
     const outcome = target.decision === "allow_once" ? "allowed" : "denied";
     if (outcome === "allowed" && (!ask.body.reviewable || !ask.input)) return reject("INVALID_COMMAND");
+    if (target.reason !== undefined && (!plan || outcome !== "denied")) return reject("INVALID_COMMAND");
+    const planMode = () => this.planMode(room, target.sessionId, space.cwd);
+    const selected = applyPlanMode ? outcome === "denied" ? "plan" : planMode() : undefined;
+    const pickedFull = selected === "bypass" && this.store.planReturn(target.sessionId)?.picked === "bypass";
+    const current = () => isActive?.() !== false && !this.closed && !this.recoveryBlocked?.() &&
+      this.workspace(target)?.cwd === space.cwd && this.liveApproval(room, target) === ask;
+    const full = selected === "bypass" && (!ask.planUnchanged || ask.planUnchanged())
+      ? await this.confirmPlanAccess(room, ask.runtime, space.cwd, target.sessionId,
+        () => current() && planMode() === "bypass" && (!ask.planUnchanged || ask.planUnchanged()))
+      : false;
+    if (!current()) {
+      if (full) void this.releaseModeProcess(room, ask.runtime);
+      return reject("STALE_REQUEST");
+    }
     if (outcome === "allowed" && ask.planUnchanged && !ask.planUnchanged()) {
+      if (full) void this.releaseModeProcess(room, ask.runtime);
       // The CLI runs the plan file as it is at approval. Text the user did not review is never approved.
       // The request takes a new revision so clients replace the plan card with the fallback card.
       const revision = ask.revision + 1;
@@ -441,34 +465,89 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       room.revision++;
       return reject("STALE_REQUEST");
     }
-    if (target.reason !== undefined && (!plan || outcome !== "denied")) return reject("INVALID_COMMAND");
+    const confirmedMode = selected === "bypass" ? planMode() : selected;
+    const restore = confirmedMode === "bypass" && !full ? "default" : confirmedMode;
     // Save the user's decision before resolving the live callback. The subsequent tool result
     // reports execution independently, and a reload can recover the decision without tool input.
     try {
       if (!this.store.write(() => {
         if (!this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome)) return false;
-        if (applyPlanMode) this.savePlanDecisionMode(target.sessionId, outcome === "allowed" ? "default" : "plan");
+        if (restore) this.savePlanDecisionMode(target.sessionId, restore);
         return true;
       })) {
+        if (full) void this.releaseModeProcess(room, ask.runtime);
         return reject("STALE_REQUEST");
       }
     } catch {
+      if (full) void this.releaseModeProcess(room, ask.runtime);
       return reject("UNAVAILABLE");
+    }
+    if (restore && outcome === "allowed") {
+      ask.runtime.fullAccess = restore === "bypass";
+      if (!ask.runtime.fullAccess) ask.runtime.fullAccessMode = room.accessReview = undefined;
+      if (room.turn) room.turn.settings = { ...room.turn.settings, mode: restore };
+      if (selected === "bypass" && !full) room.timeline.notice(pickedFull
+        ? "Full access could not be set while this reply runs. This chat is in Ask permissions."
+        : "The earlier mode could not be set. This chat is in Ask permissions.", room.turn?.id);
     }
     this.settle(room, ask, outcome, outcome === "allowed"
       ? { behavior: "allow", updatedInput: ask.file?.command ? { ...ask.input, command: ask.file.command.toString("utf8") } : ask.input,
           toolUseID: ask.toolUseID,
-          ...(applyPlanMode && { updatedPermissions: [{ type: "setMode", mode: "default", destination: "session" }] }) }
+          ...(restore && { updatedPermissions: [{ type: "setMode",
+            mode: restore === "bypass" ? ask.runtime.fullAccessMode! : restore, destination: "session" }] }) }
       : { behavior: "deny", message: approvalDenial(ask.body, plan ? target.reason?.trim() || "The user chose to keep planning." : undefined),
           toolUseID: ask.toolUseID });
     return { status: "applied" };
   }
 
-  private savePlanDecisionMode(sessionId: string, mode: "default" | "plan") {
+  private planMode(room: Room, sessionId: string, cwd: string) {
+    const saved = this.store.planReturn(sessionId);
+    const earlier = saved?.mode ?? "default";
+    let wanted = saved?.picked ?? earlier;
+    const parentId = this.store.lanes.link(room.binding.agentId)?.parentAgentId;
+    if (parentId) {
+      const parent = this.store.get("agent", parentId);
+      const live = this.runningMode(parentId, true);
+      const inherited = live === null ? "plan" : live ?? (parent && this.store.get("session", parent.sessionId)?.chatSettings?.mode) ?? "default";
+      const limit = inherited === "plan" || (inherited === "bypass" && !this.canInheritFullAccess(parentId)) ? "default" : inherited;
+      const permitted = MODE_ACCESS[earlier] < MODE_ACCESS[limit] ? earlier : limit;
+      if (MODE_ACCESS[wanted] > MODE_ACCESS[permitted]) wanted = permitted;
+    }
+    const catalog = this.availableModels(room, cwd);
+    const chosen = selectedProviderModel(catalog, this.store.get("session", sessionId)?.chatSettings?.model);
+    const mode = chatPermissionMode({ mode: wanted === "plan" ? "default" : wanted }, chosen);
+    return chatPermissionMode({ mode }, selectedProviderModel(catalog, room.runtime?.model));
+  }
+
+  private async confirmPlanAccess(room: Room, runtime: Runtime, cwd: string, sessionId: string, current: () => boolean) {
+    if (!runtime.bypassEnabled) return false;
+    const settings = this.store.get("session", sessionId)?.chatSettings;
+    const change = { from: "plan", to: "bypass" } as const;
+    let requested = false;
+    room.modeChange = change;
+    try {
+      const model = selectedProviderModel(this.availableModels(room, cwd), settings?.model);
+      const confirmed = await this.applyIdleMode(room, runtime, change, model, () => (requested = current()));
+      // The SDK cannot cancel a sent setter. Queue a restrictive mode before answering the callback.
+      if (!confirmed && requested && !runtime.closing) void runtime.handle!.setPermissionMode(current() ? "default" : "plan").catch(() => {});
+      return confirmed;
+    } finally {
+      room.modeChange = undefined;
+    }
+  }
+
+  private savePlanDecisionMode(sessionId: string, mode: NonNullable<ChatSettings["mode"]>) {
     const session = this.store.get("session", sessionId);
     if (!session || session.closedAt) throw new Error("Plan approval chat is unavailable");
-    if (session.chatSettings?.mode === mode) return;
-    this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode } } });
+    const saved = mode === "plan" ? this.store.planReturn(sessionId) : undefined;
+    if (session.chatSettings?.mode === mode && !saved?.picked) return;
+    this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode } } }, saved && { mode: saved.mode });
+  }
+
+  protected discardedApproval(room: Room, ask: Extract<Ask, { kind: "approval" }>) {
+    if (ask.body.tool !== PLAN_EXIT_TOOL) return;
+    const agent = this.store.get("agent", room.binding.agentId);
+    if (agent && this.store.planReturn(agent.sessionId)?.picked) this.savePlanDecisionMode(agent.sessionId, "plan");
   }
 
   async checkFreshContext(target: FreshContext): Promise<FreshCheck> {
@@ -674,6 +753,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (target.mode === "auto" && !selectedProviderModel(catalog, settings.model)?.supportsAutoMode) {
         return { receipt: reject("INVALID_COMMAND") };
       }
+      if (this.waitingPlan(room)) {
+        const earlier = this.store.planReturn(session.id)?.mode ?? "default";
+        this.store.put({ entity: "session", value: session }, { mode: earlier, picked: target.mode === "plan" ? undefined : target.mode });
+        return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+      }
       settings.mode = target.mode;
     }
     // A wake can start while the provider acknowledges a change that began in an idle chat.
@@ -681,8 +765,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return { receipt: reject("SESSION_BUSY") };
     }
     if ("mode" in target && target.mode !== "bypass") room.accessReview = undefined;
-    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+    const before = session.chatSettings?.mode;
+    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } },
+      settings.mode === "plan" && before !== "plan" ? { mode: before ?? "default" } : undefined);
     return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+  }
+
+  private waitingPlan(room: Room) {
+    return [...room.asks.values()].some((ask) => ask.kind === "approval" && ask.body.reviewable && ask.body.summary.kind === "plan") &&
+      room.runtime?.permissionMode === "plan";
   }
 
   async closeForAccessChange(target: Configure, save: () => SendAttempt): Promise<SendAttempt> {
@@ -691,6 +782,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const room = this.rooms.get(space.agent.id);
     if (!room || room.generation !== target.generation) return save();
     if (room.modeChange) return { receipt: reject("SESSION_BUSY") };
+    if ("mode" in target && this.waitingPlan(room)) return save();
     const runtime = room.runtime;
     if (!runtime) return save();
     const settings = this.store.get("session", target.sessionId)?.chatSettings;
@@ -705,7 +797,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (!selectedProviderModel(catalog, target.model)?.supportsAutoMode) mode = "default";
     }
     if (!mode || (mode === settings?.mode && runtime.permissionMode === (mode === "bypass" ? runtime.fullAccessMode : mode))) return save();
-    if (room.turn || this.store.conversations.handoff(room.binding.agentId) || (mode === "bypass" && busy(runtime))) {
+    if (room.turn || this.store.conversations.handoff(room.binding.agentId) ||
+        (mode === "bypass" && (busy(runtime) || this.pendingBackgroundWake(runtime)))) {
       return { receipt: reject("SESSION_BUSY") };
     }
 
@@ -749,7 +842,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
   }
 
-  private async applyIdleMode(room: Room, runtime: Runtime, change: NonNullable<Room["modeChange"]>, model: ChatModel | undefined) {
+  private async applyIdleMode(room: Room, runtime: Runtime, change: NonNullable<Room["modeChange"]>, model: ChatModel | undefined,
+    current = () => true) {
     if (runtime.closing) return false;
     const deadline = Promise.withResolvers<undefined>();
     const cancel = this.clock.after(CONFIGURE_MS, () => deadline.resolve(undefined));
@@ -761,6 +855,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (room.runtime !== runtime || runtime.closing || (review && model && !model.supportsAutoMode)) return false;
       }
       const permission = change.to === "bypass" ? review ? "auto" : "bypassPermissions" : change.to;
+      if (!current()) return false;
       if (permission === "bypassPermissions") change.awaitingBypass = true;
       const applied = await Promise.race([runtime.handle!.setPermissionMode(permission), deadline.promise]);
       if (applied?.mode !== permission || room.runtime !== runtime || runtime.closing) return false;
@@ -961,7 +1056,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
     if (!this.active(room, turn)) return;
     const prior = room.runtime;
-    if (prior && !prior.bypassEnabled && turn.settings?.mode === "bypass") {
+    const enableBypass = prior && !prior.bypassEnabled && turn.settings?.mode === "bypass";
+    if (prior && this.pendingBackgroundWake(prior) && (enableBypass || this.restartFor(room, prior, cwd, turn))) {
+      const queued = room.queue?.items.some((item) => item.turnId === turn.id);
+      const detail = queued ? "Queue paused while a background reply may be starting. Resume when the chat is ready."
+        : "Wait for the current reply to finish.";
+      return this.finish(room, "failed", { ...reject("SESSION_BUSY"), detail });
+    }
+    if (enableBypass) {
       if (busy(prior)) return this.refuseTurn(room, turn, ACCESS_BUSY);
       room.checkAccess = true;
       await this.release(room, prior, true);
@@ -1254,13 +1356,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const cliModel = model ?? (resume ? this.settingsModel(cwd) : undefined);
     const selected = selectedProviderModel(this.availableModels(room, cwd), settings?.model);
     const fullAccess = settings?.mode === "bypass";
+    const agent = this.store.get("agent", room.binding.agentId);
+    const bypassEnabled = fullAccess || (settings?.mode === "plan" && !!agent && this.store.planReturn(agent.sessionId)?.mode === "bypass");
     const permissionMode = fullAccess ? "default" : sdkPermissionMode(chatPermissionMode(settings, selected));
     // Exactly the level the prompt was sent with; Default starts with no flag (Claude Code's own setting).
     const effort = sent === "default" ? undefined : sent;
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
-      model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled: fullAccess,
+      model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
     const id = room.binding.nativeId;
@@ -1288,7 +1392,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           // does not, and writes no settings file. None leaves Claude Code's own setting.
           ...(effort === undefined ? {} : { effort }),
           ...(cliModel === undefined ? {} : { model: cliModel }), permissionMode, settingSources: [...CLAUDE_SETTING_SOURCES],
-          ...(fullAccess && { allowDangerouslySkipPermissions: true }),
+          ...(bypassEnabled && { allowDangerouslySkipPermissions: true }),
           // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
           systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
           settings: { ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
@@ -1336,7 +1440,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           this.stopBinding(room, runtime, "conversation_reset", cwd);
           return;
         }
-        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame);
+        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame, this.clock.monotonicNow());
         if (frame.type === "system" && frame.subtype === "commands_changed") {
           if (frame.session_id === room.binding.nativeId) {
             const update = providerCatalog(frame.commands, "live");
@@ -1404,7 +1508,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           this.stopBinding(room, runtime, "session_changed", cwd);
           return;
         }
-        if (frame.type === "system" && frame.subtype === "status" && typeof frame.permissionMode === "string") {
+        if (frame.type === "system" && frame.subtype === "status" && typeof frame.permissionMode === "string" &&
+            !frame.parent_tool_use_id && !frame.parent_agent_id) {
           this.recordPermissionMode(room, runtime, frame.permissionMode);
         }
         if (this.observeWait(room, frame)) {
@@ -1444,9 +1549,26 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private recordPermissionMode(room: Room, runtime: Runtime, permission: string) {
     if (runtime.permissionMode === permission) return;
     runtime.permissionMode = permission;
+    if (permission === "plan" && this.waitingPlan(room)) {
+      try {
+        this.store.write(() => this.saveNativePlan(room));
+        room.revision++;
+      } catch {
+        room.timeline.notice("The earlier mode could not be saved.", room.turn?.id);
+      }
+    }
     const mode = liveMode(runtime);
     if (mode === null) room.timeline.notice("Claude reported a permission mode the app cannot display or pass on to lanes.", room.turn?.id);
     if (room.turn?.own) room.turn.settings = { mode: mode ?? undefined };
+  }
+
+  private saveNativePlan(room: Room) {
+    const agent = this.store.get("agent", room.binding.agentId);
+    const session = agent && this.store.get("session", agent.sessionId);
+    if (session && session.chatSettings?.mode !== "plan") {
+      this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode: "plan" } } },
+        { mode: session.chatSettings?.mode ?? "default" });
+    }
   }
 
   private ask(room: Room, runtime: Runtime, input: Record<string, unknown>, { signal, toolUseID }: Callback) {
@@ -1527,7 +1649,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       file: body.reviewable ? review.file : undefined,
       planUnchanged: body.reviewable && filePlan ? planUnchanged : undefined,
     };
-    const held = this.hold(room, ask, turn, signal);
+    const entersPlan = body.reviewable && body.summary.kind === "plan" && runtime.permissionMode === "plan";
+    const held = this.hold(room, ask, turn, signal, entersPlan ? () => this.saveNativePlan(room) : undefined);
     if (held === "held") {
       if (!body.reviewable && body.cause === "too_large") {
         room.timeline.notice(APPROVAL_REFUSAL.tooLarge, turn.id);
@@ -1672,9 +1795,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected finish(room: Room, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
     source?: "lost" | "result", pending?: Turn) {
     const { runtime, turn } = room;
-    const queuedAtCapacity = turn && fallback.code === "CAPACITY" && room.queue?.items.some((item) => item.turnId === turn.id);
+    const queuedRefusal = turn && (fallback.code === "CAPACITY" || fallback.code === "SESSION_BUSY") &&
+      room.queue?.items.some((item) => item.turnId === turn.id);
     if (outcome === "failed" && turn && !turn.own && !turn.interrupt && !turn.delivered &&
-        (queuedAtCapacity || this.store.lanes.link(room.binding.agentId))) {
+        (queuedRefusal || this.store.lanes.link(room.binding.agentId))) {
       const { detail } = fallback;
       if (detail && !room.timeline.rows.at(-1)?.text?.startsWith(detail)) room.timeline.notice(detail, turn.id);
     }
@@ -1704,6 +1828,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!session || session.closedAt || room.binding.stopped || this.recoveryBlocked?.() ||
         this.store.conversations.handoff(room.binding.agentId)) return;
     const tasks = runtime.wakeTasks;
+    runtime.wakeGraceUntil = undefined;
     const [key, notice] = tasks?.entries().next().value ?? [];
     const current = this.store.conversations.get(room.binding.agentId) ?? room.binding;
     const previous = room.turn ? runtime.lastBinding ?? current : current;
@@ -2059,9 +2184,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private compactWindowChanged(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
     // After a /model command the CLI runs a model the chat's choice does not name; a restart would drop it.
     // With auto-compact off no window applies, so a restart would end the CLI for nothing.
-    if (runtime.fullAccess || runtime.closing || runtime.modelNeedsApply || runtime.autoCompactOff || busy(runtime)) return false;
+    if (runtime.fullAccess || runtime.closing || runtime.modelNeedsApply || runtime.autoCompactOff || busy(runtime) ||
+        this.pendingBackgroundWake(runtime)) return false;
     const wanted = this.compactWindow(room, cwd, sdkModel(turn.settings));
     return wanted !== undefined && wanted !== runtime.compactWindow;
+  }
+
+  // Only a send's restart checks use this. Idle release still requires real background work or an own turn.
+  private pendingBackgroundWake(runtime: Runtime) {
+    return runtime.wakeGraceUntil !== undefined && this.clock.monotonicNow() < runtime.wakeGraceUntil;
   }
 
   // The reading after a turn's result. A queued message can start before it arrives; the reading still holds for
@@ -2339,13 +2470,14 @@ const SETTLED_TASK = new Set(["completed", "failed", "killed"]);
 
 // Counts every live task, ambient watchers too: a restart would end them all. Also tracks the CLI's own
 // turns: after a task reports back the CLI answers it with no prompt from Lanehouse.
-function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
+function trackActivity(runtime: Runtime, frame: Record<string, unknown>, now: number) {
   if (frame.parent_tool_use_id || frame.parent_agent_id || frame.type !== "system") return;
   if (frame.subtype === "session_state_changed" && typeof frame.state === "string") {
     runtime.cliState = frame.state;
     return;
   }
   const id = typeof frame.task_id === "string" ? frame.task_id : undefined;
+  const wasBackground = backgroundWork(runtime);
   if (frame.subtype === "background_tasks_changed" && Array.isArray(frame.tasks)) {
     runtime.backgroundLevel.clear();
     for (const raw of frame.tasks) {
@@ -2362,6 +2494,7 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
     || (frame.subtype === "task_updated" && SETTLED_TASK.has(String(record(frame.patch).status)))) {
     if (frame.subtype === "task_notification") {
       if (runtime.backgroundOpen.has(id) || runtime.settledTasks?.has(id)) {
+        runtime.wakeGraceUntil = now + BACKGROUND_WAKE_GRACE_MS;
         const wakes = runtime.wakeTasks ??= new Map();
         if (wakes.size < 32) {
           const description = runtime.backgroundOpen.get(id) ?? runtime.settledTasks?.get(id);
@@ -2376,6 +2509,7 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
     }
     runtime.backgroundOpen.delete(id);
   }
+  if (wasBackground && !backgroundWork(runtime)) runtime.wakeGraceUntil = now + BACKGROUND_WAKE_GRACE_MS;
 }
 
 // A typed /model with no chat model: the CLI runs a model the menu does not name.

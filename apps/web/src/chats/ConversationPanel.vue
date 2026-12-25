@@ -764,10 +764,12 @@ async function configureChat(patch:{ model: string } | { mode: ChatPermissionMod
   settingsPending.value = true;
   settingsError.value = "";
   const { sessionId, agentId, generation } = current;
+  const planPick = "mode" in patch && current.approvals?.some((ask) => ask.reviewable && ask.summary.kind === "plan");
   try {
     const receipt = await props.runtime.command({ op: "chat.configure", args: { sessionId, agentId, generation, ...patch } });
     if (receipt.status !== "applied") settingsError.value = receipt.code === "SESSION_BUSY" && "mode" in patch
       ? "Wait for the chat to finish before changing access." : "Could not save the chat setting. Try again.";
+    else if (planPick) return; // The view shows the mode approval would apply, which can differ from this pick.
     // The menu and Send stay locked until the view shows the saved choice, so the next pick and the
     // next send are made against it. The server sends that view before the receipt; the wait is bounded.
     else if (!(await viewShows(patch))) settingsError.value = "The chat setting was saved but has not shown yet. Check the selection before you send.";
