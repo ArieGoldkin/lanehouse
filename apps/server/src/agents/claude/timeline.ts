@@ -4,7 +4,7 @@ import { isAbsolute, relative } from "node:path";
 import { safeParse } from "valibot";
 import {
   CHAT_ACTIVITY_TOOL_UNITS, CHAT_PEEK_REPLY_UNITS, COMMAND_NAME, IdSchema, TimestampSchema, type ChatEntry, type ChatEntryQuestion,
-  type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
+  type ChatCompaction, type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
 } from "../../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../../lanes/report-prompt.ts";
 import { isWithinWorkspace } from "../../workspace.ts";
@@ -350,6 +350,13 @@ export class Timeline {
 
   wakeNotice(id: string, text: string, turnId: string | undefined, at = this.timestamp()) {
     this.put({ id, role: "notice", text, turnId, at, streaming: false });
+  }
+
+  compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp()) {
+    if (typeof nativeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(nativeId)) return;
+    const id = "compact:" + nativeId;
+    if (this.entries.has(id)) return;
+    this.put({ id, role: "notice", text: "Conversation compacted", compaction, turnId, at, streaming: false });
   }
 
   wakeAlias(key: string, id?: string) {

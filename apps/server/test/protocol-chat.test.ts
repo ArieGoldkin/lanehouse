@@ -8076,3 +8076,85 @@ test("git.probe answers over the socket with the folder's git state and respects
   reader.send({ type: "git.probe", probeId: denied, projectRoot: root });
   expect(await reader.take("git.probe.result")).toEqual({ type: "git.probe.result", probeId: denied, state: "unavailable" });
 });
+
+test.each(["reply", "stop", "failure", "exit"] as const)("an announced long retry survives the idle deadline and clears on %s", async (end) => {
+  const { peer, send, target, welcome } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  const running = await view(peer, (frame) => frame.turn?.delivered === true);
+  const retry = { type: "system", subtype: "api_retry", error: "overloaded", error_status: 529,
+    attempt: 3, max_retries: 10, retry_delay_ms: 15 * 60_000, uuid: crypto.randomUUID() };
+  query.emit(retry);
+  const waiting = await view(peer, (frame) => !!frame.retry);
+  expect(waiting.status.value).toBe("working");
+  expect(waiting.interrupt).toBe("available");
+  expect(waiting.retry).toMatchObject({ turnId: running.turn!.id, reason: "overloaded",
+    attempt: 3, maxAttempts: 10, retryAtMs: clock.now() + 15 * 60_000 });
+  query.emit({ type: "system", subtype: "future_frame", session_id: crypto.randomUUID(), data: "private" });
+  clock.advance(10 * 60_000 + 1);
+  const other = await connect();
+  expect((await watch(other.peer, target)).retry).toEqual(waiting.retry);
+  expect(query.closed).toBe(false);
+  if (end === "stop") {
+    const stopped = peer.command({ ...command("chat.interrupt", { ...target, generation: waiting.generation,
+      turnId: waiting.turn!.id }), serverLaunchId: welcome.serverLaunchId });
+    expect((await view(peer, (frame) => frame.interrupt === "stopping")).retry).toBeUndefined();
+    query.emit({ ...retry, attempt: 4 });
+    query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
+    expect(await stopped).toMatchObject({ status: "applied" });
+  } else if (end === "reply") {
+    query.final("resumed", { type: "text", text: "Resumed answer" });
+    expect((await view(peer, (frame) => frame.entries.some(({ text }) => text === "Resumed answer"))).retry).toBeUndefined();
+    query.result();
+  } else if (end === "exit") query.exit();
+  else query.result(true);
+  expect((await view(peer, (frame) => !!frame.turn && frame.turn.outcome !== "running")).retry).toBeUndefined();
+});
+
+test("a usage rejection survives the result, and an allowed warning clears it without preventing a send", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  await view(peer, (frame) => frame.turn?.delivered === true);
+  const resetsAt = Math.ceil(clock.now() / 1000) + 3600;
+  const rate = (status: string) => query.emit({ type: "rate_limit_event", uuid: crypto.randomUUID(),
+    rate_limit_info: { status, rateLimitType: "five_hour", resetsAt } });
+  rate("allowed_warning");
+  query.final("answer", { type: "text", text: "First part" });
+  expect((await view(peer, (frame) => frame.entries.some(({ text }) => text === "First part"))).usageLimit).toBeUndefined();
+  rate("rejected");
+  const reached = await view(peer, (frame) => !!frame.usageLimit);
+  expect(reached.usageLimit).toEqual({ kind: "five_hour", resetsAtMs: resetsAt * 1000 });
+  expect(reached.status.value).toBe("working");
+  query.result(true);
+  expect((await view(peer, (frame) => frame.turn?.outcome === "failed")).usageLimit).toEqual(reached.usageLimit);
+  expect((await peer.command(send("During the limit"))).status).toBe("accepted");
+  expect((await query.nextPrompt())?.message.content).toBe("During the limit");
+  rate("allowed_warning");
+  expect((await view(peer, (frame) => frame.revision > reached.revision && !frame.usageLimit)).usageLimit).toBeUndefined();
+});
+
+test("a live, repeated compaction event is one ordered notice and only uses validated counts", async () => {
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.final("before", { type: "text", text: "Before compaction" });
+  const uuid = crypto.randomUUID();
+  const boundary = { type: "system", subtype: "compact_boundary", uuid,
+    compact_metadata: { trigger: "auto", pre_tokens: 768002, post_tokens: -1 } };
+  query.emit(boundary);
+  query.emit(boundary);
+  query.final("after", { type: "text", text: "After compaction" });
+  const live = await view(peer, (frame) => frame.entries.some(({ text }) => text === "After compaction"));
+  expect(live.entries.map(({ text }) => text)).toEqual(["Hello", "Before compaction", "Conversation compacted", "After compaction"]);
+  expect(live.entries.find(({ id }) => id === "compact:" + uuid)?.compaction).toEqual({ beforeTokens: 768002 });
+});
