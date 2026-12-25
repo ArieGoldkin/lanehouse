@@ -220,7 +220,7 @@ smoke("Chats hands shell control from desktop to a read-only phone", async (brow
 
     await second.setViewportSize(desktop);
     await openShellForm(second);
-    await second.getByRole("heading", { name: "New shell chat" }).waitFor();
+    await second.getByRole("heading", { name: "New terminal" }).waitFor();
     await second.locator(".terminal-view").waitFor({ state: "hidden" });
     await second.getByRole("button", { name: "Cancel" }).click();
     await visible(second, control);

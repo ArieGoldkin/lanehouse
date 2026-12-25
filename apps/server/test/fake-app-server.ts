@@ -117,8 +117,19 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text === "Show edit paths.") {
+    const root = process.cwd();
+    const paths = [`${root}/src/inside.ts`, `${root}-next/outside.ts`];
+    for (const [index, path] of paths.entries()) {
+      const item = { type: "fileChange", id: `test-edit-${index}`, status: "completed", changes: [{ path, diff: "+ sample" }] };
+      send({ method: "item/completed", params: { threadId, turnId, item } });
+      saved.items.push({ turnId, item });
+    }
+    return complete(turnId, "Edit paths shown.", saved);
+  }
   if (text === "Review oversized items.") {
     const payload = "oversizedData".repeat(1600);
+    saved.items.push({ turnId, item: { type: "userMessage", id: "oversized-user", content: [{ text: "Oversized saved prompt " + payload }] } });
     const items = [
       { type: "commandExecution", id: "oversized-command", command: payload, aggregatedOutput: payload, exitCode: 0 },
       { type: "fileChange", id: "oversized-edit", changes: [{ path: payload, diff: payload }] },

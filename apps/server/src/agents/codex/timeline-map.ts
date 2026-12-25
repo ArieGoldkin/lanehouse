@@ -1,5 +1,5 @@
 import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import { exitFailure, label, stepCommand, stepFailure, stepTitle, type Timeline } from "../claude/timeline.ts";
+import { exitFailure, label, stepCommand, stepFailure, stepPath, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -68,7 +68,7 @@ export class CodexTimeline {
   // Live steps with no provider outcome of their own, for a confirmed Stop at turn completion.
   readonly unfinishedSteps = new Set<string>();
 
-  constructor(readonly timeline: Timeline) {}
+  constructor(readonly timeline: Timeline, private readonly cwd?: string) {}
 
   delta(itemId: unknown, delta: unknown, turnId?: string) {
     if (typeof itemId !== "string" || typeof delta !== "string") return;
@@ -112,7 +112,7 @@ export class CodexTimeline {
       case "fileChange": {
         const changes = Array.isArray(item.changes) ? item.changes.map(record) : [];
         const files = [...new Set(changes.map((change) => text(change.path)).filter(Boolean))];
-        const paths = files.join(", ");
+        const paths = files.map((path) => stepPath(path, this.cwd) ?? path).join(", ");
         const failure = itemFailure(item, stopped);
         this.timeline.toolRow(toolEntryId(id), "Edit", paths, failure ? "failed" : status(item.status),
           changes.length ? changes.map((change) => text(change.diff)).join("\n") : undefined, turnId, at,

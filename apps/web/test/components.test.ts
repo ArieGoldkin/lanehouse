@@ -629,21 +629,21 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   });
   const command = spyOn(runtime, "command");
   const items = await newMenuItems(host);
-  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New worktree…", "Terminal"]);
+  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New worktree…", "New terminal", "New Claude terminal"]);
   items[1]!.click();
   await settleChatDialog();
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
   expect(host.querySelector(".new-chat-dialog")).toBeNull();
 });
 
-test("Terminal in the + menu asks for the folder when no project is open, then opens a shell there", async () => {
+test("New terminal in the + menu asks for the folder when no project is open, then opens a shell there", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, result: { sessionId: id, terminalId: terminal.value.id } }));
   const { host } = chats("#/", "live", [project, worktree, session], (runtime) => { runtime.command = command; });
-  (await newMenuItems(host)).find((item) => item.textContent?.trim() === "Terminal")!.click();
+  (await newMenuItems(host)).find((item) => item.textContent?.trim() === "New terminal")!.click();
   await settleChatDialog();
   expect(host.querySelector(".new-chat-dialog")).toBeNull();
   const form = host.querySelector<HTMLFormElement>("form.new-session")!;
-  expect(form.querySelector("h2")?.textContent).toBe("New shell chat");
+  expect(form.querySelector("h2")?.textContent).toBe("New terminal");
   fill(form.querySelector<HTMLInputElement>("#project-root")!, project.value.root);
   form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
   await settleChatDialog();
@@ -745,7 +745,7 @@ test("New chat preserves whitespace in an exact known folder path", async () => 
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: root, profile: "conversation", mode: "bypass", title: "Claude chat" } }]]);
 });
 
-test.each([["New shell chat", "Open shell"], ["New Claude terminal", "Open Claude terminal"]] as const)(
+test.each([["New terminal", "Open shell"], ["New Claude terminal", "Open Claude terminal"]] as const)(
   "the command palette exposes %s as an explicit secondary action", async (action, submit) => {
     const { host, runtime } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
       runtime.command = async () => ({ ...openedChat, result: { sessionId: id, terminalId: terminal.value.id } });
@@ -958,7 +958,7 @@ test("canceling a new shell chat returns to the same mounted terminal", async ()
   expect(terminalView).not.toBeNull();
   named(host, "Command palette").click();
   await nextTick();
-  await filterPalette(host, "New shell chat");
+  await filterPalette(host, "New terminal");
   host.querySelector<HTMLElement>('[role="option"]')!.click();
   await nextTick();
   expect(host.querySelector(".new-session")).not.toBeNull();

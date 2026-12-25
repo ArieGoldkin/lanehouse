@@ -9,10 +9,10 @@ import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, type FakeQuery } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
-import { openNewChatDialog, pairingLink, sidebar, visible, waitForLive } from "./browser-fixture.ts";
+import { openNewChatDialog, openSettings, pairingLink, sidebar, visible, waitForLive } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
-type World = { page: Page; fake: FakeClaude; folder: string; address: string };
+type World = { page: Page; fake: FakeClaude; folder: string; address: string; restart(): Promise<void> };
 let webRoot: string;
 let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
 
@@ -41,18 +41,22 @@ async function withPage(run: (world: World) => Promise<void>) {
   fake.plansDirectory = join(dir, "plans");
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let page: Page | undefined;
+  const boot = () => startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+    claude: fake, codexChat: {
+      command: process.execPath, args: ["--no-env-file", fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
+      unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex-state.json") }),
+    },
+  } });
   try {
     await mkdir(folder);
     await mkdir(fake.plansDirectory);
-    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
-      claude: fake, codexChat: {
-        command: process.execPath, args: ["--no-env-file", fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
-        unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex-state.json") }),
-      },
-    } });
+    server = await boot();
     page = await browser!.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(5_000);
-    await run({ page, fake, folder, address: await pairingLink(dir) });
+    await run({ page, fake, folder, address: await pairingLink(dir), async restart() {
+      await server?.stop();
+      server = await boot();
+    } });
   } finally {
     await page?.context().close();
     await server?.stop();
@@ -399,5 +403,185 @@ test("#66 the page accepts oversized Codex item payloads", async () => {
     expect(approvalMode).toBe(true);
     await waitForLive(page);
     expect(connections()).toBe(1);
+    await world.restart();
+    await page.reload();
+    await waitForLive(page);
+    const restored = page.locator('[data-role="user"]').filter({ hasText: "Oversized saved prompt" });
+    await restored.waitFor();
+    expect(received?.entries.find(({ id }) => id === "oversized-user")?.text).toHaveLength(16000);
   });
 }, 35_000);
+
+test("#71 the colour word stays whole and the swatches stay touch-sized at 390 px", async () => {
+  await withPage(async (world) => {
+    await enterApp(world);
+    await world.page.setViewportSize(viewportSizes[0]!);
+    await world.page.getByRole("link", { name: "Projects", exact: true }).click();
+    const settings = await openSettings(world.page);
+    const colour = settings.getByText("Graphite", { exact: true });
+    expect(await colour.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return range.getClientRects().length;
+    })).toBe(1);
+    expect((await settings.getByRole("radio", { name: "Graphite" }).boundingBox())!.width).toBeGreaterThanOrEqual(40);
+  });
+}, 25_000);
+
+test("#71 Peek preserves table rows and cells", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Table preview");
+    const query = await startTurn(world);
+    query.final("table-preview", { type: "text", text: "| Fruit | Count |\n| --- | --- |\n| Pear | 2 |\n| Apple | 3 |" });
+    query.result();
+    await page.getByRole("table").waitFor();
+    await sidebar(page).getByRole("button", { name: "Peek at Table preview", exact: true }).click();
+    const reply = page.locator(".peek-reply");
+    await reply.waitFor();
+    expect((await reply.innerText()).trim().split("\n")).toEqual(["Fruit · Count", "Pear · 2", "Apple · 3"]);
+  });
+}, 25_000);
+
+test("#71 Peek hides the raw start of a link cut at the excerpt boundary", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Link preview");
+    const query = await startTurn(world);
+    query.final("link-preview", { type: "text", text: `Open [the review](https://example.invalid/${"x".repeat(400)}) for the details.` });
+    query.result();
+    await page.getByRole("link", { name: "the review", exact: true }).waitFor();
+    await sidebar(page).getByRole("button", { name: "Peek at Link preview", exact: true }).click();
+    const reply = page.locator(".peek-reply");
+    await reply.waitFor();
+    expect((await reply.innerText()).trim()).toBe("Open the review…");
+  });
+}, 25_000);
+
+async function openPalette(page: Page) {
+  await page.getByRole("button", { name: "Command palette", exact: true }).click();
+  return page.getByRole("combobox", { name: "Search commands", exact: true });
+}
+
+test("#71 the palette uses one hue for the project and actions in that project", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Palette chat");
+    const search = await openPalette(page);
+    await search.fill("workspace");
+    const project = page.getByRole("option", { name: "workspace", exact: true });
+    const nextChat = page.getByRole("option", { name: /New Claude Code chat.*workspace/u });
+    const colour = (option: Locator) => option.locator(".command-dot").evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(await colour(nextChat)).toBe(await colour(project));
+  });
+}, 25_000);
+
+test("#71 the palette keyboard focus frame leaves space before the text", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await page.keyboard.press("Control+k");
+    const search = page.getByRole("combobox", { name: "Search commands", exact: true });
+    await search.waitFor();
+    expect(await search.evaluate((input) => {
+      const style = getComputedStyle(input);
+      return style.outlineStyle === "none" || parseFloat(style.paddingInlineStart) + parseFloat(style.outlineOffset) >= 4;
+    })).toBe(true);
+    await search.fill("Home");
+    await page.keyboard.press("Tab");
+    const option = page.getByRole("option", { name: "Home", exact: true });
+    expect(await option.evaluate((row) => {
+      const left = row.querySelector(".command-label")!.getBoundingClientRect().left;
+      return document.activeElement === row && left - row.getBoundingClientRect().left >= 6;
+    })).toBe(true);
+    await page.setViewportSize(viewportSizes[0]!);
+    expect((await option.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    const close = (await page.getByRole("button", { name: "Close command palette" }).boundingBox())!;
+    expect(Math.min(close.height, close.width)).toBeGreaterThanOrEqual(40);
+  });
+}, 25_000);
+
+test("#71 the palette and plus menu name the two terminal actions consistently", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    const search = await openPalette(page);
+    await search.fill("terminal");
+    await page.getByRole("option", { name: "New terminal", exact: true }).waitFor();
+    await page.getByRole("option", { name: "New Claude terminal", exact: true }).waitFor();
+    await search.fill("shell");
+    await page.getByRole("option", { name: "New terminal", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "New chat", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "New terminal", exact: true }).waitFor();
+    const agent = page.getByRole("menuitem", { name: "New Claude terminal", exact: true });
+    await agent.click();
+    await page.getByRole("heading", { name: "New Claude terminal", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Open Claude terminal", exact: true }).waitFor();
+  });
+}, 25_000);
+
+test("#71 a rejected folder is described by the alert next to Folder", async () => {
+  await withPage(async (world) => {
+    await enterApp(world);
+    const dialog = await openNewChatDialog(world.page);
+    const folder = dialog.getByLabel("Folder", { exact: true });
+    await folder.fill(join(world.folder, "missing"));
+    await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
+    const alert = dialog.getByRole("alert");
+    await alert.waitFor();
+    expect(await alert.innerText()).toBe("This project folder is unavailable. Choose an accessible folder.");
+    expect(await folder.getAttribute("aria-invalid")).toBe("true");
+    expect(await folder.getAttribute("aria-describedby")).toBe(await alert.getAttribute("id"));
+    expect(await folder.evaluate((input) => input.parentElement!.contains(document.getElementById(input.getAttribute("aria-describedby")!)))).toBe(true);
+  });
+}, 25_000);
+
+test("#71 a denied command announces one step outcome", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Step outcomes", true);
+    await messageBox(page).fill("approve this");
+    await messageBox(page).press("Enter");
+    await page.getByRole("button", { name: "Deny", exact: true }).click();
+    await visible(page, "Not allowed");
+    const deniedRow = page.locator(".conversation-tool[data-outcome=denied]");
+    await deniedRow.waitFor({ state: "attached" });
+    expect(await deniedRow.textContent()).toContain("Denied");
+    expect(await deniedRow.textContent()).not.toContain("Failed");
+  });
+}, 25_000);
+
+test("#71 a stopped plan announces one step outcome", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Stopped plan");
+    const query = await startTurn(world);
+    const plan = await proposePlan(world, query, "# Plan\n\nReview the changes.");
+    await stopChat(page).click();
+    await plan.waitFor({ state: "hidden" });
+    query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" });
+    const stoppedRow = page.locator(".conversation-tool").filter({ hasText: "You stopped this step." });
+    await stoppedRow.waitFor({ state: "attached" });
+    expect(await stoppedRow.textContent()).not.toMatch(/Cancelled|Failed/u);
+  });
+}, 30_000);
+
+test("#71 Codex edit labels shorten only paths inside the workspace", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    await enterApp(world);
+    await createChat(world, "Edit labels", true);
+    await messageBox(page).fill("Show edit paths.");
+    await messageBox(page).press("Enter");
+    await visible(page, "Edit paths shown.");
+    await page.locator(".conversation-work > summary").click();
+    await visible(page, "Edit src/inside.ts");
+    await visible(page, `Edit ${world.folder}-next/outside.ts`);
+  });
+}, 25_000);

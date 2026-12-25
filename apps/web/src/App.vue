@@ -36,7 +36,7 @@ import { useChatNotifications } from "./chats/notifications.ts";
 import { useWorkingClock, workingActivities } from "./chats/working-activity.ts";
 import { draftTextForStorage, loadDraftText, openConversation, storedDraftAgents, storeDraftText,
   type ChatWhere, type Draft } from "./chats/conversation.ts";
-import { paletteEntries, type PaletteEntry } from "./chats/palette.ts";
+import { paletteEntries, TERMINAL_ACTION_LABELS, type PaletteEntry } from "./chats/palette.ts";
 import { createChanges, hasChanges } from "./chats/use-changes.ts";
 import { panelShortcut, shortcutAvailable } from "./chats/keyboard.ts";
 import { rowGuard } from "./chats/row-moves.ts";
@@ -109,10 +109,10 @@ function newChat(origin?: HTMLElement, where?: ChatWhere, profile?: string) {
 }
 
 // A + menu choice. A chat agent starts its chat at once in the current project; New worktree… opens the
-// dialog with New worktree picked; Terminal opens a terminal in the project folder. With no project yet, the dialog,
-// or for Terminal the palette's form for a shell.
+// dialog with New worktree picked; New terminal opens a shell in the project folder, or its form without a project.
 function chooseNew(choice: NewChatChoice) {
   if ("action" in choice && choice.action === "lane") return openNewLane(choice.projectId);
+  if ("action" in choice && choice.action === "claude-terminal") return void showForm("terminal");
   const root = currentFolder.value;
   if (!root && "action" in choice && choice.action === "terminal") return void showForm("shell");
   // With no project yet, the dialog opens with the agent the menu picked.
@@ -719,7 +719,7 @@ const sideColumn = computed(() => {
   return `clamp(300px, 100vw - ${(showRail.value ? 52 : listWidth.value + 8) + chats}px, ${panelWidth.value}px)`;
 });
 const entries = computed(() => paletteEntries(projects.value, hues.value, actionsForChat,
-  state.value.chatProfiles, focusedProject.value?.label,
+  state.value.chatProfiles, focusedProject.value,
   canCreateChat.value ? undefined : live.value ? "Wait for the current action to finish." : "Wait for the connection."));
 type LeadChange = { projectId: string; sessionId: string | null; expectedSessionId: string | null };
 const replacingLead = shallowRef<{ change: LeadChange; previous: string; next: string }>();
@@ -1410,7 +1410,7 @@ onUnmounted(() => {
           <button class="phone-back" :aria-label="route.kind === 'list' ? 'Projects' : 'Back'" :title="route.kind === 'list' ? 'Projects' : 'Back'" type="button" @click="form = undefined">
             <ChevronLeft :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>
-          <h2>{{ form === 'shell' ? 'New shell chat' : 'New Claude terminal' }}</h2>
+          <h2>{{ TERMINAL_ACTION_LABELS[form] }}</h2>
           <label for="project-root">Project folder</label>
           <input id="project-root" ref="projectInput" v-model="projectRoot" required maxlength="1024" placeholder="/path/to/project" autocomplete="off" spellcheck="false">
           <template v-if="form === 'shell'">

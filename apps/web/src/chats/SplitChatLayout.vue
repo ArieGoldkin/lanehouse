@@ -40,6 +40,7 @@ function resize(width: number) {
 }
 .chat-split > .room-header .room-identity { flex: 1 1 0; overflow: hidden; }
 .chat-split > .room-header .room-breadcrumb { max-width: 42%; }
+.chat-split:not(.one-chat-pane) > .room-header .room-lane-id { display: none; }
 .chat-split > .room-header .header-actions { flex: none; flex-wrap: nowrap; margin-inline-start: auto; }
 .chat-split > .room-header .room-status { white-space: nowrap; }
 .chat-split > .terminal-choices { grid-row: terminal-picker; }

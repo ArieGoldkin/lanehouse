@@ -341,7 +341,7 @@ test("an upgrade counts every saved report as heard, so no old report is sent", 
 // Reports held for a chat whose last turn failed or was stopped wait there visibly, until the user writes.
 test("reports held after the lead's turn failed are said to be waiting, once, also after a restart", async () => {
   const { lead, id } = await heldOverRestart();
-  const noticeFor = (laneId: string) => `A lane report is waiting. Open the lane's chat or use lanehouse lane read ${laneId}.`;
+  const noticeFor = (laneId: string) => `A report from Count the menus is waiting. Open the lane's chat or run lanehouse lane read ${laneId}`;
   const first = noticeFor(id);
   const waiting = await until(() => notices(lead), (all) => all.includes(first));
   expect(waiting.filter((text) => text === first)).toHaveLength(1);

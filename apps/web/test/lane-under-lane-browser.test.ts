@@ -7,7 +7,7 @@ import { CHAT_PEEK_REPLY_UNITS, type ChatView } from "@lanehouse/contracts";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
-import { pairingLink, sidebar } from "./browser-fixture.ts";
+import { chooseRowAction, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 // Lane under lane: the lanes a lane started, in a real browser, on the fake Claude and Codex.
@@ -78,6 +78,48 @@ async function open(title: string): Promise<Page> {
   await page.getByRole("region", { name: "Chat", exact: true }).getByRole("textbox", { name: "Message", exact: true }).waitFor();
   return page;
 }
+
+test("#71 a split lane header leaves space for the name before the identifier", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Plan the batch.", "Ready.");
+  await world.setLead(lead, null);
+  const first = "An especially long title for a lane";
+  const second = "Another especially long lane title";
+  await lane(lead, first);
+  const neighbour = await lane(lead, second);
+  const page = await open(first);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await chooseRowAction(page, second, "Open beside");
+  const split = page.getByRole("group", { name: "Two chats side by side" });
+  const name = split.locator(".room-name").filter({ hasText: second });
+  await name.waitFor();
+  const heading = name.locator("..");
+  expect((await name.boundingBox())!.width).toBeGreaterThanOrEqual(80);
+  expect(await heading.getAttribute("aria-description")).toBe(`Lane ${neighbour.id}`);
+}, 45_000);
+
+test("#71 a waiting report names its lane and keeps the read command usable", async () => {
+  const lead = await world.openChat("Lead");
+  const parent = await world.say(lead, "Plan the batch.", "Ready.");
+  await world.setLead(lead, null);
+  const beforeLane = world.fake.queries.length;
+  const child = await lane(lead, "Menu audit");
+  const page = await open("Lead");
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill("Keep working.");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  parent.echo((await parent.nextPrompt())!);
+  const worker = await world.fake.liveQuery(beforeLane);
+  worker.final("waiting-report", { type: "text", text: "STATUS: DONE audit findings" });
+  worker.result();
+  const notice = page.locator('[data-role="notice"]').filter({ hasText: `lanehouse lane read ${child.id}` });
+  await notice.waitFor();
+  expect(await notice.innerText()).toContain("A report from Menu audit is waiting.");
+  const args = (await notice.innerText()).match(/lanehouse (lane read [a-f0-9]{8})/u)?.[1]?.split(" ");
+  expect(args).toBeDefined();
+  const io = world.io(lead);
+  expect(await runAgentCli(args!, io)).toBe(EXIT.ok);
+  expect(io.stdout.join("\n")).toContain("STATUS: DONE audit findings");
+}, 45_000);
 
 test("a child lane is one step in under its parent; a closed parent's child is at the top and says where it came from", async () => {
   const { child } = await roster();

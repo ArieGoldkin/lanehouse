@@ -105,5 +105,7 @@ label input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0
 .notification-switch[aria-checked="true"] i::after { background: var(--on-accent); }
 @media (max-width: 700px) {
   .settings-dialog :is(button, label) { min-width: 40px; min-height: 40px; }
+  .settings-row:has(.colour-options) > div:first-child { min-width: max-content; }
+  .colour-options { flex-wrap: wrap; }
 }
 </style>
