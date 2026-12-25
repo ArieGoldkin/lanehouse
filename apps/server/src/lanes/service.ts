@@ -494,8 +494,12 @@ export class LaneService implements AgentVerbs {
       if (reply?.text && reply.position !== undefined && reported.position !== undefined && reply.position > reported.position) {
         lines.push(`later reply:\n${reply.text}`);
       }
-    } else if (current?.reply?.text) lines.push(`reply (saved excerpt):\n${current.reply.text}`);
-    else if (reply?.text && !current?.reportLine && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
+    } else if (current?.reply?.text) {
+      lines.push(`reply (saved excerpt):\n${current.reply.text}`);
+      if (reply?.text && reply.messageId && reply.messageId !== current.reply.messageId) {
+        lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
+      }
+    } else if (reply?.text && !current?.reportLine && reply.turnId === turnId) lines.push(`reply:\n${reply.text}`);
     else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
     else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.

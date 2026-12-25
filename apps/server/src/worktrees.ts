@@ -301,6 +301,12 @@ const TOOL_OWNED_PATHS = [".claude/context/", ".claude/continuity/"];
 const byTool = ({ code, path }: { code: string; path: string }) =>
   code === "??" && TOOL_OWNED_PATHS.some((prefix) => path.startsWith(prefix));
 
+function scratchDirectories(checkout: string) {
+  const directoryOrMissing = (path: string) => lstatSync(join(checkout, path), { throwIfNoEntry: false })?.isDirectory() !== false;
+  // Check each parent first and strip the trailing slash so lstat inspects a link itself.
+  return TOOL_OWNED_PATHS.filter((path) => directoryOrMissing(dirname(path)) && directoryOrMissing(path.slice(0, -1)));
+}
+
 /** Read-only checks for explicit removal, also used before a lead stops a lane. */
 export async function checkWorktreeRemoval(worktree: Worktree, projectRoot: string, force = false, signal?: AbortSignal, reads = newReads()) {
   const { checkout, branch } = worktree;
@@ -426,7 +432,7 @@ async function commitLaneOrRefuse(worktree: Worktree, projectRoot: string, messa
   const old = await run(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (old.code !== 0) return refuse(`Lanehouse could not read the branch ${branch}.`);
   const parent = old.stdout.trim();
-  const scratchExclusions = TOOL_OWNED_PATHS.map((path) => `:(exclude,top,literal)${path}`);
+  const scratchExclusions = scratchDirectories(checkout).map((path) => `:(exclude,top,literal)${path}`);
   const added = await run(["add", "-A", "--", ".", ...scratchExclusions], ADD_MS);
   if (added.code !== 0) return refuse(`git add failed: ${shortDetail(added.stderr) || "no reason given"}`);
   // Read again: one read would otherwise serve up to 5 minutes, and a hook added to the config meanwhile would run.
@@ -434,7 +440,7 @@ async function commitLaneOrRefuse(worktree: Worktree, projectRoot: string, messa
   const second = await unsafe();
   if (second) return refuse(`${second} It changed while Lanehouse added the files.`);
   // Stage tracked edits and deletions in the same folders, even if a hook creates more scratch while git runs.
-  const tracked = TOOL_OWNED_PATHS.filter((prefix) => entries.some(({ path }) => path.startsWith(prefix)));
+  const tracked = scratchDirectories(checkout).filter((prefix) => entries.some(({ path }) => path.startsWith(prefix)));
   if (tracked.length) {
     const updated = await run(["add", "-u", "--", ...tracked], ADD_MS);
     if (updated.code !== 0) return refuse(`git add failed: ${shortDetail(updated.stderr) || "no reason given"}`);

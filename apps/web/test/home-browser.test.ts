@@ -248,7 +248,12 @@ test("the fourth stopped lane is reached through the Lanes view overflow link", 
     expect(await leadRow.locator(".stopped-lanes p").count()).toBe(3);
     expect(await leadRow.getByRole("link", { name: "Stop four", exact: true }).count()).toBe(0);
     await more.press("Enter");
-    await page.getByRole("table", { name: "Open lanes" }).getByText("Stop four", { exact: true }).waitFor();
+    const lastLane = page.getByRole("table", { name: "Open lanes" }).getByText("Stop four", { exact: true });
+    await lastLane.waitFor();
+    await page.getByRole("button", { name: "Lanes", exact: true }).click();
+    await lastLane.waitFor({ state: "hidden" });
+    await sidebar(page).getByRole("link", { name: "and 1 more", exact: true }).press("Enter");
+    await lastLane.waitFor();
   } finally {
     await context.close();
   }

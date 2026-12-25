@@ -1530,6 +1530,34 @@ test("an automatic lane commit keeps tracked tool-path changes and leaves scratc
   ]);
 });
 
+test.each([".claude", ".claude/context"])("an automatic lane commit does not descend through the %s link", async (path) => {
+  const worktree = await laneWithChange("scratch link");
+  const checkout = worktree.checkout!;
+  const outside = join(dir, "outside");
+  await mkdir(join(outside, "context"), { recursive: true });
+  await writeFile(join(outside, "context", "scratch.md"), "outside\n");
+  if (path.includes("/")) await mkdir(join(checkout, ".claude"));
+  await symlink(outside, join(checkout, path));
+  expect(await commitLane(worktree, repo, "STATUS: DONE")).toMatchObject({ state: "committed", files: 3 });
+  expect(git(checkout, "show", "--name-only", "--format=", "HEAD").split("\n").sort()).toEqual([path, "README.md", "new.txt"]);
+  expect(git(checkout, "ls-tree", "HEAD", "--", path)).toMatch(/^120000 /u);
+  expect(await readFile(join(outside, "context", "scratch.md"), "utf8")).toBe("outside\n");
+});
+
+test("an automatic lane commit can replace a tracked scratch folder with a file", async () => {
+  const path = ".claude/context";
+  await mkdir(join(repo, path), { recursive: true });
+  await writeFile(join(repo, path, "old.md"), "before\n");
+  git(repo, "add", "--", path);
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Track a file");
+  const worktree = await laneWithChange("replace scratch folder");
+  const checkout = worktree.checkout!;
+  await rm(join(checkout, path), { recursive: true });
+  await writeFile(join(checkout, path), "replacement\n");
+  expect(await commitLane(worktree, repo, "STATUS: DONE")).toMatchObject({ state: "committed", files: 4, deleted: 1 });
+  expect(git(checkout, "show", `HEAD:${path}`)).toBe("replacement");
+});
+
 test("commitLane on a clean worktree makes no commit", async () => {
   const { worktree } = await worktreeChat("clean lane");
   const before = git(repo, "rev-parse", `refs/heads/${worktree.branch!}`);

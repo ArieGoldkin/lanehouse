@@ -706,7 +706,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         !room.binding.stopped && !this.store.conversations.handoff(room.binding.agentId)) return ask;
   }
 
-  async interrupt(target: Extract<Command, { op: "chat.interrupt" }>["args"]): Promise<Receipt> {
+  async interrupt(target: Extract<Command, { op: "chat.interrupt" }>["args"], signedInPage?: boolean): Promise<Receipt> {
     // A Stop for the running turn fences the room from before the workspace check until it settles, so a result that
     // arrives during the check cannot let the next message, or a typed one, start. A refused Stop lifts the fence.
     const early = this.rooms.get(target.agentId);
@@ -748,7 +748,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         return reject("SESSION_BUSY");
       }
       settle(true);
-      turn.userStop = true;
+      if (signedInPage) turn.userStop = true;
       return this.stopTurn(room, turn, target.force);
     } catch {
       settle(true);

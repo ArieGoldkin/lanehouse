@@ -66,8 +66,12 @@ export function record(value: unknown): Record<string, unknown> {
 }
 
 export function internalSavedUser(item: SessionMessage) {
+  if (item.type !== "user") return false;
   const { isCompactSummary, isCompletedLocalCommand } = record(item);
-  return item.type === "user" && (isCompactSummary === true || isCompletedLocalCommand === true);
+  if (isCompactSummary === true) return true;
+  if (isCompletedLocalCommand !== true) return false;
+  const text = textContent(record(item.message).content);
+  return claudePromptText(text) === text;
 }
 
 export function textContent(content: unknown): string {

@@ -79,7 +79,7 @@ test("a turn that ended just before a restart gets its report from the saved tra
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tbuild\treported\tSTATUS: DONE shipped\there`);
 });
 
-test.each(["live", "restarted", "missing history", "legacy restored wake"] as const)("lane read keeps the reporting reply with its status (%s)", async (history) => {
+test.each(["live", "evicted history", "restarted", "missing history", "legacy restored wake"] as const)("lane read keeps the reporting reply with its status (%s)", async (history) => {
   const { lead, lane, id, query, prompt } = await leadAndLane();
   const report = `Work report. ${"x".repeat(16_010)}\nResult: result.md\nSTATUS: CHECKPOINT first`;
   const later = "Later background update.";
@@ -93,12 +93,15 @@ test.each(["live", "restarted", "missing history", "legacy restored wake"] as co
   query.final("wake-step", { type: "tool_use", id: "toolu_wake", name: "Read", input: {} });
   for (let i = 0; i < 100 && outcome(lane) !== "running"; i++) await Bun.sleep(10);
   expect(outcome(lane)).toBe("running");
+  if (history === "evicted history") for (let i = 0; i < 105; i++) {
+    query.final(`tool-message-${i}`, { type: "tool_use", id: `toolu_${i}`, name: "Read", input: {} });
+  }
   query.final("msg_later", { type: "text", text: later });
   query.result();
   query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
   for (let i = 0; i < 100 && binding(lane)!.turnId !== reported; i++) await Bun.sleep(10);
   expect(binding(lane)?.turnId).toBe(reported);
-  if (history !== "live") {
+  if (history !== "live" && history !== "evicted history") {
     if (history === "legacy restored wake") {
       using db = new Database(join(world.dir, "lanehouse.sqlite"));
       db.run("UPDATE agent_links SET report_line = json_remove(report_line, '$.reply') WHERE agent_id = ?", [lane.agentId]);
@@ -119,6 +122,7 @@ test.each(["live", "restarted", "missing history", "legacy restored wake"] as co
   expect(read.out).toContain("status: STATUS: CHECKPOINT first\nresult: result.md\n");
   const excerpt = report.slice(0, 16_000);
   if (history === "legacy restored wake") expect(read.out).toEndWith(`\nlast saved reply (turn unconfirmed):\n${later}`);
+  else if (history === "evicted history") expect(read.out).toEndWith(`\nreply (saved excerpt):\n${excerpt}\nlast saved reply (turn unconfirmed):\n${later}`);
   else if (history === "missing history") expect(read.out).toEndWith(`\nreply (saved excerpt):\n${excerpt}`);
   else expect(read.out).toEndWith(`\nreply:\n${excerpt}\nlater reply:\n${later}`);
 });
@@ -158,8 +162,7 @@ test.each([false, true])("a restart with an older transcript never uses its repo
   expect(read).not.toContain("status: STATUS: DONE first");
   if (hasStatus) {
     expect(read).toContain("status: STATUS: BLOCKED second");
-    expect(read).toEndWith("\nreply (saved excerpt):\nSTATUS: BLOCKED second");
-    expect(read).not.toContain("STATUS: DONE first");
+    expect(read).toEndWith("\nreply (saved excerpt):\nSTATUS: BLOCKED second\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
   } else {
     expect(read).not.toContain("\nstatus:");
     expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");

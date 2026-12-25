@@ -141,8 +141,9 @@ export class LaneState {
 
   // The hearing chat heard the report of this turn. Written inside store.write.
   saveHeard(agentId: string, turnId: string) {
-    this.db.run(`UPDATE agent_links SET heard_turn_id = ?, report_line = CASE WHEN json_valid(report_line)
-      THEN json_remove(report_line, '$.userStop') ELSE report_line END WHERE agent_id = ?`, [turnId, agentId]);
+    this.db.run(`UPDATE agent_links SET heard_turn_id = ?1, report_line = CASE
+      WHEN (CASE WHEN json_valid(report_line) THEN json_extract(report_line, '$.userStop') END) = ?1
+      THEN json_remove(report_line, '$.userStop') ELSE report_line END WHERE agent_id = ?2`, [turnId, agentId]);
   }
 
   // A stopped wake can restore the previous report. The Stop remains visible until that report is heard.

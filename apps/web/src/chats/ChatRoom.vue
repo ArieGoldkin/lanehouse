@@ -286,6 +286,11 @@ function showLeadConversation() {
   leadPanel.value = "conversation";
 }
 
+function toggleLanes() {
+  if (leadPanel.value === "lanes" && props.lanesRequested && props.chat) emit("navigate", chatRoute(props.chat.id));
+  leadPanel.value = leadPanel.value === "lanes" ? "conversation" : "lanes";
+}
+
 function openReview(path?: string, index?: number, pathKey?: string) {
   review.value = { path, index, pathKey };
   void nextTick(() => reviewView.value?.focusStart());
@@ -338,7 +343,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         <span class="room-status-label">{{ statusLabel }}</span>
       </span>
       <button v-if="leadRoom && !phoneTower" class="chats-ghost" type="button" aria-label="Lanes" title="Lanes"
-        :aria-pressed="leadPanel === 'lanes'" @click="leadPanel = leadPanel === 'lanes' ? 'conversation' : 'lanes'">
+        :aria-pressed="leadPanel === 'lanes'" @click="toggleLanes">
         <Rows3 :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="chat && !phoneTower && !expanded && !blockedLegacy" ref="detailsButton" class="chats-ghost"

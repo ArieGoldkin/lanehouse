@@ -337,7 +337,7 @@ test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)(
     }
     const stop = ending === "stopped" ? commands.run({ ...command("chat.interrupt", {
       ...lane.target, generation: lane.view().generation, turnId: lane.view().turn!.id,
-    }), serverLaunchId: launchId }, context) : undefined;
+    }), serverLaunchId: launchId }, { ...context, signedInPage: true }) : undefined;
     if (stop) await ready(() => lane.query.interrupts === 1);
     lane.query.emit({ type: "result", subtype: ending === "failed" || stop ? "error_during_execution" : "success",
       ...(stop && { terminal_reason: "aborted_tools" }) });
