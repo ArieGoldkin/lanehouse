@@ -158,7 +158,9 @@ async function assertReadablePlan(card: Locator) {
   expect(plan.lines, JSON.stringify(plan)).toBeGreaterThanOrEqual(3);
 }
 
-test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 keeps controls visible with a waiting %s", async (kind) => {
+test.each([
+  "question", "approval", "plan", "question with limit", "approval with limit", "plan with limit",
+] as const)("#68 keeps controls visible with a waiting %s", async (kind) => {
   await withPage(async (world) => {
     const { page } = world;
     await enterApp(world);
@@ -172,6 +174,7 @@ test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 kee
       await page.locator(".queue-text").filter({ hasText: `Queued note ${index}` }).waitFor();
     }
     const plan = kind === "plan" || kind === "plan with limit";
+    const hasLimit = kind.endsWith(" with limit");
     const lines = plan ? 18 : 5;
     await messageBox(page).fill(Array.from({ length: lines }, (_, i) => `Draft line ${i + 1}`).join("\n"));
     let card: Locator;
@@ -179,7 +182,7 @@ test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 kee
     if (plan) {
       card = await proposePlan(world, query, longPlan);
       action = card.getByRole("button", { name: "Keep planning", exact: true });
-    } else if (kind === "approval") {
+    } else if (kind === "approval" || kind === "approval with limit") {
       void requestApproval(query, "Bash", { command: "printf '%s\\n' review\n".repeat(60) });
       card = page.locator(".approval-card");
       action = card.getByRole("button", { name: "Deny", exact: true });
@@ -191,7 +194,7 @@ test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 kee
     }
     await card.waitFor();
     const limit = page.locator(".chat-usage-limit");
-    if (kind === "plan with limit") {
+    if (hasLimit) {
       query.emit({ type: "rate_limit_event", rate_limit_info: {
         status: "rejected", rateLimitType: "five_hour", resetsAt: Math.floor(Date.now() / 1000) + 25 * 3600,
       } });
@@ -221,7 +224,7 @@ test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 kee
         expect(await scroll(card.locator(".approval-body")) || await scroll(card)).toBe(true);
         expect(await scroll(page.locator(".queue-list")) || await scroll(page.locator(".queue-strip"))).toBe(true);
       }
-      if (kind === "plan with limit") {
+      if (hasLimit) {
         await assertOnScreen(limit);
         expect((await limit.boundingBox())!.y).toBeLessThan(composer.y);
       }
@@ -237,8 +240,8 @@ test.each(["question", "approval", "plan", "plan with limit"] as const)("#68 kee
         await card.locator(".approval-body").evaluate((body) => { body.scrollTop = 0; });
         await page.locator(".queue-strip").evaluate((queue) => { queue.scrollTop = 0; });
       }
-      if (kind !== "plan with limit" || viewport.width === 390) {
-        await screenshots(page, kind === "plan with limit" ? "68-plan-limit" : `68-${kind}`);
+      if (!hasLimit || viewport.width === 390) {
+        await screenshots(page, `68-${kind.replace(" with limit", "-limit")}`);
       }
     }
     if (kind === "plan") {

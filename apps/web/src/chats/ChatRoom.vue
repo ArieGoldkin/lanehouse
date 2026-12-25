@@ -549,8 +549,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   .conversation :deep(.conversation-composer button) { min-width: 40px; min-height: 40px; }
 }
 @media (max-width: 700px) and (min-height: 700px) {
-  /* The stacked terminal gives the limit notice room alongside a readable plan. */
-  .with-shell:has(> .conversation > .approval-card[data-plan]):has(> .conversation > .chat-usage-limit) > .room-terminal {
+  /* Leave room for the waiting card and notice above the terminal. */
+  .with-shell:has(> .conversation > :is(.question-deck, .approval-card)):has(> .conversation > .chat-usage-limit) > .room-terminal {
     flex-basis: calc(36% - 60px);
   }
 }
