@@ -149,7 +149,7 @@ export function stepCommand(value: unknown, max: number, shortened = false) {
   return (shortened && text.length <= max ? shorten(text + "…", max) : shorten(text, max)) || undefined;
 }
 
-function stepPath(value: unknown, cwd?: string) {
+export function stepPath(value: unknown, cwd?: string) {
   // This is a display label. Keep the provider path for all approval and file operations.
   return stepTitle(typeof value === "string" && cwd && isAbsolute(value) && isWithinWorkspace(cwd, value)
     ? relative(cwd, value) || "." : value);

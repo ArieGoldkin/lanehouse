@@ -100,7 +100,7 @@ defineExpose({ focus, containsFocus });
 
 <template>
   <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-describedby="hasUnknownFields ? fieldsId : undefined"
-    :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
+    :aria-busy="sending" :data-plan="isPlan || undefined" tabindex="0" @keydown.enter="handleEnter">
     <header class="approval-header">
       <Shield :size="16" aria-hidden="true" />
       <h3 v-if="summary?.kind === 'network'" :id="heading">Allow network access</h3>
@@ -246,6 +246,7 @@ defineExpose({ focus, containsFocus });
   grid-auto-rows: max-content;
   gap: var(--chats-space-4);
 }
+.approval-content { grid-template-columns: minmax(0, 1fr); }
 .approval-body label { color: var(--muted); font-weight: 500; }
 .approval-with-fields :deep(code.approval-text) { max-block-size: none; overflow: visible; }
 .approval-body p, .approval-footer p { margin: 0; }

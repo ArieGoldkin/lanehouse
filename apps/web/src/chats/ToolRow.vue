@@ -19,6 +19,12 @@ const toolIcons = new Map([
 const running = computed(() => props.entry.tool?.status === "running" && !props.entry.tool.failure &&
   (!props.entry.approval || props.entry.approval.state === "allowed"));
 const failure = computed(() => !isAgentTool.value && !props.subagent ? props.entry.tool?.failure : undefined);
+const approvalState = computed(() => {
+  const state = props.entry.approval?.state;
+  return state === "cancelled" && failure.value?.kind === "stopped" ? undefined : state;
+});
+const describedFailure = computed(() => failure.value?.kind === "stopped" ||
+  (approvalState.value === "denied" && !props.subagent && /^(?:bash|shell|terminal|edit|write)$/iu.test(toolName.value ?? "")));
 const outcomeMark = { exit: X, failed: X, hook: ShieldX, lanehouse: ShieldX, denied: ShieldX, refused: ShieldX, stopped: CircleStop };
 const actionIcons = { run: Terminal, read: FileText, edit: Pencil, search: Search, web: Globe };
 const icon = computed(() => failure.value ? outcomeMark[failure.value.kind] : running.value ? LoaderCircle :
@@ -67,8 +73,8 @@ function toggle(event: MouseEvent) {
         <small v-if="subagent">Requested by a subagent.</small>
         <span v-if="failure" class="step-reason">{{ failure.reason }}</span>
       </span>
-      <span v-if="entry.approval" class="tool-status" :data-approval-state="entry.approval.state">{{ approvalStatus[entry.approval.state] }}{{ entry.approval.automatic ? " · reviewed automatically" : "" }}</span>
-      <span v-if="entry.tool && (running || entry.tool.status !== 'running')" class="tool-status"
+      <span v-if="approvalState" class="tool-status" :data-approval-state="approvalState">{{ approvalStatus[approvalState] }}{{ entry.approval?.automatic ? " · reviewed automatically" : "" }}</span>
+      <span v-if="entry.tool && (running || entry.tool.status !== 'running') && !(describedFailure && entry.tool.status === 'failed')" class="tool-status"
         :class="{ 'sr-only': !entry.approval && !isAgentTool && !subagent }"
         :data-tool-status="entry.tool.status">{{ toolStatus[entry.tool.status] }}</span>
       <time v-if="entry.at" :datetime="entry.at" :title="timeLabel"

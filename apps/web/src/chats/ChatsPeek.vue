@@ -152,6 +152,7 @@ const lastActivity = computed(() => {
 .peek-question { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .peek-question p, .peek-reply p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 5; }
 .peek-reply { color: var(--muted); }
+.peek-reply p { white-space: pre-line; }
 .peek-actions { display: flex; flex-wrap: wrap; gap: var(--chats-space-8); margin-block-start: var(--chats-space-4); }
 .peek-close, .peek-button {
   border: 1px solid var(--line-strong); border-radius: var(--chats-radius-surface); color: inherit; font: inherit; cursor: pointer;

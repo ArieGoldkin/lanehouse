@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { safeParse } from "valibot";
+import { ChatEntrySchema } from "../../../packages/contracts/src/index.ts";
 import { Timeline } from "../src/agents/claude/timeline.ts";
 import { CodexTimeline, commandText } from "../src/agents/codex/timeline-map.ts";
 
@@ -6,6 +8,27 @@ const fresh = () => {
   const timeline = new Timeline(() => Date.parse("2026-12-14T12:00:00Z"));
   return { timeline, codex: new CodexTimeline(timeline) };
 };
+
+test("oversized Codex display items fit the unchanged entry schema", () => {
+  const { timeline, codex } = fresh();
+  const long = "Long provider text ".repeat(1200);
+  const items = [
+    { type: "userMessage", content: [{ text: long }] },
+    { type: "agentMessage", text: long, completedAtMs: 2 },
+    { type: "commandExecution", command: long, aggregatedOutput: long },
+    { type: "fileChange", changes: [{ path: long, diff: long }] },
+    { type: "mcpToolCall", server: "example", tool: long },
+    { type: "dynamicToolCall", tool: long },
+    { type: "webSearch", query: long, completedAtMs: 2 },
+    { type: "contextCompaction", text: long, completedAtMs: 2 },
+  ];
+  for (const item of items) codex.item({ ...item, id: item.type, status: "completed" }, undefined, true);
+  expect(timeline.rows).toHaveLength(items.length);
+  expect(timeline.rows.filter((entry) => !safeParse(ChatEntrySchema, entry).success)).toEqual([]);
+  const name = timeline.rows.find(({ id }) => id === "tool:mcpToolCall")!.tool!.name;
+  expect(name).toStartWith("example.");
+  expect(name).toHaveLength(128);
+});
 
 test("a streamed message becomes one assistant entry, final once completed, and is the last reply", () => {
   const { timeline, codex } = fresh();

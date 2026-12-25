@@ -976,7 +976,10 @@ export class LaneService implements AgentVerbs {
     const told = this.toldWaiting.get(laneId);
     const recipients = told?.turnId === turnId ? told.recipients : new Set<string>();
     if (recipients.has(chat.agentId)) return;
-    if (this.commands.chatNotice(chat, `A lane report is waiting. Open the lane's chat or use lanehouse lane read ${short(laneId)}.`)) {
+    const sender = this.store.get("agent", laneId);
+    const title = sender && this.store.get("session", sender.sessionId)?.title;
+    const subject = title ? `A report from ${title}` : "A lane report";
+    if (this.commands.chatNotice(chat, `${subject} is waiting. Open the lane's chat or run lanehouse lane read ${short(laneId)}`)) {
       recipients.add(chat.agentId);
       this.toldWaiting.set(laneId, { recipients, turnId });
     }

@@ -75,6 +75,7 @@ const backRoute = computed(() => props.phoneBackChat ? chatRoute(props.phoneBack
 const backLabel = computed(() => props.phoneBackChat ? `Back to ${props.phoneBackChat.title}` : "Projects");
 const splitExpandLabel = computed(() => props.splitExpand === "restore" ? "Restore split" : `Expand ${props.chat?.title}`);
 const chatView = shallowRef<ChatView>();
+const rejectedView = ref(false);
 // A card that leaves takes the focus with it; the keyboard goes on from the room's title.
 watch(() => laneCards.value.length, (count, before) => {
   if (count < before && (!props.split || props.paneFocused) && document.activeElement === document.body) {
@@ -180,15 +181,18 @@ watch(() => props.writeTo !== undefined && props.writeTo === props.chat?.id && s
 watch([() => props.agent?.id, () => props.runtime], ([id, runtime], previous, cleanup) => {
   const changedAgent = id !== previous?.[0];
   if (changedAgent) chatView.value = undefined;
+  rejectedView.value = false;
   chatWatchId.value = undefined;
   commandCatalog.value = undefined;
   const agent = props.agent;
   if (agent?.mode !== "protocol") return;
   cleanup(runtime.watchChat({ agentId: agent.id, sessionId: agent.sessionId }, (view) => {
-    if (!changedAgent && view.state === "loading" && chatView.value?.state === "ready") return;
+    if (view.state === "loading" && (rejectedView.value || (!changedAgent && chatView.value?.state === "ready"))) return;
+    rejectedView.value = false;
     chatView.value = view;
     if (props.draft) observeDraft(runtime, props.draft, view);
-  }, (watchId) => { chatWatchId.value = watchId; }, (catalog) => { commandCatalog.value = catalog; }));
+  }, (watchId) => { chatWatchId.value = watchId; }, (catalog) => { commandCatalog.value = catalog; },
+  () => { rejectedView.value = true; }));
 }, { immediate: true });
 watch(() => props.draft?.awaiting?.turnId, () => {
   // The receipt may identify a fresh reservation after its first view arrived without a prompt row.
@@ -411,9 +415,11 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       :class="{ 'with-shell': showConversation && showTerminal, 'with-details': detailsShown && detailsBeside }" v-bind="paneAttrs">
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
-        :view="chatView" :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
+        :view="chatView" :rejected-view="rejectedView" :agent-turn-id="agent.activeTurnId"
+        :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
+        :waiting-question="agent.status.value === 'waiting_question'"
         :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)">
         <template v-if="laneCards.length" #cards>
           <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"

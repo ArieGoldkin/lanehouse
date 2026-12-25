@@ -1,6 +1,6 @@
 import { shownEffort } from "./effort.ts";
 import MarkdownIt from "markdown-it";
-import { chatPromptCommandId, IdSchema, type ChatEntry, type ChatPermissionMode, type ChatView, type CommandAck } from "@lanehouse/contracts";
+import { CHAT_PEEK_REPLY_UNITS, chatPromptCommandId, IdSchema, type ChatEntry, type ChatPermissionMode, type ChatView, type CommandAck } from "@lanehouse/contracts";
 import { is } from "valibot";
 import { reactive } from "vue";
 import type { ClientRuntime } from "../runtime.ts";
@@ -53,13 +53,27 @@ markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => 
 };
 
 export function renderMessage(text: string) { return markdown.render(text); }
-// The words of a message on one line, without its Markdown marks.
+// A compact text preview, with a line for each table row.
 export function plainMessage(text: string) {
-  const words = (tokens: ReturnType<typeof markdown.parse>): string => tokens.map((token) => {
+  if (text.length >= CHAT_PEEK_REPLY_UNITS && text.endsWith("…")) {
+    text = text.replace(/\[([^\]\n]+)\]\((\S*?)(?:[ \t]+(?:"[^"\n]*"?|'[^'\n]*'?|\([^\)\n]*\)?))?…$/u, (whole, label: string, address: string) => {
+      let depth = 1;
+      for (const [mark] of address.matchAll(/\\.|[()]/gu)) {
+        if (mark === "(") depth++;
+        if (mark === ")" && --depth === 0) return whole;
+      }
+      return label + "…";
+    }).replace(/(^|\s)\[([^\[\]\n]+)…$/u, "$1$2…")
+      .replace(/(?:^|[\s<])https?:\/\/[^\s<>]*…$/iu, "…");
+  }
+  const words = (tokens: ReturnType<typeof markdown.parse>): string => tokens.map((token, i) => {
     if (token.children) return words(token.children);
+    if (token.type === "tr_open" || token.type === "tr_close") return "\n";
+    if (token.type === "th_close" || token.type === "td_close") return tokens[i + 1]?.type === "tr_close" ? "" : " · ";
     return token.type.endsWith("break") || (token.block && token.nesting === -1) ? " " : token.content;
   }).join("");
-  return words(markdown.parse(text, {})).replace(/\s+/gu, " ").trim();
+  return words(markdown.parse(text, {})).split("\n")
+    .map((line) => line.replace(/\s+/gu, " ").trim()).filter(Boolean).join("\n");
 }
 
 // A finished reply over 1600 characters shows its first 1400 until opened. The rendered text is cached by this shown text.

@@ -35,8 +35,9 @@ import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lea
 import { rememberChatMode } from "./preferences.ts";
 
 const props = defineProps<{
-  view?: ChatView; runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
-  waitingApproval?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
+  view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
+  runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
+  waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
   lanes?: readonly Lane[];
@@ -124,11 +125,22 @@ const stopped = computed(() => view.value?.status.value === "unknown" && view.va
   !view.value.freshIntentId);
 const canUseConversation = computed(() => view.value?.state === "ready" || !!view.value?.canRetry ||
   (!!view.value?.canRecoverFresh && !!view.value.freshIntentId));
+const shownRunningTurn = computed(() => view.value?.turn?.outcome === "running" ? view.value.turn.id : undefined);
+// A refused view is still readable history. Only the roster describes its live turn.
+const runningTurn = computed(() => props.rejectedView ? props.agentTurnId : shownRunningTurn.value);
+const running = computed(() => !!runningTurn.value);
+const viewMatchesTurn = computed(() => runningTurn.value === shownRunningTurn.value);
+const turnInterrupt = computed(() => {
+  const interrupt = view.value?.interrupt;
+  if (!props.rejectedView) return interrupt;
+  if (!running.value) return;
+  return viewMatchesTurn.value && interrupt === "unconfirmed" ? interrupt : "available";
+});
 const canCompose = computed(() => props.live && !props.readOnly && !freshPending.value &&
-  canUseConversation.value && view.value?.interrupt !== "stopping" && props.draft.feedback !== "sending");
+  canUseConversation.value && turnInterrupt.value !== "stopping" && props.draft.feedback !== "sending");
 const approvalCard = ref<InstanceType<typeof ApprovalCard>>();
 const canDecide = computed(() => props.live && !props.readOnly && !interruptPending.value &&
-  view.value?.state === "ready" && view.value.interrupt !== "stopping");
+  view.value?.state === "ready" && turnInterrupt.value !== "stopping");
 const {
   current: pendingApproval, notice: approvalNotice, error: approvalError, fileText: approvalText,
   fileComplete: approvalComplete, readError: approvalReadError, unitsRead: approvalUnits,
@@ -149,7 +161,7 @@ watch(() => pendingApproval.value?.key, (key) => {
     if (key) focusApproval();
     else if (hadFocus && idleRoomFocus() && !focusQuestion()) {
       // While the reply runs it can ask again: from here the next card takes the focus, and no phone opens its keyboard.
-      if (view.value?.turn?.outcome === "running") conversation.value?.focus({ preventScroll: true });
+      if (running.value) conversation.value?.focus({ preventScroll: true });
       else focusComposer();
     }
   });
@@ -275,11 +287,11 @@ async function answerQuestion(reply: ChatQuestionReply) {
     questionSending.value = undefined;
   }
 }
-const canWrite = computed(() => canCompose.value && !pendingQuestion.value && view.value?.turn?.outcome !== "running");
+const canWrite = computed(() => canCompose.value && !running.value && (!pendingQuestion.value || props.rejectedView));
 const recoveredQuestion = computed(() => !!pendingQuestion.value && !!view.value?.turn &&
-  (view.value.turn.outcome !== "running" || pendingQuestion.value.request.turnId !== view.value.turn.id));
-const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && view.value?.turn?.outcome === "running");
-const workingWithDraft = computed(() => view.value?.turn?.outcome === "running" && !!props.draft.text);
+  pendingQuestion.value.request.turnId !== runningTurn.value);
+const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && running.value);
+const workingWithDraft = computed(() => running.value && !!props.draft.text);
 const voice = useDictation((words) => {
   const draft = props.draft.text;
   const space = draft && !/\s$/u.test(draft) ? " " : "";
@@ -298,7 +310,6 @@ const canSend = computed(() => canSubmit.value && !restoredUnconfirmed.value && 
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
 const canRetry = computed(() => canSubmit.value && restoredUnconfirmed.value && !props.draft.composing);
 // While Claude works, the composer queues the message for the next turn instead of sending it.
-const running = computed(() => view.value?.turn?.outcome === "running");
 const queueSending = computed(() => !!props.draft.queueing);
 const queueError = computed({
   get: () => props.draft.queueError ?? "",
@@ -316,15 +327,15 @@ const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value 
   !commandComposing.value && !settingsPending.value &&
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
-const canQueue = computed(() => running.value && !!view.value?.turn?.delivered &&
-  view.value?.interrupt === "available" && canQueueDraft.value);
+const canQueue = computed(() => running.value && viewMatchesTurn.value && !!view.value?.turn?.delivered &&
+  !interruptPending.value && turnInterrupt.value === "available" && canQueueDraft.value);
 const composerMode = computed((): ComposerMode => {
   const written = !!props.draft.text.trim();
-  const interrupt = running.value ? view.value?.interrupt : undefined;
+  const interrupt = running.value ? turnInterrupt.value : undefined;
   if (!interrupt) return written ? "send" : "empty";
   if (interruptPending.value || interrupt === "stopping") return "stopping";
   if (interrupt === "unconfirmed") return "force";
-  return written ? "queue" : "stop";
+  return written && viewMatchesTurn.value ? "queue" : "stop";
 });
 const canStop = computed(() => props.live && !props.readOnly);
 const canPress = computed(() => {
@@ -344,7 +355,6 @@ const { held: enterHeld, hold: holdEnter } = useHold();
 // The small Stop is held when the reply it would stop is another one than a moment ago.
 const { held: stopHeld, hold: holdStop } = useHold();
 let stoppedTurn: string | undefined;
-const runningTurn = computed(() => running.value ? view.value?.turn?.id : undefined);
 watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
   if (before && before === stoppedTurn) holdEnter();
@@ -404,24 +414,22 @@ const pendingPrompt = computed<ChatEntry | undefined>(() => {
   if (feedback === "sending" && awaiting?.text) return { id: awaiting.id, text: awaiting.text, role: "user", streaming: true };
 });
 const turnActivity = computed(() => {
-  const current = view.value;
   const activity = props.activity;
-  if (current?.turn?.outcome === "running" && activity?.agentId === current.agentId &&
-      activity.turnId === current.turn.id) return activity;
+  if (activity && activity.agentId === view.value?.agentId && activity.turnId === runningTurn.value) return activity;
 });
 const turnStart = computed<Pick<ChatActivity, "turnId" | "startedAt"> | undefined>((previous) => {
   if (turnActivity.value) return turnActivity.value;
   // Waiting on user input removes the activity frame, but the turn keeps the same start time.
-  if (view.value?.turn?.outcome === "running" && previous?.turnId === view.value.turn.id) return previous;
+  if (previous?.turnId === runningTurn.value) return previous;
 });
 const activityPhase = computed<TurnActivityPhase | undefined>(() => {
   const current = view.value;
   if (!props.live || props.readOnly || !current || interruptPending.value ||
-      current.interrupt === "stopping" || current.interrupt === "unconfirmed") return;
+      turnInterrupt.value === "stopping" || turnInterrupt.value === "unconfirmed") return;
   const { turn } = current;
   const { awaiting, feedback } = props.draft;
   const localSend = feedback === "sending" && !awaiting?.stopRequested ? awaiting : undefined;
-  if (turn?.outcome !== "running") {
+  if (!running.value || !turn || turn.id !== runningTurn.value) {
     if (canUseConversation.value && localSend && !localSend.turnObserved &&
         (!turn || turn.id !== localSend.turnId)) return "sending";
     return;
@@ -643,7 +651,7 @@ function trackWork(tools: readonly ChatEntry[], choice: { open: boolean }) {
 // An untouched group stays open while its turn runs, so a run of tools does not close it between tools.
 // A tool seen in the running turn stays in it when history later replaces its turn ID.
 // Off the server, the kept view can say running for a turn that has ended, so only a live view counts.
-const liveTurnId = computed(() => props.live && running.value ? view.value?.turn?.id : undefined);
+const liveTurnId = computed(() => props.live ? runningTurn.value : undefined);
 const liveTurnTools = ref<{ turnId?: string; ids: Set<string> }>({ ids: new Set() });
 watch([liveTurnId, () => view.value?.entries], ([turnId, entries]) => {
   if (!turnId) return;
@@ -775,7 +783,7 @@ function commandTreatment(text: string) {
 
 async function queueDraft(staleSend = false) {
   const current = view.value;
-  if (!current || !(staleSend ? canQueueDraft.value : canQueue.value) || props.draft.composing) return;
+  if (!current || !(staleSend && !props.rejectedView ? canQueueDraft.value : canQueue.value) || props.draft.composing) return;
   const draft = props.draft;
   const text = draft.text;
   const treatment = commandTreatment(text);
@@ -981,21 +989,22 @@ function voiceKey(event: KeyboardEvent) {
 
 async function interrupt(force: boolean) {
   const current = view.value;
-  if (!props.live || interruptPending.value || current?.turn?.outcome !== "running") return;
+  const turnId = runningTurn.value;
+  if (!props.live || interruptPending.value || !current || !turnId) return;
   focusComposer();
-  stoppedTurn = current.turn.id;
+  stoppedTurn = turnId;
   holdEnter();
   interruptPending.value = true;
   interruptFeedback.value = "";
   const pending = props.draft.awaiting;
-  const prompt = pendingChatPrompt(current);
+  const prompt = viewMatchesTurn.value ? pendingChatPrompt(current) : undefined;
   if (pending && ((prompt && chatPromptCommandId(prompt.id) === pending.id) || current.freshIntentId)) pending.stopRequested = true;
   try {
-    const { agentId, generation, sessionId, turn } = current;
+    const { agentId, generation, sessionId } = current;
     const receipt = await props.runtime.command({
-      op: "chat.interrupt", args: { agentId, generation, sessionId, turnId: turn.id, force },
+      op: "chat.interrupt", args: { agentId, generation, sessionId, turnId, force },
     });
-    if (receipt.status === "rejected" && receipt.code !== "NOT_FOUND") {
+    if (receipt.status === "rejected" && (props.rejectedView || receipt.code !== "NOT_FOUND")) {
       interruptFeedback.value = "Could not stop this reply.";
     } else if (receipt.status === "outcome_unknown") {
       interruptFeedback.value = "Stop could not be confirmed.";
@@ -1122,6 +1131,14 @@ const commandStatus = computed(() => {
 <template>
   <section ref="conversation" class="conversation" aria-label="Conversation" tabindex="-1">
     <h3 class="sr-only">Conversation</h3>
+    <p v-if="rejectedView" class="conversation-banner conversation-error" role="alert">
+      This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.
+    </p>
+    <p v-if="rejectedView && (!view || view.state === 'loading') && (waitingApproval || waitingQuestion)"
+      class="conversation-question question-notice" role="status">
+      {{ waitingApproval ? 'An approval is waiting.' : 'A question is waiting.' }} You cannot answer it here right now.
+    </p>
+    <template v-if="!rejectedView || (view && view.state !== 'loading')">
     <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
       {{ codex ? 'Codex is signed out.' : 'Claude Code is signed out.' }}
       Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell, then send your message.
@@ -1240,7 +1257,7 @@ const commandStatus = computed(() => {
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
-        <button class="chats-ghost" type="button" :disabled="!live || readOnly || freshPending || view.turn?.outcome === 'running'"
+        <button class="chats-ghost" type="button" :disabled="!live || readOnly || freshPending || running"
           @click="changeFreshContext('cancel')">Cancel</button>
       </div>
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
@@ -1304,7 +1321,7 @@ const commandStatus = computed(() => {
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
           {{ answerDelivery.rejectionDetail || (answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback]) }}
         </span>
-        <span v-if="interruptPending || view?.interrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
+        <span v-if="interruptPending || turnInterrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
@@ -1334,6 +1351,7 @@ const commandStatus = computed(() => {
         </div>
       </div>
     </form>
+    </template>
   </section>
 </template>
 
@@ -1451,6 +1469,17 @@ const commandStatus = computed(() => {
 }
 .conversation-composer:focus-within { border-color: var(--compose-focus); }
 .conversation-question { margin-block: 0 var(--chats-space-4); }
+.conversation-question:is(.question-deck, .approval-card) {
+  flex: 0 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+}
+.conversation > .queue-strip {
+  /* Keep the card readable as the composer grows. The queue gives up space first. */
+  flex-shrink: 100;
+  min-height: 60px;
+  overflow-y: auto;
+}
 .conversation-activity-row {
   display: flex;
   align-items: center;
@@ -1477,6 +1506,24 @@ const commandStatus = computed(() => {
   font: var(--chats-text-base)/1.55 var(--sans);
 }
 .conversation-composer .command-input { min-height: 2em; }
+@media (max-width: 900px) {
+  .conversation:has(> :is(.question-deck, .approval-card)) { container-type: size; }
+  .conversation:has(> :is(.question-deck, .approval-card)) .conversation-composer textarea {
+    /* A long draft scrolls inside the editor when a waiting card shares the stacked pane. */
+    max-height: max(3.1em, var(--waiting-draft-height, 18cqh));
+  }
+}
+@media (max-width: 700px) {
+  .conversation-activity-row:has(.turn-stop) { flex-basis: 40px; }
+  .conversation-activity-row .turn-stop { min-width: 40px; min-height: 40px; }
+}
+@media (max-width: 700px) and (min-height: 700px) {
+  .conversation:has(> .approval-card[data-plan]) { --waiting-draft-height: 10cqh; }
+  .conversation > .approval-card[data-plan] { min-height: 218px; }
+  .conversation:has(> .approval-card[data-plan]) > .conversation-thread { padding-block: 0; }
+  .conversation:has(> .approval-card[data-plan]) > .queue-strip { min-height: 24px; }
+  .conversation:has(> .approval-card[data-plan]) > .queue-strip :deep(.queue-list) { min-height: 40px; }
+}
 .command-menu {
   min-width: 0;
   border: 1px solid var(--line);

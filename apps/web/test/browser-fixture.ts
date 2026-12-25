@@ -78,8 +78,8 @@ export async function createSession(page: Page, projectRoot: string, title: stri
 
 export async function openShellForm(page: Page) {
   await page.getByRole("button", { name: "Command palette" }).click();
-  await page.getByRole("combobox", { name: "Search commands" }).fill("New shell chat");
-  await page.getByRole("option", { name: "New shell chat", exact: true }).click();
+  await page.getByRole("combobox", { name: "Search commands" }).fill("New terminal");
+  await page.getByRole("option", { name: "New terminal", exact: true }).click();
 }
 
 // + opens the New menu, and New worktree… opens the New chat dialog. The tests start from Local, the dialog's

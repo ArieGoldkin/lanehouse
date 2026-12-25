@@ -83,11 +83,11 @@ export function diffSide(diff: string, side: "-" | "+") {
 // A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
 // oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
-function replayPage(timeline: Timeline, listed: Record<string, unknown>, page: string | null, after = -1,
+function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page: string | null, after = -1,
   saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string> }) {
   const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
   const more = typeof listed.nextCursor === "string" ? 1 : 0;
-  const replay = new CodexTimeline(timeline);
+  const { timeline } = replay;
   const outcomes = saved?.approvals(items.map(({ item }) => record(item).id).filter((id): id is string => typeof id === "string"));
   const stopped = saved?.interrupted(items.map(({ turnId }) => turnId).filter((id): id is string => typeof id === "string"));
   let count = 0;
@@ -158,7 +158,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
-        timeline.hasSavedHistory = replayPage(timeline, listed, null, -1, this.savedDecisions(room.binding)) > 0;
+        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd), listed, null, -1, this.savedDecisions(room.binding)) > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -207,7 +207,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
   }
 
-  protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, _cwd: string) {
+  protected async segmentPage(binding: CurrentBinding, cut: HistoryCut, cwd: string) {
     const runtime = this.rooms.get(binding.agentId)?.runtime;
     let anchor: unknown;
     try { anchor = cut.at && "uuid" in cut.at ? JSON.parse(cut.at.uuid) : undefined; } catch {}
@@ -217,12 +217,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const list = (cursor: string | null) => runtime.server.request("thread/items/list", { threadId: binding.nativeId,
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
+    const replay = new CodexTimeline(timeline, cwd);
     const listed = await list(page);
     const saved = this.savedDecisions(binding);
     let outputPage = page;
-    if (!replayPage(timeline, listed, page, index, saved) && typeof listed.nextCursor === "string") {
+    if (!replayPage(replay, listed, page, index, saved) && typeof listed.nextCursor === "string") {
       outputPage = listed.nextCursor;
-      replayPage(timeline, await list(outputPage), outputPage, -1, saved);
+      replayPage(replay, await list(outputPage), outputPage, -1, saved);
     }
     if (outputPage) {
       for (const row of timeline.rows) {
@@ -245,7 +246,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       const listed = record(await server.request("thread/items/list",
         { threadId: binding.nativeId, sortDirection: "desc", limit: PEEK_ITEMS }, REQUEST_MS));
       const timeline = new Timeline(this.clock.now);
-      replayPage(timeline, listed, null);
+      replayPage(new CodexTimeline(timeline, cwd), listed, null);
       if (!await this.verifyWorkspace(cwd)) return unavailable;
       return { state: "ready", reply: timeline.latestReply };
     } catch {
@@ -615,7 +616,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime;
     const timeline = room.timeline;
     const runtime: CodexRuntime = {
-      initialized: false, map: new CodexTimeline(timeline), requests: new Map(), changes: new Map(), cwd, thread: { left: false }, config: {},
+      initialized: false, map: new CodexTimeline(timeline, cwd), requests: new Map(), changes: new Map(), cwd, thread: { left: false }, config: {},
       server: new AppServer({
         command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
         args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...CODEX_SHELL_ARGS],
@@ -688,7 +689,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const event = record(params);
     if (event.threadId !== undefined && event.threadId !== runtime.threadId) return;
     const turnId = turn?.id;
-    if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline);
+    if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline, runtime.cwd);
     switch (method) {
       case "turn/started":
         if (turn) {

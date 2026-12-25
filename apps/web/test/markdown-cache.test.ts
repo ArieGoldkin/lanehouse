@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { createMarkdownCache, renderMessage, shownText } from "../src/chats/conversation.ts";
+import { CHAT_PEEK_REPLY_UNITS } from "@lanehouse/contracts";
+import { createMarkdownCache, plainMessage, renderMessage, shownText } from "../src/chats/conversation.ts";
+
+test.each([
+  ['[the revi', 'the revi…'],
+  ['[the review](https://example.invalid/guide "A clipped title', 'the review…'],
+])("review A4 Peek removes partial link syntax from %s", (cut, expected) => {
+  const prefix = "a".repeat(CHAT_PEEK_REPLY_UNITS - cut.length - 1) + " ";
+  expect(plainMessage(prefix + cut + "…")).toBe(prefix + expected);
+});
 
 // A streamed chunk re-renders only its own entry; unchanged entries reuse their HTML.
 const entries = (count: number, last = "Streaming") =>

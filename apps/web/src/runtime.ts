@@ -1,12 +1,13 @@
 import {
   BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, BROWSER_SESSION_REFRESH_AFTER_HEADER, BROWSER_SESSION_USE_HEADER,
-  CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, CommandSchema, PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
+  CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, ChatWatchFields, CommandSchema, CursorNumberSchema, IdSchema,
+  PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
   type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
   type PushRequest, type PushResponse, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
-import { safeParse } from "valibot";
+import { object, safeParse } from "valibot";
 import { Roster } from "./roster.ts";
 
 // The answer to git.probe: what a New worktree in a folder would start from.
@@ -59,7 +60,8 @@ type ChatListener = {
   watch: ChatWatch;
   receive: (view: ChatView) => void;
   onWatch?: (watchId: string) => void;
-  page?: (frame: ChatPage) => void;
+  rejected?: () => void;
+  page?: (before: string, frame?: ChatPage) => void;
   commands?: (catalog: CommandCatalogState) => void;
   commandRevision?: number;
   commandPages?: { header: ChatCommandPage; next: number; rows: ChatCommandPage["rows"] };
@@ -81,6 +83,9 @@ type PeekListener = {
 };
 
 const SYNC_TIMEOUT_MS = 10_000;
+const chatWatchIdentity = object(ChatWatchFields);
+const chatPageIdentity = object({ ...ChatWatchFields, before: IdSchema });
+const peekIdentity = object({ ...ChatWatchFields, generation: IdSchema, revision: CursorNumberSchema });
 const PING_INTERVAL_MS = 25_000;
 const UNREACHABLE_AFTER_MS = 30_000;
 const PAGE_PROOF_KEY = "lanehouse.page-proof";
@@ -155,10 +160,10 @@ export class ClientRuntime {
 
   watchChat(
     target: Pick<ChatWatch, "agentId" | "sessionId">, receive: ChatListener["receive"],
-    onWatch?: ChatListener["onWatch"], commands?: ChatListener["commands"],
+    onWatch?: ChatListener["onWatch"], commands?: ChatListener["commands"], rejected?: ChatListener["rejected"],
   ) {
     const watch: ChatWatch = { type: "chat.watch", watchId: crypto.randomUUID(), ...target };
-    const listener: ChatListener = { watch, receive, onWatch, commands };
+    const listener: ChatListener = { watch, receive, onWatch, commands, rejected };
     this.approvalRead?.finish();
     this.stepOutputRead?.finish();
     this.pauseChatPreview();
@@ -361,17 +366,19 @@ export class ClientRuntime {
     }
     this.pauseChatPreview();
     return new Promise((resolve, reject) => {
-      const cancel = this.schedule(() => {
+      const unavailable = () => {
         finish();
         reject(new Error("Older messages could not be loaded."));
-      }, 10_000);
+      };
+      const cancel = this.schedule(unavailable, 10_000);
       const finish = () => {
         cancel();
         chat.page = undefined;
         queueMicrotask(() => this.resumeChatPreview());
       };
-      chat.page = (frame) => {
-        if (frame.before !== before) return;
+      chat.page = (received, frame) => {
+        if (received !== before) return;
+        if (!frame) return unavailable();
         finish();
         resolve(frame);
       };
@@ -699,6 +706,32 @@ export class ClientRuntime {
     this.chatProfiles = frame.chatProfiles;
   }
 
+  // An unusable chat payload with a valid identity belongs to a watch, even if that watch has since moved on.
+  private rejectChatFrame(frame: Record<string, unknown> | null) {
+    if (frame?.type === "chat.view") {
+      const identity = safeParse(chatWatchIdentity, frame);
+      if (!identity.success) return false;
+      const preview = this.chatPreview;
+      if (preview?.active) {
+        if (matchesChatWatch(preview.watch, identity.output)) preview.finish();
+      } else if (this.chat && matchesChatWatch(this.chat.watch, identity.output)) this.chat.rejected?.();
+      return true;
+    }
+    if (frame?.type === "chat.page" && frame.approvalDetail === undefined) {
+      const identity = safeParse(chatPageIdentity, frame);
+      if (!identity.success) return false;
+      if (this.chat && matchesChatWatch(this.chat.watch, identity.output)) this.chat.page?.(identity.output.before);
+      return true;
+    }
+    if (frame?.type === "chat.peek.view") {
+      const identity = safeParse(peekIdentity, frame);
+      if (!identity.success) return false;
+      this.receivePeek({ ...identity.output, type: "chat.peek.view", state: "unavailable", reason: "VIEW_LIMIT" });
+      return true;
+    }
+    return false;
+  }
+
   private receive(socket: Socket, data: unknown) {
     this.watch(socket);
     const send = (frame: ClientMessage) => { if (this.socket === socket) this.send(frame); };
@@ -708,6 +741,7 @@ export class ClientRuntime {
     const parsed = safeParse(ServerMessageSchema, decoded);
     if (!parsed.success) {
       if (decoded?.type === "chat.commands") return this.rejectCommandPage(decoded);
+      if (this.rejectChatFrame(decoded)) return;
       throw new Error("Invalid server frame");
     }
     const frame = parsed.output;
@@ -735,7 +769,7 @@ export class ClientRuntime {
       case "chat.page": {
         if (!this.chat || !matchesChatWatch(this.chat.watch, frame)) return;
         const detail = frame.approvalDetail;
-        if (!detail) this.chat.page?.(frame);
+        if (!detail) this.chat.page?.(frame.before, frame);
         else if (this.approvalRead) {
           const { args, finish } = this.approvalRead;
           if (frame.watchId === args.watchId && frame.before === args.requestId && detail.generation === args.generation &&

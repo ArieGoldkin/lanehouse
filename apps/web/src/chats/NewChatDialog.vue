@@ -39,7 +39,8 @@ const root = computed(() => {
   return path === props.initialFolder || props.folders.some((choice) => choice.root === path) ? path : path.trim();
 });
 const showTrustNotice = computed(() => !props.folderWasDisclosed(root.value));
-const folderInvalid = computed(() => !!pathError.value || props.problem?.code === "NOT_FOUND" || props.problem?.code === "FORBIDDEN");
+const folderProblem = computed(() => pathError.value || (props.problem?.code === "NOT_FOUND" ||
+  props.problem?.code === "FORBIDDEN" ? props.problem.message : undefined));
 const nameInvalid = computed(() => props.problem?.field === "name");
 
 // The last Where choice is remembered per folder, in this browser only.
@@ -166,11 +167,12 @@ function wrapTab(event: KeyboardEvent) {
         <label for="new-chat-folder">Folder</label>
         <input id="new-chat-folder" ref="folderInput" v-model="folder" list="new-chat-folders"
           maxlength="1024" placeholder="/path/to/project" autocomplete="off" spellcheck="false" :readonly="busy"
-          :aria-invalid="folderInvalid || undefined" :aria-describedby="folderInvalid ? 'new-chat-error' : undefined"
+          :aria-invalid="folderProblem ? true : undefined" :aria-describedby="folderProblem ? 'new-chat-folder-error' : undefined"
           @input="editFolder">
         <datalist id="new-chat-folders">
           <option v-for="choice in folders" :key="choice.root" :value="choice.root" :label="choice.label" />
         </datalist>
+        <p v-if="folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
       </div>
       <div class="field">
         <label for="new-chat-name">Name</label>
@@ -206,7 +208,7 @@ function wrapTab(event: KeyboardEvent) {
       </fieldset>
       <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
       <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
-      <p v-if="pathError || problem" id="new-chat-error" role="alert">{{ pathError || problem?.message }}</p>
+      <p v-if="problem && !folderProblem" id="new-chat-error" role="alert">{{ problem.message }}</p>
       <details v-if="problem?.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
       <div class="actions">
         <button class="solid" type="submit" :disabled="!canStart || checkingFolder"

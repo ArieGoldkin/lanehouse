@@ -266,11 +266,11 @@ test("a rejected activity refresh stays live and retries after 30 seconds", asyn
   runtime.stop();
 });
 
-async function questionSocket() {
+async function questionSocket(rejected?: () => void) {
   const { runtime, open } = harness();
   const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };
   const views: ChatView[] = [];
-  runtime.watchChat(target, (view) => views.push(view));
+  runtime.watchChat(target, (view) => views.push(view), undefined, undefined, rejected);
   await runtime.start("pair-code");
   const socket = open([{ id: "claude", label: "Claude" }]);
   snapshot(socket, 0);
@@ -517,17 +517,21 @@ test("a version refusal with blocked session storage stops retries without auto-
 
 for (const field of ["requests", "question entry", "history question entry"] as const) {
   test(`rejects a malformed ${field} before delivery`, async () => {
-    const { runtime, socket, views, view } = await questionSocket();
+    let rejected = 0;
+    const { runtime, socket, views, view } = await questionSocket(() => { rejected++; });
     if (field === "requests") view.requests![0]!.questions[0]!.options[0]!.preview = "x".repeat(8001);
     else view.entries[0]!.question!.items[0]!.text = "";
     if (field === "history question entry") {
-      void runtime.readChatPage(view.watchId, snapshotId).catch(() => {});
+      const page = runtime.readChatPage(view.watchId, snapshotId);
+      const result = page.catch((error: Error) => error.message);
       socket.push({ type: "chat.page", watchId: view.watchId, sessionId: view.sessionId, agentId: view.agentId,
         before: snapshotId, history: { revision: launch }, entries: view.entries, gap: false });
+      expect(await result).toBe("Older messages could not be loaded.");
     } else socket.push(view);
     await flush();
     expect(views).toEqual([]);
-    expect(runtime.state.connection).toBe("reconnecting");
+    expect(rejected).toBe(field === "history question entry" ? 0 : 1);
+    expect(runtime.state.connection).toBe("live");
     runtime.stop();
   });
 }
@@ -1186,7 +1190,8 @@ test.each(["offer actions", "tool approval state", "detail page"] as const)(
     const { runtime, open } = harness();
     const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };
     const views: ChatView[] = [];
-    runtime.watchChat(target, (view) => views.push(view));
+    let rejected = 0;
+    runtime.watchChat(target, (view) => views.push(view), undefined, undefined, () => { rejected++; });
     await runtime.start("pair-code");
     const socket = open([{ id: "claude", label: "Claude" }]);
     snapshot(socket, 0);
@@ -1221,10 +1226,34 @@ test.each(["offer actions", "tool approval state", "detail page"] as const)(
     }
     for (let index = 0; index < 12; index++) await Promise.resolve();
     expect(views).toHaveLength(1);
-    expect(runtime.state.connection).toBe("reconnecting");
+    expect(rejected).toBe(invalid === "detail page" ? 0 : 1);
+    expect(runtime.state.connection).toBe(invalid === "detail page" ? "reconnecting" : "live");
     runtime.stop();
   },
 );
+
+test("a refused chat view for an old watch is ignored and an invalid watch identity still loses the connection", async () => {
+  const { runtime, open } = harness();
+  const target = { sessionId: session.value.id, agentId: crypto.randomUUID() };
+  let rejected = 0;
+  const unwatch = runtime.watchChat(target, () => {}, undefined, undefined, () => { rejected++; });
+  await runtime.start("pair-code");
+  const socket = open([{ id: "claude", label: "Claude" }]);
+  snapshot(socket, 0);
+  await flush();
+  const old = socket.sent.find((frame) => frame.type === "chat.watch")!;
+  unwatch();
+  runtime.watchChat(target, () => {}, undefined, undefined, () => { rejected++; });
+  socket.push({ ...old, type: "chat.view", entries: "bad" } as unknown as ChatView);
+  await flush();
+  expect(rejected).toBe(0);
+  expect(runtime.state.connection).toBe("live");
+  socket.push({ ...old, type: "chat.view", watchId: "invalid" } as unknown as ChatView);
+  await flush();
+  expect(rejected).toBe(0);
+  expect(runtime.state.connection).toBe("reconnecting");
+  runtime.stop();
+});
 
 test("command catalogs publish only complete, current revisions for the watched target", async () => {
   const { runtime, open } = harness();

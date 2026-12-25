@@ -2,8 +2,9 @@ import type { ChatProfile } from "@lanehouse/contracts";
 import { chatTerms, profileLabel, type ChatProject } from "./model.ts";
 import type { ChatActionId, ChatActionMenu } from "./chat-actions.ts";
 
+export const TERMINAL_ACTION_LABELS = { shell: "New terminal", terminal: "New Claude terminal" } as const;
 export const PALETTE_ACTIONS = [
-  ["home", "Home"], ["theme", "Toggle theme"], ["shell", "New shell chat"], ["terminal", "New Claude terminal"],
+  ["home", "Home"], ["theme", "Toggle theme"], ["shell", TERMINAL_ACTION_LABELS.shell], ["terminal", TERMINAL_ACTION_LABELS.terminal],
 ] as const;
 export type PaletteAction = typeof PALETTE_ACTIONS[number][0];
 export type PaletteEntry = {
@@ -20,7 +21,7 @@ export type PaletteEntry = {
 export type PaletteSection = { label: string; entries: PaletteEntry[] };
 
 export function paletteEntries(projects: ChatProject[], hues: Map<string, number>, actions: ChatActionMenu,
-  profiles: readonly ChatProfile[] = [], current?: string, blocked?: string): PaletteEntry[] {
+  profiles: readonly ChatProfile[] = [], current?: Pick<ChatProject, "id" | "label">, blocked?: string): PaletteEntry[] {
   const entries: PaletteEntry[] = [];
   for (const project of projects) {
     const hue = hues.get(project.id);
@@ -43,7 +44,8 @@ export function paletteEntries(projects: ChatProject[], hues: Map<string, number
   }
   // The + menu's agents. `current`: the project the chat starts in. `blocked`: why + is off now.
   for (const profile of profiles) {
-    entries.push({ id: "new-chat:" + profile.id, label: `New ${profileLabel(profile)} chat`, detail: current,
+    entries.push({ id: "new-chat:" + profile.id, label: `New ${profileLabel(profile)} chat`, detail: current?.label,
+      hue: current && hues.get(current.id),
       disabledReason: profile.unavailable ?? blocked, target: { kind: "new-chat", profile: profile.id } });
   }
   // Lanes need a lead.
@@ -51,7 +53,7 @@ export function paletteEntries(projects: ChatProject[], hues: Map<string, number
     if (leadChat) entries.push({ id: "new-lane:" + id, label: `New lane in ${label}`, hue: hues.get(id), disabledReason: blocked, target: { kind: "new-lane", id } });
   }
   for (const [action, label] of PALETTE_ACTIONS) {
-    entries.push({ id: "action:" + action, label, target: { kind: "action", action } });
+    entries.push({ id: "action:" + action, label, ...(action === "shell" && { terms: ["shell"] }), target: { kind: "action", action } });
   }
   return entries;
 }
