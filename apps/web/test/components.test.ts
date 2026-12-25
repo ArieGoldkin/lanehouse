@@ -2682,6 +2682,7 @@ test("the composer clears on Send, keeps focus and typed-ahead text, and sends a
 
 test.each([
   ["failed", { status: "rejected", code: "SESSION_BUSY" }, "Message failed to send."],
+  ["busy", { status: "rejected", code: "SESSION_BUSY", detail: "Wait for the current reply to finish." }, "Wait for the current reply to finish."],
   ["not sent", { status: "rejected", code: "FORBIDDEN" }, "Message failed to send."],
   ["unsupported operation", { status: "rejected", code: "UNSUPPORTED_OPERATION" }, "Message failed to send."],
   ["capacity rejection", { status: "rejected", code: "CAPACITY" }, "All chat slots are busy. Try again when another reply finishes."],

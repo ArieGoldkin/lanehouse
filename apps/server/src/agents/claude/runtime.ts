@@ -41,6 +41,7 @@ const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
 // Give background jobs time to report back without holding a warm slot indefinitely.
 const BACKGROUND_IDLE_MS = 60 * 60_000;
+const BACKGROUND_WAKE_GRACE_MS = 1_000;
 // Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
 const COMPACT_SHARE = 0.8;
 const MIN_COMPACT_WINDOW = 100_000;
@@ -136,6 +137,7 @@ type Runtime = {
   backgroundOpen: Map<string, string | undefined>;
   settledTasks?: Map<string, string | undefined>;
   wakeTasks?: Map<string, string>;
+  wakeGraceUntil?: number;
   wake?: Wake;
   lastBinding?: CurrentBinding;
   approvals?: true;
@@ -1032,7 +1034,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
     if (!this.active(room, turn)) return;
     const prior = room.runtime;
-    if (prior && !prior.bypassEnabled && turn.settings?.mode === "bypass") {
+    const enableBypass = prior && !prior.bypassEnabled && turn.settings?.mode === "bypass";
+    if (prior && this.pendingBackgroundWake(prior) && (enableBypass || this.restartFor(room, prior, cwd, turn))) {
+      return this.finish(room, "failed", { ...reject("SESSION_BUSY"), detail: "Wait for the current reply to finish." });
+    }
+    if (enableBypass) {
       if (busy(prior)) return this.refuseTurn(room, turn, ACCESS_BUSY);
       room.checkAccess = true;
       await this.release(room, prior, true);
@@ -1409,7 +1415,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           this.stopBinding(room, runtime, "conversation_reset", cwd);
           return;
         }
-        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame);
+        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame, this.clock.monotonicNow());
         if (frame.type === "system" && frame.subtype === "commands_changed") {
           if (frame.session_id === room.binding.nativeId) {
             const update = providerCatalog(frame.commands, "live");
@@ -1796,6 +1802,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!session || session.closedAt || room.binding.stopped || this.recoveryBlocked?.() ||
         this.store.conversations.handoff(room.binding.agentId)) return;
     const tasks = runtime.wakeTasks;
+    runtime.wakeGraceUntil = undefined;
     const [key, notice] = tasks?.entries().next().value ?? [];
     const current = this.store.conversations.get(room.binding.agentId) ?? room.binding;
     const previous = room.turn ? runtime.lastBinding ?? current : current;
@@ -2151,9 +2158,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private compactWindowChanged(room: Room, runtime: Runtime, cwd: string, turn: Turn) {
     // After a /model command the CLI runs a model the chat's choice does not name; a restart would drop it.
     // With auto-compact off no window applies, so a restart would end the CLI for nothing.
-    if (runtime.fullAccess || runtime.closing || runtime.modelNeedsApply || runtime.autoCompactOff || busy(runtime)) return false;
+    if (runtime.fullAccess || runtime.closing || runtime.modelNeedsApply || runtime.autoCompactOff || busy(runtime) ||
+        this.pendingBackgroundWake(runtime)) return false;
     const wanted = this.compactWindow(room, cwd, sdkModel(turn.settings));
     return wanted !== undefined && wanted !== runtime.compactWindow;
+  }
+
+  // Only a send's restart checks use this. Idle release still requires real background work or an own turn.
+  private pendingBackgroundWake(runtime: Runtime) {
+    return runtime.wakeGraceUntil !== undefined && this.clock.monotonicNow() < runtime.wakeGraceUntil;
   }
 
   // The reading after a turn's result. A queued message can start before it arrives; the reading still holds for
@@ -2431,13 +2444,14 @@ const SETTLED_TASK = new Set(["completed", "failed", "killed"]);
 
 // Counts every live task, ambient watchers too: a restart would end them all. Also tracks the CLI's own
 // turns: after a task reports back the CLI answers it with no prompt from Lanehouse.
-function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
+function trackActivity(runtime: Runtime, frame: Record<string, unknown>, now: number) {
   if (frame.parent_tool_use_id || frame.parent_agent_id || frame.type !== "system") return;
   if (frame.subtype === "session_state_changed" && typeof frame.state === "string") {
     runtime.cliState = frame.state;
     return;
   }
   const id = typeof frame.task_id === "string" ? frame.task_id : undefined;
+  const wasBackground = backgroundWork(runtime);
   if (frame.subtype === "background_tasks_changed" && Array.isArray(frame.tasks)) {
     runtime.backgroundLevel.clear();
     for (const raw of frame.tasks) {
@@ -2454,6 +2468,7 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
     || (frame.subtype === "task_updated" && SETTLED_TASK.has(String(record(frame.patch).status)))) {
     if (frame.subtype === "task_notification") {
       if (runtime.backgroundOpen.has(id) || runtime.settledTasks?.has(id)) {
+        runtime.wakeGraceUntil = now + BACKGROUND_WAKE_GRACE_MS;
         const wakes = runtime.wakeTasks ??= new Map();
         if (wakes.size < 32) {
           const description = runtime.backgroundOpen.get(id) ?? runtime.settledTasks?.get(id);
@@ -2468,6 +2483,7 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>) {
     }
     runtime.backgroundOpen.delete(id);
   }
+  if (wasBackground && !backgroundWork(runtime)) runtime.wakeGraceUntil = now + BACKGROUND_WAKE_GRACE_MS;
 }
 
 // A typed /model with no chat model: the CLI runs a model the menu does not name.

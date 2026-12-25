@@ -718,9 +718,18 @@ test("effort: Default with background work running refuses the send and keeps th
   expect(query.closed).toBe(false);
   expect(query.flagChanges).toEqual([]);
   query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+  query.emit({ type: "system", subtype: "task_updated", task_id: "shell-1", patch: { status: "completed" } });
+  await tick();
+  const gap = await send("Keep this draft in the gap");
+  expect((await peer.command(gap)).status).toBe("accepted");
+  expect(await settle(peer, gap.commandId)).toMatchObject({ status: "rejected", code: "SESSION_BUSY",
+    detail: "Wait for the current reply to finish." });
+  expect(query.closed).toBe(false);
   query.emit({ type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done" });
-  // The CLI reports the finished task in a turn of its own; its result ends the report.
-  query.result();
+  await tick();
+  clock.advanceWithoutTimers(1_000);
+  query.emit({ type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done" });
+  await tick();
 
   const restarted = await turn("After it settled", () => nextQuery(1));
   expect(query.closed).toBe(true);
@@ -3508,6 +3517,7 @@ test("a restart for a new window waits until the CLI's background tasks have set
     type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done",
   }));
   expect(query.closed).toBe(false);
+  clock.advanceWithoutTimers(1_000);
 
   fake.save(query.options.sessionId!, root, []);
   await sendText("Turn 3");
@@ -3540,6 +3550,49 @@ function warmSender(chat: Awaited<ReturnType<typeof create>>, generation: () => 
 
 const RESTART_FAILED = "Claude could not restart to apply the new compaction window: its exit could not be confirmed. Restart Lanehouse before sending again.";
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a send between a task report and its own turn uses the warm process", async () => {
+  fake.onQuery = (query) => {
+    query.getContextUsage = async () => ({ totalTokens: 1_000, maxTokens: 400_000, autoCompactThreshold: 367_000 });
+  };
+  const chat = await compactionChat();
+  const { peer } = chat;
+  const { sendText } = warmSender(chat, chat.generation);
+  const first = await sendText("Start a background task");
+  const query = await nextQuery(0);
+  const prompt = (await query.nextPrompt())!;
+  query.emit(lifecycle(prompt.uuid!, "started"));
+  query.emit({ type: "system", subtype: "init", cwd: root, model: "claude-opus-5-5" });
+  query.echo(prompt);
+  query.emit({ type: "system", subtype: "task_started", task_id: "check", is_backgrounded: true });
+  query.partial({ type: "message_start", message: { id: "first", model: "claude-opus-5-5" } });
+  query.final("first", { type: "text", text: "Task started" });
+  query.emit({ type: "result", subtype: "success", modelUsage: { "claude-opus-5-5": { contextWindow: 1_000_000 } } });
+  await view(peer, (frame) => frame.turn?.id === first && frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
+  fake.save(query.options.sessionId!, root, []);
+
+  query.emit({ type: "system", subtype: "task_notification", task_id: "check", status: "completed" });
+  await tick();
+  const sent = await sendText("One more thing");
+  const waiting = await query.nextPrompt();
+  expect(waiting?.message.content).toBe("One more thing");
+  expect(query.closed).toBe(false);
+
+  query.emit(lifecycle(waiting!.uuid!, "queued"));
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+  query.init();
+  query.final("wake-reply", { type: "text", text: "Task finished" });
+  query.result();
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  query.emit(lifecycle(waiting!.uuid!, "started"));
+  query.echo(waiting!);
+  query.final("prompt-reply", { type: "text", text: "Prompt answered" });
+  query.result();
+  const done = await view(peer, (frame) => frame.turn?.id === sent && frame.turn?.outcome === "completed");
+  expect(done.entries.find(({ text }) => text === "Task finished")?.turnId).toBeDefined();
+  expect(done.entries.find(({ text }) => text === "Task finished")?.turnId).not.toBe(sent);
+  expect(done.entries.find(({ text }) => text === "Prompt answered")?.turnId).toBe(sent);
+});
 
 // The CLI runs its own turn after a background task reports back, and
 // a restart then would end it. Its session_state and a pending report both count as busy.

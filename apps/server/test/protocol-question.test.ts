@@ -744,10 +744,14 @@ test("a recovered answer refused at delivery for background work keeps its quest
 
   resumed.emit({ type: "system", subtype: "background_tasks_changed", tasks: [] });
   resumed.emit({ type: "system", subtype: "task_notification", task_id: "shell-1", status: "completed", output_file: "", summary: "done" });
+  resumed.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+  resumed.init();
+  resumed.final("background-answer", { type: "text", text: "The watcher finished." });
   resumed.result();
-  // Let the report turn settle before the retry.
-  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
-  const again = send(second, "Teal, please", "default", kept.generation);
+  resumed.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  const settled = await view(reader, (item) => item.turn?.outcome === "completed" &&
+    item.entries.some(({ text }) => text === "The watcher finished.") && item.requests?.some(({ id }) => id === second.id) === true);
+  const again = send(second, "Teal, please", "default", settled.generation);
   expect(await reader.command(again)).toMatchObject({ status: "accepted" });
   const restarted = await nextQuery(2);
   expect(restarted.options.effort).toBeUndefined();

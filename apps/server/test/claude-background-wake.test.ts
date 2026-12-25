@@ -363,8 +363,9 @@ test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)(
   } finally { service.stop(); }
 });
 
-test("a bare task notification cannot hold a quiet process through 100 clock steps", async () => {
+test.each(["bare", "tracked"] as const)("a %s task notification cannot hold a quiet process", async (kind) => {
   const { query } = await open("approval", 15);
+  if (kind === "tracked") query.emit({ type: "system", subtype: "task_started", task_id: "foreground", is_backgrounded: true });
   query.emit({ type: "system", subtype: "task_notification", task_id: "foreground", status: "completed" });
   await drain();
   for (let step = 0; step < 100; step++) clock.advance(60_000);
