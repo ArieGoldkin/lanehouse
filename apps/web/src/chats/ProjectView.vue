@@ -30,6 +30,7 @@ function rowProps(chat: Chat) {
     child: !!chat.laneFrom && lanes.value.some(({ lane }) => lane!.id === chat.laneFrom!.id),
     activity: props.activity?.get(id), readActivityNow: props.readActivityNow,
     onOpen: () => emit("openChat", id), onPeek: (origin: HTMLElement) => emit("peek", id, origin),
+    onOpenLane: (laneId: string) => emit("openChat", laneId),
     // What you do to a chat here moves its row: that is no move by itself.
     onAction: (action: ChatActionId) => { guard.expect(id); emit("action", id, action); },
   };

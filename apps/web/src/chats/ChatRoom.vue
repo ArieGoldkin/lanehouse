@@ -28,6 +28,7 @@ const props = defineProps<{
   runtime: ClientRuntime; draft?: Draft; activity?: ChatActivity;
   viewing?: boolean; visit?: number; split?: boolean; paneFocused?: boolean; idSuffix?: string; paneIndex?: number;
   phoneBackChat?: Chat; splitBack?: string; splitExpand?: "expand" | "restore";
+  lanesRequested?: boolean;
   questionTarget?: { sessionId: string; agentId: string; kind: "question" | "approval" };
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
@@ -200,9 +201,10 @@ watch(() => props.draft?.awaiting?.turnId, () => {
 });
 watch(() => props.chat?.id, () => {
   review.value = undefined;
-  leadPanel.value = "conversation";
 });
-watch(leadRoom, () => { leadPanel.value = "conversation"; });
+watch([() => props.chat?.id, leadRoom, () => props.lanesRequested], ([, lead, requested]) => {
+  leadPanel.value = lead && requested ? "lanes" : "conversation";
+}, { immediate: true });
 watch([() => props.questionTarget, chatView, showBody, leadPanel], ([target, view, visible, panel]) => {
   if (!target || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
   if (review.value) {

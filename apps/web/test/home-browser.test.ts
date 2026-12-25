@@ -13,6 +13,8 @@ import { launchHeadlessBrowser } from "./headless-browser.ts";
 let world: LaneWorld;
 let web: string;
 let browser: Browser | undefined;
+let docsQuery: Awaited<ReturnType<typeof startLane>>;
+let milestoneLead: Chat;
 const question = "Which branch should the fix start from?";
 
 async function startLane(lead: Chat, name: string) {
@@ -21,7 +23,11 @@ async function startLane(lead: Chat, name: string) {
   expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--name", name, "--message", "Read the task file."], io)).toBe(EXIT.ok);
   const query = await world.fake.liveQuery(before);
   query.init();
-  query.echo((await query.nextPrompt())!);
+  const prompt = (await query.nextPrompt())!;
+  query.echo(prompt);
+  const sessionId = query.options.sessionId ?? query.options.resume!;
+  world.fake.save(sessionId, world.root, [{ type: "user", uuid: prompt.uuid!, session_id: sessionId,
+    message: prompt.message, parent_agent_id: null, parent_tool_use_id: null }]);
   return query;
 }
 
@@ -35,6 +41,7 @@ beforeAll(async () => {
   world.webRoot = web;
   await world.setUp("lanehouse-home-browser-");
   const lead = await world.openChat("Milestone lead");
+  milestoneLead = lead;
   await world.say(lead, "Plan the batch.", "Four lanes are running.");
   await world.setLead(lead, null);
   void (await startLane(lead, "Codex lanes commit")).ask([{ question, header: "Branch", multiSelect: false,
@@ -44,7 +51,7 @@ beforeAll(async () => {
     query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: reply });
     query.result();
   }
-  await startLane(lead, "Docs for the holder");
+  docsQuery = await startLane(lead, "Docs for the holder");
   await world.say(await world.openChat("Release notes"), "Draft the notes.", "The draft is ready.");
   browser = await launchHeadlessBrowser();
   if (!browser) throw new Error("An installed headless browser is required.");
@@ -152,4 +159,97 @@ test("Answer goes straight to the question; once it is answered the lane works o
     await page.getByRole("heading", { name: "1 lane needs you", exact: true }).waitFor();
     await rows(page, "Working").filter({ hasText: "Codex lanes commit" }).waitFor();
   });
+}, 60_000);
+
+test("a user Stop puts a named lane link on the lead's Home and sidebar rows until the lane continues", async () => {
+  const context = await browser!.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  try {
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    await page.goto(await pairingLink(world.dir));
+    const name = "Docs for the holder";
+    const notice = "You stopped Docs for the holder. This chat has not been told.";
+    await page.locator("[data-home]").getByRole("link", { name: new RegExp(name, "u") }).click();
+    await stopInPage(page, docsQuery);
+    await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
+    const leadRow = page.locator("[data-home] li").filter({ has: page.getByText("Milestone lead", { exact: true }) });
+    const sidebarRow = sidebar(page).getByRole("listitem").filter({ has: page.getByRole("link", { name: "Milestone lead", exact: true }) });
+    await leadRow.getByText(notice, { exact: true }).waitFor();
+    await sidebarRow.getByText(notice, { exact: true }).waitFor();
+    expect(await page.locator('[data-home-group="needs"] li').count()).toBe(await sidebar(page).locator("[data-needs-count]").innerText().then(Number));
+
+    const folder = process.env.LANEHOUSE_LANE_TRUST_SHOTS;
+    if (folder) await mkdir(folder, { recursive: true });
+    for (const [width, height] of [[1280, 800], [390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      const link = leadRow.getByRole("link", { name, exact: true });
+      await link.waitFor();
+      expect(await sideways(page)).toBe(0);
+      if (width === 390) expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        if (folder) await page.screenshot({ path: join(folder, `stopped-lane-${width}-${colorScheme}.png`), animations: "disabled" });
+      }
+    }
+    await page.locator("[data-home]").getByRole("link", { name: "Projects", exact: true }).click();
+    const mobileLink = sidebarRow.getByRole("link", { name, exact: true });
+    await mobileLink.waitFor();
+    expect((await mobileLink.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    if (folder) for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.screenshot({ path: join(folder, `stopped-lane-sidebar-390-${colorScheme}.png`), animations: "disabled" });
+    }
+    await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
+    await leadRow.getByRole("link", { name, exact: true }).press("Enter");
+    await page.getByRole("heading", { name: new RegExp(name, "u") }).waitFor();
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    await composer.fill("Continue the work.");
+    const before = world.fake.queries.length;
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const resumed = docsQuery.closed ? await world.fake.liveQuery(before) : docsQuery;
+    if (resumed !== docsQuery) resumed.init();
+    const prompt = (await resumed.nextPrompt())!;
+    expect(prompt.message.content).toBe("Continue the work.");
+    resumed.echo(prompt);
+    await page.goto(new URL("#/", page.url()).href);
+    await leadRow.getByText(notice, { exact: true }).waitFor({ state: "hidden" });
+    resumed.result();
+  } finally {
+    await context.close();
+  }
+}, 60_000);
+
+async function stopInPage(page: Page, query: Awaited<ReturnType<typeof startLane>>) {
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  for (let attempt = 0; attempt < 50 && !query.interrupts; attempt++) await Bun.sleep(10);
+  expect(query.interrupts).toBe(1);
+  query.result(true);
+}
+
+test("the fourth stopped lane is reached through the Lanes view overflow link", async () => {
+  const context = await browser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    page.setDefaultTimeout(8_000);
+    await page.goto(await pairingLink(world.dir));
+    for (const title of ["Stop one", "Stop two", "Stop three", "Stop four"]) {
+      const query = await startLane(milestoneLead, title);
+      const row = sidebar(page).getByRole("link", { name: title, exact: true }).and(page.locator("[data-chat-row]"));
+      await row.waitFor();
+      await page.goto(new URL((await row.getAttribute("href"))!, page.url()).href);
+      await page.getByRole("heading", { name: new RegExp(title, "u") }).waitFor();
+      await stopInPage(page, query);
+    }
+    await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
+    const leadRow = page.locator("[data-home] li").filter({ has: page.getByText("Milestone lead", { exact: true }) });
+    const more = leadRow.getByRole("link", { name: "and 1 more", exact: true });
+    await more.waitFor();
+    expect(await leadRow.locator(".stopped-lanes p").count()).toBe(3);
+    expect(await leadRow.getByRole("link", { name: "Stop four", exact: true }).count()).toBe(0);
+    await more.press("Enter");
+    await page.getByRole("table", { name: "Open lanes" }).getByText("Stop four", { exact: true }).waitFor();
+  } finally {
+    await context.close();
+  }
 }, 60_000);

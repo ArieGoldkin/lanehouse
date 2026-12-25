@@ -141,7 +141,16 @@ export class LaneState {
 
   // The hearing chat heard the report of this turn. Written inside store.write.
   saveHeard(agentId: string, turnId: string) {
-    this.db.run("UPDATE agent_links SET heard_turn_id = ? WHERE agent_id = ?", [turnId, agentId]);
+    this.db.run(`UPDATE agent_links SET heard_turn_id = ?, report_line = CASE WHEN json_valid(report_line)
+      THEN json_remove(report_line, '$.userStop') ELSE report_line END WHERE agent_id = ?`, [turnId, agentId]);
+  }
+
+  // A stopped wake can restore the previous report. The Stop remains visible until that report is heard.
+  noteWakeStop(agentId: string, turnId: string | null) {
+    if (turnId) this.db.run(`UPDATE agent_links SET report_line = json_set(CASE WHEN json_valid(report_line)
+      THEN report_line ELSE json_object('line', report_line) END, '$.userStop', ?) WHERE agent_id = ?`, [turnId, agentId]);
+    else this.db.run(`UPDATE agent_links SET report_line = json_remove(report_line, '$.userStop')
+      WHERE agent_id = ? AND json_valid(report_line)`, [agentId]);
   }
 
   // Whether a Codex lane's user has typed text not yet sent. Written inside store.write.
@@ -155,17 +164,19 @@ export class LaneState {
   }
 
   // Runs in the transaction that ends the turn. Keep the previous report intact until reconciliation replaces it.
-  finishTurn(agentId: string, turnId: string, access: LaneAccess, report?: LaneReport, overlap = false) {
+  finishTurn(agentId: string, turnId: string, access: LaneAccess, report?: LaneReport,
+    { overlap, userStop }: { overlap?: boolean; userStop?: boolean } = {}) {
     const prior = this.link(agentId);
     if (!prior) return;
-    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess,
+    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, ...(userStop && { userStop: turnId }),
       finished: { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
   }
 
   // Runs inside store.write, so the browser feed carries the change.
   saveReport(agentId: string, report: LaneReport, access?: LaneAccess) {
-    const line = access ? JSON.stringify({ line: report.line, access }) : report.line;
+    const userStop = report.report === "STOPPED" && this.link(agentId)?.userStop === report.turnId ? report.turnId : undefined;
+    const line = access || userStop ? JSON.stringify({ line: report.line, access, userStop }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
       WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
   }
@@ -180,14 +191,16 @@ export type LaneLink = {
   taskFile: string | null; startedAt: string;
   reportTurnId: string | null; report: LaneReportKind | null; reportLine: string | null; resultPath: string | null;
   heardTurnId: string | null;
+  userStop?: string;
   reportAccess?: LaneAccess;
   finished?: FinishedTurn;
 };
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
-    const { line, access, finished } = JSON.parse(row.reportLine) as { line: string | null; access?: LaneAccess; finished?: FinishedTurn };
-    return { ...row, reportLine: line, reportAccess: access, finished };
+    const { line, access, finished, userStop } = JSON.parse(row.reportLine) as
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string };
+    return { ...row, reportLine: line, reportAccess: access, finished, userStop };
   } catch {
     return { ...row, reportLine: null };
   }
@@ -232,6 +245,7 @@ function laneFacts(row: FactsRow): LaneFacts {
 type LaneRowData = FactsRow & {
   id: string; sessionId: string; projectId: string; worktreeId: string; parentAgentId: string | null; title: string;
   role: string; provider: "claude" | "terminal"; startedAt: string; reportLine: string | null; resultPath: string | null;
+  userStop: string | null;
 };
 // The parent is sent while it means something to the page: a lane, open or closed, or an open chat. A closed chat
 // that was no lane (a former lead) is left out, so a page never takes it for a closed parent lane.
@@ -243,6 +257,7 @@ const ROW_SELECT = `SELECT links.agent_id AS id, agents.session_id AS sessionId,
     THEN links.parent_agent_id END AS parentAgentId,
   json_extract(sessions.body, '$.title') AS title, links.role AS role, links.provider AS provider,
   links.started_at AS startedAt, (${REPORT_LINE_SQL}) AS reportLine, links.result_path AS resultPath,
+  CASE WHEN json_valid(links.report_line) THEN json_extract(links.report_line, '$.userStop') END AS userStop,
   sessions.closed_at AS closedAt, json_extract(agents.body, '$.status.value') AS status,
   ${TURN_COLUMNS}, links.report_turn_id AS reportTurnId, links.report AS report`;
 // Lanes first, then key lookups; CROSS JOIN keeps that order.
@@ -261,10 +276,13 @@ const ROW_FROM = `FROM sessions
 function laneRow(row: LaneRowData): Lane {
   const report = currentReport(row);
   const resultPath = row.resultPath && visible(row.resultPath);
+  const state = laneState(laneFacts(row));
+  const stoppedByUser = !row.closedAt && row.outcome !== "running" && row.userStop !== null && row.userStop === row.turnId;
   return {
     id: row.id, sessionId: row.sessionId, projectId: row.projectId, worktreeId: row.worktreeId,
     ...(row.parentAgentId && { parentAgentId: row.parentAgentId }),
-    title: row.title, role: row.role, provider: row.provider, state: laneState(laneFacts(row)),
+    title: row.title, role: row.role, provider: row.provider, state,
+    ...(stoppedByUser && { stoppedByUser: true as const }),
     ...(report && { report: { kind: report.kind, word: shownWord(report.line, report.kind),
       line: visible(report.line), ...(resultPath && { resultPath }) } }),
     startedAt: row.startedAt, ...(row.closedAt && { closedAt: row.closedAt }),

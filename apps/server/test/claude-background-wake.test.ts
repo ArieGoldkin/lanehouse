@@ -348,6 +348,8 @@ test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)(
     await ready(() => report().reportLine === line && laneState(store.lanes.facts(lane.target.agentId)!) === "reported");
     if (ending !== "new STATUS") expect(report().reportTurnId).toBe(originalId);
     expect(report().heardTurnId).not.toBe(report().reportTurnId);
+    const laneRow = () => store.snapshot().rows.find((row) => row.entity === "lane" && row.value.id === lane.target.agentId)?.value;
+    if (stop) expect(laneRow()).toHaveProperty("stoppedByUser", true);
 
     lead.query.final("lead-answer", { type: "text", text: "Ready" });
     lead.query.result();
@@ -356,6 +358,7 @@ test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)(
     lead.query.echo(prompt);
     lead.query.result();
     await ready(() => report().heardTurnId === report().reportTurnId);
+    expect(laneRow()).not.toHaveProperty("stoppedByUser");
     expect(lead.view().entries.filter(({ role, text }) => role === "user" && text.includes(line))).toHaveLength(1);
   } finally { service.stop(); }
 });

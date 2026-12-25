@@ -137,7 +137,9 @@ anything, and Claude lanes commit for themselves as before. Once the commit is m
 A lane's report is also the next message of the chat that started the lane, or of the project's lead when that chat can no
 longer control the lane. An idle chat gets it at once; a working one gets it after its turn, once nothing you queued
 there is waiting. A chat that hears the report from `lane wait` or `lane read` is not sent it again. A turn with no
-STATUS line sends nothing, nor does a lane turn you stop. A lane turn that fails, or that a Lanehouse restart cuts,
+STATUS line sends nothing, nor does a lane turn you stop. Home and the sidebar show the stopped lane's link on the
+chat that would hear its report until that chat hears it, the lane works again, or the lane closes.
+A lane turn that fails, or that a Lanehouse restart cuts,
 sends its chat one message that says so and that the lane must not be restarted or resumed without you; Lanehouse
 never restarts it. A turn that ended before a restart with no known cause sends nothing. The cause is kept only while
 Lanehouse runs: if it restarts again before that chat has heard the message, the message is not sent after that restart.

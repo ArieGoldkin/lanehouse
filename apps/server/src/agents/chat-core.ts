@@ -117,6 +117,7 @@ export type Turn = {
   own?: true;
   waking?: true;
   laneReport?: true;
+  userStop?: true;
   beforeSend?: CurrentBinding;
   beforeWake?: Binding;
   // Plans-folder Write/Edit calls this turn by tool_use id, until their results arrive.
@@ -747,6 +748,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         return reject("SESSION_BUSY");
       }
       settle(true);
+      turn.userStop = true;
       return this.stopTurn(room, turn, target.force);
     } catch {
       settle(true);
@@ -1308,6 +1310,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       (turn.laneReport || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
     const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
       ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
+    const userStop = turn.userStop && outcome !== "completed" && !pending && !turn.preparingFresh;
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
       this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id,
         cause: fallback.detail ? { detail: fallback.detail } : "failed" });
@@ -1325,9 +1328,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         if (prior) this.store.conversations.restoreTurn(prior, turn.id);
         else if (!pending) this.store.conversations.finish(room.binding.agentId, turn.id, outcome,
           this.profile === "codex-chat" ? nativeStop?.turnId ?? null : turn.id);
-        if ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted)) {
+        if (prior && turn.own) this.store.lanes.noteWakeStop(room.binding.agentId, userStop ? prior.turnId : null);
+        if ((!prior && userStop) || ((!turn.own || report?.line) && (outcome === "completed" || turn.submitted))) {
           this.store.lanes.finishTurn(room.binding.agentId, turn.id, turn.settings?.mode === "bypass" ? "full" : "sandboxed",
-            report, !!turn.waking);
+            report, { overlap: turn.waking, userStop });
         }
         if (room.usage) this.store.conversations.saveUsage(room.binding.agentId, turn.id, room.usage);
         const agent = this.store.get("agent", room.binding.agentId);

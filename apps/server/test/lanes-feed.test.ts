@@ -210,6 +210,32 @@ test("a lane with a pending question is waiting_on_you in the feed", async () =>
   }
 });
 
+test("the feed marks a user Stop until the lead hears it, and never delivers it as a prompt", async () => {
+  const lead = await leadChat();
+  const { id, lane, before } = await startLane(lead, undefined, "--here", "--message", "go");
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  const reader = await feed();
+  try {
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation, turn } = await world.view(peer, lane);
+      const result = peer.command({ ...command("chat.interrupt", { ...lane, generation, turnId: turn!.id }), serverLaunchId });
+      for (let attempt = 0; attempt < 50 && !query.interrupts; attempt++) await Bun.sleep(10);
+      expect(query.interrupts).toBe(1);
+      query.result(true);
+      expect((await result).status).toBe("applied");
+    }, true);
+    await reader.next(laneUpsert(lane.agentId, "stopped"));
+    expect(laneIn(await snapshotLanes(), lane.agentId)).toMatchObject({ state: "stopped", stoppedByUser: true });
+    expect(world.fake.queries).toHaveLength(before + 1);
+    expect((await lanehouse(lead, "lane", "read", id)).code).toBe(EXIT.ok);
+    expect(laneIn(await snapshotLanes(), lane.agentId)).not.toHaveProperty("stoppedByUser");
+  } finally {
+    reader.peer.socket.close();
+  }
+});
+
 test("a closed lane stays while its worktree can be removed, with that worktree, and leaves once it is removed", async () => {
   await gitProject();
   const lead = await leadChat();
@@ -308,6 +334,7 @@ test("a BLOCKED report is a reported row, and a cancelled turn shows stopped", a
   const store = new StateStore(world.dir);
   try {
     expect(laneIn(store.snapshot().rows, cancelled.lane.agentId)).toMatchObject({ state: "stopped" });
+    expect(laneIn(store.snapshot().rows, cancelled.lane.agentId)).not.toHaveProperty("stoppedByUser");
   } finally {
     store.close();
   }

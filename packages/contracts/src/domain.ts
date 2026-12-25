@@ -99,6 +99,7 @@ export const LaneSchema = v.strictObject({
   parentAgentId: v.optional(IdSchema),
   title: LabelSchema, role: KeySchema, provider: v.picklist(["claude", "terminal"]),
   state: LaneStateSchema,
+  stoppedByUser: v.optional(v.literal(true)),
   // The report of the chat's current turn: the mapped kind, the STATUS word as the lane wrote it, and its line.
   report: v.optional(v.strictObject({
     kind: v.picklist(["DONE", "CHECKPOINT", "BLOCKED"]),
