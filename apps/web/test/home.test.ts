@@ -418,8 +418,9 @@ const agents: ChatProfile[] = [{ id: "conversation", label: "Claude chat" }, { i
 
 test.each([["New Claude Code chat", { profile: "conversation", title: "Claude chat" }], ["New Codex chat", { profile: "codex-chat", title: "Codex chat" }]] as const)(
   "the palette's %s starts at once in the current project, as + does", async (label, sent) => {
-    for (const mode of ["bypass", "plan"] as const) {
-      if (mode !== "bypass") browser.localStorage.setItem(`lanehouse.chats.mode.${root}`, mode);
+    // A saved Plan from an earlier version is no default: the chat starts in Full access.
+    for (const [saved, mode] of [[undefined, "bypass"], ["auto", "auto"], ["plan", "bypass"]] as const) {
+      if (saved) browser.localStorage.setItem(`lanehouse.chats.mode.${root}`, saved);
       const plain = chat("Plain", "ready");
       const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: plain.id, requestId: plain.id, result: { sessionId: plain.id } }));
       const host = await open("#/project/" + projectId, [plain], (runtime) => {
