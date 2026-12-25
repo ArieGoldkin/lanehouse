@@ -1184,8 +1184,7 @@ test("reopening and paging a split turn shows every recorded input decision once
   const watch = { ...target, watchId: "split-input-history" };
   const history = await until(() => reopened.view(watch), (shown) => shown.state === "ready");
   const ids = history.entries.map(({ id }) => id);
-  expect(ids).toContain(saved[1]);
-  expect(ids).not.toContain(saved[0]);
+  expect(ids.filter((id) => saved.includes(id))).toEqual(saved.slice(1));
   for (let before = history.history?.before, page = 0; before && page < 4; page++) {
     const older = await reopened.historyPage({ ...watch, before });
     expect(older?.gap).toBe(false);
