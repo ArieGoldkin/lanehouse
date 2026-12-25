@@ -145,6 +145,21 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     }
     return complete(turnId, "Oversized reply " + payload, saved);
   }
+  if (text === "hang with retry") {
+    send({ method: "error", params: { threadId, turnId: "older-turn", willRetry: true,
+      error: { message: "Unrelated", codexErrorInfo: "serverOverloaded" } } });
+    send({ method: "error", params: { threadId, turnId, willRetry: true,
+      error: { message: "Provider details", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } });
+    send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default",
+      rateLimitReachedType: "rate_limit_reached", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1980000000 } } } });
+    send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default", primary: null } } });
+  }
+  if (text === "compact context") {
+    const item = { type: "contextCompaction", id: "compact-item" };
+    send({ method: "item/started", params: { threadId, turnId, item } });
+    send({ method: "item/completed", params: { threadId, turnId, item } });
+    saved.items.push({ turnId, item });
+  }
   // "usage": the thread's token counts, as Codex sends them: `last` is what the context holds now, `total` adds up every
   // request. "usage unknown": a model whose window Codex does not know. "usage late": an earlier turn's event.
   // "usage foreign": another thread's.

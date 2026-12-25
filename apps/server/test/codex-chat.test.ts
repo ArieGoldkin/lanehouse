@@ -75,6 +75,44 @@ test("a message runs a Codex turn: the reply shows, the turn completes, and the 
   expect((await chats.lastReply(target))?.text).toBe("Reply to hello\nSTATUS: DONE ok");
 });
 
+test("Codex publishes structured retry and quota notices without inventing a retry time or count", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "waiting" });
+  const { generation } = await until(view, (shown) => shown.state === "ready");
+  const accepted = store.write(() => chats.reserve({ ...target, generation, text: "hang with retry", effort: "default" }, crypto.randomUUID()));
+  accepted.dispatch?.();
+  const waiting = await until(view, (shown) => !!shown.retry && !!shown.usageLimit);
+  expect(waiting.retry).toEqual({ reason: "connection", key: expect.any(String), turnId: waiting.turn!.id });
+  expect(waiting.usageLimit).toEqual({ kind: "five_hour", resetsAtMs: 1980000000000 });
+  expect(waiting.status.value).toBe("working");
+  expect(waiting.entries.some(({ text }) => text.includes("Provider details"))).toBe(false);
+  expect((await chats.interrupt({ ...target, generation, turnId: waiting.turn!.id })).status).toBe("applied");
+  const stopped = await until(view, (shown) => shown.turn?.outcome === "cancelled");
+  expect(stopped.retry).toBeUndefined();
+  expect(stopped.usageLimit).toEqual(waiting.usageLimit);
+});
+
+test("Codex renders one completed compaction with the same identity in cold history", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "waiting" });
+  const { generation } = await until(view, (shown) => shown.state === "ready");
+  store.write(() => chats.reserve({ ...target, generation, text: "compact context", effort: "default" }, crypto.randomUUID())).dispatch?.();
+  const completed = await until(view, (shown) => shown.turn?.outcome === "completed");
+  expect(completed.entries.map(({ text }) => text)).toEqual([
+    "compact context", "Conversation compacted", "Reply to compact context\nSTATUS: DONE ok",
+  ]);
+  const marker = completed.entries.find(({ compaction }) => !!compaction);
+  expect(marker).toMatchObject({ id: "compact:compact-item", compaction: {} });
+  await chats.close();
+  const cold = driver();
+  const reloaded = await until(() => cold.view({ ...target, watchId: "cold" }), (shown) => shown.state === "ready");
+  expect(reloaded.entries.filter(({ compaction }) => !!compaction)).toEqual([
+    expect.objectContaining({ id: marker!.id, compaction: {} }),
+  ]);
+});
+
 test("a Codex chat moves to the top of the inbox when its turn ends, with the turn's time", async () => {
   // A first message names an untitled chat, which also writes updatedAt.
   const { target, driver } = await chat(undefined, "Older");

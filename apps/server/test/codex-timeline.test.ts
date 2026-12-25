@@ -114,7 +114,11 @@ test("user messages show only in a replay; reroutes, errors and compaction are n
   codex.item({ type: "contextCompaction", id: "c1", completedAtMs: 9 }, "t1");
   expect(timeline.rows.filter((row) => row.role === "notice").map((row) => row.text)).toEqual([
     "This turn ran on gpt-b instead of gpt-a.", "Codex reported an error: stream closed",
-    "Codex compacted the conversation's context.",
+    "Conversation compacted",
+  ]);
+  codex.item({ type: "contextCompaction", id: "c1", completedAtMs: 9 }, "t1", true);
+  expect(timeline.rows.filter(({ compaction }) => compaction)).toEqual([
+    expect.objectContaining({ id: "compact:c1", compaction: {} }),
   ]);
 });
 
