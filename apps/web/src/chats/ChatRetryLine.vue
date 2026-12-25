@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { RefreshCw } from "lucide-vue-next";
 import type { ChatRetry } from "@lanehouse/contracts";
 
@@ -33,13 +33,17 @@ watch(() => [props.retry?.retryAtMs, props.limitResetAt], ([at], _, onCleanup) =
   }, 250);
   onCleanup(() => clearInterval(timer));
 }, { immediate: true });
-watch(() => props.retry?.key, (key) => {
+function announce(key: string | undefined) {
   announcement.value = key ? { id: key, text: [reason.value, "Trying again.", count.value].filter(Boolean).join(" ") } : undefined;
-}, { flush: "post" });
+}
+let firstAnnouncement = 0;
+onMounted(() => { firstAnnouncement = requestAnimationFrame(() => announce(props.retry?.key)); });
+onUnmounted(() => cancelAnimationFrame(firstAnnouncement));
+watch(() => props.retry?.key, announce, { flush: "post" });
 </script>
 
 <template>
-  <li :class="{ 'retry-inactive': !retry }">
+  <li>
     <span class="sr-only" aria-live="polite" aria-atomic="true" data-retry-announcement>
       <span v-if="announcement" :key="announcement.id">{{ announcement.text }}</span>
     </span>
@@ -57,7 +61,6 @@ watch(() => props.retry?.key, (key) => {
   margin: 0;
   color: var(--amber); font-size: var(--chats-text-small);
 }
-.retry-inactive { display: contents; }
 .chat-retry-line > svg { flex: none; }
 .chat-retry-count { font-variant-numeric: tabular-nums; }
 </style>

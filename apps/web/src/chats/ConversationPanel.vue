@@ -1211,7 +1211,7 @@ const commandStatus = computed(() => {
             <p v-else class="conversation-banner" role="status">{{ row.entry.text }}</p>
           </template>
         </li>
-        <ChatRetryLine :retry="view?.retry" :codex="codex" :limit-reset-at="view?.usageLimit?.resetsAtMs" />
+        <ChatRetryLine v-if="view?.retry" :retry="view.retry" :codex="codex" :limit-reset-at="view.usageLimit?.resetsAtMs" />
       </ol>
       <!-- The lead room's Start a lane cards. -->
       <div v-if="$slots.cards" class="conversation-cards"><slot name="cards" /></div>
