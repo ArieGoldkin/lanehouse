@@ -90,7 +90,7 @@ test("a lane passes its managed Full access to a child lane", async () => {
   });
 });
 
-test.each(["acceptEdits", "default"] as const)("a lane restores Plan up to its lead's current %s mode", async (leadMode) => {
+test.each(["acceptEdits", "default", "plan"] as const)("a lane restores Plan up to its lead's current %s mode", async (leadMode) => {
   const lead = await leadChat();
   const pick = (chat: Chat, mode: "acceptEdits" | "default" | "plan") => world.wire(async (peer, serverLaunchId) => {
     const ready = await world.view(peer, chat);
@@ -112,10 +112,15 @@ test.each(["acceptEdits", "default"] as const)("a lane restores Plan up to its l
     const pending = await world.view(peer, lane);
     const request = pending.approvals![0]!;
     await pick(lead, leadMode);
+    const restored = leadMode === "plan" ? "default" : leadMode;
+    const preview = leadMode === "acceptEdits" ? pending : await peer.find((item): item is typeof pending =>
+      !(item instanceof Uint8Array) && item.type === "chat.view" && item.watchId === pending.watchId &&
+      item.revision > pending.revision && item.settings?.mode === restored);
     expect(await peer.command({ ...command("approval.decide", { ...lane, generation: pending.generation, requestId: request.id,
       revision: request.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ status: "applied" });
-    expect(await approval).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: leadMode }] });
-    expect((await world.view(peer, lane)).settings?.mode).toBe(leadMode);
+    expect(await approval).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: restored }] });
+    expect(preview.settings?.mode).toBe(restored);
+    expect((await world.view(peer, lane)).settings?.mode).toBe(restored);
     query.result();
   }, true);
 });

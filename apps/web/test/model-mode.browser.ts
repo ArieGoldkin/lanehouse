@@ -303,6 +303,8 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
   const feedback = card.getByRole("textbox", { name: "Feedback for Keep planning (optional)", exact: true });
   await card.getByRole("heading", { name: "Update the theme menu", exact: true }).waitFor();
   await approve.and(page.locator(":enabled")).waitFor();
+  const askMode = page.getByRole("button", { name: "Model and mode: Fable 5.2 · Ask permissions" });
+  await askMode.waitFor();
   const reason = "Check focus return before changing styles.";
   await feedback.fill(reason);
   for (const theme of themes) {
@@ -317,6 +319,11 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
       await page.screenshot({ path: join(output, `plan-${width}-${theme}.png`), animations: "disabled" });
     }
   }
+  await askMode.click();
+  const menu = page.getByRole("menu", { name: "Model and mode" });
+  await menu.getByRole("menuitemradio", { name: /^Accept edits/ }).click();
+  await page.getByRole("button", { name: "Model and mode: Fable 5.2 · Accept edits" }).and(page.locator(":enabled")).waitFor();
+  await page.keyboard.press("Escape");
   await keepPlanning.click();
   expect(await response).toMatchObject({ behavior: "deny", message: `The user declined this tool call. ${reason}` });
   await card.waitFor({ state: "hidden" });
@@ -324,6 +331,7 @@ async function reviewPlans(page: Page, query: FakeQuery, output: string) {
 
   const revised = proposePlan(query, "revised_plan", "## Revised theme menu plan\n\nCheck focus return first.");
   await card.getByRole("heading", { name: "Revised theme menu plan", exact: true }).waitFor();
+  await askMode.waitFor();
   expect(await feedback.inputValue()).toBe("");
   await page.reload();
   await waitForLive(page);

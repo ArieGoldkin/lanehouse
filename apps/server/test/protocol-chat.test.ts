@@ -737,6 +737,46 @@ test("effort: Default with background work running refuses the send and keeps th
   expect(fake.queries).toHaveLength(2);
 });
 
+test("a restart held by the background handoff explains the paused queue", async () => {
+  const { peer, target, ready, welcome, configure, send } = await effortChat();
+  await configure({ effort: "high" });
+  expect((await peer.command(await send("Start a task"))).status).toBe("accepted");
+  const query = await nextQuery(0);
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  query.emit({ type: "system", subtype: "task_started", task_id: "check", is_backgrounded: true });
+  expect((await peer.command({ ...command("chat.queue", { ...target, generation: ready.generation, text: "Continue", effort: "default",
+    approvals: true }), serverLaunchId: welcome.serverLaunchId })).status).toBe("applied");
+  query.emit({ type: "system", subtype: "task_notification", task_id: "check", status: "completed" });
+  query.result();
+  const paused = await view(peer, (frame) => !!frame.queue?.paused);
+  expect(paused.queue?.items.map(({ preview }) => preview)).toEqual(["Continue"]);
+  expect(paused.entries.filter(({ role, text }) => role === "notice" && text?.startsWith("Queue paused while a background reply"))).toHaveLength(1);
+  expect(query.closed).toBe(false);
+});
+
+test("picking Full access during the background handoff keeps the process", async () => {
+  const { target, turn } = await effortChat();
+  const query = await turn("Start a task", () => nextQuery(0), (child) => {
+    child.emit({ type: "system", subtype: "task_started", task_id: "check", is_backgrounded: true });
+  });
+  const page = await WireClient.page(launch);
+  peers.add(page);
+  const welcome = await page.open();
+  await page.snapshot();
+  const ready = await watch(page, target);
+  query.emit({ type: "system", subtype: "task_notification", task_id: "check", status: "completed" });
+  await tick();
+  const pick = () => page.command({ ...command("chat.configure", { ...target, generation: ready.generation, mode: "bypass" }),
+    serverLaunchId: welcome.serverLaunchId });
+  expect(await pick()).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  expect(query.closed).toBe(false);
+  clock.advanceWithoutTimers(1_000);
+  expect(await pick()).toMatchObject({ status: "applied" });
+  expect(query.closed).toBe(true);
+});
+
 test("effort: a refused level fails the turn, keeps the draft and the CLI", async () => {
   const { peer, configure, turn, send } = await effortChat();
   const query = await turn("First", () => nextQuery(0));

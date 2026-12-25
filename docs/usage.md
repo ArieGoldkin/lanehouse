@@ -248,7 +248,8 @@ when it reports DONE.
 Workspace-write turns use Codex's standard writable locations and disabled network access because the turn protocol requires both settings.
 
 This browser remembers your last chat mode per project, excluding **Plan**. Approving a plan returns the chat to its
-earlier mode, or Ask permissions when no earlier mode can be used. **New lane** opens in Full access. An agent-started lane
+earlier mode, or Ask permissions when no earlier mode can be used. During review, the menu shows the mode approval would
+use. **New lane** opens in Full access. An agent-started lane
 inherits the starter's mode. A lead's draft shows its inherited mode and lets you choose a different one before
 starting it.
 
