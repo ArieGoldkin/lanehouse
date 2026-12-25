@@ -1451,6 +1451,17 @@ const commandStatus = computed(() => {
 }
 .conversation-composer:focus-within { border-color: var(--compose-focus); }
 .conversation-question { margin-block: 0 var(--chats-space-4); }
+.conversation-question:is(.question-deck, .approval-card) {
+  flex: 0 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+}
+.conversation > .queue-strip {
+  /* Keep the card readable as the composer grows. The queue gives up space first. */
+  flex-shrink: 100;
+  min-height: 60px;
+  overflow-y: auto;
+}
 .conversation-activity-row {
   display: flex;
   align-items: center;
