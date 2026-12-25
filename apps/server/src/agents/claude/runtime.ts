@@ -794,10 +794,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (pending.to === "bypass") return effective && effective !== "bypass" ? effective : pending.from;
       if ((effective ?? pending.from) === "bypass") return pending.to;
     }
-    if (atLaneStart && effective) {
+    const managedFullAccess = !pending && usesManagedFullAccess(room);
+    if (effective && (atLaneStart || managedFullAccess)) {
       const agent = this.store.get("agent", agentId);
       const saved = (agent && this.store.get("session", agent.sessionId)?.chatSettings?.mode) ?? "default";
-      return MODE_ACCESS[saved] < MODE_ACCESS[effective] ? saved : effective;
+      const inherited = managedFullAccess ? "bypass" : effective;
+      return MODE_ACCESS[saved] < MODE_ACCESS[inherited] ? saved : inherited;
     }
     if (!mode && runtime?.fullAccessMode === "auto") {
       const agent = this.store.get("agent", agentId);
@@ -811,7 +813,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const room = this.rooms.get(agentId);
     if (room?.modeChange) return false;
     const runtime = room?.runtime;
-    return !runtime || (!runtime.closing && runtime.fullAccess && runtime.permissionMode === "bypassPermissions");
+    return !runtime || (!runtime.closing && runtime.fullAccess &&
+      (runtime.permissionMode === "bypassPermissions" || usesManagedFullAccess(room)));
   }
 
   protected reserveFresh(room: Room, target: Send, cwd: string, turn: Turn, intent: string) {
@@ -2333,6 +2336,13 @@ function fullAccessReview(value: unknown): ChatView["accessReview"] {
     return source.source === "policySettings" && disabled(source.settings);
   })) return "policy";
   return disabled(effective) ? "settings" : undefined;
+}
+
+// A managed policy can require Auto as the confirmed implementation of Full access.
+function usesManagedFullAccess(room: Room | undefined) {
+  const runtime = room?.runtime;
+  return room?.accessReview === "policy" && !!runtime?.fullAccess && !runtime.closing &&
+    runtime.fullAccessMode === "auto" && runtime.permissionMode === "auto";
 }
 
 function liveMode(runtime: Runtime): ChatSettings["mode"] | null {

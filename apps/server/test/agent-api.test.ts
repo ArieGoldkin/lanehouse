@@ -7,7 +7,7 @@ import { PROTOCOL_VERSION } from "../../../packages/contracts/src/wire.ts";
 import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { writeLaunchState } from "../src/state.ts";
-import { LaneWorld } from "./lane-fixture.ts";
+import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command } from "./wire-client.ts";
 
 let world: LaneWorld;
@@ -76,6 +76,85 @@ test("switching a page chat to Full access invalidates the old bearer in the sam
   const newFile = second.options.env!.LANEHOUSE_AGENT_TOKEN_FILE!;
   expect(newFile).toBe(oldFile);
   expect((await post({ verb: "role" }, `Bearer ${await readFile(newFile, "utf8")}`)).status).toBe(200);
+});
+
+async function startFullAccessLead(source: "policySettings" | "userSettings" | undefined) {
+  if (source) {
+    const settings = { permissions: { disableBypassPermissionsMode: "disable" } };
+    world.fake.onQuery = (query) => {
+      query.getSettings = async () => ({ effective: settings, sources: [{ source, settings }] });
+    };
+  }
+  const lead = await world.openChat("Lead");
+  const setMode = (mode: "bypass" | "acceptEdits") => world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    return peer.command({ ...command("chat.configure", { ...lead, generation, mode }), serverLaunchId });
+  }, true);
+  expect(await setMode("bypass")).toMatchObject({ status: "applied" });
+  const query = await world.say(lead, "Ready");
+  expect(query.modeChanges).toEqual([source ? "auto" : "bypassPermissions"]);
+  await world.setLead(lead, null);
+  return { lead, query, setMode };
+}
+
+async function expectInheritedMode(lead: Chat, mode: string | null) {
+  const io = world.io(lead);
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "Lane work"], io))
+    .toBe(mode === null ? EXIT.error : EXIT.ok);
+  await world.wire(async (_peer, _launchId, rows) => {
+    const lanes = rows.filter((row) => row.entity === "lane");
+    expect(lanes).toHaveLength(mode === null ? 0 : 1);
+    if (mode !== null) {
+      expect(rows.find((row) => row.entity === "session" && row.value.id === lanes[0]!.value.sessionId))
+        .toMatchObject({ value: { chatSettings: { mode } } });
+    }
+  });
+}
+
+test.each([
+  ["saved lower under managed policy", "policySettings", "acceptEdits", "auto", "acceptEdits"],
+  ["ordinary reported Auto", undefined, "bypass", "auto", "auto"],
+  ["Auto from local settings", "userSettings", "bypass", "auto", "auto"],
+  ["reported Plan under managed policy", "policySettings", "bypass", "plan", "plan"],
+  ["unknown mode under managed policy", "policySettings", "bypass", "dontAsk", null],
+] as const)("managed lane inheritance stays bounded for %s", async (_label, source, saved, reported, inherited) => {
+  const { lead, query } = await startFullAccessLead(source);
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, watchId } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.send", { ...lead, generation, text: "Work", effort: "default" }), serverLaunchId }))
+      .toMatchObject({ status: "accepted" });
+    query.echo((await query.nextPrompt())!);
+    if (saved !== "bypass") {
+      using db = new Database(join(world.dir, "lanehouse.sqlite"));
+      expect(db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings.mode', ?) WHERE id = ?", [saved, lead.sessionId]).changes)
+        .toBe(1);
+    }
+    query.emit({ type: "system", subtype: "status", status: null, permissionMode: reported });
+    query.final("reported-mode", { type: "text", text: "Working in the reported mode" });
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === watchId && frame.turn?.outcome === "running" && frame.entries.some(({ text }) => text === "Working in the reported mode"));
+  });
+  await expectInheritedMode(lead, inherited);
+});
+
+test("managed lane inheritance keeps the old mode until Full access is confirmed", async () => {
+  const { lead, query, setMode } = await startFullAccessLead("policySettings");
+  expect(await setMode("acceptEdits")).toMatchObject({ status: "applied" });
+  const applying = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<{ mode: "auto" }>();
+  query.setPermissionMode = async (mode) => {
+    expect(mode).toBe("auto");
+    applying.resolve();
+    return confirmed.promise;
+  };
+  const widening = setMode("bypass");
+  try {
+    await applying.promise;
+    await expectInheritedMode(lead, "acceptEdits");
+  } finally {
+    confirmed.resolve({ mode: "auto" });
+    expect(await widening).toMatchObject({ status: "applied" });
+  }
 });
 
 test.each([["chosen before the wake", true], ["reported by the wake", false]] as const)("a lead's own wake starts a lane in Plan %s", async (_label, chosen) => {

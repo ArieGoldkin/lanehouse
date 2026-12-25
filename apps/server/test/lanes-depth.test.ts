@@ -67,6 +67,29 @@ test("acceptance: a lane starts a lane; the feed names its parent; that child ge
   expect(await lanes()).toHaveLength(2);
 });
 
+test("a lane passes its managed Full access to a child lane", async () => {
+  const settings = { permissions: { disableBypassPermissionsMode: "disable" } };
+  world.fake.onQuery = (query) => {
+    query.getSettings = async () => ({ effective: settings, sources: [{ source: "policySettings", settings }] });
+  };
+  const lead = await leadChat();
+  const before = world.fake.queries.length;
+  // Select Full access in the page so this test exercises the child's inheritance on its own.
+  const opened = await world.wire((peer, serverLaunchId) => peer.command({ ...command("lane.start", {
+    leadSessionId: lead.sessionId, role: "build", agent: "claude", worktree: "here", task: "Parent work", mode: "bypass",
+  }), serverLaunchId }), true);
+  expect(opened).toMatchObject({ status: "applied" });
+  const row = (await lanes()).find(({ sessionId }) => sessionId === opened.result?.sessionId)!;
+  const parent = { agentId: row.id, sessionId: row.sessionId };
+  expect((await world.reply(parent, "Ready", before)).modeChanges).toEqual(["auto"]);
+  expect((await lanehouse(lead, "lane", "wait", parent.agentId)).code).toBe(EXIT.ok);
+  const child = await startLane(parent, "Child work");
+  expect((await lanes()).find(({ id }) => id === child.lane.agentId)?.parentAgentId).toBe(parent.agentId);
+  await world.wire(async (peer) => {
+    expect(await world.view(peer, child.lane)).toMatchObject({ settings: { mode: "bypass" }, accessReview: "policy" });
+  });
+});
+
 test("a child in Ask can wake its Full access parent with a report", async () => {
   const lead = await leadChat();
   const parent = await startLane(lead);
