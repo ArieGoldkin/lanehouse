@@ -90,6 +90,36 @@ test("a lane passes its managed Full access to a child lane", async () => {
   });
 });
 
+test.each(["acceptEdits", "default"] as const)("a lane restores Plan up to its lead's current %s mode", async (leadMode) => {
+  const lead = await leadChat();
+  const pick = (chat: Chat, mode: "acceptEdits" | "default" | "plan") => world.wire(async (peer, serverLaunchId) => {
+    const ready = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation: ready.generation, mode }), serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+  }, true);
+  await pick(lead, "acceptEdits");
+  const { lane } = await startLane(lead);
+  const query = world.queries.get(lane.agentId)!;
+  await pick(lane, "plan");
+  await world.wire(async (peer, serverLaunchId) => {
+    const ready = await world.view(peer, lane);
+    expect(await peer.command({ ...command("chat.send", { ...lane, generation: ready.generation, text: "Plan", effort: "default", approvals: true }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+    query.echo((await query.nextPrompt())!);
+    const approval = query.options.canUseTool!("ExitPlanMode", { plan: "# Plan" }, {
+      signal: new AbortController().signal, toolUseID: "toolu_lane_plan", requestId: crypto.randomUUID(),
+    });
+    const pending = await world.view(peer, lane);
+    const request = pending.approvals![0]!;
+    await pick(lead, leadMode);
+    expect(await peer.command({ ...command("approval.decide", { ...lane, generation: pending.generation, requestId: request.id,
+      revision: request.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ status: "applied" });
+    expect(await approval).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: leadMode }] });
+    expect((await world.view(peer, lane)).settings?.mode).toBe(leadMode);
+    query.result();
+  }, true);
+});
+
 test("a child in Ask can wake its Full access parent with a report", async () => {
   const lead = await leadChat();
   const parent = await startLane(lead);

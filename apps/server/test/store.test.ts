@@ -178,6 +178,19 @@ test("putting a lane row says a lane is derived, never stored", () => {
   }
 });
 
+test("a chat's private return mode survives session updates and stays out of the feed", () => {
+  const opened = store = new StateStore(dir);
+  opened.write(() => initialRows.forEach((row) => opened.put(row)));
+  const session = opened.get("session", sessionId)!;
+  opened.write(() => opened.put({ entity: "session", value: { ...session, chatSettings: { mode: "plan" } } }, { mode: "auto" }));
+  const planned = opened.get("session", sessionId)!;
+  opened.write(() => opened.put({ entity: "session", value: { ...planned, title: "Planning" } }));
+  expect(opened.planReturn(sessionId)).toEqual({ mode: "auto" });
+  expect(JSON.stringify([planned, opened.snapshot(), opened.changes(0, 20)])).not.toContain("planReturn");
+  opened.write(() => opened.put({ entity: "session", value: { ...planned, chatSettings: { mode: "auto" } } }));
+  expect(opened.planReturn(sessionId)).toBeUndefined();
+});
+
 test("opening a version-one database adds counters while preserving existing audit rows", () => {
   const path = join(dir, "lanehouse.sqlite");
   createHistoricalDatabase(path, 1);

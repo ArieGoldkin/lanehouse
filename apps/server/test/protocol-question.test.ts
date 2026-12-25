@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { PermissionResult, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { CHAT_APPROVAL_FILE_BYTES, CONTROL_FRAME_BYTES } from "../../../packages/contracts/src/index.ts";
-import type { ChatQuestionReply, ServerMessage } from "../../../packages/contracts/src/index.ts";
+import type { ChatPermissionMode, ChatQuestionReply, ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { approvalForBudget, approvalReview, approvalRow } from "../src/agents/claude/approvals.ts";
 import { CATALOG_DISCOVERY_MS } from "../src/agents/claude/command-catalog.ts";
 import { ClaudeCompatibility } from "../src/agents/claude/compatibility.ts";
@@ -101,7 +101,7 @@ async function nextQuery(index = 0) {
   return fake.queries[index]!;
 }
 
-async function beginSend(approvals?: true, mode?: "plan", status: "accepted" | "rejected" = "accepted") {
+async function beginSend(approvals?: true, mode?: ChatPermissionMode, status: "accepted" | "rejected" = "accepted") {
   const { peer, welcome } = await connect();
   const ack = await peer.command(command("session.open", { projectRoot: root, profile: welcome.chatProfiles![0]!.id }));
   const target = { agentId: ack.result!.agentId!, sessionId: ack.result!.sessionId! };
@@ -117,7 +117,7 @@ async function beginSend(approvals?: true, mode?: "plan", status: "accepted" | "
 
 // One chat with a turn in flight: the prompt is echoed, so delivery is confirmed.
 async function running({ capabilities, index = 0, approvals, mode }: {
-  capabilities?: string[]; index?: number; approvals?: true; mode?: "plan";
+  capabilities?: string[]; index?: number; approvals?: true; mode?: ChatPermissionMode;
 } = {}) {
   const chat = await beginSend(approvals, mode);
   const query = await nextQuery(index);
@@ -1025,7 +1025,7 @@ test("ambiguous sandbox network requests cannot be allowed", () => {
   }
 });
 
-function decide(chat: Awaited<ReturnType<typeof beginSend>>, frame: View, request: NonNullable<View["approvals"]>[number],
+function decide(chat: Pick<Awaited<ReturnType<typeof beginSend>>, "target" | "welcome">, frame: View, request: NonNullable<View["approvals"]>[number],
   decision: "allow_once" | "deny", change: { generation?: string; revision?: number; reason?: string } = {}) {
   return { ...command("approval.decide", {
     ...chat.target, generation: frame.generation, requestId: request.id, revision: request.revision, decision, ...change,
@@ -1072,6 +1072,153 @@ test("pages a proposed plan and approves in Ask permissions", async () => {
     serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "accepted" });
   expect((await query.nextPrompt())?.message.content).toBe("Continue");
   expect(query.modeChanges.at(-1)).toBe("default");
+});
+
+async function planAfterMode(mode: Exclude<ChatPermissionMode, "plan">, selfEntered = false) {
+  fake.onProbe = (query) => {
+    query.initializationResult = async () => ({ commands: [], agents: [], output_style: "", available_output_styles: [], account: {},
+      models: [{ value: "default", resolvedModel: "model", displayName: "Model", description: "", supportsAutoMode: true }] });
+  };
+  const peer = await WireClient.page(launch);
+  peers.add(peer);
+  const welcome = await peer.open();
+  await peer.snapshot();
+  const opened = await peer.command(command("session.open", { projectRoot: root, profile: welcome.chatProfiles![0]!.id }));
+  const target = { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+  const ready = await watch(peer, target);
+  const chat = { peer, welcome, target, ready };
+  if (mode === "auto") await view(peer, (frame) => !!frame.availableModels?.some(({ supportsAutoMode }) => supportsAutoMode));
+  expect(await pickMode(chat, mode)).toMatchObject({ status: "applied" });
+  if (!selfEntered) expect(await pickMode(chat, "plan")).toMatchObject({ status: "applied" });
+  const query = await sendPlan(chat, 0);
+  return { ...chat, query };
+}
+
+function pickMode({ peer, target, ready, welcome }: Pick<Awaited<ReturnType<typeof beginSend>>, "peer" | "target" | "ready" | "welcome">,
+  mode: ChatPermissionMode) {
+  return peer.command({ ...command("chat.configure", { ...target, generation: ready.generation, mode }), serverLaunchId: welcome.serverLaunchId });
+}
+
+async function sendPlan({ peer, target, ready, welcome }: Parameters<typeof pickMode>[0], index: number) {
+  const send = { ...command("chat.send", { ...target, generation: ready.generation, text: "Make a plan", effort: "default", approvals: true }),
+    serverLaunchId: welcome.serverLaunchId };
+  expect(await peer.command(send)).toMatchObject({ status: "accepted" });
+  const query = await nextQuery(index);
+  const prompt = (await query.nextPrompt())!;
+  query.init();
+  query.echo(prompt);
+  expect(await settle(peer, send.commandId)).toMatchObject({ status: "applied" });
+  return query;
+}
+
+test.each([
+  ["bypass", "bypassPermissions"], ["auto", "auto"], ["acceptEdits", "acceptEdits"], ["default", "default"],
+] as const)("approving Plan restores the selected %s mode", async (mode, permission) => {
+  const chat = await planAfterMode(mode);
+  const callback = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once")))
+    .toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ type: "setMode", mode: permission, destination: "session" }] });
+  await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === mode);
+});
+
+test.each(["before", "after"] as const)("provider-entered Plan reported %s review admission survives a server restart", async (order) => {
+  const chat = await planAfterMode("acceptEdits", true);
+  const enterPlan = () => {
+    chat.query.emit({ type: "system", subtype: "status", status: null, permissionMode: "default" });
+    chat.query.emit({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+  };
+  if (order === "before") {
+    enterPlan();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  const original = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  await approvalPending(chat.peer);
+  if (order === "after") enterPlan();
+  await view(chat.peer, (frame) => !!frame.approvals?.length && frame.settings?.mode === "plan");
+  fake.save(chat.query.options.sessionId!, root, []);
+  await launch.stop();
+  expect(await original.answer).toMatchObject({ behavior: "deny" });
+  await start();
+
+  const { peer, welcome } = await connect();
+  const ready = await watch(peer, chat.target);
+  expect(ready.settings?.mode).toBe("plan");
+  const reopened = { peer, welcome, ready, target: chat.target };
+  const query = await sendPlan(reopened, 1);
+  expect(query.options.permissionMode).toBe("plan");
+  const callback = approveTool(query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(peer);
+  expect(await peer.command(decide(reopened, frame, request, "allow_once")))
+    .toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: "acceptEdits" }] });
+});
+
+test("a mode picked during plan review wins without changing the running mode before approval", async () => {
+  const chat = await planAfterMode("acceptEdits");
+  const callback = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(await pickMode(chat, "auto")).toMatchObject({ status: "applied" });
+  expect(chat.query.modeChanges).toEqual([]);
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once")))
+    .toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: "auto" }] });
+  await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === "auto");
+});
+
+test("a Full access pick for a Plan process without bypass capability approves in Ask permissions", async () => {
+  const chat = await planAfterMode("acceptEdits");
+  const callback = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(chat.peer);
+  expect(await pickMode(chat, "bypass")).toMatchObject({ status: "applied" });
+  await view(chat.peer, (item) => item.settings?.mode === "bypass");
+  expect(await chat.peer.command(decide(chat, frame, request, "allow_once"))).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: "default" }] });
+  const done = await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === "default");
+  expect(done.entries.filter(({ text }) => text.includes("earlier mode could not be set"))).toHaveLength(1);
+  expect(chat.query.closed).toBe(false);
+});
+
+test.each(["policy", "refused", "settings timeout", "mode timeout"] as const)("Full access after Plan uses current settings with %s", async (kind) => {
+  const chat = await planAfterMode("bypass");
+  const checked = Promise.withResolvers<void>();
+  const lateMode = Promise.withResolvers<{ mode: "bypassPermissions" }>();
+  const applyMode = chat.query.setPermissionMode;
+  chat.query.getSettings = async () => {
+    if (kind === "settings timeout") {
+      checked.resolve();
+      return new Promise(() => {});
+    }
+    const settings = { permissions: { disableBypassPermissionsMode: "disable" } };
+    return kind === "policy" ? { effective: settings, sources: [{ source: "policySettings", settings }] } : { effective: {}, sources: [] };
+  };
+  if (kind === "refused") chat.query.setPermissionMode = async () => ({ mode: "plan" });
+  if (kind === "mode timeout") chat.query.setPermissionMode = (mode) => {
+    if (mode !== "bypassPermissions") return applyMode(mode);
+    checked.resolve();
+    return lateMode.promise;
+  };
+  const callback = approveTool(chat.query, "ExitPlanMode", { plan: "# Proposed plan" });
+  const { frame, request } = await approvalPending(chat.peer);
+  const approval = chat.peer.command(decide(chat, frame, request, "allow_once"));
+  if (kind.endsWith("timeout")) {
+    await Promise.race([checked.promise, approval]);
+    clock.advance(10_000);
+  }
+  expect(await approval).toMatchObject({ status: "applied" });
+  expect(await callback.answer).toMatchObject({ behavior: "allow", updatedPermissions: [{ mode: kind === "policy" ? "auto" : "default" }] });
+  if (kind === "policy") expect(chat.query.modeChanges).toEqual(["auto"]);
+  const done = await view(chat.peer, (item) => !item.activeRequestId && item.settings?.mode === (kind === "policy" ? "bypass" : "default"));
+  if (kind !== "policy") expect(done.entries.filter(({ text }) => text.includes("earlier mode could not be set"))).toHaveLength(1);
+  if (kind === "mode timeout") {
+    expect(chat.query.modeChanges).toEqual(["default"]);
+    lateMode.resolve({ mode: "bypassPermissions" });
+    chat.query.final("continued", { type: "text", text: "Plan implementation continues" });
+    chat.query.result();
+    await view(chat.peer, (frame) => frame.turn?.outcome === "completed" && frame.settings?.mode === "default");
+  }
+  expect(chat.query.closed).toBe(false);
 });
 
 test.each([undefined, "Keep the config format and add tests."])(

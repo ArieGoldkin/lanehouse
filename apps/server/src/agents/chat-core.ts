@@ -1125,11 +1125,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     };
   }
 
-  protected hold(room: Room<R, Res>, ask: Ask<R, Res>, turn: Turn, signal: AbortSignal): "held" | "duplicate" | "unavailable" {
+  protected hold(room: Room<R, Res>, ask: Ask<R, Res>, turn: Turn, signal: AbortSignal, save?: () => void): "held" | "duplicate" | "unavailable" {
     const priorStatus = room.status;
     try {
       const admitted = this.store.write(() => {
         if (ask.kind === "approval" && !this.store.conversations.registerApproval(room.binding, ask.toolUseID)) return false;
+        save?.();
         this.store.put({ entity: "request", value: {
           id: ask.id, agentId: room.binding.agentId, generation: room.generation, revision: ask.revision,
           kind: ask.kind, surface: "typed",
