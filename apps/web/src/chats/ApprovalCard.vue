@@ -100,7 +100,7 @@ defineExpose({ focus, containsFocus });
 
 <template>
   <section ref="card" class="approval-card" :aria-labelledby="heading" :aria-describedby="hasUnknownFields ? fieldsId : undefined"
-    :aria-busy="sending" tabindex="0" @keydown.enter="handleEnter">
+    :aria-busy="sending" :data-plan="isPlan || undefined" tabindex="0" @keydown.enter="handleEnter">
     <header class="approval-header">
       <Shield :size="16" aria-hidden="true" />
       <h3 v-if="summary?.kind === 'network'" :id="heading">Allow network access</h3>

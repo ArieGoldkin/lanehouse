@@ -24,7 +24,7 @@ const approvalState = computed(() => {
   return state === "cancelled" && failure.value?.kind === "stopped" ? undefined : state;
 });
 const describedFailure = computed(() => failure.value?.kind === "stopped" ||
-  (approvalState.value === "denied" && !props.subagent && /^(?:bash|shell|terminal)$/iu.test(toolName.value ?? "")));
+  (approvalState.value === "denied" && !props.subagent && /^(?:bash|shell|terminal|edit|write)$/iu.test(toolName.value ?? "")));
 const outcomeMark = { exit: X, failed: X, hook: ShieldX, lanehouse: ShieldX, denied: ShieldX, refused: ShieldX, stopped: CircleStop };
 const actionIcons = { run: Terminal, read: FileText, edit: Pencil, search: Search, web: Globe };
 const icon = computed(() => failure.value ? outcomeMark[failure.value.kind] : running.value ? LoaderCircle :

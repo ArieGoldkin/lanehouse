@@ -56,14 +56,14 @@ export function renderMessage(text: string) { return markdown.render(text); }
 // A compact text preview, with a line for each table row.
 export function plainMessage(text: string) {
   if (text.length >= CHAT_PEEK_REPLY_UNITS && text.endsWith("…")) {
-    text = text.replace(/\[([^\]\n]+)\]\((\S*)…$/u, (whole, label: string, address: string) => {
+    text = text.replace(/\[([^\]\n]+)\]\((\S*?)(?:[ \t]+(?:"[^"\n]*"?|'[^'\n]*'?|\([^\)\n]*\)?))?…$/u, (whole, label: string, address: string) => {
       let depth = 1;
       for (const [mark] of address.matchAll(/\\.|[()]/gu)) {
         if (mark === "(") depth++;
         if (mark === ")" && --depth === 0) return whole;
       }
       return label + "…";
-    })
+    }).replace(/(^|\s)\[([^\[\]\n]+)…$/u, "$1$2…")
       .replace(/(?:^|[\s<])https?:\/\/[^\s<>]*…$/iu, "…");
   }
   const words = (tokens: ReturnType<typeof markdown.parse>): string => tokens.map((token, i) => {

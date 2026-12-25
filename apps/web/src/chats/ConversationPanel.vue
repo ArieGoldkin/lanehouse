@@ -37,7 +37,7 @@ import { rememberChatMode } from "./preferences.ts";
 const props = defineProps<{
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
-  waitingApproval?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
+  waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
   lanes?: readonly Lane[];
@@ -125,8 +125,19 @@ const stopped = computed(() => view.value?.status.value === "unknown" && view.va
   !view.value.freshIntentId);
 const canUseConversation = computed(() => view.value?.state === "ready" || !!view.value?.canRetry ||
   (!!view.value?.canRecoverFresh && !!view.value.freshIntentId));
+const shownRunningTurn = computed(() => view.value?.turn?.outcome === "running" ? view.value.turn.id : undefined);
+// A refused view is still readable history. Only the roster describes its live turn.
+const runningTurn = computed(() => props.rejectedView ? props.agentTurnId : shownRunningTurn.value);
+const running = computed(() => !!runningTurn.value);
+const viewMatchesTurn = computed(() => runningTurn.value === shownRunningTurn.value);
+const turnInterrupt = computed(() => {
+  const interrupt = view.value?.interrupt;
+  if (!props.rejectedView) return interrupt;
+  if (!running.value) return;
+  return viewMatchesTurn.value && interrupt === "unconfirmed" ? interrupt : "available";
+});
 const canCompose = computed(() => props.live && !props.readOnly && !freshPending.value &&
-  canUseConversation.value && view.value?.interrupt !== "stopping" && props.draft.feedback !== "sending");
+  canUseConversation.value && turnInterrupt.value !== "stopping" && props.draft.feedback !== "sending");
 const approvalCard = ref<InstanceType<typeof ApprovalCard>>();
 const canDecide = computed(() => props.live && !props.readOnly && !interruptPending.value &&
   view.value?.state === "ready" && view.value.interrupt !== "stopping");
@@ -276,11 +287,11 @@ async function answerQuestion(reply: ChatQuestionReply) {
     questionSending.value = undefined;
   }
 }
-const canWrite = computed(() => canCompose.value && !pendingQuestion.value && view.value?.turn?.outcome !== "running");
+const canWrite = computed(() => canCompose.value && !running.value && (!pendingQuestion.value || props.rejectedView));
 const recoveredQuestion = computed(() => !!pendingQuestion.value && !!view.value?.turn &&
   (view.value.turn.outcome !== "running" || pendingQuestion.value.request.turnId !== view.value.turn.id));
 const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && view.value?.turn?.outcome === "running");
-const workingWithDraft = computed(() => view.value?.turn?.outcome === "running" && !!props.draft.text);
+const workingWithDraft = computed(() => running.value && !!props.draft.text);
 const voice = useDictation((words) => {
   const draft = props.draft.text;
   const space = draft && !/\s$/u.test(draft) ? " " : "";
@@ -299,7 +310,6 @@ const canSend = computed(() => canSubmit.value && !restoredUnconfirmed.value && 
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
 const canRetry = computed(() => canSubmit.value && restoredUnconfirmed.value && !props.draft.composing);
 // While Claude works, the composer queues the message for the next turn instead of sending it.
-const running = computed(() => view.value?.turn?.outcome === "running");
 const queueSending = computed(() => !!props.draft.queueing);
 const queueError = computed({
   get: () => props.draft.queueError ?? "",
@@ -317,20 +327,15 @@ const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value 
   !commandComposing.value && !settingsPending.value &&
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
-const canQueue = computed(() => running.value && !!view.value?.turn?.delivered &&
+const canQueue = computed(() => running.value && viewMatchesTurn.value && !!view.value?.turn?.delivered &&
   view.value?.interrupt === "available" && canQueueDraft.value);
-const shownRunningTurn = computed(() => running.value ? view.value?.turn?.id : undefined);
-// The roster can know a new turn before the chat has an accepted view of it. Use it only to address Stop.
-const runningTurn = computed(() => props.rejectedView && view.value?.state === "ready"
-  ? props.agentTurnId ?? shownRunningTurn.value : shownRunningTurn.value);
 const composerMode = computed((): ComposerMode => {
   const written = !!props.draft.text.trim();
-  const newTurn = runningTurn.value && runningTurn.value !== shownRunningTurn.value;
-  const interrupt = newTurn ? "available" : running.value ? view.value?.interrupt : undefined;
+  const interrupt = running.value ? turnInterrupt.value : undefined;
   if (!interrupt) return written ? "send" : "empty";
   if (interruptPending.value || interrupt === "stopping") return "stopping";
   if (interrupt === "unconfirmed") return "force";
-  return written && !newTurn ? "queue" : "stop";
+  return written && viewMatchesTurn.value ? "queue" : "stop";
 });
 const canStop = computed(() => props.live && !props.readOnly);
 const canPress = computed(() => {
@@ -422,11 +427,11 @@ const turnStart = computed<Pick<ChatActivity, "turnId" | "startedAt"> | undefine
 const activityPhase = computed<TurnActivityPhase | undefined>(() => {
   const current = view.value;
   if (!props.live || props.readOnly || !current || interruptPending.value ||
-      current.interrupt === "stopping" || current.interrupt === "unconfirmed") return;
+      turnInterrupt.value === "stopping" || turnInterrupt.value === "unconfirmed") return;
   const { turn } = current;
   const { awaiting, feedback } = props.draft;
   const localSend = feedback === "sending" && !awaiting?.stopRequested ? awaiting : undefined;
-  if (turn?.outcome !== "running") {
+  if (!running.value || !turn || turn.id !== runningTurn.value) {
     if (canUseConversation.value && localSend && !localSend.turnObserved &&
         (!turn || turn.id !== localSend.turnId)) return "sending";
     return;
@@ -780,7 +785,7 @@ function commandTreatment(text: string) {
 
 async function queueDraft(staleSend = false) {
   const current = view.value;
-  if (!current || !(staleSend ? canQueueDraft.value : canQueue.value) || props.draft.composing) return;
+  if (!current || !(staleSend && !props.rejectedView ? canQueueDraft.value : canQueue.value) || props.draft.composing) return;
   const draft = props.draft;
   const text = draft.text;
   const treatment = commandTreatment(text);
@@ -1001,7 +1006,7 @@ async function interrupt(force: boolean) {
     const receipt = await props.runtime.command({
       op: "chat.interrupt", args: { agentId, generation, sessionId, turnId, force },
     });
-    if (receipt.status === "rejected" && receipt.code !== "NOT_FOUND") {
+    if (receipt.status === "rejected" && (props.rejectedView || receipt.code !== "NOT_FOUND")) {
       interruptFeedback.value = "Could not stop this reply.";
     } else if (receipt.status === "outcome_unknown") {
       interruptFeedback.value = "Stop could not be confirmed.";
@@ -1130,6 +1135,10 @@ const commandStatus = computed(() => {
     <h3 class="sr-only">Conversation</h3>
     <p v-if="rejectedView" class="conversation-banner conversation-error" role="alert">
       This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.
+    </p>
+    <p v-if="rejectedView && (!view || view.state === 'loading') && (waitingApproval || waitingQuestion)"
+      class="conversation-question question-notice" role="status">
+      {{ waitingApproval ? 'An approval is waiting.' : 'A question is waiting.' }} You cannot answer it here right now.
     </p>
     <template v-if="!rejectedView || (view && view.state !== 'loading')">
     <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
@@ -1503,12 +1512,17 @@ const commandStatus = computed(() => {
   .conversation:has(> :is(.question-deck, .approval-card)) { container-type: size; }
   .conversation:has(> :is(.question-deck, .approval-card)) .conversation-composer textarea {
     /* A long draft scrolls inside the editor when a waiting card shares the stacked pane. */
-    max-height: max(3.1em, 18cqh);
+    max-height: max(3.1em, var(--waiting-draft-height, 18cqh));
   }
 }
 @media (max-width: 700px) {
   .conversation-activity-row:has(.turn-stop) { flex-basis: 40px; }
   .conversation-activity-row .turn-stop { min-width: 40px; min-height: 40px; }
+  .conversation:has(> .approval-card[data-plan]):has(> .queue-strip) { --waiting-draft-height: 10cqh; }
+  .conversation:has(> .queue-strip) > .approval-card[data-plan] { min-height: 218px; }
+  .conversation:has(> .approval-card[data-plan]):has(> .queue-strip) > .conversation-thread { padding-block: 0; }
+  .conversation:has(> .approval-card[data-plan]) > .queue-strip { min-height: 24px; }
+  .conversation:has(> .approval-card[data-plan]) > .queue-strip :deep(.queue-list) { min-height: 40px; }
 }
 .command-menu {
   min-width: 0;

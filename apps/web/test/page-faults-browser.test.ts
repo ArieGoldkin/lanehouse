@@ -96,8 +96,7 @@ async function startTurn({ page, fake }: World) {
   return query;
 }
 
-function requestApproval(query: FakeQuery, name: string, input: Record<string, unknown>) {
-  const toolUseID = "tool_" + crypto.randomUUID();
+function requestApproval(query: FakeQuery, name: string, input: Record<string, unknown>, toolUseID = "tool_" + crypto.randomUUID()) {
   query.final("msg_" + toolUseID, { type: "tool_use", id: toolUseID, name, input });
   return query.options.canUseTool!(name, input, { signal: new AbortController().signal, toolUseID, requestId: crypto.randomUUID() });
 }
@@ -187,6 +186,25 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       await stopChat(page).click({ trial: true });
       if (kind === "plan" && viewport.width === 390) {
         expect((await card.boundingBox())!.height).toBeGreaterThanOrEqual(120);
+        const plan = await card.locator(".approval-body").evaluate((body) => {
+          body.scrollTop = 0;
+          const viewport = body.getBoundingClientRect();
+          const card = body.closest(".approval-card")!.getBoundingClientRect();
+          const text = document.createRange();
+          const nodes = document.createTreeWalker(body.querySelector(".conversation-markdown")!, NodeFilter.SHOW_TEXT);
+          const visibleLines = new Set<number>();
+          for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+            if (!node.textContent?.trim()) continue;
+            text.selectNodeContents(node);
+            for (const line of text.getClientRects()) {
+              if (line.top >= Math.max(viewport.top, card.top) && line.bottom <= Math.min(viewport.bottom, card.bottom)) {
+                visibleLines.add(Math.round(line.top));
+              }
+            }
+          }
+          return { lines: visibleLines.size, bodyHeight: viewport.height, cardHeight: card.height };
+        });
+        expect(plan.lines, JSON.stringify(plan)).toBeGreaterThanOrEqual(3);
         const scroll = (target: Locator) => target.evaluate((element) => element.scrollHeight > element.clientHeight);
         expect(await scroll(card.locator(".approval-body")) || await scroll(card)).toBe(true);
         expect(await scroll(page.locator(".queue-list")) || await scroll(page.locator(".queue-strip"))).toBe(true);
@@ -199,6 +217,10 @@ test.each(["question", "approval", "plan"] as const)("#68 keeps controls visible
       }
       expect(await action.evaluate((element) => document.activeElement === element)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+      if (kind === "plan") {
+        await card.locator(".approval-body").evaluate((body) => { body.scrollTop = 0; });
+        await page.locator(".queue-strip").evaluate((queue) => { queue.scrollTop = 0; });
+      }
       await screenshots(page, `68-${kind}`);
     }
   });
@@ -266,6 +288,104 @@ async function watchWire(page: Page, hooks: {
 const refusal = "This chat cannot be shown right now. The agent may still be working. Other chats are unaffected.";
 const invalidText = "Raw data that must stay off screen";
 const badView = (view: ChatView) => ({ ...view, entries: [{ text: invalidText.repeat(800) }] });
+
+test("review A1 a turn that ends during refusal clears Stop and Enter sends once", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    let refuse = false;
+    const submitted: string[] = [];
+    let commandId: string | undefined;
+    const accepted = Promise.withResolvers<string>();
+    const connections = await watchWire(page, {
+      receive(frame, deliver) {
+        if (frame.type === "command.ack" && frame.commandId === commandId) accepted.resolve(frame.status);
+        deliver(frame.type === "chat.view" && refuse ? badView(frame) : frame);
+      },
+      send(frame) {
+        if (!refuse || frame.type !== "command" || (frame.op !== "chat.send" && frame.op !== "chat.queue")) return;
+        submitted.push(frame.op);
+        commandId = frame.commandId;
+      },
+    });
+    await enterApp(world);
+    await createChat(world, "Stale turn");
+    const query = await startTurn(world);
+    refuse = true;
+    query.final("before-completion", { type: "text", text: "One update while working." });
+    await visible(page, refusal);
+    await stopChat(page).click({ trial: true });
+    query.result();
+    await stopChat(page).waitFor({ state: "hidden" });
+    await messageBox(page).fill("Next task.");
+    await messageBox(page).press("Enter");
+    expect(await accepted.promise).toBe("accepted");
+    const next = (await query.nextPrompt())!;
+    expect(next.message.content).toBe("Next task.");
+    expect(submitted).toEqual(["chat.send"]);
+    expect(connections()).toBe(1);
+  });
+}, 25_000);
+
+test.each(["approval", "question"] as const)("review A2 a refused first view explains the waiting %s", async (kind) => {
+  await withPage(async (world) => {
+    const { page } = world;
+    let watched: string | undefined;
+    let refuse: string | undefined;
+    const connections = await watchWire(page, { receive(frame, deliver) {
+      if (frame.type === "chat.view") {
+        watched = frame.sessionId;
+        if (watched === refuse) return deliver(badView(frame));
+      }
+      deliver(frame);
+    } });
+    await enterApp(world);
+    await createChat(world, "Other room");
+    await createChat(world, "Waiting room");
+    const query = await startTurn(world);
+    if (kind === "approval") void requestApproval(query, "Bash", { command: "printf review" });
+    else void query.ask([{ header: "Review", question: "Choose a step", multiSelect: false,
+      options: [{ label: "Read", description: "Read it again." }, { label: "Skip", description: "Continue." }] }]);
+    await page.locator(kind === "approval" ? ".approval-card" : ".question-deck").waitFor();
+    expect(watched).toBeDefined();
+    refuse = watched;
+    await sidebar(page).getByRole("link", { name: "Other room", exact: true }).click();
+    await visible(page, "Write a message to start the conversation.");
+    await sidebar(page).getByRole("link", { name: "Waiting room", exact: true }).click();
+    await visible(page, refusal);
+    const notice = page.getByRole("status").filter({ hasText: kind === "approval"
+      ? "An approval is waiting. You cannot answer it here right now."
+      : "A question is waiting. You cannot answer it here right now." });
+    await notice.waitFor();
+    expect(await stopChat(page).count()).toBe(0);
+    expect(await messageBox(page).count()).toBe(0);
+    expect(connections()).toBe(1);
+    await page.setViewportSize(viewportSizes[0]!);
+    await screenshots(page, `review-a2-${kind}`);
+  });
+}, 25_000);
+
+test("review A3 a refused view reports a NOT_FOUND Stop receipt", async () => {
+  await withPage(async (world) => {
+    const { page } = world;
+    let refuse = false;
+    await watchWire(page, {
+      receive(frame, deliver) { deliver(frame.type === "chat.view" && refuse ? badView(frame) : frame); },
+      send(frame, deliver) {
+        if (frame.type !== "command" || frame.op !== "chat.interrupt") return;
+        deliver({ type: "command.ack", requestId: frame.requestId, commandId: frame.commandId, status: "rejected", code: "NOT_FOUND" });
+        return true;
+      },
+    });
+    await enterApp(world);
+    await createChat(world, "Stop refusal");
+    const query = await startTurn(world);
+    refuse = true;
+    query.final("working", { type: "text", text: "Still working." });
+    await visible(page, refusal);
+    await stopChat(page).click();
+    await page.getByText("Could not stop this reply.", { exact: true }).waitFor();
+  });
+}, 25_000);
 
 test("#66 a refused view keeps the accepted card, Stop, and the connection", async () => {
   await withPage(async (world) => {
@@ -610,6 +730,29 @@ test("#71 a stopped plan announces one step outcome", async () => {
     expect(await stoppedRow.textContent()).not.toMatch(/Cancelled|Failed/u);
   });
 }, 30_000);
+
+test.each(["Edit", "Write"] as const)("review A5 a denied %s has one outcome", async (tool) => {
+  await withPage(async (world) => {
+    const { page, folder } = world;
+    await enterApp(world);
+    await createChat(world, "File approval");
+    const query = await startTurn(world);
+    const path = join(folder, "draft.txt");
+    await Bun.write(path, "old");
+    const toolUseID = "tool_" + crypto.randomUUID();
+    const result = requestApproval(query, tool, { file_path: path,
+      ...(tool === "Edit" ? { old_string: "old", new_string: "new" } : { content: "new" }) }, toolUseID);
+    await page.getByRole("button", { name: "Deny", exact: true }).click();
+    expect(await result).toMatchObject({ behavior: "deny" });
+    query.emit({ type: "user", message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: toolUseID, is_error: true, content: "The user declined this tool call." },
+    ] } });
+    query.result();
+    await stopChat(page).waitFor({ state: "hidden" });
+    const row = page.locator(".conversation-tool").filter({ has: page.locator('[data-approval-state="denied"]') });
+    expect(await row.locator(".tool-status").allTextContents()).toEqual(["Denied"]);
+  });
+}, 25_000);
 
 test("#71 Codex edit labels shorten only paths inside the workspace", async () => {
   await withPage(async (world) => {

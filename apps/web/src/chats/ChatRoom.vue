@@ -419,6 +419,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         :runtime="runtime" :draft="draft" :activity="activity" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
+        :waiting-question="agent.status.value === 'waiting_question'"
         :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)">
         <template v-if="laneCards.length" #cards>
           <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"
