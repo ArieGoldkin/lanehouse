@@ -375,7 +375,7 @@ test("#66 Stop works when the first update about a running turn is refused", asy
     await visible(page, refusal);
     expect(refusedTurn).toBeDefined();
     await stopChat(page).click();
-    expect(await stopped.promise).toBe(refusedTurn);
+    expect(await stopped.promise).toBe(refusedTurn!);
     query.emit({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" });
     await page.getByText(refusal, { exact: true }).waitFor({ state: "hidden" });
     expect(connections()).toBe(1);
