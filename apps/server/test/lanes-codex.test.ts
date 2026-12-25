@@ -48,6 +48,20 @@ async function startCodex(lead: Chat, ...args: string[]) {
   return { id, lane, spec, started };
 }
 
+test("lane read finds the reporting Codex message after a restart", async () => {
+  const lead = await leadChat();
+  const { id } = await startCodex(lead, "--message", "Run the work");
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toContain("STATUS: DONE ok");
+  const live = await lanehouse(lead, "lane", "read", id);
+  expect(live.out).toMatch(/\nreply:\n[\s\S]*STATUS: DONE ok/u);
+  await world.launch.stop();
+  await world.start();
+  const cold = await lanehouse(lead, "lane", "read", id);
+  expect(cold.code).toBe(EXIT.ok);
+  expect(cold.out).toContain("status: STATUS: DONE ok\n");
+  expect(cold.out.split("\nreply:\n")[1]).toBe(live.out.split("\nreply:\n")[1]);
+});
+
 test("a legacy Codex lane restores its saved thread only after the terminal stops", async () => {
   const lead = await leadChat();
   const { id, lane } = await startCodex(lead, "--message", "Previous turn");

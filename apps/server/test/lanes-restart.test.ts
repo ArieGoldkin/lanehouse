@@ -79,6 +79,43 @@ test("a turn that ended just before a restart gets its report from the saved tra
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tbuild\treported\tSTATUS: DONE shipped\there`);
 });
 
+test.each(["live", "restarted", "missing history"] as const)("lane read keeps the reporting reply with its status (%s)", async (history) => {
+  const { lead, lane, id, query, prompt } = await leadAndLane();
+  const report = `Work report. ${"x".repeat(16_010)}\nResult: result.md\nSTATUS: CHECKPOINT first`;
+  const later = "Later background update.";
+  const nativeId = query.options.sessionId!;
+  query.final("msg_report", { type: "text", text: report });
+  query.result();
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toContain("STATUS: CHECKPOINT first");
+  const reported = binding(lane)!.turnId;
+  query.emit({ type: "system", subtype: "session_state_changed", state: "running" });
+  query.init();
+  query.final("wake-step", { type: "tool_use", id: "toolu_wake", name: "Read", input: {} });
+  for (let i = 0; i < 100 && outcome(lane) !== "running"; i++) await Bun.sleep(10);
+  expect(outcome(lane)).toBe("running");
+  query.final("msg_later", { type: "text", text: later });
+  query.result();
+  query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  for (let i = 0; i < 100 && binding(lane)!.turnId !== reported; i++) await Bun.sleep(10);
+  expect(binding(lane)?.turnId).toBe(reported);
+  if (history !== "live") {
+    const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+    const saved = (msg: string, text: string): SessionMessage => ({ ...base, uuid: crypto.randomUUID(), type: "assistant",
+      message: { id: msg, content: [{ type: "text", text }] } });
+    const wake = { ...base, uuid: crypto.randomUUID(), type: "user" as const,
+      origin: { kind: "task-notification", runId: "example" }, message: { content: "<task-notification>Done</task-notification>" } };
+    await restart(new Map([[lane.agentId, history === "restarted" ? [
+      { ...base, uuid: prompt.uuid!, type: "user", message: prompt.message }, saved("msg_report", report), wake, saved("msg_later", later),
+    ] : []]]));
+  }
+  const read = await lanehouse(lead, "lane", "read", id);
+  expect(read.code).toBe(EXIT.ok);
+  expect(read.out).toContain("status: STATUS: CHECKPOINT first\nresult: result.md\n");
+  const excerpt = report.slice(0, 16_000);
+  if (history === "missing history") expect(read.out).toEndWith(`\nreply (saved excerpt):\n${excerpt}`);
+  else expect(read.out).toEndWith(`\nreply:\n${excerpt}\nlater reply:\n${later}`);
+});
+
 test.each([false, true])("a restart with an older transcript never uses its report for the last turn (saved status: %s)", async (hasStatus) => {
   const { lead, lane, id, query, prompt } = await leadAndLane();
   query.final("msg_1", { type: "text", text: "STATUS: DONE first" });
@@ -112,9 +149,14 @@ test.each([false, true])("a restart with an older transcript never uses its repo
   const read = (await lanehouse(lead, "lane", "read", id)).out;
   expect(read).toContain(hasStatus ? "state: reported\n" : "state: ended_without_status\n");
   expect(read).not.toContain("status: STATUS: DONE first");
-  expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
-  if (hasStatus) expect(read).toContain("status: STATUS: BLOCKED second");
-  else expect(read).not.toContain("\nstatus:");
+  if (hasStatus) {
+    expect(read).toContain("status: STATUS: BLOCKED second");
+    expect(read).toEndWith("\nreply (saved excerpt):\nSTATUS: BLOCKED second");
+    expect(read).not.toContain("STATUS: DONE first");
+  } else {
+    expect(read).not.toContain("\nstatus:");
+    expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
+  }
   // Not stuck: the lead can wait and send again.
   expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out)
     .toBe(hasStatus ? `${id} reported\nSTATUS: BLOCKED second` : `${id} ended_without_status`);

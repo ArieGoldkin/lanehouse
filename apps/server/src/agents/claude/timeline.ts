@@ -19,7 +19,11 @@ import type { SavedStepOutput } from "../chat-core.ts";
 const MAX_MESSAGES = 500;
 const MAX_ENTRY_CHARS = 16_000;
 // `text` is cut to 16k characters for display; `full` is the whole message, for reading a report at its end.
-export type LastReply = { text: string; full: string; at?: string; turnId?: string };
+export type LastReply = {
+  text: string; full: string; at?: string; turnId?: string; messageId?: string; position?: number;
+  reported?: Pick<LastReply, "text" | "position">;
+};
+export type ReportReplyRef = { turnId: string; messageId?: string };
 const MAX_LIVE_ENTRIES = 100;
 const MAX_TOOL_PREVIEW = 1200;
 export const PEEK_HISTORY_FILE_BYTES = 16 * 1024 * 1024;
@@ -676,23 +680,26 @@ export class Timeline {
   // The last assistant message after the last user message: its text blocks joined ("" when it has none), and the
   // turn it belongs to, so a caller can tell a reply of the current turn from one of an earlier turn whose later
   // history is missing. Undefined when neither is known.
-  lastReply(onlyTurn?: string): LastReply | undefined {
+  lastReply(onlyTurn?: string, onlyMessage?: string): LastReply | undefined {
     const entries = [...this.entries.values()];
     const parts: string[] = [];
     let message: string | undefined;
     let at: string | undefined;
     let turnId: string | undefined;
+    let position: number | undefined;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index]!;
       if (onlyTurn && entry.turnId !== onlyTurn) continue;
-      if (entry.role === "user") {
+      if (entry.role === "user" && !onlyMessage) {
         turnId ??= entry.turnId;
         break;
       }
       if (entry.role !== "assistant" || entry.streaming) continue;
       const id = entry.id.slice(0, entry.id.lastIndexOf(":"));
+      if (onlyMessage && id !== onlyMessage) continue;
       if (message !== undefined && id !== message) break;
       message = id;
+      position ??= index;
       at ??= entry.at;
       turnId ??= entry.turnId;
       parts.unshift(entry.text);
@@ -700,7 +707,7 @@ export class Timeline {
     const text = parts.join("\n\n").trim();
     const whole = message !== undefined && this.fullText?.id === message
       ? [...this.fullText.blocks].sort(([a], [b]) => a - b).map(([, part]) => part).join("\n\n").trim() : text;
-    return text || turnId ? { text: text.slice(0, MAX_ENTRY_CHARS), full: whole, at, turnId } : undefined;
+    return text || turnId ? { text: text.slice(0, MAX_ENTRY_CHARS), full: whole, at, turnId, messageId: message, position } : undefined;
   }
 }
 

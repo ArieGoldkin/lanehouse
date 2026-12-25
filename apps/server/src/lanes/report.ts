@@ -10,7 +10,7 @@ export const LINE_UNITS = 240;
 // A lane's report from its last reply: the last `STATUS: <WORD> …` line, and the last `Result: <path>` line.
 // Any word is accepted; reportKind maps it, and the line keeps it as written. A reply with no STATUS line
 // reports NONE ("ended without status").
-export function parseReport(turnId: string, reply: string | undefined): LaneReport {
+export function parseReport(turnId: string, reply: string | undefined, display?: LaneReport["reply"]): LaneReport {
   let status: { kind: LaneReportKind; line: string } | undefined;
   let resultPath: string | null = null;
   for (const line of (reply ?? "").split(/\r?\n/u)) {
@@ -22,7 +22,8 @@ export function parseReport(turnId: string, reply: string | undefined): LaneRepo
       resultPath = (link ? decoded((link[1] ?? link[2]!).trim()) : result[1]!.replace(/^`(.*)`$/u, "$1")).slice(0, 1024);
     }
   }
-  return status ? { turnId, report: status.kind, line: status.line, resultPath }
+  const saved = display?.text ? { messageId: display.messageId, text: display.text } : undefined;
+  return status ? { turnId, report: status.kind, line: status.line, resultPath, ...(saved && { reply: saved }) }
     : { turnId, report: "NONE", line: null, resultPath };
 }
 

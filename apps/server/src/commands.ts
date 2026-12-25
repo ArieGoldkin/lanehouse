@@ -353,7 +353,7 @@ export class CommandService {
     };
   }
 
-  chatLastReply(target: { sessionId: string; agentId: string }) {
+  chatLastReply(target: Parameters<ClaudeChats["lastReply"]>[0]) {
     return this.chats(target.agentId)?.lastReply(target);
   }
 

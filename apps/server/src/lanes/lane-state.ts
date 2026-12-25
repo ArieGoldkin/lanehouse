@@ -168,7 +168,7 @@ export class LaneState {
     { overlap, userStop }: { overlap?: boolean; userStop?: boolean } = {}) {
     const prior = this.link(agentId);
     if (!prior) return;
-    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, ...(userStop && { userStop: turnId }),
+    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, ...(userStop && { userStop: turnId }),
       finished: { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
   }
@@ -176,14 +176,15 @@ export class LaneState {
   // Runs inside store.write, so the browser feed carries the change.
   saveReport(agentId: string, report: LaneReport, access?: LaneAccess) {
     const userStop = report.report === "STOPPED" && this.link(agentId)?.userStop === report.turnId ? report.turnId : undefined;
-    const line = access || userStop ? JSON.stringify({ line: report.line, access, userStop }) : report.line;
+    const line = access || userStop || report.reply ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
       WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
   }
 }
 
 export type LaneReportKind = "DONE" | "CHECKPOINT" | "BLOCKED" | "NONE" | "STOPPED";
-export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null };
+type ReportReply = { messageId?: string; text: string };
+export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null; reply?: ReportReply };
 type LaneAccess = "full" | "sandboxed";
 type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true };
 export type LaneLink = {
@@ -192,15 +193,16 @@ export type LaneLink = {
   reportTurnId: string | null; report: LaneReportKind | null; reportLine: string | null; resultPath: string | null;
   heardTurnId: string | null;
   userStop?: string;
+  reply?: ReportReply;
   reportAccess?: LaneAccess;
   finished?: FinishedTurn;
 };
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
-    const { line, access, finished, userStop } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string };
-    return { ...row, reportLine: line, reportAccess: access, finished, userStop };
+    const { line, access, finished, userStop, reply } = JSON.parse(row.reportLine) as
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply };
+    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply };
   } catch {
     return { ...row, reportLine: null };
   }

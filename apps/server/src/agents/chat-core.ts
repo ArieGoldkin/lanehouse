@@ -14,7 +14,7 @@ import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
 import { approvalPageText, type approvalReview, type ApprovalBody } from "./claude/approvals.ts";
 import { roleReceiptMarker, type Told } from "../roles/notices.ts";
-import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply } from "./claude/timeline.ts";
+import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply, type ReportReplyRef } from "./claude/timeline.ts";
 
 // The chat core: a room per chat, its turn, the queue, asks (approvals and questions), Stop, the view and its
 // history pages, and recovery after a restart. A driver subclass runs one kind of agent behind the calls declared
@@ -1028,13 +1028,17 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   // Read only, for lanes: the text of the chat's last assistant message after its last user message (≤16k
   // characters), from the same history the chat view shows. Loads the chat's history if no view has yet.
-  async lastReply(target: Target): Promise<LastReply | undefined> {
+  async lastReply(target: Target & { report?: ReportReplyRef }): Promise<LastReply | undefined> {
     const space = this.workspace(target);
     const room = space && this.room(space.agent);
     if (!room || this.closed || this.store.conversations.handoff(room.binding.agentId)) return;
     if (!room.loading) this.startLoad(room, space.cwd);
     await room.loading;
-    return room.timeline.lastReply();
+    const latest = room.timeline.lastReply();
+    if (!target.report) return latest;
+    const { messageId, turnId } = target.report;
+    const reported = messageId ? room.timeline.lastReply(undefined, messageId) : room.timeline.lastReply(turnId);
+    return reported?.text ? { ...(latest ?? reported), reported } : latest;
   }
 
   async forget(sessionId: string) {
@@ -1303,7 +1307,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       : this.status("ready", room.runtime?.initialized ? "protocol" : "lifecycle");
     // A failure is unexpected only when no Stop was asked for this turn: a Stop can still end it as failed.
     const reply = outcome === "completed" ? room.timeline.lastReply(turn.own ? turn.id : undefined) : undefined;
-    const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full) : undefined;
+    const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full, reply) : undefined;
     // Preserve an idle chat's outcome on an unsent capacity refusal. Lanes report the failure unless the
     // refused prompt was itself a lane report, which must remain eligible for automatic delivery.
     const unsent = fallback.code === "CAPACITY" && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
