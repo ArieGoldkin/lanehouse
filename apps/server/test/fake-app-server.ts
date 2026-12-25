@@ -150,7 +150,8 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Review fixture ")) {
     running = turnId;
-    reviewSteps = JSON.parse(text.slice("Review fixture ".length));
+    const fixture = text.slice("Review fixture ".length);
+    reviewSteps = JSON.parse(fixture === "file" ? readFileSync(`${statePath}.review`, "utf8") : fixture);
     save(saved);
     return nextReview(turnId);
   }

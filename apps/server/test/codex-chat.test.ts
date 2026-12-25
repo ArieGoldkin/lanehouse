@@ -15,6 +15,7 @@ import { command } from "./wire-client.ts";
 const FAKE = `${import.meta.dir}/fake-app-server.ts`;
 let dir: string;
 let root: string;
+let stateDir: string;
 let store: StateStore;
 const open: CodexChats[] = [];
 // The agent each app server's env was asked for (undefined: no identity).
@@ -23,7 +24,8 @@ beforeEach(async () => {
   envFor.length = 0;
   dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-codex-chat-")));
   root = await mkdtemp(join(dir, "workspace-"));
-  store = new StateStore(await mkdtemp(join(dir, "state-")));
+  stateDir = await mkdtemp(join(dir, "state-"));
+  store = new StateStore(stateDir);
 });
 
 afterEach(async () => {
@@ -1064,10 +1066,10 @@ test("a repeated event for the same running command and session does not stale a
     decision: "allow_once" })).toMatchObject({ status: "applied" });
 });
 
-test.each(["live", "reopened"])("allowed and denied %s input rows are finished and show their shortened input", async (display) => {
+test("allowed and denied input rows finish in memory and show their shortened input", async () => {
   const long = "a".repeat(500);
   const summary = '"' + long.slice(0, 399);
-  const { target, chats, view, driver } = await running(fixture([
+  const { target, chats, view } = await running(fixture([
     { item: runningItem, request: { ...stdinRequest, command: "write_stdin --session-id 68296 '" + long + "'" } },
     { request: { ...stdinRequest, approvalId: "input-2" } },
     { request: { ...stdinRequest, approvalId: "input-3" } },
@@ -1086,17 +1088,42 @@ test.each(["live", "reopened"])("allowed and denied %s input rows are finished a
     { id: deny.entryId, streaming: false, approval: { state: "denied", summary: '"exit\\n"' }, tool: { status: "failed" } },
   ];
   const inputRows = (shown: ReturnType<typeof view>) => shown.entries.filter(({ id }) => id === allow.entryId || id === deny.entryId);
-  if (display === "live") expect(inputRows(view())).toMatchObject(expected);
+  expect(inputRows(view())).toMatchObject(expected);
   expect(await decide(last, "deny")).toMatchObject({ status: "applied" });
   await until(view, (value) => value.turn?.outcome === "completed");
-  if (display === "live") {
-    expect(inputRows(view())).toMatchObject(expected);
-    return;
+  expect(inputRows(view())).toMatchObject(expected);
+});
+
+test("input decisions write outcomes to the database without writing input text", async () => {
+  const allowedText = "sample-input-allowed-91ac";
+  const deniedText = "sample-input-denied-37be";
+  await writeFile(join(dir, "fake-state.json.review"), JSON.stringify([
+    { item: runningItem, request: { ...stdinRequest, command: "write_stdin --session-id 68296 '" + allowedText + "'" } },
+    { request: { ...stdinRequest, approvalId: "input-2", command: "write_stdin --session-id 68296 '" + deniedText + "'" } },
+  ]));
+  const { target, chats, view } = await running("Review fixture file");
+  const first = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
+  expect(first).toMatchObject({ reviewable: true, summary: { command: JSON.stringify(allowedText) } });
+  const decide = (card: typeof first, decision: "allow_once" | "deny") =>
+    chats.decide({ ...target, generation: view().generation, requestId: card.id, revision: card.revision, decision });
+  expect(await decide(first, "allow_once")).toMatchObject({ status: "applied" });
+  const second = (await until(view, (value) => !!value.approvals?.some(({ id }) => id !== first.id))).approvals![0]!;
+  expect(second).toMatchObject({ reviewable: true, summary: { command: JSON.stringify(deniedText) } });
+  expect(await decide(second, "deny")).toMatchObject({ status: "applied" });
+  await until(view, (value) => value.turn?.outcome === "completed");
+  const binding = store.conversations.get(target.agentId)!;
+  const outcomes = store.conversations.approvals(binding, ["approval:exec-review:input-1", "approval:exec-review:input-2"]);
+  expect(outcomes.get("approval:exec-review:input-1")).toBe("allowed");
+  expect(outcomes.get("approval:exec-review:input-2")).toBe("denied");
+
+  const files = [join(stateDir, "lanehouse.sqlite"), join(stateDir, "lanehouse.sqlite-wal")];
+  for (const path of files) {
+    const file = Bun.file(path);
+    if (path.endsWith("-wal") && !await file.exists()) continue;
+    const bytes = Buffer.from(await file.arrayBuffer());
+    expect(bytes.includes(allowedText)).toBe(false);
+    expect(bytes.includes(deniedText)).toBe(false);
   }
-  await chats.close();
-  const reopened = driver();
-  const history = await until(() => reopened.view({ ...target, watchId: "reopen-input" }), (value) => value.state === "ready");
-  expect(inputRows(history)).toMatchObject(expected);
 });
 
 test("an input approval cannot authorize a replacement launch with the same item and command", async () => {
@@ -1159,37 +1186,4 @@ test.each([
   const { view } = await running(fixture([{ item, method, request }]));
   const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
   expect(card).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
-});
-
-test("reopening and paging a split turn shows every recorded input decision once", async () => {
-  const { target, chats, view, driver } = await running("First turn");
-  const firstTurn = (await until(view, (shown) => shown.turn?.outcome === "completed")).turn!.id;
-  const replies = Array.from({ length: 98 }, (_, index) => ({ item: {
-    type: "agentMessage", id: "line-" + index, text: "Sample reply " + index, completedAtMs: 2,
-  } }));
-  store.write(() => chats.reserve({ ...target, generation: view().generation, effort: "default",
-    text: fixture([{ item: runningItem, request: stdinRequest }, { request: { ...stdinRequest, approvalId: "input-2" } }, ...replies]) },
-  crypto.randomUUID())).dispatch?.();
-  const saved: string[] = [];
-  for (let index = 0; index < 2; index++) {
-    const shown = await until(view, (value) => !!value.approvals?.length && !saved.includes(value.approvals[0]!.entryId!));
-    const card = shown.approvals![0]!;
-    saved.push(card.entryId!);
-    expect(await chats.decide({ ...target, generation: shown.generation, requestId: card.id, revision: card.revision,
-      decision: "allow_once" })).toMatchObject({ status: "applied" });
-  }
-  await until(view, (shown) => shown.turn?.outcome === "completed" && shown.turn.id !== firstTurn);
-  await chats.close();
-  const reopened = driver();
-  const watch = { ...target, watchId: "split-input-history" };
-  const history = await until(() => reopened.view(watch), (shown) => shown.state === "ready");
-  const ids = history.entries.map(({ id }) => id);
-  expect(ids.filter((id) => saved.includes(id))).toEqual(saved.slice(1));
-  for (let before = history.history?.before, page = 0; before && page < 4; page++) {
-    const older = await reopened.historyPage({ ...watch, before });
-    expect(older?.gap).toBe(false);
-    ids.unshift(...older!.entries.map(({ id }) => id));
-    before = older?.history.before;
-  }
-  expect(ids.filter((id) => saved.includes(id))).toEqual(saved);
 });

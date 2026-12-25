@@ -99,14 +99,20 @@ test("the page reviews the folder, extra grants and program input before it send
     await page.getByText("Review finished", { exact: true }).waitFor();
     expect(fakeRecords<{ result: { decision: string } }>(stateFile, "approval-decision").map(({ result }) => result.decision))
       .toEqual(["accept", "decline", "decline"]);
-    const inputRow = page.locator(".conversation-tool").filter({ hasText: "Program input" });
-    await inputRow.waitFor({ state: "attached" });
-    if (!await inputRow.isVisible()) {
-      await page.locator(".conversation-work").filter({ has: inputRow }).locator(".work-summary").click();
+    async function checkInputRow() {
+      const inputRow = page.locator(".conversation-tool").filter({ hasText: "Program input" });
+      await inputRow.waitFor({ state: "attached" });
+      if (!await inputRow.isVisible()) {
+        await page.locator(".conversation-work").filter({ has: inputRow }).locator(".work-summary").click();
+      }
+      await inputRow.getByText("Denied", { exact: true }).waitFor();
+      expect(await inputRow.locator("[data-tool-status]").count()).toBe(0);
+      expect(await inputRow.locator("code").textContent()).toBe('"exit\\n"');
     }
-    await inputRow.getByText("Denied", { exact: true }).waitFor();
-    expect(await inputRow.locator("[data-tool-status]").count()).toBe(0);
-    expect(await inputRow.locator("code").textContent()).toBe('"exit\\n"');
+    await checkInputRow();
+    await page.reload();
+    await waitForLive(page);
+    await checkInputRow();
   } finally {
     await browser?.close();
     await server?.stop();
