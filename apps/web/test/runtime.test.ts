@@ -523,10 +523,10 @@ for (const field of ["requests", "question entry", "history question entry"] as 
     else view.entries[0]!.question!.items[0]!.text = "";
     if (field === "history question entry") {
       const page = runtime.readChatPage(view.watchId, snapshotId);
-      const refused = expect(page).rejects.toThrow("Older messages could not be loaded.");
+      const result = page.catch((error: Error) => error.message);
       socket.push({ type: "chat.page", watchId: view.watchId, sessionId: view.sessionId, agentId: view.agentId,
         before: snapshotId, history: { revision: launch }, entries: view.entries, gap: false });
-      await refused;
+      expect(await result).toBe("Older messages could not be loaded.");
     } else socket.push(view);
     await flush();
     expect(views).toEqual([]);
