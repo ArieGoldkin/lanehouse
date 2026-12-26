@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { stopHolder } from "../src/holder-stop.ts";
 import { loginShell, terminalEnvironment } from "../src/terminal-environment.ts";
@@ -78,10 +78,12 @@ function timedLoginProbe(...responses: Array<{ delay: number; path?: string }>) 
   const timeouts: number[] = [];
   const messages: string[] = [];
   const account = { homedir: "/fixture", username: "fixture", shell: "/bin/sh" };
-  const probe = async (_shell: string, _env: Record<string, string>, timeout: number): Promise<Record<string, string>> => {
+  const probe = async (_shell: string, _env: Record<string, string>, timeout: number,
+    failed?: (reason: string) => void): Promise<Record<string, string>> => {
     const response = responses[timeouts.length]!;
     timeouts.push(timeout);
     elapsed += Math.min(response.delay, timeout);
+    if (response.delay > timeout) failed?.(`time limit of ${timeout} ms`);
     return response.delay <= timeout && response.path ? { PATH: response.path } : {};
   };
   return {
@@ -95,16 +97,17 @@ function timedLoginProbe(...responses: Array<{ delay: number; path?: string }>) 
 test("a login shell that answers after three seconds supplies the PATH on the first attempt", async () => {
   const fixture = timedLoginProbe({ delay: 3000, path: "/login/bin" });
   expect((await fixture.run()).environment.PATH).toBe("/login/bin:/bin");
-  expect(fixture.timeouts).toEqual([5000]);
+  expect(fixture.timeouts).toEqual([20_000]);
   expect(fixture.elapsed()).toBe(3000);
   expect(fixture.messages).toEqual([]);
 });
 
-test("an unsuccessful first login probe retries with a twenty-second timeout", async () => {
-  const fixture = timedLoginProbe({ delay: 100 }, { delay: 19_000, path: "/login/bin" });
+test("a ten-second login shell supplies PATH on its single attempt", async () => {
+  const answer = { delay: 10_000, path: "/login/bin" };
+  const fixture = timedLoginProbe(answer, answer);
   expect((await fixture.run()).environment.PATH).toBe("/login/bin:/bin");
-  expect(fixture.timeouts).toEqual([5000, 20_000]);
-  expect(fixture.elapsed()).toBe(19_100);
+  expect(fixture.timeouts).toEqual([20_000]);
+  expect(fixture.elapsed()).toBe(10_000);
   expect(fixture.messages).toEqual([]);
 });
 
@@ -127,16 +130,16 @@ test("an app icon launch reads the login shell PATH despite the app's own Resour
   expect(probes).toHaveLength(1);
 });
 
-test("a silent login shell falls back after both deadlines and warns once", async () => {
+test("a silent login shell falls back after one deadline and warns once", async () => {
   const fixture = timedLoginProbe({ delay: Infinity }, { delay: Infinity });
   expect((await fixture.run()).environment.PATH).toBe("/bin");
-  expect(fixture.timeouts).toEqual([5000, 20_000]);
-  expect(fixture.elapsed()).toBe(25_000);
-  expect(fixture.messages).toEqual(["Could not read the login shell PATH. Using the available system PATH."]);
+  expect(fixture.timeouts).toEqual([20_000]);
+  expect(fixture.elapsed()).toBe(20_000);
+  expect(fixture.messages).toEqual(["Could not read the login shell PATH (time limit of 20000 ms). Using the available system PATH."]);
 });
 
-test.each(["exit 7", "printf 'no login PATH\\n'"])(
-  "an unsuccessful login PATH probe uses the system PATH and warns (%s)", async (script) => {
+test.each([["exit 7", "exit code 7"], ["printf 'fixture shell output\\n'", "no answer"]])(
+  "an unsuccessful login PATH probe uses the system PATH and warns (%s)", async (script, reason) => {
     const dir = await mkdtemp("/tmp/lh-path-fallback-");
     try {
       const shell = join(dir, "shell");
@@ -145,10 +148,113 @@ test.each(["exit 7", "printf 'no login PATH\\n'"])(
       const { environment: env } = await terminalEnvironment({ PATH: "." }, (message) => messages.push(message),
         { homedir: dir, username: "fixture", shell });
       expect(env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin");
-      expect(messages).toEqual(["Could not read the login shell PATH. Using the available system PATH."]);
+      expect(messages).toEqual([`Could not read the login shell PATH (${reason}). Using the available system PATH.`]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   },
 );
+
+async function withPathCache(run: (fixture: {
+  directory: string; stateDir: string; cache: string; messages: string[];
+  launch: (loginPath?: string, inheritedPath?: string, stateDir?: string, appLaunch?: boolean) => ReturnType<typeof terminalEnvironment>;
+}) => Promise<void>) {
+  const directory = await mkdtemp("/tmp/lh-path-cache-");
+  const stateDir = join(directory, "state");
+  const messages: string[] = [];
+  const account = { homedir: directory, username: "fixture", shell: "/bin/sh" };
+  const launch = (loginPath?: string, inheritedPath = "/bin", activeState = stateDir, appLaunch = true) =>
+    terminalEnvironment({ PATH: inheritedPath, LANEHOUSE_APP_RESOURCES: appLaunch ? "/app/resources" : undefined },
+      (message) => messages.push(message), account, undefined,
+      async (): Promise<Record<string, string>> => loginPath === undefined ? {} : { PATH: loginPath, EDITOR: "fixture-editor" },
+      { stateDir: activeState });
+  try {
+    await run({ directory, stateDir, cache: join(stateDir, "login-path.json"), messages, launch });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+test("a private saved PATH is normalized like the fresh PATH and never restores preferences", () =>
+  withPathCache(async ({ stateDir, cache, messages, launch }) => {
+    const loginPath = "relative:/login/bin:/bin:/login/bin";
+    const fresh = await launch(loginPath, "/bin:/usr/bin");
+    const saved = await launch(undefined, "/bin:/usr/bin");
+    expect(fresh.environment.PATH).toBe("/login/bin:/bin:/usr/bin");
+    expect(saved.environment.PATH).toBe(fresh.environment.PATH);
+    expect(saved.pathFallback).toBe(false);
+    expect(fresh.environment.EDITOR).toBe("fixture-editor");
+    expect(saved.environment.EDITOR).toBeUndefined();
+    expect(JSON.parse(await readFile(cache, "utf8"))).toBe(loginPath);
+    expect((await stat(cache)).mode & 0o7777).toBe(0o600);
+    expect((await stat(stateDir)).mode & 0o7777).toBe(0o700);
+    expect(messages).toEqual(["Could not read the login shell PATH (no answer). Using the saved PATH."]);
+  }));
+
+test("a saved PATH changes only after a successful probe with different text", () =>
+  withPathCache(async ({ cache, launch }) => {
+    await launch("/login/bin");
+    await utimes(cache, 1, 1);
+    const original = await stat(cache);
+    await launch("/login/bin");
+    expect((await stat(cache)).mtimeMs).toBe(original.mtimeMs);
+    await launch();
+    expect((await stat(cache)).mtimeMs).toBe(original.mtimeMs);
+    await launch("relative:/login/bin");
+    expect((await stat(cache)).ino).not.toBe(original.ino);
+    expect(JSON.parse(await readFile(cache, "utf8"))).toBe("relative:/login/bin");
+  }));
+
+test.each(["damaged", "invalid encoding", "oversized", "relative-only", "symlink", "hard link"] as const)(
+  "saved PATH rejection for %s", (kind) => withPathCache(async ({ directory, stateDir, cache, messages, launch }) => {
+    await mkdir(stateDir, { mode: 0o700 });
+    const valid = JSON.stringify("/login/bin");
+    await writeFile(cache, valid, { mode: 0o600 });
+    expect((await launch()).environment.PATH).toBe("/login/bin:/bin");
+    messages.length = 0;
+    if (kind === "symlink" || kind === "hard link") {
+      const target = join(directory, "target");
+      await writeFile(target, valid, { mode: 0o600 });
+      await rm(cache);
+      await (kind === "symlink" ? symlink : link)(target, cache);
+    } else {
+      const invalid = {
+        damaged: '"/login/bin', "invalid encoding": Buffer.from([34, 47, 255, 34]),
+        oversized: JSON.stringify("/" + "a".repeat(128 * 1024)), "relative-only": JSON.stringify("relative:other"),
+      };
+      await writeFile(cache, invalid[kind]);
+    }
+    const fallback = await launch();
+    expect(fallback.environment.PATH).toBe("/bin");
+    expect(fallback.pathFallback).toBe(true);
+    expect(messages).toEqual(["Could not read the login shell PATH (no answer). Using the available system PATH."]);
+  }),
+);
+
+test("state directories keep separate PATHs and a terminal launch leaves the cache alone", () =>
+  withPathCache(async ({ directory, cache, launch }) => {
+    const other = join(directory, "other");
+    await launch("/first/bin");
+    expect((await launch(undefined, "/bin", other)).pathFallback).toBe(true);
+    await launch("/second/bin", "/bin", other);
+    expect((await launch(undefined, "/bin", other)).environment.PATH).toBe("/second/bin:/bin");
+    expect((await launch()).environment.PATH).toBe("/first/bin:/bin");
+    await utimes(cache, 1, 1);
+    const original = await stat(cache);
+    const terminal = await launch("/unused/bin", "/terminal/bin:/bin", undefined, false);
+    expect(terminal.environment.PATH).toBe("/terminal/bin:/bin");
+    expect(terminal.pathFallback).toBe(false);
+    expect((await stat(cache)).atimeMs).toBe(original.atimeMs);
+    expect((await stat(cache)).mtimeMs).toBe(original.mtimeMs);
+  }));
+
+test("a terminal with a system-only PATH still probes and never uses or updates the app cache", () =>
+  withPathCache(async ({ cache, launch }) => {
+    await launch("/app/bin");
+    const terminal = await launch("/terminal/bin", "/bin", undefined, false);
+    expect(terminal.environment.PATH).toBe("/terminal/bin:/bin");
+    expect(JSON.parse(await readFile(cache, "utf8"))).toBe("/app/bin");
+    const fallback = await launch(undefined, "/bin", undefined, false);
+    expect(fallback.environment.PATH).toBe("/bin");
+    expect(fallback.pathFallback).toBe(true);
+    expect((await launch("/terminal/bin", ".", undefined, false)).environment.PATH).toBe("/terminal/bin");
+  }));
 
 test("a bare Bun launch passes the login PATH and filtered preferences to a real PTY", async () => {
   const dir = await mkdtemp("/tmp/lh-bare-");

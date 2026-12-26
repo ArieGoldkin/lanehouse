@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stopHolder } from "../src/holder-stop.ts";
 import { acquireOwnerLock } from "../src/owner.ts";
@@ -34,6 +35,25 @@ async function expectFreshOwner({ cli, stateDir }: Cli, expectedPort: number, in
 }
 
 // The real holder needs macOS. The Linux CI allowlist runs local-cli.test.ts.
+test("an app launch through main saves the login PATH in its selected state directory", async () => {
+  await withCli(async (fixture) => {
+    const shell = join(fixture.root, "login-shell");
+    const entry = join(fixture.root, "app.ts");
+    const mainModule = new URL("../src/bin.ts", import.meta.url).href;
+    await writeFile(shell, '#!/bin/sh\nexport PATH=/fixture/bin:/bin\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    await writeFile(entry, `import { main } from ${JSON.stringify(mainModule)};\nawait main({ shell: ${JSON.stringify(shell)} });\n`);
+    const { range } = fixture;
+    const cli: Cli["cli"] = (args, signal) => Bun.spawn([process.execPath, "--no-env-file", entry, "--no-open",
+      "--port-base", String(range.portBase), "--port-limit", String(range.portLimit), ...args], {
+      cwd: fixture.project, env: { PATH: "/bin", HOME: fixture.root, LANEHOUSE_APP_RESOURCES: "/app/resources" },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", signal,
+    });
+    await expectFreshOwner({ ...fixture, cli }, range.portBase, async () => {
+      expect(JSON.parse(await readFile(join(fixture.stateDir, "login-path.json"), "utf8"))).toBe("/fixture/bin:/bin");
+    });
+  });
+}, 35_000);
+
 test("bare Lanehouse ignores an unrelated PID and starts on a free port", async () => {
   await withCli(async (fixture) => {
     await withUnrelatedLaunch(fixture, () => expectFreshOwner(fixture, fixture.range.portLimit));

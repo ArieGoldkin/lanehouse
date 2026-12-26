@@ -73,7 +73,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
   const account = terminalAccount();
   const { environment, pathFallback } = await terminalEnvironment(inherited, undefined, {
     ...account, shell: options.shell ?? account.shell,
-  }, workspaceRoot);
+  }, workspaceRoot, undefined, { stateDir });
   const holder = new UnixHolder(stateDir, environment);
   const launch = await startServer({
     stateDir, webRoot, portBase, portLimit, holder, loginShellPath: environment.PATH, terminalEnvironment: environment, pathFallback,
