@@ -3,7 +3,7 @@ import type {
   ChatPage, ChatPeekSummary, ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, ChatQueue, LaneDraft,
   ChatModel, ChatRetry, ChatSettings, ChatStepOutputPage, ChatUsageLimit, ClientMessage, Command, ErrorCode, Receipt, SentEffort, Status,
 } from "../../../../packages/contracts/src/index.ts";
-import { CHAT_APPROVAL_PAGE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_STEP_OUTPUT_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE,
+import { CHAT_APPROVAL_PAGE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_STEP_OUTPUT_BYTES, CHAT_QUEUE_LIMIT, CHAT_QUEUE_PREVIEW_UNITS, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, LEAD_ANSWER,
   LABEL_MAX_LENGTH, slashCommandTreatment } from "../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../lanes/report-prompt.ts";
 import { parseReport } from "../lanes/report.ts";
@@ -118,6 +118,7 @@ export type Turn = {
   own?: true;
   waking?: true;
   laneReport?: true;
+  deliver?(): boolean;
   userStop?: true;
   beforeSend?: CurrentBinding;
   beforeWake?: Binding;
@@ -442,6 +443,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return active;
   }
 
+  stoppingTurn(agentId: string) {
+    const turn = this.rooms.get(agentId)?.turn;
+    return turn?.interrupt ? turn.id : undefined;
+  }
+
   // The chats with messages waiting in a paused queue, for pages that do not watch them.
   pausedQueues(): string[] {
     return this.closed ? [] : [...this.rooms.values()].flatMap((room) => room.queue?.paused && publicQueue(room) ? [room.binding.agentId] : []);
@@ -576,19 +582,24 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   }
 
   // The first valid answer for the current revision wins; the claim is synchronous after the workspace check.
-  async answer(target: Answer): Promise<Receipt> {
+  async answer(target: Answer, leadAllowed?: () => boolean): Promise<Receipt> {
     const space = this.workspace(target);
-    if (!space || !await this.verifyWorkspace(space.cwd)) return reject("FORBIDDEN");
+    if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd ||
+        leadAllowed?.() === false) return reject("FORBIDDEN");
     const room = this.room(space.agent);
     if (this.closed || !room) return reject("NOT_FOUND");
     const ask = room.asks.get(target.requestId);
     if (ask?.kind !== "question" || room.generation !== target.generation || ask.revision !== target.revision) {
+      const question = room.timeline.rows.findLast(({ question }) => question?.requestId === target.requestId)?.question;
+      const answered = room.generation === target.generation && target.revision === 0 && question?.state === "answered" &&
+        (leadAllowed || question.items.some(({ answer }) => answer?.startsWith(LEAD_ANSWER)));
+      if (answered) return reject("QUESTION_ANSWERED");
       return reject("STALE_REQUEST");
     }
     if (target.reply.kind === "decline") {
       return this.settle(room, ask, "declined") ? { status: "applied" } : reject("UNAVAILABLE");
     }
-    const mapped = this.questionAnswer(ask, target.reply);
+    const mapped = this.questionAnswer(ask, target.reply, !!leadAllowed);
     if (mapped === "INVALID_COMMAND") return reject("INVALID_COMMAND");
     const settled = this.settle(room, ask, "answered", mapped.result, mapped.items);
     return settled ? { status: "applied" } : reject("UNAVAILABLE");
@@ -804,7 +815,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return turn ? turn.settings?.mode ?? "default" : undefined;
   }
 
-  reserve(target: Send & { laneReport?: true }, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
+  reserve(target: Send & Pick<Turn, "laneReport" | "deliver">, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
@@ -825,9 +836,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (capacity) return { receipt: capacity };
     const turn: Turn = { id: crypto.randomUUID(), commandId, startedAt: room.timeline.timestamp(),
       resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered, beforeSend: room.binding,
-      laneReport: target.laneReport, settings: this.store.get("session", target.sessionId)?.chatSettings,
+      laneReport: target.laneReport, deliver: target.deliver, settings: this.store.get("session", target.sessionId)?.chatSettings,
       // A lane's report is not what this chat is about.
-      title: reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
+      title: target.laneReport || reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
     if (room.binding.delivered && !roleReceiptMarker(this.store.roleTold(space.agent.id)?.revision ?? 0)) {
       turn.nativeModeNotice = this.nativeModeNotice(turn.settings?.mode);
     }
@@ -1318,7 +1329,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const report = reply?.turnId === turn.id ? parseReport(turn.id, reply.full, reply) : undefined;
     // Preserve an idle chat's outcome on an unsent capacity refusal. Lanes report the failure unless the
     // refused prompt was itself a lane report, which must remain eligible for automatic delivery.
-    const unsent = fallback.code === "CAPACITY" && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
+    const staleWake = !!turn.deliver && fallback.code === "STALE_REQUEST" && !turn.submitted;
+    const refusedBeforeSend = fallback.code === "CAPACITY" || staleWake;
+    const unsent = refusedBeforeSend && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
       (turn.laneReport || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
     const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
       ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
@@ -1365,7 +1378,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     // Stop or a failure holds the rest of the queue until Resume.
     // A Stop ends the turn as completed when the reply finished first; it still pauses.
     // So does a turn that ends with no sign Claude had its prompt: what happened to it is unknown.
-    if ((outcome !== "completed" || turn.interrupt || !turn.delivered) && room.queue) room.queue.paused = true;
+    if (!staleWake && (outcome !== "completed" || turn.interrupt || !turn.delivered) && room.queue) room.queue.paused = true;
     if (turn.preparingFresh) {
       turn.interrupt?.cancelDeadline();
       turn.interrupt?.result.resolve({ status: "applied" });
@@ -1452,7 +1465,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     force: boolean | undefined): void;
   // Answers to a held request: the user's answer to a question, and the answer for a request that ends unanswered.
   protected abstract questionAnswer(ask: Extract<Ask<R, Res>, { kind: "question" }>,
-    reply: Exclude<Answer["reply"], { kind: "decline" }>): { result: Res; items: ChatEntryQuestion["items"] } | "INVALID_COMMAND";
+    reply: Exclude<Answer["reply"], { kind: "decline" }>, lead?: boolean): { result: Res; items: ChatEntryQuestion["items"] } | "INVALID_COMMAND";
   protected abstract endResult(ask: Ask<R, Res>, state: AskState): Res;
   // The model and mode the chat shows, with the model list.
   protected abstract viewSettings(room: Room<R, Res>, cwd: string, sessionId: string):

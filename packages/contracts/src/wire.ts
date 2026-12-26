@@ -20,7 +20,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 43;
+export const PROTOCOL_VERSION = 44;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -195,7 +195,7 @@ export const ErrorCodeSchema = v.picklist([
   "COMMAND_ID_EXPIRED", "COMMAND_ID_CONFLICT", "COMMAND_NOT_FOUND", "WRONG_LAUNCH",
   "NOT_FOUND", "UNSUPPORTED_OPERATION", "UNAVAILABLE", "OUTCOME_UNKNOWN", "FORBIDDEN",
   "CAPACITY", "SESSION_BUSY", "HOLDER_CHANGED", "STALE_SUBSCRIPTION", "READ_ONLY", "INTERNAL",
-  "TERMINAL_SERVICE_UNAVAILABLE", "SIGN_IN_REQUIRED", "STALE_REQUEST", "CHAT_CLEAR_UNAVAILABLE", "CHAT_COMMAND_TERMINAL",
+  "TERMINAL_SERVICE_UNAVAILABLE", "SIGN_IN_REQUIRED", "STALE_REQUEST", "QUESTION_ANSWERED", "CHAT_CLEAR_UNAVAILABLE", "CHAT_COMMAND_TERMINAL",
   "STALE_FRESH_INTENT", "CHAT_CLEAR_ARGUMENTS", "WORKTREE_FAILED", "WORKTREE_DIRTY",
 ]);
 const HolderStartupReasonSchema = v.picklist(["incompatible", "socket_directory", "state_permissions", "timeout", "unknown"]);

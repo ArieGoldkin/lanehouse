@@ -69,10 +69,12 @@ Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothi
 ```sh
 lanehouse role                     # lead <project>, lane <role> <project> parent "<lead>", chat, or none
 lanehouse lane start --role research --name "Say hello" --here --message "hey"
-lanehouse lane wait <lane>         # returns when the lane's turn ends; at most 540 seconds
+lanehouse lane wait <lane>         # returns for a question or when the turn ends; at most 540 seconds
 lanehouse lane read <lane>         # its state, git evidence, STATUS line, result path and last reply
 lanehouse lane list                # id, role, state, STATUS line and worktree folder (or `here`), tab-separated
 lanehouse lane send <lane> <text> | close <lane> [--remove-worktree]
+lanehouse lane answer <lane> <request> --pick q1=o1,o3 --text "q2=Use the existing menu"
+lanehouse lane pass <lane> <request-or-report> "<reason>" "<suggestion>"
 ```
 
 The project's current lead may run `lanehouse lane`, and so may a Claude lane it started: that lane can start lanes of its
@@ -82,6 +84,18 @@ Closing a lane leaves its own lanes open, under the lead's control. Each chat pr
 so a token from an earlier launch is refused. A lane ends a turn that finishes, or needs its lead,
 with a line `STATUS: <WORD> <one line>`: DONE, CHECKPOINT or BLOCKED, or its own project word. `lanehouse lane --help`
 lists the exit codes.
+
+Questions go first to the chat that hears the lane's reports. A wait prints the request ID and choices even if the lead
+is waiting on a different lane. Otherwise the question can arrive as the lead's next message. Repeat `--pick` and
+`--text` to answer every part. The user can always answer from the question card. The first valid answer wins and an
+answer from the lead says who gave it. Permission cards stay with the user.
+
+While the lead has a question, BLOCKED report or checkpoint, the row says “Asked the lead.” It moves to Needs you on a
+pass, if the lead becomes unavailable or finishes the receiving turn without acting, or three minutes after the ask.
+An idle lead that cannot take a new message because of capacity or the wake limit hands the question back immediately.
+A pending permission card takes priority. With no lead or after a server restart an open question reaches the user at
+once. A pass shows the lead's reason and suggestion. A still-open question can be answered after the hold expires
+unless the lead passed it. Reports can still be answered with `lane send`.
 
 A message to a Full access lane runs with that lane's access.
 

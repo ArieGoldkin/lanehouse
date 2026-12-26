@@ -402,8 +402,8 @@ test("a new lane is titled by its task, with no Lane and role prefix", async () 
 
 test("a lane ending STATUS: NEEDS_CONTEXT is reported with its word, not ended without status", async () => {
   const lead = await leadChat();
-  const { id } = await startLane(lead, "Read the plan.\nSTATUS: NEEDS_CONTEXT need a decision", "--message", "go");
-  expect(await lanehouse(lead, "lane", "wait", id)).toEqual({ code: EXIT.ok, out: `${id} reported\nSTATUS: NEEDS_CONTEXT need a decision`, err: "" });
+  const { id, lane } = await startLane(lead, "Read the plan.\nSTATUS: NEEDS_CONTEXT need a decision", "--message", "go");
+  expect(await lanehouse(lead, "lane", "wait", id)).toEqual({ code: EXIT.ok, out: `${id} reported\nSTATUS: NEEDS_CONTEXT need a decision\nRequest: ${await laneTurn(lane)}`, err: "" });
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tresearch\treported\tSTATUS: NEEDS_CONTEXT need a decision\there`);
 });
 
@@ -884,7 +884,7 @@ test("the report comes from the whole final message, also past the 16k character
   query.echo((await query.nextPrompt())!);
   query.final("msg_one", { type: "text", text: `${"c".repeat(17_000)}\nSTATUS: BLOCKED one block` });
   query.result();
-  expect((await lanehouse(lead, "lane", "wait", id)).out).toBe(`${id} reported\nSTATUS: BLOCKED one block`);
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toBe(`${id} reported\nSTATUS: BLOCKED one block\nRequest: ${await laneTurn(lane)}`);
 });
 
 test("send to a working lane exits 4, wait times out with 6, and a send after the turn ends starts the next turn", async () => {
@@ -893,7 +893,7 @@ test("send to a working lane exits 4, wait times out with 6, and a send after th
   expect((await lanehouse(lead, "lane", "send", id, "more")).code).toBe(EXIT.busy);
   expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).code).toBe(EXIT.timeout);
   await world.reply(lane, "STATUS: CHECKPOINT which option?", before);
-  expect((await lanehouse(lead, "lane", "wait", id)).out).toBe(`${id} reported\nSTATUS: CHECKPOINT which option?`);
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toBe(`${id} reported\nSTATUS: CHECKPOINT which option?\nRequest: ${await laneTurn(lane)}`);
 
   expect(await lanehouse(lead, "lane", "send", id, "option", "A")).toEqual({ code: EXIT.ok, out: `sent to lane ${id}`, err: "" });
   const query = world.queries.get(lane.agentId)!;
@@ -926,7 +926,7 @@ test("wait keeps its deadline while the lane's reply is still being read", async
   }
 });
 
-test("a lane waiting on a question for the user is waiting_on_you, and wait returns", async () => {
+test("a lane asking its lead still waits for an answer, and wait returns the question", async () => {
   const lead = await leadChat();
   const { id, lane, before } = await startLane(lead, undefined, "--message", "hey");
   const query = await world.fake.liveQuery(before);
@@ -935,7 +935,7 @@ test("a lane waiting on a question for the user is waiting_on_you, and wait retu
   query.echo((await query.nextPrompt())!);
   void query.ask([{ question: "Which?", header: "Pick", multiSelect: false,
     options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }]);
-  expect((await lanehouse(lead, "lane", "wait", id)).out).toBe(`${id} waiting_on_you`);
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toMatch(new RegExp(`^Lane ${id} asks.*Request: [a-f0-9-]{36}.*\\nq1 Which[?]`, "u"));
   expect((await lanehouse(lead, "lane", "send", id, "x")).code).toBe(EXIT.busy);
 });
 
@@ -948,7 +948,9 @@ test("wait and list show a report only for the lane's last ended turn, never an 
   query.echo((await query.nextPrompt())!);
   void query.ask([{ question: "Which?", header: "Pick", multiSelect: false,
     options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }]);
-  expect(await lanehouse(lead, "lane", "wait", id)).toEqual({ code: EXIT.ok, out: `${id} waiting_on_you`, err: "" });
+  const waiting = await lanehouse(lead, "lane", "wait", id);
+  expect(waiting).toEqual({ code: EXIT.ok, out: expect.stringContaining(`Lane ${id} asks.`), err: "" });
+  expect(waiting.out).not.toContain("STATUS: DONE previous");
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tresearch\twaiting_on_you\t\there`);
 });
 
@@ -1223,3 +1225,5 @@ function outcome(lane: Chat) {
   return db.query<{ outcome: string | null }, [string]>("SELECT outcome FROM protocol_chats WHERE agent_id = ?")
     .get(lane.agentId)?.outcome;
 }
+
+const laneTurn = (lane: Chat) => world.wire(async (peer) => (await world.view(peer, lane)).turn?.id);

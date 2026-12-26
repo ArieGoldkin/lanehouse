@@ -6,7 +6,7 @@ import { PROTOCOL_VERSION } from "../../../../packages/contracts/src/wire.ts";
 import { readLiveLaunchState } from "../state.ts";
 import {
   AGENT_API_PATH, AGENT_PROTOCOL_HEADER, type AgentErrorCode, type AgentReply, type AgentRequest, LaneNameSchema, shellWord,
-  type StartArgs,
+  type LeadAnswer, type StartArgs,
 } from "./api.ts";
 import { SERVER_URL_ENV, TOKEN_FILE_ENV } from "./identity.ts";
 
@@ -66,6 +66,8 @@ export const LANE_HELP = `Usage: lanehouse lane <verb>   (for a project's lead c
         cancels it
   list                                tab-separated: id, role, state, STATUS line, worktree folder (or here)
   send <lane> <text>
+  answer <lane> <request> [--pick q1=o1,o3] [--text 'q2=Own text']
+  pass <lane> <request> <reason> <suggestion>
   wait <lane> [--timeout <seconds>]   default 300, at most 540
   read <lane>
   close <lane> [--remove-worktree]    remove a clean lane worktree, including files Git ignores, and keep its branch
@@ -163,6 +165,17 @@ async function lane(args: readonly string[], io: CliIo): Promise<number> {
       if (!id || !words.length) return usage(io, "Usage: lanehouse lane send <lane> <text>");
       return exitFor(await call(io, { verb: "send", lane: id, text: words.join(" ") }), io);
     }
+    case "answer": {
+      const [lane, request] = positionals;
+      const answers = leadAnswers(values.pick ?? [], values.text ?? []);
+      if (positionals.length !== 2 || !lane || !request || !answers?.length) return usage(io, LANE_HELP);
+      return exitFor(await call(io, { verb, lane, request, answers }), io);
+    }
+    case "pass": {
+      const [lane, request, reason, suggestion] = positionals;
+      if (positionals.length !== 4 || !lane || !request || !reason?.trim() || !suggestion?.trim()) return usage(io, LANE_HELP);
+      return exitFor(await call(io, { verb, lane, request, reason, suggestion }), io);
+    }
     case "wait": {
       const id = one();
       const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
@@ -185,13 +198,37 @@ const LANE_OPTIONS = {
   role: { type: "string" }, name: { type: "string" }, agent: { type: "string" }, task: { type: "string" }, message: { type: "string" },
   model: { type: "string" }, effort: { type: "string" },
   worktree: { type: "string" }, here: { type: "boolean" }, timeout: { type: "string" }, "remove-worktree": { type: "boolean" },
+  pick: { type: "string", multiple: true }, text: { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } as const;
 const EFFORTS = ["default", "low", "medium", "high", "xhigh", "max"] as const;
 const VERB_OPTIONS: Record<string, readonly string[]> = {
   start: ["role", "name", "agent", "task", "message", "worktree", "here", "model", "effort"],
   draft: ["role", "name", "agent", "task", "message", "worktree", "here", "model", "effort"], wait: ["timeout"], close: ["remove-worktree"],
+  answer: ["pick", "text"],
 };
+
+function leadAnswers(picks: string[], texts: string[]): LeadAnswer["answers"] | undefined {
+  const answers = new Map<string, LeadAnswer["answers"][number]>();
+  for (const [kind, values] of [["pick", picks], ["text", texts]] as const) {
+    for (const value of values) {
+      const parts = /^(q[1-4])=([\s\S]+)$/u.exec(value);
+      if (!parts) return;
+      const questionId = parts[1]!;
+      const text = parts[2]!;
+      const answer = answers.get(questionId) ?? { questionId, optionIds: [] };
+      if (kind === "pick") {
+        if (answer.optionIds.length || !/^o[1-4](?:,o[1-4])*$/u.test(text)) return;
+        answer.optionIds = text.split(",");
+      } else {
+        if (answer.other !== undefined || !text.trim()) return;
+        answer.other = text;
+      }
+      answers.set(questionId, answer);
+    }
+  }
+  return [...answers.values()];
+}
 
 function usage(io: CliIo, text: string) {
   io.err(text);

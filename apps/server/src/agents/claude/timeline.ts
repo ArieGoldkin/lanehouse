@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
 import { safeParse } from "valibot";
 import {
-  CHAT_ACTIVITY_TOOL_UNITS, CHAT_PEEK_REPLY_UNITS, COMMAND_NAME, IdSchema, TimestampSchema, type ChatEntry, type ChatEntryQuestion,
+  CHAT_ACTIVITY_TOOL_UNITS, CHAT_PEEK_REPLY_UNITS, COMMAND_NAME, IdSchema, LEAD_ANSWER, TimestampSchema, type ChatEntry, type ChatEntryQuestion,
   type ChatCompaction, type ChatEntryApproval, type ChatPeekReply, type ChatPeekSummary,
 } from "../../../../../packages/contracts/src/index.ts";
 import { reportOf } from "../../lanes/report-prompt.ts";
@@ -491,7 +491,8 @@ export class Timeline {
       const legacy = isAgentTool(prior.tool.name) || !!prior.question;
       const notice = !legacy && failed && isToolNotice(output);
       const partial = !legacy && !notice && (!!spill || outputTruncated(hook ?? output));
-      const presented = legacy ? { output: preview(output) }
+      const leadAt = prior.question && !failed ? output.indexOf(LEAD_ANSWER) : -1;
+      const presented = legacy ? { output: preview(leadAt >= 0 ? output.slice(leadAt) : output) }
         : notice ? { output: undefined, omittedLines: undefined, partial: undefined, totalBytes: undefined }
         : spill ? { output: spill.tail && stepPreview(spill.tail).output, omittedLines: undefined }
         : stepPreview(hook ?? output);

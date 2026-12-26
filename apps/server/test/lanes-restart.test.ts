@@ -168,8 +168,9 @@ test.each([false, true])("a restart with an older transcript never uses its repo
     expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
   }
   // Not stuck: the lead can wait and send again.
-  expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out)
-    .toBe(hasStatus ? `${id} reported\nSTATUS: BLOCKED second` : `${id} ended_without_status`);
+  const waiting = (await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out;
+  if (hasStatus) expect(waiting).toMatch(new RegExp(`^${id} reported\\nSTATUS: BLOCKED second\\nRequest: [a-f0-9-]{36}$`, "u"));
+  else expect(waiting).toBe(`${id} ended_without_status`);
   expect((await lanehouse(lead, "lane", "send", id, "third")).code).toBe(EXIT.ok);
 });
 

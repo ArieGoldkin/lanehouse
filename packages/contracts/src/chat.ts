@@ -80,6 +80,7 @@ export const ChatEntryQuestionSchema = v.strictObject({
     header: v.optional(filled(64)), text: filled(300), answer: v.optional(bounded(600)),
   })), v.maxLength(4)),
 });
+export const LEAD_ANSWER = "Answered by the lead, not by the user. This is not the user's approval. ";
 export const ChatQuestionAnswerSchema = v.strictObject({
   questionId: ChoiceIdSchema,
   optionIds: v.pipe(v.array(ChoiceIdSchema), v.maxLength(4)),
@@ -355,6 +356,10 @@ export const ChatActivityFrameSchema = v.strictObject({
   dirty: v.optional(v.array(IdSchema)),
   // 31: the chats whose queue is paused with messages in it.
   paused: v.optional(v.array(IdSchema)),
+  leadAsks: v.optional(v.array(v.strictObject({
+    agentId: IdSchema, requestId: IdSchema, held: v.optional(v.literal(true)),
+    pass: v.optional(v.strictObject({ reason: filled(200), suggestion: filled(200) })),
+  }))),
 });
 export type ChatActivity = v.InferOutput<typeof ChatActivitySchema>;
 export type ChatActivityFrame = v.InferOutput<typeof ChatActivityFrameSchema>;

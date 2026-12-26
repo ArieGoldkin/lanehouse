@@ -257,8 +257,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return { models, selectedModel, settings, accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
   }
 
-  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>) {
-    const mapped = replyAnswers(ask.held, reply, !!ask.runtime.unanswered);
+  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>, lead?: boolean) {
+    const mapped = replyAnswers(ask.held, reply, !!ask.runtime.unanswered, lead);
     if (mapped === "INVALID_COMMAND") return mapped;
     const result: PermissionResult = { behavior: "allow", updatedInput: {
       questions: ask.input.questions, answers: mapped.answers, ...(mapped.annotations && { annotations: mapped.annotations }),
@@ -1240,6 +1240,17 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       type: "user", uuid: turn.commandId as SDKUserMessage["uuid"], session_id: room.binding.nativeId,
       message: { role: "user", content: text }, parent_tool_use_id: null,
     }, () => {
+      if (turn.deliver) {
+        if (!this.active(room, turn) || turn.interrupt) return false;
+        if (!turn.deliver()) {
+          this.finish(room, "failed", reject("STALE_REQUEST"));
+          if (runtime.initialized) {
+            this.idle(room, runtime, false);
+            this.advance(room);
+          } else void this.release(room, runtime, true).then(() => this.advance(room));
+          return false;
+        }
+      }
       turn.submitted = true;
       turn.promptText = text;
       runtime.lastUsed = this.clock.now();
@@ -2605,10 +2616,10 @@ function blockReason(frame: Record<string, unknown>) {
 }
 
 class PromptInput implements AsyncIterable<SDKUserMessage> {
-  private next = Promise.withResolvers<{ message: SDKUserMessage; submitted(): void } | undefined>();
+  private next = Promise.withResolvers<{ message: SDKUserMessage; submitted(): false | void } | undefined>();
   private closed = false;
 
-  push(message: SDKUserMessage, submitted: () => void) {
+  push(message: SDKUserMessage, submitted: () => false | void) {
     if (!this.closed) this.next.resolve({ message, submitted });
   }
 
@@ -2622,8 +2633,7 @@ class PromptInput implements AsyncIterable<SDKUserMessage> {
       const input = await this.next.promise;
       if (!input || this.closed) return;
       this.next = Promise.withResolvers();
-      input.submitted();
-      yield input.message;
+      if (input.submitted() !== false) yield input.message;
     }
   }
 }

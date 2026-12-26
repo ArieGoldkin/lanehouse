@@ -54,6 +54,7 @@ export type CommandContext = {
   signedInPage?: boolean;
   // Set by the lane service when it delivers a report.
   laneReport?: true;
+  deliver?(): boolean;
   // For a lane start (lanes/service.ts): `admit` is checked in the transaction that admits the command, after any
   // await, and `opened` writes the lane's link in the transaction that opens its chat, so no stop leaves one
   // without the other.
@@ -267,7 +268,15 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity">;
+
+  chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
+    return this.claudeChats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
+  }
+
+  chatStopping(agentId: string) {
+    return this.chats(agentId)?.stoppingTurn(agentId);
+  }
 
   // The chat agents the + menu lists: Claude when it is available, and Codex when this server runs Codex chats,
   // greyed with its reason when it cannot start one.
@@ -358,10 +367,12 @@ export class CommandService {
   chatActivity(): ChatActivityFrame {
     const commits = this.laneCards?.lastCommits() ?? [];
     const dirty = [...this.laneCards?.dirtyAtDone ?? []];
+    const leadAsks = this.laneCards?.leadActivity() ?? [];
     const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
     return {
       type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
       ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
+      ...(leadAsks.length && { leadAsks }),
     };
   }
 
@@ -878,7 +889,7 @@ export class CommandService {
 
   private reserve(command: Durable, workspace: Workspace | ErrorCode | undefined, terminal?: ClaudeTerminal,
     fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>,
-    { signedInPage, laneReport }: Pick<CommandContext, "signedInPage" | "laneReport"> = {}): Attempt {
+    { signedInPage, laneReport, deliver }: Pick<CommandContext, "signedInPage" | "laneReport" | "deliver"> = {}): Attempt {
     switch (command.op) {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
@@ -894,7 +905,7 @@ export class CommandService {
         return this.claudeChats(command.args.agentId)?.freshContext(command.args, fresh) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
       case "chat.send":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
-        return this.chats(command.args.agentId)?.reserve({ ...command.args, laneReport }, command.commandId.toLowerCase()) ??
+        return this.chats(command.args.agentId)?.reserve({ ...command.args, laneReport, deliver }, command.commandId.toLowerCase()) ??
           { receipt: reject("UNSUPPORTED_OPERATION") };
       case "chat.configure":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
