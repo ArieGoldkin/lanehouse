@@ -26,6 +26,9 @@ beforeEach(async () => {
   await writeFile(join(repo, "src", "a.ts"), "a\nb\nc\nd\ne\nf\n");
   await writeFile(join(repo, "src", "gone.ts"), "x\ny\n");
   git(repo, "init", "-q", "-b", "main");
+  // A fixture commit can start background maintenance that races the read-only snapshot.
+  git(repo, "config", "maintenance.auto", "false");
+  git(repo, "config", "gc.auto", "0");
   git(repo, "config", "user.name", "Test");
   git(repo, "config", "user.email", "test@example.invalid");
   commit(repo, "init");
