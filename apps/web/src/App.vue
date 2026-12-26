@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch } from "vue";
 import { ChevronLeft, Settings, TriangleAlert } from "lucide-vue-next";
 import { AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogOverlay, AlertDialogRoot, AlertDialogTitle } from "reka-ui";
@@ -49,6 +49,7 @@ import { readPaletteChoice, readThemeChoice, writePaletteChoice, writeThemeChoic
 const props = defineProps<{ runtime: ClientRuntime }>();
 type SessionForm = "shell" | "terminal";
 const state = shallowRef(props.runtime.state);
+provide("laneRequests", computed(() => state.value.laneRequests));
 const pathNoticeDismissed = ref(false);
 const form = ref<SessionForm>();
 const projectInput = ref<HTMLInputElement>();
@@ -352,8 +353,17 @@ function pushLabel(chat: Chat) {
   if (!live.value || !pushEligible(chat) || !hint) return undefined;
   if (typeof hint === "string") return "Push branch…";
   if (hint.update !== undefined) return `Push ${hint.update} new ${hint.update === 1 ? "commit" : "commits"}`;
-  if (hint.previous?.request) return `Request ${hint.previous.request}`;
+  const open = openLaneRequest(chat.lane?.id);
+  const number = hint.previous?.request ?? (open && (!open.different || hint.previous?.state === "pushed") ? open.number : undefined);
+  if (number) return `Request ${number}`;
+  if (open) return "Push branch…";
   return hint.host === "github" ? "Open pull request" : "Open merge request";
+}
+
+function openLaneRequest(id?: string) {
+  const answer = id && state.value.laneRequests?.get(id);
+  const request = answer && answer.state === "read" ? answer.request : undefined;
+  return request && (request.state === "Open" || request.state === "Draft") ? request : undefined;
 }
 
 async function openPush(chat: Chat, origin: HTMLElement) {
@@ -387,7 +397,7 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
   if (!open?.preview || !chat || !pushEligible(chat)) return { state: "refused", detail: "The lane is no longer ready to push." };
   const ids = pushTarget(chat);
   const { commit, target, address, branch } = open.preview;
-  let { previewId } = open.preview;
+  const { previewId } = open.preview;
   if (action === "check") {
     const fresh = await props.runtime.worktreePush({ action: "preview", ...ids, target });
     if (fresh?.state !== "preview" || fresh.commit !== commit || fresh.address !== address || fresh.branch !== branch) {
@@ -396,8 +406,6 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
     if (fresh.loginVersion !== open.preview.loginVersion) {
       return { state: "refused", detail: "The Git login settings changed. Open the push window again." };
     }
-    previewId = fresh.previewId;
-    open.preview.previewId = previewId;
   }
   activePushPreview = previewId;
   try {
@@ -556,6 +564,7 @@ const focusedChat = computed(() => split.value && focusedSlot.value === besideSl
 // it to go when the focus moves, the button being pressed would slide away under the pointer.
 const roomChats = computed(() => [focusedChat.value, ...(split.value ? [selected.value, beside.value] : [])]);
 const panelChat = computed(() => panel.value && !expanded.value && !form.value ? roomChats.value.find(hasChanges) : undefined);
+watch(() => panelChat.value?.lane?.id, (id) => { if (id) props.runtime.refreshRequests(id); });
 // Beside the sidebar, Sessions is for a chat with more than one agent: only those the sidebar does not list.
 const showTower = computed(() => tower.value && !expanded.value && !phone.value && !!focusedProject.value && roomChats.value.some((chat) => chat && chat.agents.length > 1));
 const focusedProject = computed(() => split.value && focusedSlot.value === besideSlot.value ? besideProject.value : project.value);
@@ -1307,12 +1316,15 @@ function onViewport() {
   else phoneBackId.value = undefined;
 }
 
+const refreshRequests = () => props.runtime.refreshRequests();
 onMounted(() => {
+  window.addEventListener("focus", refreshRequests);
   phoneQuery.addEventListener("change", onViewport);
   foldQuery.addEventListener("change", onViewport);
   window.addEventListener("keydown", onKey);
 });
 onUnmounted(() => {
+  window.removeEventListener("focus", refreshRequests);
   phoneQuery.removeEventListener("change", onViewport);
   foldQuery.removeEventListener("change", onViewport);
   window.removeEventListener("keydown", onKey);
@@ -1506,6 +1518,7 @@ onUnmounted(() => {
       <NewLaneDialog v-if="newLane && newLaneProject" :project="newLaneProject" :card="newLane.card" :runtime="props.runtime"
         :profiles="state.chatProfiles ?? []" :lead-models="viewForChat(newLaneProject.leadChat?.id)?.availableModels" :live="live" @dismiss="closeNewLane()" @starting="openStartedLane(newLane.card, $event)" />
       <PushDialog v-if="pushActive" :preview="pushActive.preview" :refusal="pushActive.refusal" :live="live" :run="runPush"
+        :existing="openLaneRequest(roster.chats.get(pushActive.chatId)?.lane?.id)"
         :cancel="() => activePushPreview && props.runtime.cancelWorktreePush(activePushPreview)" @dismiss="closePush()" @review="reviewPush()" />
       <ChatsPalette v-if="showPalette" :entries="entries" @dismiss="closePalette()" @choose="chooseEntry" />
       <AlertDialogRoot v-if="replacingLead" open @update:open="(open) => { if (!open) replacingLead = undefined; }">

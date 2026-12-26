@@ -29,6 +29,7 @@ export class LaneWorld {
   codexReason: string | undefined;
   // The built page, for a browser test.
   webRoot?: string;
+  requestEnvironment?: Record<string, string>;
   // What a new Claude chat starts on: none by default here (these tests are about lanes, not the new-chat default);
   // undefined: Lanehouse's own default, as the product runs.
   claudeChatDefaults: ChatSettings | undefined = {};
@@ -50,6 +51,7 @@ export class LaneWorld {
     this.launch = await startServer({
       stateDir: this.dir, webRoot: this.webRoot ?? this.dir, holder: this.holder, ...this.ports.range,
       commands: { claude: this.fake, chatClock: this.clock, workspaceAllowed: () => true,
+        requestEnvironment: this.requestEnvironment ?? { PATH: "" },
         ...(this.claudeChatDefaults && { claudeChatDefaults: this.claudeChatDefaults }),
         // A Codex chat lane runs on the fake app server.
         codexChat: { command: process.execPath, args: [join(import.meta.dir, "fake-app-server.ts")], unavailable: () => this.codexReason,
@@ -103,11 +105,11 @@ export class LaneWorld {
   }
 
   // Sends `text` from the browser and plays a complete turn on the fake port that replies `reply`.
-  async say(chat: Chat, text: string, reply = "ok") {
+  async say(chat: Chat, text: string, reply = "ok", approvals?: true) {
     return this.wire(async (peer, launchId) => {
       const ready = await this.view(peer, chat);
       const before = this.fake.queries.length;
-      const ack = await peer.command({ ...command("chat.send", { ...chat, generation: ready.generation, text, effort: "default" }), serverLaunchId: launchId });
+      const ack = await peer.command({ ...command("chat.send", { ...chat, generation: ready.generation, text, effort: "default", approvals }), serverLaunchId: launchId });
       expect(ack.status).toBe("accepted");
       const query = await this.reply(chat, reply, before);
       await peer.find((frame): frame is View => !(frame instanceof Uint8Array) && frame.type === "chat.view"

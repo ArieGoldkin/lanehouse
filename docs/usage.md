@@ -379,6 +379,17 @@ push. **Copy** keeps the full description, including paragraph breaks. If a requ
 Lanehouse shows its number. If the push is interrupted, use **Check remote branch** before trying again. See
 [how Lanehouse runs Git for a push](isolation.md#pushing-a-lane).
 
+### See where a request stands
+
+The sidebar shows the request number and state. Home, **Lanes** and **Changes** link to the host and show what the
+host says about merging an open request. If the request uses a different commit from the lane’s branch, Lanehouse
+says so. Use **Push branch** to update a branch that already has an open or draft request.
+
+Lanehouse reads with the active `gh` account for GitHub or the `glab` account for your GitLab host. If the CLI needs
+sign-in, **Changes** shows the command and keeps the last result and its time. Open and draft requests refresh every
+two minutes while a signed-in page is connected. Opening Changes, returning to the window, finishing a turn or
+pushing also refreshes request state.
+
 ## Replies
 
 While a reply streams in, its new words fade in over 420 ms and nothing on the page moves. Code blocks, a chat you open,

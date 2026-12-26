@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import {
   ChangeSchema, ChatPermissionModeSchema, SentEffortSchema, cleanChatTitle, CursorNumberSchema, EntitySchema, ExitSchema, GridSchema,
-  GitCommitSchema, IdSchema, KeySchema, LABEL_MAX_LENGTH, LabelSchema, RootSchema,
+  GitCommitSchema, IdSchema, KeySchema, LABEL_MAX_LENGTH, LabelSchema, RootSchema, TimestampSchema,
 } from "./domain.ts";
 import {
   CHAT_APPROVAL_REASON_UNITS, ChatActivityFrameSchema, ChatApprovalDecisionSchema, ChatApprovalDetailFields,
@@ -20,7 +20,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 42;
+export const PROTOCOL_VERSION = 43;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -185,6 +185,7 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
   v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
   pushRequest,
+  v.strictObject({ type: v.literal("worktree.requests.refresh"), laneId: v.optional(IdSchema) }),
   v.strictObject({ type: v.literal("worktree.push.cancel"), previewId: IdSchema }),
   CommandSchema,
 ]);
@@ -282,6 +283,22 @@ const pushOutcome = v.strictObject({
   detail: v.optional(pushText(512)), url: v.optional(pushText(6000)), request: v.optional(CursorNumberSchema),
   copy: v.optional(v.boolean()), opened: v.optional(v.boolean()), hidden: v.optional(v.literal(true)), stale: v.optional(v.literal(true)),
 });
+const requestLink = { number: v.pipe(CursorNumberSchema, v.minValue(1)),
+  url: v.pipe(pushText(2048), v.regex(/^https:\/\/[a-z0-9.-]+(?::\d+)?\/[a-z0-9_.%/-]+$/iu)) };
+const mergeWord = v.picklist(["Can merge", "Conflicts", "Waiting for checks", "Checks have not passed", "Needs approval",
+  "Blocked", "Branch is behind", "Merge state not known yet"]);
+const laneRequest = v.strictObject({ ...requestLink, state: v.picklist(["Open", "Draft", "Merged", "Closed"]),
+  merge: v.optional(mergeWord), different: v.optional(v.literal(true)) });
+const requestRead = { checkedAt: TimestampSchema, request: v.optional(laneRequest) };
+const requestState = v.variant("state", [
+  v.strictObject({ state: v.literal("read"), ...requestRead }),
+  v.strictObject({ state: v.literal("unavailable"), reason: v.picklist(["missing", "login", "access", "offline", "error", "limited"]),
+    host: v.pipe(pushText(255), v.regex(/^[a-z0-9.-]+(?::\d+)?$/u)), account: v.optional(v.pipe(pushText(64), v.regex(/^[\w.-]+$/u))),
+    retryAt: v.optional(TimestampSchema), last: v.optional(v.strictObject(requestRead)) }),
+  v.strictObject({ state: v.literal("hidden") }),
+]);
+export type RequestState = v.InferOutput<typeof requestState>;
+export type LaneRequest = v.InferOutput<typeof laneRequest>;
 const pushResponse = v.union([
   v.strictObject({ state: v.literal("preview"), previewId: IdSchema, host: v.picklist(["github", "gitlab"]), address: pushText(2048),
     branch: pushText(255), target: pushText(255), commit: GitCommitSchema, title: pushText(256), description: pushText(16_000),
@@ -291,7 +308,8 @@ const pushResponse = v.union([
     loginPrimary: v.optional(CursorNumberSchema), loginMore: v.optional(CursorNumberSchema),
     loginVersion: v.optional(pushText(64)),
     credentials: v.pipe(v.array(pushText(512)), v.maxLength(32)), incomplete: v.boolean(), hook: v.boolean(),
-    update: v.optional(CursorNumberSchema), previous: v.optional(pushOutcome), notice: v.optional(pushText(512)), recreate: v.optional(v.literal(true)) }),
+    update: v.optional(CursorNumberSchema), previous: v.optional(pushOutcome), notice: v.optional(pushText(512)), recreate: v.optional(v.literal(true)),
+    existingRequest: v.optional(v.strictObject(requestLink)) }),
   v.strictObject({ state: v.literal("waiting") }),
   pushOutcome,
 ]);
@@ -329,6 +347,7 @@ export const ServerMessageSchema = v.variant("type", [
   GitProbeResultSchema,
   WorktreeChangesSchema,
   WorktreeReviewSchema,
+  v.strictObject({ type: v.literal("worktree.request.state"), laneId: IdSchema, result: requestState }),
   pushResultFrame,
   ChatViewSchema,
   ChatPageSchema,

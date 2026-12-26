@@ -45,7 +45,7 @@ export class ConnectionHub {
     private readonly hasSession: (session: string) => boolean,
     browserSessionNow = Date.now,
   ) {
-    this.unstore = store.subscribe(() => this.pump());
+    this.unstore = store.subscribe(() => { this.pump(); commands.requests.sync(); });
     this.unholder = holder.subscribe(() => this.pump());
     this.tick = setInterval(() => this.pump(), 100);
     this.maintenance = setInterval(() => {
@@ -117,6 +117,7 @@ export class ConnectionHub {
       for (const peer of this.peers) peer.pump(activity);
     }
     this.commands.pumpChatCommands();
+    this.commands.requests.tick();
   }
 }
 
@@ -152,6 +153,7 @@ class Peer {
   private gitTurn: Promise<unknown> = Promise.resolve();
   private readonly gone = new AbortController();
   private sentActivity?: string;
+  private stopRequests?: () => void;
 
   constructor(
     private readonly socket: Bun.ServerWebSocket<SocketData>,
@@ -163,6 +165,8 @@ class Peer {
     const sink = {
       send: (frame: ServerMessage) => {
         if (frame.type === "state.reset") {
+          this.stopRequests?.();
+          this.stopRequests = undefined;
           this.peek = undefined;
           this.sentActivity = undefined;
           this.clearChat();
@@ -209,6 +213,11 @@ class Peer {
     }
     try {
       this.state.pump();
+      if (this.state.ready && this.session && !this.stopRequests) {
+        const stop = this.commands.requests.attach((laneId, result) => this.required({ type: "worktree.request.state", laneId, result }));
+        if (this.closed) stop();
+        else this.stopRequests = stop;
+      }
       this.pumpProfiles();
       this.pumpChat();
       this.pumpCatalog();
@@ -230,6 +239,7 @@ class Peer {
     if (this.closed) return;
     this.closed = true;
     this.gone.abort();
+    this.stopRequests?.();
     this.peek = undefined;
     this.clearChat();
     this.terminal.close();
@@ -277,6 +287,10 @@ class Peer {
         if (!this.state.ready) return this.error("NOT_READY");
         if (!this.session) return this.error("FORBIDDEN");
         return this.worktreePush(frame, this.session);
+      case "worktree.requests.refresh":
+        if (!this.state.ready) return this.error("NOT_READY");
+        if (!this.session) return this.error("FORBIDDEN");
+        return this.commands.requests.refresh(frame.laneId, !frame.laneId);
       case "worktree.push.cancel":
         if (!this.state.ready) return this.error("NOT_READY");
         if (!this.session) return this.error("FORBIDDEN");

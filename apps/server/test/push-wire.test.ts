@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
@@ -102,12 +102,21 @@ test("duplicate confirmations share the pending push, and only the owning browse
     signal.addEventListener("abort", () => resolve({ state: "unknown" }), { once: true });
   }));
   try {
+    const lookup = spyOn(service.requests, "existing").mockReturnValueOnce({ number: 42, url: "https://github.com/example/repository/pull/42" });
+    const preview = await service["showPushPreview"]({ session: "session", worktreeId: id, laneId: id, value: shown },
+      { worktree: { id, projectId: id, root: directory }, projectRoot: directory, gone: new AbortController().signal, description: "" });
+    expect(preview).toMatchObject({ state: "preview", existingRequest: { number: 42 } });
+    if (preview.state !== "preview") throw new Error("Missing push preview");
+    expect(service.requests.existing(shown.address, shown.branch)).toBeUndefined();
+    expect(service["pushPreviews"].get(preview.previewId)?.allowCreate).toBe(false);
+    lookup.mockRestore();
     const first = service["sharePush"]("remote", "session", "preview-one", shown, false, () => {}, start);
     const second = service["sharePush"]("remote", "session", "preview-two", shown, false, () => {}, start);
     const wrong = await service["sharePush"]("remote", "session", "preview-two", { ...shown, target: "other" }, false, () => {}, start);
     expect(wrong.state).toBe("refused");
     const changedLogin = { ...shown, loginVersion: "e".repeat(64) };
     expect((await service["sharePush"]("remote", "session", "preview-three", changedLogin, false, () => {}, start)).state).toBe("refused");
+    expect((await service["sharePush"]("remote", "session", "preview-four", shown, false, () => {}, start, false)).state).toBe("refused");
     expect(start).toHaveBeenCalledTimes(1);
     service.cancelWorktreePush("other-session", "preview-one");
     expect(start.mock.calls[0]![0].aborted).toBe(false);

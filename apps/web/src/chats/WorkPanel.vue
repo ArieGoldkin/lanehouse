@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RequestState from "./RequestState.vue";
 import { computed, ref } from "vue";
 import { X } from "lucide-vue-next";
 import type { ChangedFile } from "@lanehouse/contracts";
@@ -77,6 +78,7 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
       </button>
     </header>
     <div :key="chat.worktreeId" class="work-body">
+      <RequestState :lane-id="chat.lane?.id" panel />
       <p v-if="!answer" class="quiet" role="status">{{ live ? "Reading changes…" : "Waiting for the connection…" }}</p>
       <h3 v-else-if="answer.state === 'gone'">The {{ chat.lane ? "lane’s" : "chat’s" }} folder is gone</h3>
       <template v-else-if="answer.state === 'unavailable'">

@@ -1,8 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Worktree } from "../../../packages/contracts/src/index.ts";
+import type { PushResponse, Worktree } from "../../../packages/contracts/src/index.ts";
+import { CommandService } from "../src/commands.ts";
+import { HolderProjection } from "../src/holder.ts";
 import { cleanupPushDirectories, readPushPreview, runPush } from "../src/push.ts";
+import { StateStore } from "../src/store.ts";
 
 const realGit = Bun.which("git")!;
 const github = "ssh://git@github.com/example/repo.git";
@@ -109,6 +112,109 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
+
+type ShownPush = Extract<PushResponse, { state: "preview" }>;
+
+function pushService() {
+  const store = new StateStore(stateDirectory);
+  const holder = new HolderProjection(store);
+  const service = new CommandService(store, holder, crypto.randomUUID(), { pushEnvironment: environment });
+  const [projectId, worktreeId, sessionId, laneId, turnId] = Array.from({ length: 5 }, () => crypto.randomUUID()) as
+    [string, string, string, string, string];
+  const observedAt = new Date().toISOString();
+  store.write(() => {
+    store.put({ entity: "project", value: { id: projectId, root } });
+    store.put({ entity: "worktree", value: { ...worktree, id: worktreeId, projectId } });
+    store.put({ entity: "session", value: { id: sessionId, projectId, worktreeId, title: "Fixture lane", createdAt: observedAt, updatedAt: observedAt } });
+    store.put({ entity: "agent", value: { id: laneId, sessionId, worktreeId, role: "build", profile: "conversation",
+      mode: "protocol", capabilities: [], status: { value: "ready", source: "protocol", observedAt } } });
+  });
+  const facts = spyOn(store.lanes, "facts").mockReturnValue({ closed: false, stopped: false, pending: false,
+    turnId, outcome: "completed", report: { turnId, kind: "DONE" } });
+  const frame = { type: "worktree.push", projectId, worktreeId, laneId } as const;
+  const signal = new AbortController().signal;
+  return {
+    service,
+    async preview(): Promise<ShownPush> {
+      const answer = await service.worktreePush({ ...frame, action: "preview", requestId: crypto.randomUUID() }, "page", signal, () => {});
+      if (answer.state !== "preview") throw new Error("Expected a push preview");
+      return answer;
+    },
+    send(action: "confirm" | "check", { previewId, commit, target }: ShownPush, fields = form) {
+      return service.worktreePush({ ...frame, action, requestId: crypto.randomUUID(), previewId, commit, target, form: fields }, "page", signal, () => {});
+    },
+    async close() {
+      facts.mockRestore();
+      await service.close();
+      holder.close();
+      store.close();
+    },
+  };
+}
+
+for (const [host, address, requestPath] of [
+  ["GitHub", github, "/compare/main...lane%2Fnotes"],
+  ["GitLab", gitlab, "/-/merge_requests/new"],
+] as const) {
+  test(`G1: ${host} branch update keeps the link to open a request`, async () => {
+    git(root, "remote", "set-url", "origin", address);
+    git(remote, "config", "receive.advertisePushOptions", "true");
+    const lane = pushService();
+    try {
+      expect(await lane.send("confirm", await lane.preview())).toMatchObject({ state: "pushed", url: expect.stringContaining(requestPath) });
+      git(worktree.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Follow up", "--allow-empty");
+      const shown = await lane.preview();
+      expect(shown.update).toBe(1);
+      await writeFile(calls, "");
+      expect(await lane.send("confirm", shown)).toMatchObject({ state: "pushed", url: expect.stringContaining(requestPath) });
+      const updateCalls = await readFile(calls, "utf8");
+      expect(updateCalls).not.toContain("merge_request.create");
+      expect(git(remote, "rev-parse", "refs/heads/lane/notes")).toBe(shown.commit);
+    } finally { await lane.close(); }
+  }, 45_000);
+}
+
+test("G2: a long confirmation and a long check each renew the same push preview", async () => {
+  const lane = pushService();
+  let now = performance.now();
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    const shown = await lane.preview();
+    const fields = { ...form, title: "Kept title", description: "Kept description" };
+    const expected = { state: "pushed", url: expect.stringContaining("title=Kept+title&body=Kept+description") };
+    now += 299_999;
+    const confirmation = lane.send("confirm", shown, fields);
+    now += 1_000;
+    expect(await confirmation).toMatchObject(expected);
+    now += 299_999;
+    const check = lane.send("check", shown, fields);
+    now += 1_000;
+    expect(await check).toMatchObject(expected);
+    expect(await lane.send("check", shown, fields)).toMatchObject(expected);
+  } finally {
+    clock.mockRestore();
+    await lane.close();
+  }
+}, 45_000);
+
+test("G3a: worktreePush never creates a GitLab request when the preview hid its form", async () => {
+  git(root, "remote", "set-url", "origin", gitlab);
+  git(remote, "config", "receive.advertisePushOptions", "true");
+  const lane = pushService();
+  const lookup = spyOn(lane.service.requests, "existing").mockReturnValueOnce({
+    number: 42, url: "https://gitlab.com/example/group/repo/-/merge_requests/42",
+  });
+  try {
+    const shown = await lane.preview();
+    expect(shown.existingRequest?.number).toBe(42);
+    const answer = await lane.send("confirm", shown);
+    expect(await readFile(calls, "utf8")).not.toContain("merge_request.create");
+    expect(answer).toEqual({ state: "pushed" });
+  } finally {
+    lookup.mockRestore();
+    await lane.close();
+  }
+}, 25_000);
 
 test("preview is offline and the exact approved commit goes once to the bare repository", async () => {
   const expected = await preview();
@@ -429,6 +535,16 @@ test("GitLab push options send slash-prefixed title and description as plain tex
   expect(last).toContain("--push-option=merge_request.title=Text: /fixture title");
   expect(last).toContain("--push-option=merge_request.description=Text: /fixture body /fixture next");
 }, 25_000);
+
+for (const [reason, allowCreate, existing] of [["the preview hid creation", false, undefined], ["a fresh read found an open request", true, 42]] as const) {
+  test(`GitLab pushes without creating or saving a request number when ${reason}`, async () => {
+    git(root, "remote", "set-url", "origin", gitlab);
+    const expected = await preview();
+    expect(await runPush({ worktree, projectRoot: root, stateDirectory, expected, environment, form,
+      allowCreate, existingRequest: () => existing, signal: AbortSignal.timeout(15_000) })).toEqual({ state: "pushed" });
+    expect(await readFile(calls, "utf8")).not.toContain("merge_request.create");
+  }, 25_000);
+}
 
 test("cancellation ends the spawned process group and the remote can be checked", async () => {
   const expected = await preview();
