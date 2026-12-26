@@ -69,7 +69,7 @@ export async function terminalEnvironment(
     const saved = cacheDirectory ? await readSavedPath(cacheDirectory) : undefined;
     let path = login.PATH;
     if (path && absoluteEntries(path).length) {
-      if (cacheDirectory && path !== saved) await saveLoginPath(cacheDirectory, path);
+      if (cacheDirectory && path !== saved) await saveLoginPath(cacheDirectory, path, warn);
       for (const key of tooling) if (login[key] && allowed(key)) values[key] = login[key];
     } else {
       path = saved || undefined;
@@ -107,11 +107,11 @@ async function readSavedPath(directory: string): Promise<string | undefined> {
   } catch { /* A missing or unreadable cache is optional. */ }
 }
 
-async function saveLoginPath(directory: string, path: string) {
+async function saveLoginPath(directory: string, path: string, warn: (message: string) => void) {
   try {
     await prepareStateDirectory(directory);
     await writePrivateStateFile(directory, LOGIN_PATH_CACHE, JSON.stringify(path));
-  } catch { /* A failed cache write must not stop startup. */ }
+  } catch { warn("Could not save the login shell PATH."); }
 }
 
 function withoutRunnerPath(values: NodeJS.ProcessEnv, workspaceRoot: string) {
@@ -139,7 +139,8 @@ async function loginEnvironment(
     JSON.stringify(marker) + " + JSON.stringify(values));";
   const command = [process.execPath, "--no-env-file", "-e", script].map(quoteShellArgument).join(" ");
   try {
-    const result = await readLoginShellOutput(shell, command, inherited, timeout);
+    const result = await readLoginShellOutput(shell, command, inherited, timeout, marker)
+      .catch(() => ({ failure: "could not start" }));
     if ("failure" in result) {
       failed(result.failure);
       return {};
@@ -157,37 +158,52 @@ async function loginEnvironment(
   }
 }
 
-function readLoginShellOutput(shell: string, command: string, env: Record<string, string>, timeout: number) {
-  return new Promise<{ stdout: string } | { failure: string }>((resolve) => {
+function readLoginShellOutput(shell: string, command: string, env: Record<string, string>, timeout: number, marker: string) {
+  type Output = { stdout: string } | { failure: string };
+  return new Promise<Output>((resolve) => {
     const child = spawn(shell, ["-ilc", command], { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     const stopGroup = detachedGroupStopper(child.pid, () => resolve({ failure: "no answer" }));
-    const stop = (failure: string) => {
+    let exitedSuccessfully = false;
+    const finish = (result: Output) => {
+      if (deadline === undefined) return;
       clearTimeout(deadline);
-      resolve({ failure });
+      deadline = undefined;
+      resolve(result);
       stopGroup();
       child.stdout.destroy();
       child.stderr.destroy();
     };
-    const deadline = setTimeout(stop, timeout, `time limit of ${timeout} ms`);
+    const stop = (failure: string) => finish({ failure });
+    const collect = (force = false) => {
+      if (deadline === undefined) return;
+      const output = Buffer.concat(stdout);
+      const start = output.lastIndexOf(marker);
+      if (force || (start >= 0 && output.includes("\n", start + marker.length))) finish({ stdout: output.toString("utf8") });
+    };
+    let deadline: ReturnType<typeof setTimeout> | undefined = setTimeout(stop, timeout, `time limit of ${timeout} ms`);
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > LOGIN_SHELL_OUTPUT_LIMIT) stop("no answer");
-      else stdout.push(chunk);
+      if (stdoutBytes > LOGIN_SHELL_OUTPUT_LIMIT) return stop("too much output");
+      stdout.push(chunk);
+      if (exitedSuccessfully) collect();
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBytes += chunk.length;
-      if (stderrBytes > LOGIN_SHELL_OUTPUT_LIMIT) stop("no answer");
+      if (stderrBytes > LOGIN_SHELL_OUTPUT_LIMIT) stop("too much output");
     });
-    child.once("error", () => stop("no answer"));
-    // Stop children holding the pipes open, then let close deliver the buffered output.
-    child.once("exit", stopGroup);
-    child.once("close", (code, signal) => {
+    child.once("error", () => stop("could not start"));
+    child.once("exit", (code, signal) => {
+      if (deadline === undefined) return;
+      if (code !== 0) return stop(signal ? `signal ${signal}` : code === null ? "no answer" : `exit code ${code}`);
+      stopGroup();
+      exitedSuccessfully = true;
       clearTimeout(deadline);
-      resolve(code === 0 ? { stdout: Buffer.concat(stdout).toString("utf8") }
-        : { failure: signal ? `signal ${signal}` : code === null ? "no answer" : `exit code ${code}` });
+      deadline = setTimeout(collect, 250, true);
+      collect();
     });
+    child.once("close", () => { if (exitedSuccessfully) collect(true); });
   });
 }
