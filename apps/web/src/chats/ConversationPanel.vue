@@ -1377,6 +1377,8 @@ const commandStatus = computed(() => {
   margin-inline: auto;
 }
 .conversation-thread {
+  /* Holds the rows' hidden texts, which are positioned. Without it they make the pane around the chat scroll. */
+  position: relative;
   display: flex;
   flex: 1 1 0;
   min-height: 0;

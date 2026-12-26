@@ -1718,7 +1718,21 @@ test("readable steps keep their reason and page saved output after reload at des
           "docs/setup.md:44 → guide moved\n docs/faq.md:12 → link no longer available\nError: Two links need updating.");
         if (width === 390) await expectNoPhoneOverflow(page, page.locator(".conversation-thread"));
         const docked = page.locator(".room-content.with-details > .chat-details");
-        if (width === 1280) await docked.waitFor();
+        if (width === 1280) {
+          await docked.waitFor();
+          // The steps are below the pane's end: the messages scroll, and the wheel beside them never moves the pane.
+          await page.setViewportSize({ width, height: 280 });
+          const pane = page.locator(".chats-view .main");
+          expect(await page.locator(".conversation-thread").evaluate((node) => {
+            const step = [...node.querySelectorAll(".tool-summary")].at(-1)!;
+            return step.getBoundingClientRect().bottom + node.scrollTop > innerHeight;
+          })).toBe(true);
+          await docked.hover();
+          await page.mouse.wheel(0, 600);
+          await Bun.sleep(300);
+          expect(await pane.evaluate((node) => [node.scrollTop, node.scrollHeight - node.clientHeight])).toEqual([0, 0]);
+          await page.setViewportSize({ width, height: 880 });
+        }
         if (shots) await page.screenshot({ path: join(shots, "steps-" + width + "-" + colorScheme + ".png") });
         await open.press("Enter");
         const panel = page.getByRole("dialog", { name: "Check the links in the docs" });
