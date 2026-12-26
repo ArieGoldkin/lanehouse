@@ -76,7 +76,7 @@ export function useChatNotifications(
 
   let replies: Map<string, string> | undefined;
   let requests = new Set<string>();
-  watch([() => state.value.connection, () => state.value.rows], ([connection, rows]) => {
+  watch([() => state.value.connection, () => state.value.rows, () => state.value.marks?.leadAsks], ([connection, rows, asks]) => {
     if (connection !== "live") {
       replies = undefined;
       requests.clear();
@@ -88,12 +88,17 @@ export function useChatNotifications(
     requests = new Set();
     const chats = new Map<string, string>();
     const agentChats = new Map<string, string>();
+    const lanes = rows.flatMap((row) => row.entity === "lane" && row.value.state !== "closed" ? [row.value] : []);
+    const userHas = (id: string) => asks?.some(({ requestId, held }) => requestId === id && !held);
     for (const { entity, value } of rows) {
       if (entity === "agent") agentChats.set(value.id, value.sessionId);
       if (entity !== "session" || value.closedAt) continue;
       chats.set(value.id, value.title);
       const reply = value.latestReply;
       if (!reply) continue;
+      const lane = lanes.find(({ sessionId }) => sessionId === value.id);
+      if (lane?.state === "working" || (lane?.state === "reported" &&
+          (lane.report?.kind === "BLOCKED" || lane.report?.kind === "CHECKPOINT") && !userHas(reply.turnId))) continue;
       replies.set(value.id, reply.turnId);
       if (previousReplies && !reply.seen && previousReplies.get(value.id) !== reply.turnId) {
         void show({ eventId: "turn:" + reply.turnId, sessionId: value.id,
@@ -103,6 +108,8 @@ export function useChatNotifications(
     for (const row of rows) {
       if (row.entity !== "request") continue;
       const { id, agentId, kind, programInput } = row.value;
+      // A lane's request row can reach the page before its hold decision.
+      if (kind === "question" && lanes.some(({ id }) => id === agentId) && !userHas(id)) continue;
       requests.add(id);
       if (!previousReplies || previousRequests.has(id)) continue;
       const sessionId = agentChats.get(agentId);

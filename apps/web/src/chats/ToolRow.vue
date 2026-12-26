@@ -61,7 +61,7 @@ function toggle(event: MouseEvent) {
         <dd v-if="item.answer !== undefined">{{ item.answer }}</dd>
       </div>
     </dl>
-    <p v-if="entry.question.state === 'answered' && entry.tool?.output?.startsWith(LEAD_ANSWER)
+    <p v-if="entry.question.state === 'answered' && entry.tool?.output?.includes(LEAD_ANSWER)
       && !entry.question.items.some(({ answer }) => answer !== undefined)">{{ entry.tool.output }}</p>
   </div>
   <component v-else :is="hasDetails ? 'details' : 'div'" class="conversation-tool"

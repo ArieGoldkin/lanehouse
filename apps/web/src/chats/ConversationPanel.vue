@@ -502,7 +502,7 @@ const reportLane = (id: string) => props.projectLanes?.find((lane) => lane.id.st
 const openReports = ref(new Set<string>());
 const sameReport = (report: NonNullable<Lane["report"]>, card: NonNullable<ChatEntry["report"]>) =>
   card.word === report.word && card.line === statusDescription(report.line).replace(/\s+/gu, " ");
-const latestReports = computed(() => new Map(entries.value.flatMap(({ id, report }) => report ? [[report.lane, id] as const] : [])));
+const latestReports = computed(() => new Map(entries.value.flatMap(({ id, report }) => report && !report.question ? [[report.lane, id] as const] : [])));
 function replyLane(entry: ChatEntry) {
   const card = entry.report;
   const lane = card && reportLane(card.lane);
@@ -527,7 +527,7 @@ function openReport(id: string, button: HTMLElement, focus = false) {
 }
 function revealLaneReport(lane: Lane) {
   if (lane.state !== "reported" || !lane.report) return false;
-  const entry = entries.value.findLast(({ report }) => report && lane.id.startsWith(report.lane));
+  const entry = entries.value.findLast(({ report }) => report && !report.question && lane.id.startsWith(report.lane));
   if (!entry?.report || !sameReport(lane.report, entry.report)) return false;
   const button = thread.value?.querySelector<HTMLButtonElement>(`[data-entry-id="${CSS.escape(entry.id)}"] button[aria-expanded]`);
   if (!button) return false;
@@ -1202,6 +1202,7 @@ const commandStatus = computed(() => {
               :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" @output="openStepOutput" />
             <ConversationLane v-else-if="row.entry.report" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
+              :detail="row.entry.report.question ? row.entry.text : undefined"
               report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)"
               @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />

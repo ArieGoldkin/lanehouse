@@ -64,11 +64,21 @@ async function roster() {
   await lane(lead, "Menu tests", { reply: "I need a choice.\n\nSTATUS: BLOCKED two menus share one name" });
 }
 
-async function open(width: number): Promise<Page> {
+async function open(width: number, notifications = false): Promise<Page> {
   browser = await launchHeadlessBrowser();
   if (!browser) throw new Error("An installed headless browser is required.");
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(8_000);
+  if (notifications) await page.addInitScript(() => {
+    localStorage.setItem("lanehouse.chats.notifications", "true");
+    const alerts: string[] = [];
+    Object.assign(window, { alerts });
+    Object.defineProperty(window, "Notification", { value: class extends EventTarget {
+      static permission = "granted";
+      static requestPermission() { return Promise.resolve("granted"); }
+      constructor(title: string) { super(); alerts.push(title); }
+    } });
+  });
   await page.goto(await pairingLink(world.dir));
   await sidebar(page).getByRole("link", { name: "Lead", exact: true }).click();
   await page.setViewportSize({ width, height: 900 });
@@ -148,4 +158,56 @@ test("the page keeps a question answerable while the lead has it and shows the l
   await question.getByText("Main", { exact: true }).click();
   await question.getByRole("button", { name: "Send answers" }).click();
   expect(await answer).toMatchObject({ behavior: "allow", updatedInput: { answers: { "Which menu?": "Main" } } });
+}, 60_000);
+
+test.each(["question", "report"] as const)("desktop alerts once when a held %s becomes the user's", async (kind) => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const page = await open(1440, true);
+  const alerts = () => page.evaluate(() => (window as unknown as { alerts: string[] }).alerts);
+  const row = page.locator("[data-lane-row]").filter({ hasText: "Menu question" });
+  if (kind === "question") void query.ask([{ question: "Which menu?", options: [{ label: "Main", description: "Main menu" }] }]);
+  else {
+    query.final("msg_report", { type: "text", text: "STATUS: CHECKPOINT Did the menu change?" });
+    query.result();
+  }
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  await Bun.sleep(180);
+  expect(await alerts()).toEqual([]);
+  if (kind === "question") {
+    void query.options.canUseTool!("Bash", { command: "printf sample" }, {
+      signal: new AbortController().signal, toolUseID: "toolu_permission", requestId: crypto.randomUUID(),
+    });
+    await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Approval needed"));
+    expect(await alerts()).toEqual(["Approval needed"]);
+  }
+  world.clock.advance(180_001);
+  const title = kind === "question" ? "Answer needed" : "Chat completed";
+  await page.waitForFunction((title) => (window as unknown as { alerts: string[] }).alerts.includes(title), title);
+  await Bun.sleep(180);
+  expect(await alerts()).toEqual(kind === "question" ? ["Approval needed", title] : [title]);
+}, 60_000);
+
+test("the lead's question preview folds command details and survives a page reload", async () => {
+  const lead = await world.openChat("Lead");
+  const leadQuery = await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const page = await open(1440);
+  await page.getByRole("button", { name: "Lanes", exact: true }).click();
+  void query.ask([{ question: "Which menu?", options: [{ label: "Main", description: "Main menu" }] }]);
+  const prompt = (await leadQuery.nextPrompt())!;
+  leadQuery.echo(prompt);
+  const row = page.getByRole("button", { name: /Menu question asks.*Which menu/u });
+  await row.waitFor();
+  await page.reload();
+  await row.waitFor();
+  const detail = page.getByText(/lane answer .*--pick q1=OPTION/u);
+  expect(await detail.isVisible()).toBe(false);
+  await row.click();
+  await detail.waitFor();
 }, 60_000);
