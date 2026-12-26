@@ -1138,7 +1138,7 @@ export const gitForPush = (projectRoot: string, checkout: string, source: NodeJS
 export function gitForRequest(projectRoot: string, folder: string, source: NodeJS.ProcessEnv, signal: AbortSignal) {
   if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return;
   const repo = repoOf(real(folder));
-  if (!repo || repo.top === repoOf(real(projectRoot))?.top) return;
+  if (!repo || repo.gitDir === repoOf(real(projectRoot))?.gitDir) return;
   try { return gitForCheckout(repo, projectRoot, repo.top, source, signal).local; }
   catch (error) { if (!(error instanceof WorktreeError)) throw error; }
 }

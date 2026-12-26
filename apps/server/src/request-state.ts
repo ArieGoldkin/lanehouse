@@ -91,6 +91,8 @@ export class RequestStates {
           last: lastRead(slot.shown), retryAt: date(slot.retry) });
         return;
       }
+      if (!target && slot.lane.readOnly && open(lastRead(slot.shown)?.request))
+        slot.due = Math.min(slot.due, this.now() + 120_000);
       if (target?.web !== slot.target?.web || target?.branch !== slot.target?.branch) {
         if (target && slot.lane.readOnly && slot.shown) this.publish(slot, { state: "hidden" });
         else slot.shown = undefined;

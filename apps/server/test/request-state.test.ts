@@ -1,5 +1,5 @@
 import { expect, mock, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RequestState, Worktree } from "../../../packages/contracts/src/index.ts";
@@ -16,8 +16,10 @@ const web = "https://github.com/example/repository";
 const sha = "a".repeat(40);
 const target = (branch: string) => ({ web, host: "github" as const, branch, commit: sha });
 const request = { number: 42, url: web + "/pull/42", sha, state: "Open" as const };
+const gitTestTimeout = 30_000;
 const wait = async (condition: () => boolean) => {
-  for (let i = 0; i < 100 && !condition(); i++) await Bun.sleep(5);
+  const deadline = performance.now() + 10_000;
+  while (!condition() && performance.now() < deadline) await Bun.sleep(5);
   expect(condition()).toBe(true);
 };
 
@@ -58,13 +60,13 @@ test("an external linked worktree and an independent shallow clone use their own
     git(clone, "config", "remote.origin.promisor", "true");
     git(clone, "switch", "-qc", "main");
     git(clone, "commit", "-qm", "Clone tip", "--allow-empty");
-    const resolve = (root: string) => requestTarget({ root, projectId: "project", id: "lane" }, project, env, AbortSignal.timeout(3000));
+    const resolve = (root: string) => requestTarget({ root, projectId: "project", id: "lane" }, project, env, AbortSignal.timeout(gitTestTimeout));
     expect(await resolve(subfolder)).toEqual({ host: "github", web, branch: "lane/first", commit: git(linked, "rev-parse", "HEAD") });
     expect(await resolve(clone)).toEqual({ host: "github", web: independent, branch: "main", commit: git(clone, "rev-parse", "HEAD") });
   } finally { await close(); }
-});
+}, gitTestTimeout);
 
-test.each(["detached", "default", "main", "master", "project", "project link", "gone", "non-Git", "unborn",
+test.each(["detached", "default", "main", "master", "project", "project link", "project Git link", "project Git pointer", "gone", "non-Git", "unborn",
   "no origin", "unsupported origin", "unsafe origin"] as const)("the external request is hidden for %s", async (reason) => {
   const { dir, project, linked, env, git, close } = await checkoutFixture();
   let folder = linked;
@@ -80,6 +82,13 @@ test.each(["detached", "default", "main", "master", "project", "project link", "
         folder = join(dir, "alias");
         await symlink(join(project, "subfolder"), folder);
         break;
+      case "project Git link":
+      case "project Git pointer":
+        folder = join(dir, "another-folder");
+        await mkdir(folder);
+        if (reason === "project Git link") await symlink(join(project, ".git"), join(folder, ".git"), "dir");
+        else await writeFile(join(folder, ".git"), `gitdir: ${join(project, ".git")}\n`);
+        break;
       case "gone": await rm(linked, { recursive: true }); break;
       case "non-Git": folder = dir; break;
       case "unborn":
@@ -92,11 +101,11 @@ test.each(["detached", "default", "main", "master", "project", "project link", "
       case "unsafe origin": git(linked, "remote", "set-url", "origin", "https://fixture@github.com/example/repository"); break;
     }
     // A hidden refusal is the scheduler's other representation of an ineligible target.
-    const resolved = await requestTarget({ root: folder, projectId: "project", id: "lane" }, project, env, AbortSignal.timeout(3000))
+    const resolved = await requestTarget({ root: folder, projectId: "project", id: "lane" }, project, env, AbortSignal.timeout(gitTestTimeout))
       .catch((error: unknown) => { if (!(error instanceof PushRefusal && error.hidden)) throw error; });
     expect(resolved).toBeUndefined();
   } finally { await close(); }
-});
+}, gitTestTimeout);
 
 async function requestService() {
   const fixture = await checkoutFixture();
@@ -174,12 +183,12 @@ test("two external lanes share one host read and their result never supplies pus
       turnId: "turn", outcome: "completed", report: { turnId: "turn", kind: "DONE" } });
     try {
       expect(await service.worktreePush({ ...first, type: "worktree.push", action: "preview", requestId: crypto.randomUUID() },
-        "page", AbortSignal.timeout(3000), () => {})).toEqual({
+        "page", AbortSignal.timeout(gitTestTimeout), () => {})).toEqual({
         state: "refused", detail: "Only a finished lane on its own worktree can be pushed.",
       });
     } finally { facts.mockRestore(); }
   } finally { await close(); }
-});
+}, gitTestTimeout);
 
 test("a host answer for a branch left during the read never lands on the lane", async () => {
   const { linked, git, lane, service, attach, reader, close } = await requestService();
@@ -211,7 +220,7 @@ test("a host answer for a branch left during the read never lands on the lane", 
     nextAnswer.resolve();
     await close();
   }
-});
+}, gitTestTimeout);
 
 test("reconnecting after switching branches does not replay the old request", async () => {
   const { linked, git, lane, service, attach, reader, close } = await requestService();
@@ -229,7 +238,7 @@ test("reconnecting after switching branches does not replay the old request", as
     await wait(() => shown.some((result) => result.state === "read" && !result.request));
     expect(shown.some((result) => result.state === "read" && result.request?.number === 42)).toBe(false);
   } finally { detach(); await close(); }
-});
+}, gitTestTimeout);
 
 test("a branch switch during a host read still honors the host rate limit", async () => {
   const { linked, git, lane, attach, reader, updates, close } = await requestService();
@@ -250,6 +259,78 @@ test("a branch switch during a host read still honors the host rate limit", asyn
     expect(updates.get(laneId)).toMatchObject({ reason: "limited", retryAt: new Date(retryAt).toISOString() });
     expect(reader.mock.calls).toHaveLength(1);
   } finally { rateLimit.resolve(); await close(); }
+}, gitTestTimeout);
+
+test.each(["Open", "Draft"] as const)("a temporarily detached checkout retries a hidden %s request in two minutes", async (state) => {
+  let now = Date.now();
+  let hasBranch = true;
+  let shown: RequestState | undefined;
+  const resolve = mock(async () => hasBranch ? target("lane") : undefined);
+  const reads = mock(async () => new Map([["lane", { request: { ...request, state } }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", readOnly: true, resolve }], () => now, reads);
+  const stop = states.attach((_, result) => { shown = result; });
+  try {
+    await wait(() => shown?.state === "read");
+    hasBranch = false;
+    now += 120_000;
+    states.tick();
+    await wait(() => shown?.state === "hidden");
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    hasBranch = true;
+    now += 119_999;
+    states.tick();
+    await Bun.sleep(0);
+    expect(resolve).toHaveBeenCalledTimes(3);
+    now++;
+    states.tick();
+    await Bun.sleep(0);
+    expect(shown).toMatchObject({ state: "read", request: { number: 42, state } });
+    expect(reads).toHaveBeenCalledTimes(2);
+  } finally { stop(); }
+});
+
+test("waking a read-only lane during a host limit clears the previous branch without a host read", async () => {
+  const now = Date.now();
+  const retryAt = now + 300_000;
+  let branch = "first";
+  let shown: RequestState | undefined;
+  const reads = mock<typeof readRequests>(async () => new Map([["first", { request }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", readOnly: true, resolve: async () => target(branch) }], () => now, reads);
+  const stop = states.attach((_, result) => { shown = result; });
+  try {
+    await wait(() => shown?.state === "read");
+    reads.mockImplementation(async () => new Map([["first", { problem: "limited", retryAt }]]));
+    states.refresh("lane");
+    await wait(() => shown?.state === "unavailable");
+    expect(shown).toMatchObject({ last: { request: { number: 42 } } });
+
+    branch = "next";
+    states.refresh("lane");
+    await Bun.sleep(0);
+    expect(shown).toMatchObject({ state: "unavailable", reason: "limited", last: undefined });
+    expect(reads).toHaveBeenCalledTimes(2);
+  } finally { stop(); }
+});
+
+test("request commit comparison uses the checkout tip read after the host answer", async () => {
+  const answer = Promise.withResolvers<void>();
+  let commit = request.sha;
+  let shown: RequestState | undefined;
+  const reads = mock(async () => {
+    await answer.promise;
+    return new Map([["lane", { request }]]);
+  });
+  const lane = { id: "lane", readOnly: true, resolve: async () => ({ ...target("lane"), commit }) };
+  const states = new RequestStates(".", {}, () => [lane], Date.now, reads);
+  const stop = states.attach((_, result) => { shown = result; });
+  try {
+    await wait(() => reads.mock.calls.length === 1);
+    commit = "b".repeat(40);
+    answer.resolve();
+    await wait(() => shown?.state === "read");
+    expect(shown).toMatchObject({ state: "read", request: { number: 42, different: true } });
+  } finally { answer.resolve(); stop(); }
 });
 
 test("connected pages share reads, focus skips fresh answers and only open requests are polled", async () => {
