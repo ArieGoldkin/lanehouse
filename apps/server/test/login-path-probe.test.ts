@@ -16,7 +16,9 @@ test("a timed-out login PATH probe stops the shell and its background child", as
       'wait "$!"',
     ].join("\n"), { mode: 0o700 });
 
-    await terminalEnvironment({ PATH: "/bin" }, () => {}, { homedir: directory, username: "fixture", shell });
+    const warnings: string[] = [];
+    const { pathFallback } = await terminalEnvironment({ PATH: "/bin" }, (message) => warnings.push(message),
+      { homedir: directory, username: "fixture", shell }, undefined, undefined, { timeout: 2_500 });
     const pids = await probePids(record);
     expect(pids).toHaveLength(2);
     for (const pid of pids) {
@@ -24,13 +26,15 @@ test("a timed-out login PATH probe stops the shell and its background child", as
       while (await isRunning(pid) && performance.now() < deadline) await Bun.sleep(10);
       expect(await isRunning(pid)).toBe(false);
     }
+    expect(pathFallback).toBe(true);
+    expect(warnings).toEqual(["Could not read the login shell PATH (time limit of 2500 ms). Using the available system PATH."]);
   } finally {
     for (const pid of (await probePids(record)).reverse()) {
       if (await isRunning(pid)) process.kill(pid, "SIGKILL");
     }
     await rm(directory, { recursive: true, force: true });
   }
-}, 10_000);
+}, 8_000);
 
 test("a successful login PATH probe stops a background child that holds stdout open", async () => {
   const directory = await mkdtemp("/tmp/lh-path-probe-");
@@ -39,6 +43,7 @@ test("a successful login PATH probe stops a background child that holds stdout o
   try {
     await writeFile(shell, [
       "#!/bin/sh",
+      "/bin/sleep 1",
       'PATH=/fixture/bin:/bin /bin/sh -c "$2"',
       "/bin/sleep 40 &",
       'printf "%s\\n" "$!" >> "$HOME/pids"',
@@ -49,9 +54,9 @@ test("a successful login PATH probe stops a background child that holds stdout o
     const start = performance.now();
     const { environment, pathFallback } = await terminalEnvironment(
       { PATH: "/bin" }, (message) => warnings.push(message), { homedir: directory, username: "fixture", shell },
+      undefined, undefined, { timeout: 3_000 },
     );
     const elapsed = performance.now() - start;
-    console.info(`Background-job PATH probe: ${Math.round(elapsed)} ms, PATH=${environment.PATH}, pathFallback=${pathFallback}`);
     expect(environment.PATH).toBe("/fixture/bin:/bin");
     expect(pathFallback).toBe(false);
     expect(warnings).toEqual([]);
@@ -72,18 +77,22 @@ test("a successful login PATH probe stops a background child that holds stdout o
 }, 35_000);
 
 test.each([
-  ["exits non-zero after printing PATH", "exit 7"],
-  ["exceeds the stdout limit after printing PATH", "/bin/dd if=/dev/zero bs=1024 count=129 2>/dev/null"],
-])("a login PATH probe falls back when the shell %s", async (_reason, ending) => {
+  ["exits non-zero after printing PATH", "exit 7", "exit code 7"],
+  ["receives a signal after printing PATH", "kill -TERM $$", "signal SIGTERM"],
+  ["exceeds the stdout limit after printing PATH", "/bin/dd if=/dev/zero bs=1024 count=129 2>/dev/null", "no answer"],
+])("a login PATH probe falls back when the shell %s", async (_label, ending, reason) => {
   const directory = await mkdtemp("/tmp/lh-path-probe-");
   const shell = join(directory, "shell");
   try {
-    await writeFile(shell, ["#!/bin/sh", 'PATH=/fixture/bin:/bin /bin/sh -c "$2"', ending].join("\n"), { mode: 0o700 });
+    await writeFile(shell, ["#!/bin/sh", 'PATH=/fixture/bin:/bin /bin/sh -c "$2"',
+      "printf 'fixture stderr\n' >&2", ending].join("\n"), { mode: 0o700 });
+    const warnings: string[] = [];
     const { environment, pathFallback } = await terminalEnvironment(
-      { PATH: "/bin" }, () => {}, { homedir: directory, username: "fixture", shell },
+      { PATH: "/bin" }, (message) => warnings.push(message), { homedir: directory, username: "fixture", shell },
     );
     expect(environment.PATH).toBe("/bin");
     expect(pathFallback).toBe(true);
+    expect(warnings).toEqual([`Could not read the login shell PATH (${reason}). Using the available system PATH.`]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

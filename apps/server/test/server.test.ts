@@ -105,12 +105,23 @@ test.each([
   ["failed", "/bin", "exit 7", true],
   ["succeeded", "/bin", 'export PATH=/fixture/bin:/bin\nexec /bin/sh -c "$2"', undefined],
   ["skipped", "/fixture/bin:/bin", "exit 7", undefined],
-] as const)("browser startup PATH fallback flag when login PATH lookup %s", async (_label, PATH, script, expected) => {
+  ["restored a saved PATH", "/bin", "exit 7", undefined],
+  ["could not write the PATH cache", "/bin", 'export PATH=/fixture/bin:/bin\nexec /bin/sh -c "$2"', undefined],
+] as const)("browser startup PATH fallback flag when login PATH lookup %s", async (label, PATH, script, expected) => {
   const shell = join(directory, "path-shell");
+  const cache = join(stateDir, "login-path.json");
+  const lookup = () => terminalEnvironment({ PATH, LANEHOUSE_APP_RESOURCES: "/app/resources" },
+    () => {}, { homedir: directory, username: "fixture", shell }, undefined, undefined, { stateDir });
+  if (label === "restored a saved PATH" || label === "could not write the PATH cache") {
+    await writeFile(shell, '#!/bin/sh\nexport PATH=/fixture/bin:/bin\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    expect((await lookup()).pathFallback).toBe(false);
+    if (label === "could not write the PATH cache") {
+      await rm(cache);
+      await mkdir(cache);
+    }
+  }
   await writeFile(shell, `#!/bin/sh\n${script}\n`, { mode: 0o700 });
-  const { pathFallback } = await terminalEnvironment({ PATH }, () => {}, {
-    homedir: directory, username: "fixture", shell,
-  });
+  const { pathFallback } = await lookup();
   const { url } = await start(pathFallback);
   const pairing = await pair(url);
   const session = new URL(BROWSER_SESSION_PATH, url);

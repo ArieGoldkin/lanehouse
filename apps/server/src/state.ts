@@ -70,18 +70,21 @@ export async function writeLaunchState(
   directory: string,
   launch: LaunchState,
 ): Promise<string> {
-  const stateFile = join(directory, LAUNCH_RECORD);
-  const temporaryFile = join(directory, `.launch-${crypto.randomUUID()}.tmp`);
+  await writePrivateStateFile(directory, LAUNCH_RECORD, JSON.stringify(launch) + "\n");
+  return join(directory, LAUNCH_RECORD);
+}
+
+export async function writePrivateStateFile(directory: string, name: string, contents: string) {
+  const temporaryFile = join(directory, `.${name}-${crypto.randomUUID()}.tmp`);
   const file = await open(temporaryFile, "wx", 0o600);
   try {
     try {
       await file.chmod(0o600);
-      await file.writeFile(JSON.stringify(launch) + "\n");
+      await file.writeFile(contents);
     } finally {
       await file.close();
     }
-    await rename(temporaryFile, stateFile);
-    return stateFile;
+    await rename(temporaryFile, join(directory, name));
   } finally {
     await rm(temporaryFile, { force: true });
   }
