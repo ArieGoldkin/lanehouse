@@ -8504,3 +8504,15 @@ test("on a wide screen Sessions is only for a chat with more than one agent, and
   expect(!!panel()).toBe(false);
   expect(!!host.querySelector(".chats-tower")).toBe(true);
 });
+
+test("a replayed lead answer is shown as plain question text", async () => {
+  const { host, update } = protocolRoom();
+  const text = "Answered by the lead, not by the user. This is not the user's approval. <Pear>";
+  await update({ entries: [{ id: "saved-ask", role: "tool", text: "", streaming: false,
+    tool: { name: "AskUserQuestion", status: "succeeded", output: text },
+    question: { state: "answered", items: [{ text: "Which fruit?" }] },
+  }] });
+  const row = host.querySelector(".question-record")!;
+  expect(row.textContent).toContain(text);
+  expect(row.querySelector("pear")).toBeNull();
+});

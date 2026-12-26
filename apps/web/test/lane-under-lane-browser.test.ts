@@ -304,6 +304,7 @@ test("rows say the name and STATUS, their tooltips the model and effort; a repor
 
 test("Details opens the latest report by keyboard, keeps a finishing lane focused and opens it when its report is unavailable", async () => {
   const { lead } = await named("NEEDS_CONTEXT");
+  world.clock.advance(180_000);
   const before = world.fake.queries.length;
   const working = await lane(lead, "Cover the edge");
   const query = await world.fake.liveQuery(before);

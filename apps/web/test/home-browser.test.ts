@@ -53,6 +53,7 @@ beforeAll(async () => {
   }
   docsQuery = await startLane(lead, "Docs for the holder");
   await world.say(await world.openChat("Release notes"), "Draft the notes.", "The draft is ready.");
+  world.clock.advance(180_000);
   browser = await launchHeadlessBrowser();
   if (!browser) throw new Error("An installed headless browser is required.");
 }, 120_000);

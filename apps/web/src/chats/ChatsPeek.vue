@@ -67,9 +67,9 @@ const workingText = computed(() => props.activity && props.readActivityNow
 // The room's view can know of a request before the roster does. Otherwise it is the phrase of the row and of Home.
 const phrase = computed(() => props.loading ? "Loading status…" : !props.available ? "Status unavailable"
   : workingText.value ? workingText.value : approvalAgent.value ? "Asks for your approval"
-  : questionAgent.value ? "Asks you a question" : lanePhrase(props.chat));
+  : questionAgent.value && !props.chat.lane?.askedLead ? "Asks you a question" : lanePhrase(props.chat));
 const group = computed(() => !props.available ? "idle" : workingText.value ? "working"
-  : approvalAgent.value || questionAgent.value ? "needs" : chatStatus(props.chat).group);
+  : approvalAgent.value || (questionAgent.value && !props.chat.lane?.askedLead) ? "needs" : chatStatus(props.chat).group);
 const readySummary = computed(() => props.available && props.summary?.state === "ready" ? props.summary : undefined);
 const lastReply = computed(() => readySummary.value?.reply);
 const summaryStatus = computed(() => {

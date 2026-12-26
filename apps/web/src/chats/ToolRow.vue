@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { ChevronRight, CircleHelp, CircleStop, FileText, Globe, LoaderCircle, Pencil, Search, ShieldX, Terminal, Wrench, X } from "lucide-vue-next";
-import type { ChatEntry } from "@lanehouse/contracts";
+import { LEAD_ANSWER, type ChatEntry } from "@lanehouse/contracts";
 
 const props = defineProps<{ entry: ChatEntry; timeLabel?: string; open?: boolean; subagent?: boolean }>();
 const emit = defineEmits<{ toggle: []; output: [entry: ChatEntry, origin: HTMLElement] }>();
@@ -61,6 +61,8 @@ function toggle(event: MouseEvent) {
         <dd v-if="item.answer !== undefined">{{ item.answer }}</dd>
       </div>
     </dl>
+    <p v-if="entry.question.state === 'answered' && entry.tool?.output?.startsWith(LEAD_ANSWER)
+      && !entry.question.items.some(({ answer }) => answer !== undefined)">{{ entry.tool.output }}</p>
   </div>
   <component v-else :is="hasDetails ? 'details' : 'div'" class="conversation-tool"
     :class="{ 'step-row': !isAgentTool && !subagent }" :data-outcome="failure?.kind" :open="hasDetails ? open : undefined">

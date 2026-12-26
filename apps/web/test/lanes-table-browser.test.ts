@@ -82,10 +82,12 @@ test("the table has the sidebar's order and phrases; a DONE lane offers Close…
   const table = page.getByRole("table", { name: "Open lanes" });
   const rows = table.locator("[data-lane-row]");
   const side = page.getByRole("list", { name: / lead and lanes$/u });
-  const names = ["Menu tests", "Docs pass", "Peek working time"];
+  const names = ["Docs pass", "Peek working time", "Menu tests"];
   expect(await rows.locator(".lane-title").allInnerTexts()).toEqual(names);
   expect(await side.locator(".row-title").allInnerTexts()).toEqual(["Lead", ...names]);
-  expect((await rows.locator(".lane-phrase").allInnerTexts()).slice(0, 2)).toEqual((await side.locator(".row-phrase").allInnerTexts()).slice(-3, -1));
+  expect((await rows.locator(".lane-phrase").allInnerTexts()).filter((_, index) => index !== 1))
+    .toEqual((await side.locator(".row-phrase").allInnerTexts()).slice(-3).filter((_, index) => index !== 1));
+  expect(await rows.last().locator(".lane-phrase").innerText()).toBe("Asked the lead");
   const row = (name: string) => rows.filter({ hasText: name });
   await row("Docs pass").getByRole("button", { name: "Open Docs pass", exact: true }).click();
   await page.getByRole("heading", { name: /^Docs pass/u }).waitFor();
@@ -121,4 +123,29 @@ test("on a phone the table is a list: nothing scrolls sideways, role, id and bra
   await page.setViewportSize({ width: 844, height: 390 });
   for (const facts of await rows.locator(".lane-facts").all()) expect(await facts.isVisible()).toBe(true);
   expect(await page.locator(".lanes-view").evaluate((view) => view.scrollWidth - view.clientWidth)).toBe(0);
+}, 60_000);
+
+test("the page keeps a question answerable while the lead has it and shows the lead's pass", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  const worker = await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const answer = query.ask([{ question: "Which menu?", header: "Menu", options: [
+    { label: "Main", description: "Main menu" }, { label: "Other", description: "Other menu" },
+  ] }]);
+  const page = await open(1440);
+  const table = page.getByRole("table", { name: "Open lanes" });
+  const row = table.locator("[data-lane-row]").filter({ hasText: "Menu question" });
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  await sidebar(page).getByRole("link", { name: "Menu question", exact: true }).click();
+  const question = page.locator(".question-deck");
+  await question.getByText("Which menu?", { exact: true }).waitFor();
+  const frame = await world.wire((peer) => world.view(peer, { sessionId: worker.sessionId, agentId: worker.agentId }));
+  await lanehouse(lead, "pass", worker.id, frame.requests![0]!.id, "The owner knows", "Choose Main");
+  await question.getByText("The owner knows", { exact: true }).waitFor();
+  await question.getByText("Choose Main", { exact: true }).waitFor();
+  await question.getByText("Main", { exact: true }).click();
+  await question.getByRole("button", { name: "Send answers" }).click();
+  expect(await answer).toMatchObject({ behavior: "allow", updatedInput: { answers: { "Which menu?": "Main" } } });
 }, 60_000);
