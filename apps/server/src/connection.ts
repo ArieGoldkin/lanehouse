@@ -452,7 +452,12 @@ class Peer {
   }
 
   private pumpActivity(activity: ChatActivityFrame) {
-    const signature = JSON.stringify(activity);
+    let signature = JSON.stringify(activity);
+    if (activity.leadAsks && Buffer.byteLength(signature) > CONTROL_FRAME_BYTES) {
+      activity = { ...activity, leadAsks: activity.leadAsks.map((ask) =>
+        ask.agentId === this.chat?.agentId ? ask : { ...ask, pass: undefined }) };
+      signature = JSON.stringify(activity);
+    }
     if (signature !== this.sentActivity && this.send(activity)) {
       this.sentActivity = signature;
     }

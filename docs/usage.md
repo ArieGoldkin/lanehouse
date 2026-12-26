@@ -86,16 +86,18 @@ with a line `STATUS: <WORD> <one line>`: DONE, CHECKPOINT or BLOCKED, or its own
 lists the exit codes.
 
 Questions go first to the chat that hears the lane's reports. A wait prints the request ID and choices even if the lead
-is waiting on a different lane. Otherwise the question can arrive as the lead's next message. Repeat `--pick` and
+is waiting on a different lane. `lane read` also shows open questions. Otherwise the question can arrive as the
+lead's next message. Repeat `--pick` and
 `--text` to answer every part. The user can always answer from the question card. The first valid answer wins and an
 answer from the lead says who gave it. Permission cards stay with the user.
 
 While the lead has a question, BLOCKED report or checkpoint, the row says “Asked the lead.” It moves to Needs you on a
 pass, if the lead becomes unavailable or finishes the receiving turn without acting, or three minutes after the ask.
+When chat notifications are enabled, the desktop alert waits until the request moves to Needs you.
 An idle lead that cannot take a new message because of capacity or the wake limit hands the question back immediately.
 A pending permission card takes priority. With no lead or after a server restart an open question reaches the user at
-once. A pass shows the lead's reason and suggestion. A still-open question can be answered after the hold expires
-unless the lead passed it. Reports can still be answered with `lane send`.
+once. A pass shows the lead's reason and suggestion, up to 500 characters each. The lead can answer after a hold
+expires, or after the user writes in the lead's chat following a pass. Reports can be answered with `lane send`.
 
 A message to a Full access lane runs with that lane's access.
 

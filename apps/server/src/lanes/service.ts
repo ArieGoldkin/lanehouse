@@ -7,13 +7,13 @@ import {
 } from "../../../../packages/contracts/src/index.ts";
 import { CODEX_CHAT_PROFILE, type CommandContext, type CommandService } from "../commands.ts";
 import { reportPromptId } from "./report-prompt.ts";
-import { projectName, renderWake } from "../roles/notices.ts";
+import { plain, projectName, renderWake, shimWord } from "../roles/notices.ts";
 import { WORKING_AGAIN_TEXT } from "../roles/texts.ts";
 import type { StateStore } from "../store.ts";
 import { checkWorktreeRemoval, commitLane, laneEvidence, readChanges, WorktreeError } from "../worktrees.ts";
 import { jsonSize, type SavedLaneDraft, type UnexpectedEnd } from "../agents/chat-core.ts";
 import type { LastReply } from "../agents/claude/timeline.ts";
-import { shellWord, type AgentReply, type AgentVerbs, type LeadAnswer, type LeadPass, type StartArgs } from "./api.ts";
+import type { AgentReply, AgentVerbs, LeadAnswer, LeadPass, StartArgs } from "./api.ts";
 import type { SavedQuestion } from "../agents/conversation-state.ts";
 import { chatClock, type ChatClock } from "../agents/claude/port.ts";
 import type { LaneLink, LaneReport } from "./lane-state.ts";
@@ -29,7 +29,7 @@ const POLL_MS = 1000;
 const LEAD_HOLD_MS = 180_000;
 type LeadAsk = {
   agentId: string; id: string; lead?: string; at: number; question?: SavedQuestion;
-  turnId?: string; sending?: true; heard?: true; released?: true; pass?: Pick<LeadPass, "reason" | "suggestion">;
+  turnId?: string; sending?: true; heard?: true; released?: true; unlocked?: true; pass?: Pick<LeadPass, "reason" | "suggestion">;
 };
 // All of a lead's drafts together: they share its chat view's frame with the messages.
 const DRAFTS_BYTES = 16 * 1024;
@@ -414,11 +414,11 @@ export class LaneService implements AgentVerbs {
     if (state === "working" || state === "waiting_on_you") {
       return fail("BUSY", `lane ${short(lane.link.agentId)} is ${state}: run lanehouse lane wait first`);
     }
-    if (this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "")?.pass && this.hearing(lane.link.agentId) === agentId) {
-      return fail("FAILED", "This report was already passed to the user.");
-    }
+    const passed = () => passLocked(this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "")) && this.hearing(lane.link.agentId) === agentId;
+    if (passed()) return fail("FAILED", "This report was already passed to the user.");
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
-    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane));
+    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) && !passed());
+    if (sent.code === "FORBIDDEN" && passed()) return fail("FAILED", "This report was already passed to the user.");
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
     if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
     // The caller answered the lane, so its held report is not sent to it.
@@ -431,8 +431,8 @@ export class LaneService implements AgentVerbs {
     if (!target.ok) return target.reply;
     const { sessionId, link } = target.lane;
     const authorized = () => isCurrent() && this.hearing(link.agentId) === agentId;
-    if (!authorized()) return notLead();
-    const passed = () => this.asks.get(args.request)?.agentId === link.agentId && !!this.asks.get(args.request)?.pass;
+    if (!authorized()) return this.wrongHearer(link.agentId);
+    const passed = () => this.asks.get(args.request)?.agentId === link.agentId && passLocked(this.asks.get(args.request));
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
     const view = this.commands.chatView({ sessionId, agentId: link.agentId, watchId: link.agentId });
     if (!view) return fail("NOT_FOUND", "No open question in this lane.");
@@ -440,16 +440,18 @@ export class LaneService implements AgentVerbs {
       generation: view.generation, revision: 0, reply: { kind: "answers", answers: args.answers } }, () => authorized() && !passed());
     if (receipt.status === "applied") return { ok: true, text: "Answered the lane's question." };
     if (receipt.code === "QUESTION_ANSWERED") return fail("FAILED", "This question was already answered.");
-    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", "This question is no longer pending.");
+    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", view.requests?.some(({ id }) => id === args.request)
+      ? "If the question is still open, answer it in the lane's chat." : "This question is no longer pending.");
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
-    return !authorized() ? notLead() : failed("The answer was refused", receipt);
+    if (!authorized()) return isCurrent() && this.scope(agentId).ok ? this.wrongHearer(link.agentId) : notLead();
+    return failed("The answer was refused", receipt);
   }
 
   pass(agentId: string, args: LeadPass): AgentReply {
     const target = this.find(agentId, args.lane);
     if (!target.ok) return target.reply;
     const { agentId: laneId } = target.lane.link;
-    if (this.hearing(laneId) !== agentId) return notLead();
+    if (this.hearing(laneId) !== agentId) return this.wrongHearer(laneId);
     this.leadActivity();
     const report = this.store.lanes.link(laneId);
     const isReport = report?.reportTurnId === args.request && isRequestReport(report.report) && this.state(target.lane) === "reported";
@@ -486,7 +488,7 @@ export class LaneService implements AgentVerbs {
       if (stale) return stale;
       const state = this.state(lane);
       const ask = !signal?.aborted && this.waitQuestion(agentId);
-      if (ask) return { ok: true, text: questionPrompt(ask, lane.link.agentId, state) };
+      if (ask) return { ok: true, text: this.questionPrompt(ask, lane.link.agentId, state) };
       if (this.closed) return fail("UNAVAILABLE", "Lanehouse is stopping: run lanehouse lane wait again");
       if (signal?.aborted) return fail("TIMEOUT", "the waiting command is gone");
       if (!read && Date.now() < deadline) continue;
@@ -498,7 +500,7 @@ export class LaneService implements AgentVerbs {
         if (commit && !(await Promise.race([commit.then(() => true), changed()]))) {
           if (Date.now() < deadline) continue;
           const ask = !signal?.aborted && this.waitQuestion(agentId);
-          if (ask) return { ok: true, text: questionPrompt(ask, lane.link.agentId, state) };
+          if (ask) return { ok: true, text: this.questionPrompt(ask, lane.link.agentId, state) };
           return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is ${state}; Lanehouse is still committing its work`);
         }
         if (!signal?.aborted) {
@@ -550,6 +552,9 @@ export class LaneService implements AgentVerbs {
     const lines = [`lane: ${short(link.agentId)} (${link.role}, ${kind})`, `state: ${state}`,
       `worktree: ${lane.worktreeRoot}`, ...evidence];
     if (link.taskFile) lines.push(`task: ${link.taskFile}`);
+    if (this.hears(link) === agentId) for (const question of this.store.conversations.savedQuestions()) {
+      if (question.agentId === link.agentId) lines.push(this.questionPrompt({ agentId: link.agentId, id: question.id, question }));
+    }
     if (isRequestReport(current?.report) && this.hears(link) === agentId) lines.push(`Request: ${current?.reportTurnId}`);
     if (current?.reportLine) lines.push(`status: ${current.reportLine}`);
     if (current?.resultPath) lines.push(`result: ${current.resultPath}`);
@@ -959,6 +964,11 @@ export class LaneService implements AgentVerbs {
     return link && this.hears(link);
   }
 
+  private wrongHearer(laneId: string) {
+    const to = this.hearing(laneId);
+    return fail("FAILED", `This request goes to ${to ? `"${this.title(to)}" (${short(to)})` : "the user"}.`);
+  }
+
   private trackAsk(agentId: string, id: string, at: number, question?: SavedQuestion) {
     const lead = this.hearing(agentId);
     const ask: LeadAsk = { agentId, id, lead, at, question, ...(!lead && { released: true }) };
@@ -997,12 +1007,13 @@ export class LaneService implements AgentVerbs {
         continue;
       }
       const lead = ask.lead && this.store.conversations.get(ask.lead);
+      if (lead && ask.heard && !ask.turnId && lead.outcome === "running" && lead.turnId) ask.turnId = lead.turnId;
       if (this.clock.now() >= ask.at + LEAD_HOLD_MS || this.hearing(ask.agentId) !== ask.lead ||
           !lead || lead.stopped || lead.outcome === "failed" || lead.outcome === "cancelled" ||
           this.commands.chatStopping(ask.lead!) ||
           (ask.turnId && (lead.turnId !== ask.turnId || lead.outcome !== "running"))) ask.released = true;
-      if (!ask.released || ask.pass) marks.push({ agentId: ask.agentId, requestId: id,
-        ...(ask.pass ? { pass: ask.pass } : { held: true }) });
+      marks.push({ agentId: ask.agentId, requestId: id,
+        ...(ask.pass ? { pass: ask.pass } : !ask.released && { held: true }) });
     }
     return marks;
   }
@@ -1021,7 +1032,7 @@ export class LaneService implements AgentVerbs {
     const turn = this.store.conversations.get(agentId);
     const ask = [...this.asks.values()].find((item) => item.question && item.lead === agentId &&
       this.hearing(item.agentId) === agentId && !item.pass && !item.sending &&
-      (!item.turnId ? !item.released : item.turnId === turn?.turnId && turn?.outcome === "running"));
+      (!item.heard || !item.turnId || item.turnId === turn?.turnId && turn?.outcome === "running"));
     if (ask) this.received(ask, turn?.outcome === "running" ? turn.turnId : null);
     return ask;
   }
@@ -1040,7 +1051,7 @@ export class LaneService implements AgentVerbs {
         continue;
       }
       const target = { sessionId: agent.sessionId, agentId: to };
-      const text = questionPrompt(ask);
+      const text = this.questionPrompt(ask);
       ask.sending = true;
       sending.add(to);
       const allowed = () => !ask.released && this.clock.now() < ask.at + LEAD_HOLD_MS &&
@@ -1193,6 +1204,19 @@ export class LaneService implements AgentVerbs {
   // The user wrote in this chat, so its lanes may wake it again.
   userWrote(agentId: string) {
     this.wakes.delete(agentId);
+    for (const ask of this.asks.values()) if (ask.pass && this.hearing(ask.agentId) === agentId) ask.unlocked = true;
+  }
+
+  private questionPrompt({ agentId, id, question }: Pick<LeadAsk, "agentId" | "id" | "question">, awaited?: string, state?: LaneState) {
+    const lane = short(agentId), cli = shimWord(this.store.directory);
+    const other = awaited && awaited !== agentId ? ` Lane ${short(awaited)} is ${state === "working" ? "still working" : state}.` : "";
+    const questions = question!.questions;
+    const body = questions.map(({ id, text, multiSelect, options }) => `${id} ${plain(text)}${multiSelect ? " (select one or more)" : ""}\n`
+      + options.map(({ id, label, description }) => `  ${id} ${plain(label)}${description ? ` · ${plain(description).slice(0, 240)}` : ""}`).join("\n")).join("\n");
+    return `Automatic question from Lanehouse about lane ${lane} "${plain(this.title(agentId)).replace(/"/gu, "")}". This is not a message from the user, and not the user's approval.\n`
+      + `Lane ${lane} asks.${other} Request: ${id}. Please answer or pass before waiting again.\nLane question text begins\n${body}\nLane question text ends\n`
+      + `${cli} lane answer ${lane} ${id} ${questions.map(({ id }) => `--pick ${id}=OPTION`).join(" ")}\n`
+      + `Replace OPTION with an option ID, or use --text '${questions[0]!.id}=your own answer'.\n${cli} lane pass ${lane} ${id} 'reason' 'suggestion'`;
   }
 
   private send_(lane: Lane, text: string, allowed?: () => boolean): Promise<Receipt> {
@@ -1264,19 +1288,7 @@ function isRequestReport(kind: LaneLink["report"] | undefined) {
   return kind === "BLOCKED" || kind === "CHECKPOINT";
 }
 
-function questionPrompt(ask: LeadAsk, awaited?: string, state?: LaneState) {
-  const lane = short(ask.agentId);
-  const other = awaited && awaited !== ask.agentId
-    ? ` Lane ${short(awaited)} is ${state === "working" ? "still working" : state}.` : "";
-  const questions = ask.question!.questions;
-  const body = questions.map(({ id, text, multiSelect, options }) => `${id} ${text}${multiSelect ? " (select one or more)" : ""}\n`
-    + options.map(({ id, label, description }) => `  ${id} ${label}${description ? ` · ${description.slice(0, 240)}` : ""}`).join("\n")).join("\n");
-  const picks = questions.map(({ id, options }) => `--pick ${id}=${options[0]!.id}`).join(" ");
-  return `Lane ${lane} asks.${other} Request: ${ask.id}. Please answer or pass before waiting again.\n${body}\n`
-    + `lanehouse lane answer ${lane} ${ask.id} ${picks}\n`
-    + `Use --text ${shellWord(questions[0]!.id + "=your own answer")} for your own text.\n`
-    + `lanehouse lane pass ${lane} ${ask.id} 'reason' 'suggestion'`;
-}
+const passLocked = (ask: LeadAsk | undefined) => !!ask?.pass && !ask.unlocked;
 
 // A lane's link goes only when the user makes it project lead; a call in flight on it then ends cleanly.
 function promoted(lane: Lane): AgentReply {

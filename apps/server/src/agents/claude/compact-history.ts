@@ -8,7 +8,7 @@ import { openChild, transcriptFolder } from "./step-output.ts";
 import { internalSavedUser, record, textContent } from "./timeline.ts";
 import { compactionCounts } from "./waiting.ts";
 
-export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown };
+export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown; toolUseResult?: unknown };
 type Boundary = { uuid: string; parent?: string; timestamp: unknown; compaction: ChatCompaction };
 const BLOCK_BYTES = 64 * 1024;
 const RECORD_LIMIT = 32 * 1024 * 1024;
@@ -38,7 +38,7 @@ export class CompactHistory {
       const grew = after.ino === before.ino && after.dev === before.dev && after.size > before.size;
       if (after.nlink !== 1 || !grew && fingerprint(after) !== stamp) return;
       const { boundaries, main } = joinBoundaries(entries, id);
-      const rows = boundaries.size ? await messages(id, { dir: cwd, includeSystemMessages: true,
+      const rows = boundaries.size || entries.some((entry) => record(entry.toolUseResult).answers) ? await messages(id, { dir: cwd, includeSystemMessages: true,
         sessionStore: { load: async () => entries, append: async () => { throw new Error("Read-only history"); } } }) : undefined;
       const result = rows && placeBoundaries(rows, boundaries, id, entries, main);
       this.cache.delete(path);
@@ -141,7 +141,9 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
       shown.push({ ...row, compaction: boundary.compaction, ...(older && boundary.parent && { olderReadable: true }) });
       marked.add(row.uuid);
     } else if (row.type !== "system") {
-      shown.push(row);
+      const raw = entries[main.get(row.uuid) ?? -1];
+      const toolUseResult = record(raw?.toolUseResult);
+      shown.push(row.type === "user" && toolUseResult.answers ? { ...row, toolUseResult } : row);
       older ||= !internalSavedUser(row) && !!textContent(record(row.message).content).trim() && record(row).isSynthetic !== true;
     }
   }

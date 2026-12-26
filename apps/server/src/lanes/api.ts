@@ -22,7 +22,8 @@ export type AgentReply = { ok: true; text: string } | { ok: false; code: AgentEr
 
 const lane = v.pipe(v.string(), v.regex(/^[0-9a-fA-F-]{8,36}$/u));
 const text = v.pipe(v.string(), v.minLength(1), v.maxLength(16000), v.check((value) => value.trim().length > 0));
-const explanation = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(120), v.regex(/^[^\p{Cc}]+$/u));
+export const PASS_TEXT_LIMIT = 500;
+const explanation = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(PASS_TEXT_LIMIT), v.regex(/^[^\p{Cc}]+$/u));
 const path = v.pipe(v.string(), v.maxLength(1024), v.regex(/^\/[^\x00-\x1f\x7f]*$/u));
 // A lane's name is its chat's title, so it is cleaned as one; a line break is refused, not removed.
 export const LaneNameSchema = v.pipe(v.string(), v.regex(/^[^\x00-\x1f\x7f\u2028\u2029]*$/u), v.transform(cleanChatTitle),

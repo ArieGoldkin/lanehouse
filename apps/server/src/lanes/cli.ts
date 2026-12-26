@@ -6,7 +6,7 @@ import { PROTOCOL_VERSION } from "../../../../packages/contracts/src/wire.ts";
 import { readLiveLaunchState } from "../state.ts";
 import {
   AGENT_API_PATH, AGENT_PROTOCOL_HEADER, type AgentErrorCode, type AgentReply, type AgentRequest, LaneNameSchema, shellWord,
-  type LeadAnswer, type StartArgs,
+  PASS_TEXT_LIMIT, type LeadAnswer, type StartArgs,
 } from "./api.ts";
 import { SERVER_URL_ENV, TOKEN_FILE_ENV } from "./identity.ts";
 
@@ -67,7 +67,7 @@ export const LANE_HELP = `Usage: lanehouse lane <verb>   (for a project's lead c
   list                                tab-separated: id, role, state, STATUS line, worktree folder (or here)
   send <lane> <text>
   answer <lane> <request> [--pick q1=o1,o3] [--text 'q2=Own text']
-  pass <lane> <request> <reason> <suggestion>
+  pass <lane> <request> <reason> <suggestion>   up to ${PASS_TEXT_LIMIT} characters each
   wait <lane> [--timeout <seconds>]   default 300, at most 540
   read <lane>
   close <lane> [--remove-worktree]    remove a clean lane worktree, including files Git ignores, and keep its branch
@@ -168,12 +168,17 @@ async function lane(args: readonly string[], io: CliIo): Promise<number> {
     case "answer": {
       const [lane, request] = positionals;
       const answers = leadAnswers(values.pick ?? [], values.text ?? []);
-      if (positionals.length !== 2 || !lane || !request || !answers?.length) return usage(io, LANE_HELP);
+      if (positionals.length !== 2 || !lane || !request || !answers?.length) {
+        return usage(io, "Replace OPTION with an option ID such as o1 (or o1,o3 for multiple choices), or use --text q1=your-answer.\n" + LANE_HELP);
+      }
       return exitFor(await call(io, { verb, lane, request, answers }), io);
     }
     case "pass": {
       const [lane, request, reason, suggestion] = positionals;
       if (positionals.length !== 4 || !lane || !request || !reason?.trim() || !suggestion?.trim()) return usage(io, LANE_HELP);
+      if (Math.max(reason.trim().length, suggestion.trim().length) > PASS_TEXT_LIMIT) {
+        return usage(io, `The reason and suggestion can each be at most ${PASS_TEXT_LIMIT} characters.`);
+      }
       return exitFor(await call(io, { verb, lane, request, reason, suggestion }), io);
     }
     case "wait": {

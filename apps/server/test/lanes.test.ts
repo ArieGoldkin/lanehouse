@@ -935,7 +935,7 @@ test("a lane asking its lead still waits for an answer, and wait returns the que
   query.echo((await query.nextPrompt())!);
   void query.ask([{ question: "Which?", header: "Pick", multiSelect: false,
     options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }]);
-  expect((await lanehouse(lead, "lane", "wait", id)).out).toMatch(new RegExp(`^Lane ${id} asks.*Request: [a-f0-9-]{36}.*\\nq1 Which[?]`, "u"));
+  expect((await lanehouse(lead, "lane", "wait", id)).out).toMatch(new RegExp(`^Lane ${id} asks.*Request: [a-f0-9-]{36}.*\\nLane question text begins\\nq1 Which[?]`, "mu"));
   expect((await lanehouse(lead, "lane", "send", id, "x")).code).toBe(EXIT.busy);
 });
 
