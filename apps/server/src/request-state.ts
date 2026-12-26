@@ -3,7 +3,7 @@ import { readRequests, type Destination } from "./request-hosts.ts";
 import { PushRefusal } from "./push.ts";
 
 type Target = Destination & { branch: string; commit: string };
-type Lane = { id: string; turn?: string; resolve: (signal: AbortSignal) => Promise<Target | undefined> };
+type Lane = { id: string; turn?: string; readOnly?: boolean; resolve: (signal: AbortSignal) => Promise<Target | undefined> };
 type Slot = { lane: Lane; target?: Target; shown?: RequestState; due: number; retry: number; failures: number; readAt?: number };
 type Send = (id: string, result: RequestState) => void;
 const date = (time: number) => new Date(time).toISOString();
@@ -13,7 +13,7 @@ const lastRead = (shown?: RequestState) => shown?.state === "read" ? { checkedAt
 
 function wake(slot: Slot, earliest = 0) {
   slot.due = Math.min(Math.max(slot.due, slot.retry), earliest);
-  if (slot.shown?.state !== "unavailable" || slot.shown.reason !== "limited") slot.retry = 0;
+  if (slot.lane.readOnly || slot.shown?.state !== "unavailable" || slot.shown.reason !== "limited") slot.retry = 0;
 }
 
 export class RequestStates {
@@ -27,7 +27,7 @@ export class RequestStates {
 
   attach(send: Send) {
     this.pages.add(send);
-    for (const [id, { shown }] of this.slots) if (shown) send(id, shown);
+    for (const [id, { lane, shown }] of this.slots) if (shown) send(id, lane.readOnly ? { state: "hidden" } : shown);
     this.sync();
     this.refresh();
     return () => { if (this.pages.delete(send) && !this.pages.size) this.running?.abort(); };
@@ -62,8 +62,8 @@ export class RequestStates {
   }
 
   existing(web: string, branch: string) {
-    for (const { target, shown } of this.slots.values()) {
-      if (target?.web !== web || target.branch !== branch) continue;
+    for (const { lane, target, shown } of this.slots.values()) {
+      if (lane.readOnly || target?.web !== web || target.branch !== branch) continue;
       const request = shown?.state === "read" ? shown.request : undefined;
       if (request && open(request)) return { number: request.number, url: request.url };
     }
@@ -80,8 +80,7 @@ export class RequestStates {
   }
 
   private async run(due: Slot[], signal: AbortSignal) {
-    const groups = new Map<string, Slot[]>();
-    await Promise.all(due.map(async (slot) => {
+    const resolve = async (slot: Slot) => {
       const target = await slot.lane.resolve(signal).catch((error: unknown) => error instanceof PushRefusal && error.hidden ? undefined : "error" as const);
       if (signal.aborted || this.slots.get(slot.lane.id) !== slot) return;
       if (target === "error") {
@@ -92,9 +91,18 @@ export class RequestStates {
           last: lastRead(slot.shown), retryAt: date(slot.retry) });
         return;
       }
-      if (target?.web !== slot.target?.web || target?.branch !== slot.target?.branch) slot.shown = undefined;
+      if (target?.web !== slot.target?.web || target?.branch !== slot.target?.branch) {
+        if (target && slot.lane.readOnly && slot.shown) this.publish(slot, { state: "hidden" });
+        else slot.shown = undefined;
+      }
       slot.target = target;
       if (!target) return this.publish(slot, { state: "hidden" });
+      return target;
+    };
+    const groups = new Map<string, Slot[]>();
+    await Promise.all(due.map(async (slot) => {
+      const target = await resolve(slot);
+      if (!target) return;
       const group = groups.get(target.web) ?? [];
       group.push(slot);
       groups.set(target.web, group);
@@ -107,25 +115,30 @@ export class RequestStates {
       const branches = [...new Set(group.map((slot) => slot.target!.branch))];
       const answers = paused ? undefined : await this.read(target, branches, this.directory, this.env, signal).catch(() => undefined);
       if (signal.aborted) return;
-      for (const slot of group) {
-        if (this.slots.get(slot.lane.id) !== slot) continue;
-        const answer = answers?.get(slot.target!.branch) ?? (paused ? { problem: "limited" as const, retryAt: paused } : { problem: "error" as const });
+      await Promise.all(group.map(async (slot) => {
+        const before = slot.target!;
+        const answer = answers?.get(before.branch) ?? (paused ? { problem: "limited" as const, retryAt: paused } : { problem: "error" as const });
         const now = this.now();
+        const retry = answer.problem === "offline" || answer.problem === "error" || answer.problem === "limited";
+        const retryAt = retry ? Math.max(now + 1000, answer.retryAt ?? now + Math.min(900_000, 30_000 * 2 ** slot.failures++)) : 0;
+        if (answer.problem === "limited") this.hostLimits.set(host, Math.max(retryAt, this.hostLimits.get(host) ?? 0));
+        const current = slot.lane.readOnly && !paused ? await resolve(slot) : before;
+        if (!current || signal.aborted || this.slots.get(slot.lane.id) !== slot) return;
+        // The host answer belongs to the branch we asked for, even if the checkout moved meanwhile.
+        if (current.branch !== before.branch || current.web !== before.web) { slot.due = 0; return; }
         if (answer.problem) {
           const last = lastRead(slot.shown);
-          const retry = answer.problem === "offline" || answer.problem === "error" || answer.problem === "limited";
-          slot.retry = retry ? Math.max(now + 1000, answer.retryAt ?? now + Math.min(900_000, 30_000 * 2 ** slot.failures++)) : 0;
-          if (answer.problem === "limited") this.hostLimits.set(host, Math.max(slot.retry, this.hostLimits.get(host) ?? 0));
+          slot.retry = retryAt;
           if (retry || open(last?.request)) slot.due = Math.min(slot.due, retry ? 0 : now + 120_000);
           this.publish(slot, { state: "unavailable", last, reason: answer.problem, host,
             account: answer.account, retryAt: slot.retry ? date(slot.retry) : undefined });
         } else {
-          const request = answer.request && (({ sha, ...fields }) => ({ ...fields, different: sha !== slot.target!.commit ? true as const : undefined }))(answer.request);
+          const request = answer.request && (({ sha, ...fields }) => ({ ...fields, different: sha !== current.commit ? true as const : undefined }))(answer.request);
           slot.retry = slot.failures = 0;
           if (open(answer.request)) slot.due = Math.min(slot.due, now + 120_000);
           this.publish(slot, { state: "read", checkedAt: date(now), request });
         }
-      }
+      }));
     }));
   }
 

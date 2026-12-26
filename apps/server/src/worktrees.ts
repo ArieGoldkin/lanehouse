@@ -1015,21 +1015,21 @@ async function branchExists(reads: ConfigReads, cwd: string, branch: string) {
 type Repo = { gitDir: string; common: string };
 
 // The git dir and common dir of the repository holding `folder`, read from its .git, or undefined outside one.
-function repoOf(folder: string): Repo | undefined {
+function repoOf(folder: string): (Repo & { top: string }) | undefined {
   for (let directory = resolve(folder); ; directory = dirname(directory)) {
     const dotGit = join(directory, ".git");
     try {
       const info = lstatSync(dotGit);
-      if (info.isDirectory()) return { gitDir: real(dotGit), common: real(dotGit) };
+      if (info.isDirectory()) return { gitDir: real(dotGit), common: real(dotGit), top: directory };
       // A .git that is a link to the repository's git folder is that folder; a link to anything else
       // ends the search here, so a repository above is never used instead.
-      if (info.isSymbolicLink()) return statSync(dotGit, { throwIfNoEntry: false })?.isDirectory() ? { gitDir: real(dotGit), common: real(dotGit) } : undefined;
+      if (info.isSymbolicLink()) return statSync(dotGit, { throwIfNoEntry: false })?.isDirectory() ? { gitDir: real(dotGit), common: real(dotGit), top: directory } : undefined;
       if (info.isFile()) {
         const pointer = /^gitdir:\s*(.+)$/mu.exec(readText(dotGit) ?? "")?.[1]?.trim();
         if (!pointer) return;
         const gitDir = real(resolve(directory, pointer));
         const commonDir = readText(join(gitDir, "commondir"))?.trim();
-        return { gitDir, common: commonDir ? real(resolve(gitDir, commonDir)) : gitDir };
+        return { gitDir, common: commonDir ? real(resolve(gitDir, commonDir)) : gitDir, top: directory };
       }
     } catch {
       // No .git here: look one folder up.
@@ -1132,8 +1132,18 @@ async function checkoutGit(reads: ConfigReads, projectRoot: string, checkout: st
   return git(reads, checkout, ["--git-dir", repo.gitDir, "--work-tree", checkout, ...args], timeout, abort, repo, undefined, input, outputLimit);
 }
 
-export function gitForPush(projectRoot: string, checkout: string, source: NodeJS.ProcessEnv, signal?: AbortSignal) {
-  const repo = worktreeRepo(projectRoot, checkout);
+export const gitForPush = (projectRoot: string, checkout: string, source: NodeJS.ProcessEnv, signal?: AbortSignal) =>
+  gitForCheckout(worktreeRepo(projectRoot, checkout), projectRoot, checkout, source, signal);
+
+export function gitForRequest(projectRoot: string, folder: string, source: NodeJS.ProcessEnv, signal: AbortSignal) {
+  if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return;
+  const repo = repoOf(real(folder));
+  if (!repo || repo.top === repoOf(real(projectRoot))?.top) return;
+  try { return gitForCheckout(repo, projectRoot, repo.top, source, signal).local; }
+  catch (error) { if (!(error instanceof WorktreeError)) throw error; }
+}
+
+function gitForCheckout(repo: Repo, projectRoot: string, checkout: string, source: NodeJS.ProcessEnv, signal?: AbortSignal) {
   const check = () => {
     if (existsSync(join(repo.common, "commondir")) || linkInRepo(repo) || objectsLink(repo.common)) {
       throw new WorktreeError("WORKTREE_FAILED", "The registered worktree or object directory has an unsafe structure.");
@@ -1216,7 +1226,7 @@ function real(path: string) {
   }
 }
 
-async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, repo = repoOf(cwd), laneGitDir?: string, input?: string, outputLimit?: number): Promise<Git> {
+async function git(reads: ConfigReads, cwd: string, args: string[], timeout = GIT_MS, abort?: AbortSignal, repo: Repo | undefined = repoOf(cwd), laneGitDir?: string, input?: string, outputLimit?: number): Promise<Git> {
   // Git reads a commondir file in any git dir, the main checkout's .git included, and a Claude lane may
   // write that .git. One there makes every git command in the main checkout read a config the lane chose (its filters
   // run on checkout and status). Lanehouse refuses, so you hear of it, and pins the common dir it worked out itself for

@@ -140,9 +140,9 @@ export class CommandService {
     this.requests = new RequestStates(store.directory, env, () => store.lanes.rows().flatMap((lane) => {
       const tree = store.get("worktree", lane.worktreeId);
       const workspace = this.workspaceFor(lane.projectId, lane.worktreeId);
-      if (tree?.origin !== "lanehouse" || tree.state !== "ready" || !workspace || !this.workspaceAllowed(workspace) ||
+      if (!tree || (tree.origin === "lanehouse" && tree.state !== "ready") || !workspace || !this.workspaceAllowed(workspace) ||
           this.removingFolder(workspace)) return [];
-      return [{ id: lane.id, turn: store.get("agent", lane.id)?.activeTurnId,
+      return [{ id: lane.id, turn: store.get("agent", lane.id)?.activeTurnId, readOnly: tree.origin !== "lanehouse",
         resolve: (signal: AbortSignal) => requestTarget(tree, workspace.projectRoot, env, signal) }];
     }));
     if (options.claude) this.conversations = new ClaudeChats(store, options.claude, options.chatClock ?? chatClock,
