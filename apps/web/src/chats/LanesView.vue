@@ -193,6 +193,7 @@ td { height: 53px; padding: 9px 10px; border-block-end: 1px solid var(--line); v
 .lane-related { display: block; color: var(--muted); font-size: var(--chats-text-small); }
 .lane-state { display: flex; align-items: flex-start; gap: var(--chats-space-8); }
 .lane-state :deep(.agent-mark) { margin-block-start: 1px; }
+.lane-waits :deep(.request-state) { display: block; margin-inline-start: 24px; }
 .lane-changes { white-space: nowrap; }
 td.lane-changes { font: var(--chats-text-small) var(--mono); }
 .added { color: var(--green); }

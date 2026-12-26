@@ -781,6 +781,7 @@ export class CommandService {
       worktree, projectRoot, stateDirectory, expected, environment, signal, updateOnly, checkOnly, existingRequest, allowCreate: slot.allowCreate,
       form: frame.form ?? { title: expected.title, description: "" },
     }), slot.allowCreate);
+    slot.expires = performance.now() + PUSH_PREVIEW_MS;
     if (!checkOnly && outcome.state === "pushed") this.requests.refresh(laneId);
     if (!review) return outcome;
     this.pushPreviews.delete(frame.previewId);
@@ -805,7 +806,7 @@ export class CommandService {
       return { state: "refused", detail: "The full push details are too large to show. No settings were truncated." };
     }
     if (this.pushPreviews.size >= PUSH_PREVIEWS) this.pushPreviews.delete(this.pushPreviews.keys().next().value!);
-    const allowCreate = !preview.existingRequest && !previous?.url && update === undefined;
+    const allowCreate = !preview.existingRequest && !previous?.url;
     this.pushPreviews.set(previewId, { ...slot, allowCreate, expires: performance.now() + PUSH_PREVIEW_MS });
     return preview;
   }

@@ -23,7 +23,7 @@ const detail = computed(() => {
     missing: `${name} CLI is missing. Install ${github ? "gh" : "glab"}, then run ${login}.`,
     login: github ? "Sign in to GitHub with gh auth login." : `Sign in with ${login}.`,
     access: `${result.account ? "The account " + result.account : "This account"} cannot see the project, or the project does not exist.`,
-    offline: `Could not reach ${name}.`, error: `Could not read ${name} request state.`,
+    offline: `Could not reach ${name}.`, error: "Could not read the request state.",
     limited: `${name} is limiting requests.` + (result.retryAt ? ` Retrying at ${time(result.retryAt)}.` : ""),
   };
   return reasons[result.reason] + (result.last ? ` Last checked at ${time(result.last.checkedAt)}.` : "");

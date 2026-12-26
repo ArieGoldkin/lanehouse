@@ -58,7 +58,16 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
 
     await side.getByRole("link", { name: "Lead", exact: true }).click();
     await page.getByRole("button", { name: "Lanes", exact: true }).click();
-    const tableLink = hostLink(page.getByRole("table", { name: "Open lanes" }));
+    const table = page.getByRole("table", { name: "Open lanes" });
+    const tableLink = hostLink(table);
+    const indent = () => table.locator(".lane-waits [data-lane-request]").evaluate((line) => {
+      const status = line.parentElement!.querySelector(".lane-state")!;
+      return line.getBoundingClientRect().left - status.getBoundingClientRect().left;
+    });
+    expect(await indent()).toBe(24);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await indent()).toBe(24);
+    await page.setViewportSize({ width: 1280, height: 900 });
     const popup = page.waitForEvent("popup");
     await tableLink.click();
     const host = await popup;
@@ -73,10 +82,25 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await changes.getByText("Not the lane's current commit", { exact: true }).waitFor();
     const row = side.getByRole("link", { name: "Fixture lane", exact: true });
     expect(await row.getAttribute("aria-description")).toContain("Request status unavailable");
+    const refresh = () => world.wire(async (peer) => {
+      peer.send({ type: "worktree.requests.refresh", laneId: lane.value.id });
+    }, true);
+    await tools.reply({ status: 500, code: 1, body: { message: "Fixture error" } });
+    await refresh();
+    await changes.getByText(/^Could not read the request state\. Last checked at/u).waitFor();
     await changes.getByRole("button", { name: "Open pull request", exact: true }).click();
-    const afterFailure = page.getByRole("dialog", { name: "Open a pull request", exact: true });
-    await afterFailure.getByRole("textbox", { name: "Title" }).waitFor();
-    await afterFailure.getByRole("button", { name: "Cancel" }).click();
+    const openForm = page.getByRole("dialog");
+    const title = openForm.getByRole("textbox", { name: "Title" });
+    const description = openForm.getByRole("textbox", { name: "Description" });
+    await title.fill("Keep the typed title");
+    await description.fill("Keep the typed description");
+    await tools.reply(githubReply(githubRow));
+    await refresh();
+    await openForm.getByRole("link", { name: "Request #42" }).waitFor();
+    expect(await title.count()).toBe(1);
+    expect(await title.inputValue()).toBe("Keep the typed title");
+    expect(await description.inputValue()).toBe("Keep the typed description");
+    await openForm.getByRole("button", { name: "Cancel" }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     if (!(await changes.isVisible())) await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await hostLink(changes).waitFor();
