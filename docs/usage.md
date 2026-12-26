@@ -383,7 +383,10 @@ Lanehouse shows its number. If the push is interrupted, use **Check remote branc
 
 The sidebar shows the request number and state. Home, **Lanes** and **Changes** link to the host and show what the
 host says about merging an open request. If the request uses a different commit from the lane’s branch, Lanehouse
-says so. Use **Push branch** to update a branch that already has an open or draft request.
+says so. For a lane in its own folder, Lanehouse reads the branch currently checked out there. It shows nothing in the
+project’s own checkout, in a missing folder or one outside Git, or when there is no commit, HEAD is detached, the
+branch is the default, the origin is missing or unsupported, or the Git setup is unsafe.
+Use **Push branch** from a worktree Lanehouse made to update an open or draft request.
 
 Lanehouse reads with the active `gh` account for GitHub or the `glab` account for your GitLab host. If the CLI needs
 sign-in, **Changes** shows the command and keeps the last result and its time. Open and draft requests refresh every

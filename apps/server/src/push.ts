@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Worktree } from "../../../packages/contracts/src/index.ts";
 import { reviewSecretName } from "./agents/secret-paths.ts";
 import { prepareStateDirectory } from "./state.ts";
-import { gitForPush, WorktreeError } from "./worktrees.ts";
+import { gitForPush, gitForRequest, WorktreeError } from "./worktrees.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 
 const LOCAL_MS = 10_000;
@@ -83,14 +83,14 @@ async function installSettings(directory: string, { login, transport }: ReturnTy
   await writeFile(join(directory, "config"), text, { flag: "a", mode: 0o600 });
 }
 
-function destination(address: string): { host: PushPreview["host"]; web: string } {
+function destination(address: string, hideUnsafe = false): { host: PushPreview["host"]; web: string } {
   if (address.length > 1_024 || /[\s\\%?#\p{Cc}\p{Cf}]/u.test(address)) refuse("The Git origin is not a supported SSH or HTTPS address.", true);
   const scp = address.includes("://") ? null : /^((?:[a-z0-9_.-]+@)?[a-z0-9.-]+):([^:]+)$/iu.exec(address);
   const authority = scp?.[1] ?? /^[a-z]+:\/\/([^/]+)/u.exec(address)?.[1];
   if (authority && /[^\x00-\x7f]/u.test(authority)) refuse("The Git hostname must use ASCII.", true);
   const url = URL.parse(scp ? "ssh://" + scp[1] + "/" + scp[2]!.replace(/^\//u, "") : address);
   if (!url || !["ssh:", "https:"].includes(url.protocol)) refuse("The Git origin must use SSH or HTTPS.", true);
-  if (url.password || (url.protocol === "https:" && url.username)) refuse("The Git origin must use SSH or HTTPS without an embedded HTTPS login.");
+  if (url.password || (url.protocol === "https:" && url.username)) refuse("The Git origin must use SSH or HTTPS without an embedded HTTPS login.", hideUnsafe);
   const rawPath = (scp ? scp[2]! : address.slice(address.indexOf("://") + 3).replace(/^[^/]+/u, "")).replace(/^\//u, "");
   const parts = rawPath.replace(/\.git\/?$/u, "").replace(/\/$/u, "").split("/");
   if (parts.length < 2 || parts.some((part) => !/^[a-z0-9_.][a-z0-9_.-]*$/iu.test(part) || part === "." || part === "..")) {
@@ -144,16 +144,16 @@ async function current(git: Git, branch: string) {
   return commit;
 }
 
-async function addressOf(git: Git, readOnly = false) {
+async function addressOf(git: Pick<Git, "local">, readOnly = false, hideUnsafe = false) {
   const raw = await git.local(["config", "--null", "--get-all", "remote.origin.url"]);
   const values = raw.stdout.split("\0");
   if (raw.code === 1 && raw.stdout === "") refuse("The repository has no origin address.", true);
-  if (raw.code !== 0 || raw.tooLarge || values.length !== 2 || values[1] !== "" || !values[0]) refuse("The repository must have one origin address.");
-  if (/^https?:\/\/[^/]*@/iu.test(values[0])) refuse("The Git origin must use SSH or HTTPS without an embedded HTTPS login.");
+  if (raw.code !== 0 || raw.tooLarge || values.length !== 2 || values[1] !== "" || !values[0]) refuse("The repository must have one origin address.", hideUnsafe && raw.code === 0);
+  if (/^https?:\/\/[^/]*@/iu.test(values[0])) refuse("The Git origin must use SSH or HTTPS without an embedded HTTPS login.", hideUnsafe);
   const effective = await git.local(["remote", "get-url", ...(readOnly ? [] : ["--push"]), "--all", "origin"]);
   const address = one(effective.stdout);
   if (effective.code !== 0 || effective.tooLarge || !address) refuse("Could not safely resolve the repository's origin address.");
-  return { address, ...destination(address) };
+  return { address, ...destination(address, hideUnsafe) };
 }
 
 function localGit(worktree: Worktree, projectRoot: string, environment: NodeJS.ProcessEnv, signal?: AbortSignal) {
@@ -251,13 +251,31 @@ export async function countPushCommits(worktree: Worktree, projectRoot: string, 
 }
 
 export async function requestTarget(worktree: Worktree, root: string, environment: NodeJS.ProcessEnv, signal: AbortSignal) {
-  const { git, branch } = localGit(worktree, root, environment, signal);
-  const { host, web } = await addressOf(git, true);
+  const owned = worktree.origin === "lanehouse" ? localGit(worktree, root, environment, signal) : undefined;
+  const local = owned?.git.local ?? gitForRequest(root, worktree.root, environment, signal);
+  if (!local) return;
+  const checkout = owned ? undefined : await requestCheckout(local);
+  if (!owned && !checkout) return;
+  const { host, web } = await addressOf({ local }, true, !owned);
   if (host === "github" && new URL(web).host !== "github.com") return;
-  const tip = await git.local(["rev-parse", "--verify", "--quiet", ref(branch) + "^{commit}"]);
+  if (checkout) return { host, web, ...checkout };
+  const branch = owned!.branch;
+  const tip = await local(["rev-parse", "--verify", "--quiet", ref(branch) + "^{commit}"]);
   const commit = one(tip.stdout);
   if (tip.code !== 0 || !SHA.test(commit)) refuse("Could not read the lane's recorded commit.");
   return { host, web, branch, commit };
+}
+
+async function requestCheckout(local: Git["local"]) {
+  const head = await local(["for-each-ref", "--count=1", "--sort=-HEAD", "--format=%(HEAD)%09%(refname:lstrip=2)%09%(objectname)", "refs/heads"]);
+  if (head.code === 128 && head.stderr.startsWith("fatal: not a git repository")) return;
+  if (head.code !== 0 || head.tooLarge) refuse("Could not read the checked out branch.");
+  const [mark, branch, commit] = one(head.stdout).split("\t");
+  if (mark !== "*" || !branch || !commit || !SHA.test(commit)) return;
+  const origin = await local(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  if (origin.tooLarge || (origin.code !== 0 && origin.code !== 1)) refuse("Could not read the default branch.");
+  const defaultBranch = /^refs\/remotes\/origin\/(.+)\n$/u.exec(origin.stdout)?.[1];
+  if (defaultBranch ? branch !== defaultBranch : branch !== "main" && branch !== "master") return { branch, commit };
 }
 
 type RemoteState = { tip?: string; request?: number; target: string };
