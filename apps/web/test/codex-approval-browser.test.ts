@@ -99,7 +99,7 @@ test("the page reviews the folder, extra grants and program input before it send
       Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
     });
     await editor.press("Control+Meta+m");
-    await page.getByText("follow-up draft", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "follow-up draft");
     await editor.press("Control+Meta+m");
     expect(await editor.inputValue()).toBe("follow-up draft");
     expect(sends).toEqual([true]);

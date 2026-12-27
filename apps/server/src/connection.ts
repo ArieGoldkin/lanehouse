@@ -6,6 +6,7 @@ import {
 } from "../../../packages/contracts/src/index.ts";
 import { commandPages, FAILED_COMMANDS, LOADING_COMMANDS } from "./agents/claude/command-catalog.ts";
 import type { CommandService } from "./commands.ts";
+import type { Dictation } from "./dictation.ts";
 import type { HolderProjection } from "./holder.ts";
 import { PushRefusal } from "./push.ts";
 import { StateDelivery } from "./state-feed.ts";
@@ -20,7 +21,7 @@ const SOCKET_CAP = 32;
 const CHANGES_PER_PEER = 4;
 let nextCatalogWatch = 0;
 
-export type SocketData = { launchId: string; session?: string; peer?: Peer };
+export type SocketData = { launchId: string; session?: string; peer?: Peer; speech?: true };
 type PeekSlot = {
   watch: Extract<ClientMessage, { type: "chat.peek.watch" }>;
   read: ReturnType<CommandService["chatPeek"]>;
@@ -44,6 +45,7 @@ export class ConnectionHub {
     private readonly commands: CommandService, private readonly launchId: string,
     private readonly hasSession: (session: string) => boolean,
     browserSessionNow = Date.now,
+    readonly speech?: Dictation,
   ) {
     this.unstore = store.subscribe(() => { this.pump(); commands.requests.sync(); });
     this.unholder = holder.subscribe(() => this.pump());
@@ -74,6 +76,7 @@ export class ConnectionHub {
         socket.close(1008, "Browser session revoked");
         return;
       }
+      if (socket.data.speech) return this.speech?.open(socket, () => !!session && this.hasSession(session));
       if (!this.hasCapacity()) {
         socket.close(1013, "Try again later");
         return;
@@ -81,13 +84,13 @@ export class ConnectionHub {
       const peer = new Peer(socket, this.store, this.holder, this.commands, this.leases,
         () => session === undefined || this.hasSession(session), () => {
         this.peers.delete(peer);
-      });
+      }, this.speech);
       socket.data.peer = peer;
       this.peers.add(peer);
     },
-    message: (socket, body) => socket.data.peer?.message(body),
+    message: (socket, body) => socket.data.speech ? this.speech?.peers.get(socket)?.message(body) : socket.data.peer?.message(body),
     drain: (socket) => socket.data.peer?.pump(),
-    close: (socket) => socket.data.peer?.dispose(),
+    close: (socket) => socket.data.speech ? this.speech?.peers.get(socket)?.dispose() : socket.data.peer?.dispose(),
   };
 
   hasCapacity() {
@@ -96,6 +99,7 @@ export class ConnectionHub {
   }
 
   revokeSession(session: string) {
+    for (const peer of this.speech?.peers.values() ?? []) if (!peer.authorized()) peer.dispose();
     for (const peer of this.peers) {
       if (peer.session === session) peer.close(1008, "Browser session revoked");
     }
@@ -107,11 +111,13 @@ export class ConnectionHub {
     clearInterval(this.maintenance);
     this.unstore();
     this.unholder();
+    for (const peer of this.speech?.peers.values() ?? []) peer.dispose();
     for (const peer of this.peers) peer.dispose();
     this.peers.clear();
   }
 
   private pump() {
+    for (const peer of this.speech?.peers.values() ?? []) if (!peer.authorized()) peer.dispose();
     if (this.peers.size) {
       const activity = this.commands.chatActivity();
       for (const peer of this.peers) peer.pump(activity);
@@ -154,6 +160,7 @@ class Peer {
   private readonly gone = new AbortController();
   private sentActivity?: string;
   private stopRequests?: () => void;
+  private dictationAdvertised = false;
 
   constructor(
     private readonly socket: Bun.ServerWebSocket<SocketData>,
@@ -161,6 +168,7 @@ class Peer {
     private readonly commands: CommandService, leases: TerminalLeases,
     private readonly isAuthorized: () => boolean,
     private readonly release: () => void,
+    private readonly speech?: Dictation,
   ) {
     const sink = {
       send: (frame: ServerMessage) => {
@@ -213,6 +221,9 @@ class Peer {
     }
     try {
       this.state.pump();
+      if (this.session && this.speech?.available && !this.dictationAdvertised) {
+        this.dictationAdvertised = this.send({ type: "dictation.available" }) !== 0;
+      }
       if (this.state.ready && this.session && !this.stopRequests) {
         const stop = this.commands.requests.attach((laneId, result) => this.required({ type: "worktree.request.state", laneId, result }));
         if (this.closed) stop();
@@ -249,6 +260,11 @@ class Peer {
 
   private dispatch(frame: ClientMessage) {
     switch (frame.type) {
+      case "dictation.prepare":
+        if (this.welcomed && this.session) void this.speech?.prepare().then(() => {
+          if (this.speech?.available && this.dictationAdvertised) this.send({ type: "dictation.available" });
+        }).catch(() => {});
+        return;
       case "hello": return this.hello(frame);
       case "ping": return this.required({ type: "pong" });
       case "state.ack": return this.state.ack(frame.streamId, frame.seq);

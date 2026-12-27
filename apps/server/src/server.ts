@@ -2,11 +2,12 @@ import { rm } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import type { HealthResponse } from "@lanehouse/contracts";
-import { BROWSER_APP_PATH, BROWSER_SESSION_PATH, BROWSER_SIGNED_OUT_PATH, PROTOCOL_VERSION, STARTING_PROJECT_HEADER, SUBPROTOCOL } from "../../../packages/contracts/src/index.ts";
+import { BROWSER_APP_PATH, BROWSER_SESSION_PATH, BROWSER_SIGNED_OUT_PATH, DICTATION_PATH, PROTOCOL_VERSION, STARTING_PROJECT_HEADER, SUBPROTOCOL } from "../../../packages/contracts/src/index.ts";
 import { version } from "../../../package.json";
 import { LaunchAuth, message, RESPONSE_HEADERS } from "./auth.ts";
 import { CommandService, type CommandOptions } from "./commands.ts";
 import { ConnectionHub, type SocketData } from "./connection.ts";
+import { buildDictation, Dictation } from "./dictation.ts";
 import { LOOPBACK } from "./discovery.ts";
 import { HolderProjection, type HolderPort } from "./holder.ts";
 import { acquireLaunchLock, acquireOwnerLock, LaunchLockBusy, ServerAlreadyRunning } from "./owner.ts";
@@ -44,6 +45,7 @@ interface ServerOptions {
   prepareWeb?: () => Promise<void>;
   storeLimits?: ConstructorParameters<typeof StateStore>[1];
   browserSessionNow?: () => number;
+  dictation?: true | (() => Promise<readonly string[] | undefined>);
 }
 
 function takeLaunchLock(stateDir: string) {
@@ -57,7 +59,7 @@ function takeLaunchLock(stateDir: string) {
 export async function startServer({
   stateDir, webRoot, portBase: requestedBase, portLimit: requestedLimit, preview = true,
   holder, loginShellPath, terminalEnvironment, pathFallback, requireHolder, commands, storeLimits, prepareWeb, codexChats,
-  browserSessionNow = Date.now,
+  browserSessionNow = Date.now, dictation,
 }: ServerOptions) {
   const portBase = requestedBase ?? DEFAULT_PORT;
   const portLimit = requestedLimit ?? portBase + PORT_COUNT - 1;
@@ -114,8 +116,11 @@ export async function startServer({
       worktreesRoot: commands?.worktreesRoot ?? join(stateDir, "worktrees"),
       pushEnvironment: commands?.pushEnvironment ?? terminalEnvironment,
     });
+    const speechBuild = new AbortController();
     const hub = new ConnectionHub(store, projection, service, auth.launchId,
-      (session) => auth.hasSession(session), browserSessionNow);
+      (session) => auth.hasSession(session), browserSessionNow,
+      new Dictation(dictation === true ? buildDictation(stateDir, speechBuild.signal) : dictation?.(),
+        dictation === true ? speechBuild.signal : undefined));
     // A closed chat loses its identity: its token file is removed and its calls get 401.
     let sweeping = false;
     let sweepStopped = false;
@@ -127,6 +132,7 @@ export async function startServer({
     identities.sweep();
     identities.rotate();
     const close = closeRuntime = async () => {
+      speechBuild.abort();
       auth.close();
       sweepStopped = true;
       lanes.stop();
@@ -236,14 +242,15 @@ function createHttp(webRoot: string, auth: LaunchAuth, hub: ConnectionHub, comma
     if (path !== AGENT_API_PATH && Number(request.headers.get("content-length") ?? 0) > BODY_BYTES) {
       return message(413, "Request too large");
     }
-    const surface = path === "/ws" ? "websocket" : path === "/api/ws-ticket" ? "ticket" : "http";
+    const speech = path === DICTATION_PATH;
+    const surface = path === "/ws" || speech ? "websocket" : path === "/api/ws-ticket" ? "ticket" : "http";
     const denied = auth.checkBoundary(request, host, surface);
     if (denied) return denied;
     if (surface === "websocket") {
-      return auth.upgrade(request, url, hub.hasCapacity(), (session) => server.upgrade(request, {
+      return auth.upgrade(request, url, speech ? hub.speech?.hasCapacity() === true : hub.hasCapacity(), (session) => server.upgrade(request, {
         headers: { "sec-websocket-protocol": SUBPROTOCOL },
-        data: { launchId: auth.launchId, session },
-      }));
+        data: { launchId: auth.launchId, session, ...(speech && { speech: true }) },
+      }), speech);
     }
     if (surface === "ticket") return auth.issueTicket(request, `http://${host}`);
     // Agents call with their own identity token, checked by the agent API; the launch token is not accepted there.

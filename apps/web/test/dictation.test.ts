@@ -20,6 +20,7 @@ class FakeRecognition {
   onerror?: (event: { error: string }) => void;
   onsoundstart?: () => void;
   onsoundend?: () => void;
+  ontrackend?: () => void;
   aborted = false;
   constructor() { FakeRecognition.last = this; }
   start() { this.onstart?.(); }
@@ -141,6 +142,8 @@ test("downloads the English pack, keeps confirmed words on stop and discards on 
     await voice.activate();
     expect(voice.status.value).toBe("pack");
     await voice.activate();
+    expect(voice.status.value).toBe("pack");
+    await voice.activate(true);
     expect(voice.status.value).toBe("idle");
     await voice.activate();
     const active = FakeRecognition.last!;
@@ -184,4 +187,119 @@ test("does not start a recognizer that ignores the on-device setting", async () 
   } finally {
     scope.stop();
   }
+});
+
+test("a native failure before the first word reports no capture and never starts a pack download on Stop", async () => {
+  const scope = effectScope();
+  const native = new FakeRecognition();
+  let installs = 0;
+  class NeedsPack extends FakeRecognition {
+    static override available = async () => "downloadable" as const;
+    static override install = async () => { installs++; return true; };
+  }
+  let nextNative: FakeRecognition | undefined = native;
+  const voice = scope.run(() => useDictation(() => {}, () => NeedsPack, {
+    native: () => { const value = nextNative; nextNative = undefined; return value; },
+  }))!;
+  try {
+    await voice.activate();
+    expect(FakeRecognition.last).toBe(native);
+    native.onerror?.({ error: "local-unavailable" });
+    await Bun.sleep(0);
+    expect(voice.status.value).toBe("start-failed");
+    await voice.activate();
+    expect(FakeRecognition.last).toBe(native);
+    expect(voice.status.value).toBe("pack");
+    await voice.activate();
+    expect(installs).toBe(0);
+  } finally { scope.stop(); }
+});
+
+test("native microphone denial does not start a second recognizer", async () => {
+  const scope = effectScope();
+  const native = new FakeRecognition();
+  const voice = scope.run(() => useDictation(() => {}, () => FakeRecognition, { native: () => native }))!;
+  try {
+    await voice.activate();
+    native.onerror?.({ error: "not-allowed" });
+    await Promise.resolve();
+    expect(FakeRecognition.last).toBe(native);
+    expect(voice.status.value).toBe("denied");
+  } finally { scope.stop(); }
+});
+
+test.each(["microphone-lost", "sleep"] as const)("the %s event stops capture and keeps the final words", async reason => {
+  class FinishingRecognition extends FakeRecognition {
+    override stop() {}
+  }
+  const seconds = spyOn(Date, "now").mockReturnValue(100);
+  const interval = spyOn(globalThis, "setInterval");
+  const scope = effectScope();
+  const native = new FinishingRecognition();
+  const text: string[] = [];
+  const voice = scope.run(() => useDictation((words) => text.push(words), () => undefined, { native: () => native }))!;
+  try {
+    await voice.activate();
+    heard(native, "the first words");
+    if (reason === "microphone-lost") native.ontrackend?.();
+    else {
+      const tick = interval.mock.calls.find(([, delay]) => delay === 250)![0];
+      seconds.mockReturnValue(10_100);
+      tick();
+      expect(voice.status.value).toBe("listening");
+      seconds.mockReturnValue(20_101);
+      tick();
+    }
+    expect(voice.status.value).toBe("stopping");
+    heard(native, "the first and last words");
+    native.onend?.();
+    expect(voice.status.value).toBe(reason);
+    expect(text).toEqual(["the first and last words"]);
+  } finally {
+    scope.stop();
+    seconds.mockRestore();
+    interval.mockRestore();
+  }
+});
+
+test.each([499, 500, 2000])("browser fallback requires a ready recognizer and less than 500 ms: %s", async delay => {
+  const clock = spyOn(performance, "now").mockReturnValue(100);
+  const native = new FakeRecognition();
+  const scope = effectScope();
+  const voice = scope.run(() => useDictation(() => {}, () => FakeRecognition, { native: () => native }))!;
+  try {
+    await voice.activate();
+    await Promise.resolve();
+    clock.mockReturnValue(100 + delay);
+    native.onerror?.({ error: "local-unavailable" });
+    await Bun.sleep(0);
+    expect(voice.status.value).toBe(delay < 500 ? "listening" : "start-failed");
+    expect(FakeRecognition.last === native).toBe(delay >= 500);
+  } finally { scope.stop(); clock.mockRestore(); }
+});
+
+test("a browser readiness check that outlives the startup deadline cannot change recognizers", async () => {
+  const available = Promise.withResolvers<"available">();
+  class SlowBrowser extends FakeRecognition {
+    static override available = () => available.promise;
+  }
+  const clock = spyOn(performance, "now").mockReturnValue(100);
+  const timers = spyOn(globalThis, "setTimeout");
+  const native = new FakeRecognition();
+  const scope = effectScope();
+  const voice = scope.run(() => useDictation(() => {}, () => SlowBrowser, { native: () => native }))!;
+  try {
+    await voice.activate();
+    clock.mockReturnValue(200);
+    native.onerror?.({ error: "local-unavailable" });
+    const deadline = timers.mock.calls.find(([, ms]) => ms === 400);
+    expect(deadline).toBeDefined();
+    clock.mockReturnValue(600);
+    deadline![0]();
+    await Bun.sleep(0);
+    expect(voice.status.value).toBe("start-failed");
+    available.resolve("available");
+    await Bun.sleep(0);
+    expect(FakeRecognition.last).toBe(native);
+  } finally { scope.stop(); timers.mockRestore(); clock.mockRestore(); }
 });

@@ -79,6 +79,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     stateDir, webRoot, portBase, portLimit, holder, loginShellPath: environment.PATH, terminalEnvironment: environment, pathFallback,
     preview: stateDir !== defaultStateDir,
     requireHolder: true, commands: { shell: environment.SHELL }, prepareWeb, codexChats: true,
+    dictation: import.meta.main ? true : undefined,
   }).catch(async (error: unknown) => {
     if (!(error instanceof ServerAlreadyRunning) || noOpen) throw error;
     const pairing = await waitForPairing(stateDir, projectRoot);

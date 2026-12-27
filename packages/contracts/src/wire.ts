@@ -20,7 +20,15 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 48;
+export const PROTOCOL_VERSION = 49;
+export const DICTATION_PATH = "/api/dictation";
+export const DICTATION_CHUNK_BYTES = 1280;
+export const DICTATION_SECONDS = 600;
+export const DictationFrameSchema = v.union([
+  v.strictObject({ ready: v.literal(true) }), v.strictObject({ done: v.literal(true) }),
+  v.strictObject({ failed: v.literal(true) }), v.strictObject({ limit: v.literal(true) }),
+  v.strictObject({ text: v.pipe(v.string(), v.maxLength(16000)) }),
+]);
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -162,6 +170,7 @@ const pushRequest = v.variant("action", [
 ]);
 
 export const ClientMessageSchema = v.variant("type", [
+  v.strictObject({ type: v.literal("dictation.prepare") }),
   v.strictObject({ type: v.literal("hello"), version: revision, cursor: v.optional(CursorSchema) }),
   v.strictObject({ type: v.literal("ping") }),
   v.strictObject({ type: v.literal("state.ack"), streamId: IdSchema, seq: CursorNumberSchema }),
@@ -331,6 +340,7 @@ export type PushResponse = v.InferOutput<typeof pushResponse>;
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
     chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
+  v.strictObject({ type: v.literal("dictation.available") }),
   // 26: the + menu's agents again, when they change after the welcome (a Codex check ends).
   v.strictObject({ type: v.literal("chat.profiles"), chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
   v.strictObject({ type: v.literal("cli.compatibility"),
