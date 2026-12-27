@@ -7,13 +7,14 @@ import AgentMark from "./AgentMark.vue";
 import { laneMark, laneWord } from "./lane-rows.ts";
 
 const props = defineProps<{
-  title: string; stage: string; line?: string; open: boolean; description?: string;
+  title: string; stage: string; line?: string; open: boolean; description?: string; detail?: string;
   state?: Lane["state"] | "started"; report?: boolean; expanded?: boolean; replyLane?: Lane; runtime?: ClientRuntime;
 }>();
 const emit = defineEmits<{ open: []; toggle: [origin: HTMLElement] }>();
 const bodyId = useId();
 const mark = computed(() => laneMark(props.stage, props.state));
-const label = computed(() => [`${props.report ? "Report from lane" : "Open lane"} ${props.title}`, props.stage, props.line].filter(Boolean).join(", "));
+const label = computed(() => (props.detail ? [props.title + " asks", props.line]
+  : [`${props.report ? "Report from lane" : "Open lane"} ${props.title}`, props.stage, props.line]).filter(Boolean).join(", "));
 const reply = ref<string | null>();
 watch([() => props.expanded, () => props.replyLane?.id], ([expanded], _, cleanup) => {
   reply.value = undefined;
@@ -49,13 +50,13 @@ function replyExcerpt(text?: string) {
       @click="report ? emit('toggle', $event.currentTarget) : open && emit('open')">
       <AgentMark v-if="!mark.icon" status="working" />
       <component v-else :is="mark.icon" :size="15" :stroke-width="1.75" :style="{ color: mark.color }" aria-hidden="true" />
-      <strong :title="title">{{ title }}</strong>
+      <strong :title="title">{{ title }}{{ detail ? " asks" : "" }}</strong>
       <span v-if="line" class="lane-line">{{ line }}</span>
-      <span class="lane-stage" :title="stage" :style="{ color: mark.color }">{{ laneWord(stage) }}</span>
+      <span v-if="!detail" class="lane-stage" :title="stage" :style="{ color: mark.color }">{{ laneWord(stage) }}</span>
       <ChevronDown v-if="report" :size="14" :style="{ rotate: expanded ? '180deg' : undefined }" aria-hidden="true" />
     </component>
     <div v-if="report" v-show="expanded" :id="bodyId" class="conversation-lane-body">
-      <p v-if="expanded && !reply">{{ [laneWord(stage), line].filter(Boolean).join(" ") }}</p>
+      <p v-if="expanded && !reply">{{ detail ?? [laneWord(stage), line].filter(Boolean).join(" ") }}</p>
       <template v-if="expanded && replyLane">
         <p v-if="reply" class="lane-reply">{{ reply }}</p>
         <p v-else class="lane-reply" role="status">{{ reply === undefined ? "Loading lane reply…" : reply === "" ? "The lane has no reply." : "Lane reply unavailable." }}</p>

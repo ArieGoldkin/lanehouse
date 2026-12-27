@@ -32,7 +32,7 @@ import ToolRow from "./ToolRow.vue";
 import StepOutputPanel from "./StepOutputPanel.vue";
 import UserMessage from "./UserMessage.vue";
 import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
-import { laneDescription, laneStage } from "./model.ts";
+import { laneDescription, laneStage, type Chat } from "./model.ts";
 import type { TurnActivityPhase } from "./working-activity.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
 import { rememberChatMode } from "./preferences.ts";
@@ -40,6 +40,7 @@ import { rememberChatMode } from "./preferences.ts";
 const props = defineProps<{
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
+  leadPasses?: Chat["leadPasses"];
   waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -282,6 +283,8 @@ async function answerQuestion(reply: ChatQuestionReply) {
       // Pending: the composer's send status follows it from here.
     } else if (receipt.status === "outcome_unknown") {
       if (!messageAnswer) reportUnconfirmedAnswer(key);
+    } else if (receipt.status === "rejected" && receipt.code === "QUESTION_ANSWERED") {
+      staleNotice.value = true;
     } else if (receipt.status === "rejected" && receipt.code === "STALE_REQUEST") {
       reportStaleAnswer(key, request, generation);
     } else {
@@ -505,7 +508,7 @@ const reportLane = (id: string) => props.projectLanes?.find((lane) => lane.id.st
 const openReports = ref(new Set<string>());
 const sameReport = (report: NonNullable<Lane["report"]>, card: NonNullable<ChatEntry["report"]>) =>
   card.word === report.word && card.line === statusDescription(report.line).replace(/\s+/gu, " ");
-const latestReports = computed(() => new Map(entries.value.flatMap(({ id, report }) => report ? [[report.lane, id] as const] : [])));
+const latestReports = computed(() => new Map(entries.value.flatMap(({ id, report }) => report && !report.question ? [[report.lane, id] as const] : [])));
 function replyLane(entry: ChatEntry) {
   const card = entry.report;
   const lane = card && reportLane(card.lane);
@@ -530,7 +533,7 @@ function openReport(id: string, button: HTMLElement, focus = false) {
 }
 function revealLaneReport(lane: Lane) {
   if (lane.state !== "reported" || !lane.report) return false;
-  const entry = entries.value.findLast(({ report }) => report && lane.id.startsWith(report.lane));
+  const entry = entries.value.findLast(({ report }) => report && !report.question && lane.id.startsWith(report.lane));
   if (!entry?.report || !sameReport(lane.report, entry.report)) return false;
   const button = thread.value?.querySelector<HTMLButtonElement>(`[data-entry-id="${CSS.escape(entry.id)}"] button[aria-expanded]`);
   if (!button) return false;
@@ -1207,6 +1210,7 @@ const commandStatus = computed(() => {
               :subagent="!!row.entry.approval?.requestId && subagentApprovals.has(row.entry.approval.requestId)" @output="openStepOutput" />
             <ConversationLane v-else-if="row.entry.report" :title="reportLane(row.entry.report.lane)?.title ?? row.entry.report.title"
               :stage="row.entry.report.word" :line="row.entry.report.line" :open="(reportLane(row.entry.report.lane)?.state ?? 'closed') !== 'closed'"
+              :detail="row.entry.report.question ? row.entry.text : undefined"
               report :reply-lane="replyLane(row.entry)" :runtime="runtime" :expanded="openReports.has(row.id)"
               @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
@@ -1241,7 +1245,7 @@ const commandStatus = computed(() => {
     <Transition name="chats-card" :css="cardMotion" @leave="(_: Element, done: () => void) => done()">
     <QuestionDeck v-if="pendingQuestion" :key="pendingQuestion.key" ref="questionDeck" class="conversation-question" :agent="codex ? 'Codex' : 'Claude'"
       :request="pendingQuestion.request" :disabled="!canCompose || interruptPending || !!questionSending || answeringRecoveredQuestion"
-      :recovered="recoveredQuestion"
+      :recovered="recoveredQuestion" :lead-pass="leadPasses?.find(({ requestId }) => requestId === pendingQuestion?.request.id)?.pass"
       :sending="questionSending === pendingQuestion.key" :error="questionError?.key === pendingQuestion.key ? questionError.message : undefined"
       @answer="answerQuestion" />
     <ApprovalCard v-else-if="pendingApproval" :key="pendingApproval.key" ref="approvalCard" class="conversation-question"
@@ -1253,6 +1257,11 @@ const commandStatus = computed(() => {
       {{ approvalNotice || approvalWaitingElsewhere }}
     </p>
     <p v-if="staleNotice" class="conversation-question question-notice" role="status">Already answered</p>
+    <template v-if="!pendingQuestion && !pendingApproval">
+      <p v-for="{ requestId, pass } in leadPasses" :key="requestId" class="conversation-question question-notice">
+        Passed by the lead. {{ pass?.reason }} Suggested answer: {{ pass?.suggestion }}
+      </p>
+    </template>
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
       :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
       @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />

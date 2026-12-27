@@ -359,8 +359,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   // The answer goes back as text the running turn takes in (turn/steer).
-  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>) {
-    const mapped = replyAnswers(ask.held, reply, false);
+  protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>, lead?: boolean) {
+    const mapped = replyAnswers(ask.held, reply, false, lead);
     if (mapped === "INVALID_COMMAND") return mapped;
     const text = Object.entries(mapped.answers).map(([question, answer]) => `${question}\nAnswer: ${answer}`).join("\n\n");
     return { result: { text }, items: mapped.items };

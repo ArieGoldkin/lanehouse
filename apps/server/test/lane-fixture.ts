@@ -134,6 +134,21 @@ export class LaneWorld {
     return query!;
   }
 
+  async finishLaneWake({ agentId, sessionId }: Chat, text: string) {
+    const query = this.queries.get(agentId)!;
+    const prompt = (await query.nextPrompt())!;
+    expect(JSON.stringify(prompt.message.content)).toContain(text);
+    await this.wire(async (peer) => {
+      const { turn } = await this.view(peer, { agentId, sessionId });
+      expect(turn?.outcome).toBe("running");
+      query.echo(prompt);
+      query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: "I saw the lane's update." });
+      query.result();
+      await peer.find((frame): frame is View => !(frame instanceof Uint8Array) && frame.type === "chat.view"
+        && frame.turn?.id === turn?.id && frame.turn?.outcome === "completed");
+    });
+  }
+
   async view(peer: WireClient, chat: Chat) {
     const watchId = crypto.randomUUID();
     peer.send({ type: "chat.watch", ...chat, watchId });

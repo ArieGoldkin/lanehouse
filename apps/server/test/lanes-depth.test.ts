@@ -227,7 +227,7 @@ test("a lane cannot draft a card, and a Codex lane cannot start lanes", async ()
     .toEqual({ ok: false, code: "NOT_LEAD", text: "not lead: a Codex lane cannot start lanes" });
 });
 
-test("a child's question waits for the user and starts nothing in its parent's chat", async () => {
+test("a child's question reaches its parent's wait without starting a second turn", async () => {
   const lead = await leadChat();
   const parent = await startLane(lead);
   const child = await startLane(parent.lane);
@@ -236,9 +236,13 @@ test("a child's question waits for the user and starts nothing in its parent's c
   expect((await lanehouse(parent.lane, "lane", "send", child.id, "go on")).code).toBe(EXIT.ok);
   const query = world.queries.get(child.lane.agentId)!;
   query.echo((await query.nextPrompt())!);
+  const wait = lanehouse(parent.lane, "lane", "wait", child.id);
+  await Bun.sleep(25);
   void query.ask([{ question: "Which?", header: "Pick", multiSelect: false,
     options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }]);
-  expect((await lanehouse(parent.lane, "lane", "wait", child.id)).out).toBe(`${child.id} waiting_on_you`);
+  const reply = await wait;
+  expect(reply.out).toContain(`Lane ${child.id} asks.`);
+  expect(reply.out).toContain("q1 Which?");
   await world.wire(async (peer, _launchId, rows) => {
     const asks = rows.flatMap((row) => row.entity === "agent" && row.value.status.value === "waiting_question" ? [row.value.id] : []);
     expect(asks).toEqual([child.lane.agentId]);

@@ -76,24 +76,35 @@ export function useChatNotifications(
 
   let replies: Map<string, string> | undefined;
   let requests = new Set<string>();
-  watch([() => state.value.connection, () => state.value.rows], ([connection, rows]) => {
-    if (connection !== "live") {
-      replies = undefined;
-      requests.clear();
-      return;
-    }
+  watch([() => state.value.connection, () => state.value.rows, () => state.value.marks?.leadAsks], ([connection, rows, asks]) => {
+    if (connection !== "live") return;
     const previousReplies = replies;
     const previousRequests = requests;
     replies = new Map();
     requests = new Set();
     const chats = new Map<string, string>();
     const agentChats = new Map<string, string>();
+    const lanes = rows.flatMap((row) => row.entity === "lane" && row.value.state !== "closed" ? [row.value] : []);
+    const askFor = (id: string) => asks?.find(({ requestId }) => requestId === id);
     for (const { entity, value } of rows) {
       if (entity === "agent") agentChats.set(value.id, value.sessionId);
       if (entity !== "session" || value.closedAt) continue;
       chats.set(value.id, value.title);
       const reply = value.latestReply;
       if (!reply) continue;
+      const lane = lanes.find(({ sessionId }) => sessionId === value.id);
+      if (lane?.state === "working") {
+        const agent = rows.find((row) => row.entity === "agent" && row.value.id === lane.id);
+        const activeTurn = agent?.entity === "agent" && agent.value.activeTurnId;
+        const known = !previousReplies || (activeTurn && activeTurn !== reply.turnId) ? reply.turnId : previousReplies.get(value.id);
+        if (known) replies.set(value.id, known);
+        continue;
+      }
+      if (lane?.state === "reported" && (lane.report?.kind === "BLOCKED" || lane.report?.kind === "CHECKPOINT")) {
+        const mark = askFor(reply.turnId);
+        if (!mark && (!previousReplies || previousReplies.get(value.id) === reply.turnId)) replies.set(value.id, reply.turnId);
+        if (!mark || mark.held) continue;
+      }
       replies.set(value.id, reply.turnId);
       if (previousReplies && !reply.seen && previousReplies.get(value.id) !== reply.turnId) {
         void show({ eventId: "turn:" + reply.turnId, sessionId: value.id,
@@ -103,6 +114,12 @@ export function useChatNotifications(
     for (const row of rows) {
       if (row.entity !== "request") continue;
       const { id, agentId, kind, programInput } = row.value;
+      // A lane's request row can reach the page before its hold decision.
+      const mark = askFor(id);
+      if (kind === "question" && lanes.some(({ id }) => id === agentId) && (!mark || mark.held)) {
+        if (!mark && (!previousReplies || previousRequests.has(id))) requests.add(id);
+        continue;
+      }
       requests.add(id);
       if (!previousReplies || previousRequests.has(id)) continue;
       const sessionId = agentChats.get(agentId);
