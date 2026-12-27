@@ -680,6 +680,7 @@ test("F3 restart restores queued notifications and the provider’s stopped and 
     { word: "finished", status: "completed", result: "Receipt filed.", expected: "Finished · Receipt filed.", isQueuedCommand: true },
     { word: "was stopped", status: "stopped", result: "", expected: "Stopped" },
     { word: "was stopped by user", status: "stopped", result: "", expected: "Stopped" },
+    { word: "was stopped by Claude", status: "stopped", result: "", expected: "Stopped" },
     { word: "failed: Shelf moved", status: "failed", result: "", expected: "Failed · Shelf moved" },
   ];
   const { frames, query, nativeId, view } = await open("approval", 7);

@@ -1611,10 +1611,10 @@ test("a slow read of a held reply cannot strand the next turn's DONE report", as
   }
 }, 15_000);
 
-async function deferredLane(lead: Chat, word: string, task = helper) {
+async function deferredLane(lead: Chat, word: string, ...tasks: (typeof helper)[]) {
   const lane = await startLane(lead);
   const query = await world.fake.liveQuery(lane.before);
-  frame(query, "task_started", { ...task, is_backgrounded: true });
+  for (const task of tasks.length ? tasks : [helper]) frame(query, "task_started", { ...task, is_backgrounded: true });
   await world.reply(lane.lane, `STATUS: ${word} Review the receipt`, lane.before);
   const held = await until(() => lanehouse(lead, "lane", "read", lane.id), ({ out }) => out.includes("Review the receipt"));
   expect(held.out).toContain("state: working");
@@ -1666,6 +1666,11 @@ test.each(["no status", "stopped", "failed"])("F6 a follow-up ending %s releases
   if (ending === "stopped") await stop(lane);
   else if (ending === "failed") query.result(true);
   else finish("The receipt is now in view.");
+  await until(() => view(lane), ({ turn }) => turn?.outcome !== "running");
+  frame(query, "task_notification", { ...helper, status: "completed" });
+  await until(() => world.wire((peer) => peer.take("chat.activity")), (activity) =>
+    !activity.tasks?.some(({ agentId }) => agentId === lane.agentId));
+  world.clock.advance(1_000);
   await until(() => prompts(lead), (all) => all.some((text) => text.includes("STATUS: NEEDS_CONTEXT Review the receipt")));
   await world.finishLaneWake(lead, "STATUS: NEEDS_CONTEXT Review the receipt");
   expect((await prompts(lead)).filter((text) => text.includes("STATUS: NEEDS_CONTEXT Review the receipt"))).toHaveLength(1);
@@ -1695,7 +1700,67 @@ test.each(["WORKING", "IN_PROGRESS"])("F6 a helper wake without a status drops t
   query.final("msg_no_status", { type: "text", text: "The helper has returned." });
   query.result();
   frame(query, "session_state_changed", { state: "idle" });
+  await until(() => view(lane), ({ turn, entries }) =>
+    turn?.outcome === "completed" && entries.some(({ text }) => text === "The helper has returned."));
+  world.clock.advance(1_000);
   await until(lanes, (rows) => rows.some(({ id, state }) => id === lane.agentId && state === "ended_without_status"));
   world.clock.advance(31_000);
   expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
 });
+
+test.each(["NEEDS_CONTEXT", "WORKING"])("N1 a silent wake keeps %s held for the second helper", async (word) => {
+  const lead = await leadChat();
+  const other = { ...helper, task_id: "second", run_id: "run-2", description: "Count receipts" };
+  const { lane, id, query } = await deferredLane(lead, word, helper, other);
+  const wake = (task: typeof helper, reply: string) => {
+    frame(query, "task_notification", { ...task, status: "completed" });
+    frame(query, "session_state_changed", { state: "running" });
+    query.init();
+    query.final(`msg_${task.task_id}`, { type: "text", text: reply });
+    query.result();
+    frame(query, "session_state_changed", { state: "idle" });
+  };
+  wake(helper, "Waiting for the second helper.");
+  await until(() => view(lane), ({ turn, entries }) =>
+    turn?.outcome === "completed" && entries.some(({ text }) => text === "Waiting for the second helper."));
+  const waited = await lanehouse(lead, "lane", "wait", id, "--timeout", "1");
+  expect(waited).toMatchObject({ code: EXIT.timeout, err: expect.stringContaining("is still working") });
+  expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
+  wake(other, "STATUS: DONE Both helpers checked the receipts");
+  await world.finishLaneWake(lead, "STATUS: DONE Both helpers checked the receipts");
+  expect((await prompts(lead)).filter((text) => text.includes("ended its turn with:"))).toEqual([
+    expect.stringContaining("STATUS: DONE Both helpers checked the receipts"),
+  ]);
+}, 15_000);
+
+test.each(["no status", "stopped", "failed"])("N2 a lead answer consumes the held ask when its turn ends %s", async (ending) => {
+  const lead = await leadChat();
+  const { lane, id, query } = await deferredLane(lead, "NEEDS_CONTEXT");
+  expect((await lanehouse(lead, "lane", "send", id, "Use the blue receipt")).code).toBe(EXIT.ok);
+  query.echo((await query.nextPrompt())!);
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "running" && !!turn.delivered);
+  if (ending === "stopped") await stop(lane);
+  else if (ending === "failed") query.result(true);
+  else {
+    query.final("msg_answered", { type: "text", text: "Using blue." });
+    query.result();
+  }
+  frame(query, "task_notification", { ...helper, status: "completed" });
+  await until(() => world.wire((peer) => peer.take("chat.activity")), (activity) =>
+    !activity.tasks?.some(({ agentId }) => agentId === lane.agentId));
+  world.clock.advance(1_000);
+  const rows = await until(lanes, (rows) => rows.some((row) => row.id === lane.agentId && row.state !== "working"));
+  expect(rows.find((row) => row.id === lane.agentId)).not.toHaveProperty("report.line", expect.stringContaining("NEEDS_CONTEXT"));
+  expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
+}, 15_000);
+
+test("N3 the project lead closes a nested lane and its parent hears the held report", async () => {
+  const lead = await leadChat();
+  const parent = await startLane(lead, "Ready to start another lane");
+  const { id } = await deferredLane(parent.lane, "NEEDS_CONTEXT");
+  expect((await lanehouse(lead, "lane", "close", id)).code).toBe(EXIT.ok);
+  await until(() => prompts(parent.lane), (all) => all.some((text) => text.includes("Review the receipt")));
+  await world.finishLaneWake(parent.lane, "STATUS: NEEDS_CONTEXT Review the receipt");
+  expect((await prompts(parent.lane)).filter((text) => text.includes("Review the receipt"))).toHaveLength(1);
+  expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
+}, 15_000);

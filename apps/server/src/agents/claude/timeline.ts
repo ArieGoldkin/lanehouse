@@ -991,7 +991,7 @@ export function projectHistory(
 }
 
 function savedHelper(text: string, handbacks: Map<string, string>) {
-  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (?:was )?(completed|finished|failed|stopped)(?: by user)?\b([^<]*)/imu.exec(text);
+  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (?:was )?(completed|finished|failed|stopped)(?: by (?:user|Claude))?\b([^<]*)/imu.exec(text);
   const name = helperText(summary?.[1]);
   if (!name || !summary) return;
   const id = label(/<task-id>([^<]+)<\/task-id>/u.exec(text)?.[1]);

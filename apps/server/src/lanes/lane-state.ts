@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Lane } from "../../../../packages/contracts/src/index.ts";
-import { LINE_UNITS, laneState, reportKind, statusToken, workingReport, type LaneFacts } from "./report.ts";
+import { LINE_UNITS, laneState, reportKind, statusToken, type LaneFacts } from "./report.ts";
 
 // A closed lane stays in the browser feed only while Lanehouse could remove its worktree, newest first.
 export const CLOSED_LANES_CAP = 16;
@@ -173,7 +173,7 @@ export class LaneState {
     { overlap, userStop }: { overlap?: boolean; userStop?: boolean } = {}) {
     const prior = this.link(agentId);
     if (!prior) return;
-    const held = !report?.line && prior.finished?.held && !workingReport(prior.finished.report?.line) && prior.finished;
+    const held = !report?.line && prior.finished?.held && prior.finished;
     const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, ...(userStop && { userStop: turnId }),
       finished: held || { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
@@ -181,6 +181,10 @@ export class LaneState {
 
   markHeld(agentId: string) {
     this.db.run("UPDATE agent_links SET report_line = json_set(report_line, '$.finished.held', 1) WHERE agent_id = ?", [agentId]);
+  }
+
+  forgetHeldReport(agentId: string) {
+    this.db.run("UPDATE agent_links SET report_line = json_remove(report_line, '$.finished') WHERE agent_id = ?", [agentId]);
   }
 
   closeReport(link: LaneLink, recipient?: string) {

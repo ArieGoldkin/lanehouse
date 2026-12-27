@@ -425,11 +425,14 @@ export class LaneService implements AgentVerbs {
     const passed = () => passLocked(this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "")) && this.hearing(lane.link.agentId) === agentId;
     if (passed()) return fail("FAILED", "This report was already passed to the user.");
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
-    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) && !passed());
+    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) && !passed(), () => {
+      const staged = this.store.lanes.link(lane.link.agentId)?.finished;
+      if (staged?.held && !workingReport(staged.report?.line)) this.store.lanes.forgetHeldReport(lane.link.agentId);
+    });
     if (sent.code === "FORBIDDEN" && passed()) return fail("FAILED", "This report was already passed to the user.");
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
     if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
-    // The caller answered the lane, so its held report is not sent to it.
+    // The caller also hears the lane's saved report when it is their report to hear.
     this.heard(lane.link.agentId, agentId, this.store.lanes.link(lane.link.agentId));
     return { ok: true, text: `sent to lane ${short(lane.link.agentId)}` };
   }
@@ -646,10 +649,11 @@ export class LaneService implements AgentVerbs {
     }
   }
 
-  closedChat(agentId: string | undefined) {
+  closedChat(agentId: string | undefined, closer?: string) {
     const link = agentId ? this.store.lanes.link(agentId) : undefined;
     if (link && (link.finished?.held || link.deliverAfterClose === 1)) {
-      this.store.lanes.closeReport(link, this.closing.has(link.agentId) ? undefined : this.hears(link));
+      const recipient = this.hears(link);
+      this.store.lanes.closeReport(link, closer === recipient ? undefined : recipient);
     }
   }
 
@@ -677,12 +681,12 @@ export class LaneService implements AgentVerbs {
     const stale = this.recheck(agentId, lane);
     if (stale) return stale;
     if (removing) {
-      const removed = await this.run({ op: "worktree.remove", args: { worktreeId: removing.id, sessionId: lane.sessionId } });
+      const removed = await this.run({ op: "worktree.remove", args: { worktreeId: removing.id, sessionId: lane.sessionId } }, { laneCloser: agentId });
       if (removed.code === "SESSION_BUSY") return fail("BUSY", `lane ${id} or another chat still uses this worktree`);
       if (removed.status !== "applied") return failed("Could not remove the lane's worktree", removed);
       return { ok: true, text: `lane ${id} closed. Its worktree was removed (branch ${removing.branch} kept).` };
     }
-    const closed = await this.run({ op: "session.close", args: { sessionId: lane.sessionId } });
+    const closed = await this.run({ op: "session.close", args: { sessionId: lane.sessionId } }, { laneCloser: agentId });
     if (closed.code === "SESSION_BUSY") return fail("BUSY", `lane ${id} did not stop in time; try again`);
     if (closed.status !== "applied") return failed("Could not close the lane", closed);
     // Only a folder Lanehouse made is "its worktree", and only once no other open chat uses it: a --here lane runs in
@@ -796,24 +800,32 @@ export class LaneService implements AgentVerbs {
     return held;
   }
 
-  // Keep the ended turn staged until it can use the ordinary saved-report and heard path.
+  // Held reports:
+  // - Hold only checkpoints during helper work or wake grace. WORKING and IN_PROGRESS also wait for commands and quiet time.
+  // - A newer STATUS replaces the held report and follows the same rules. A silent turn keeps it while helpers run.
+  // - After a turn ends without STATUS and the hold ends, send the old ask and drop WORKING or IN_PROGRESS.
+  // - Release on a recipient change, close or restart. A closed report goes only to the recipient at closure.
+  // - The recipient hears a saved report by reading or waiting, and a held report by closing. An accepted lane send answers a held ask.
   private holdReport(lane: Lane, report: LaneReport) {
     const laneId = lane.link.agentId;
     const held = this.clearHeldReport(laneId);
-    if (report.report !== "CHECKPOINT" || this.recovering) return false;
+    const staged = lane.link.finished;
+    const inherited = !report.line && staged?.held ? staged.report : undefined;
+    if ((report.report !== "CHECKPOINT" && !inherited) || this.recovering) return false;
     const session = this.store.get("session", lane.sessionId);
     if (!session || session.closedAt) return false;
     const lead = this.hears(lane.link);
     const tasks = this.commands.chatTasks(laneId);
-    if (!tasks || (held?.turnId === report.turnId && held.lead !== lead)) return false;
-    const working = workingReport(report.line);
+    const heldTurnId = inherited?.turnId ?? report.turnId;
+    if (!tasks || (held?.turnId === heldTurnId && held.lead !== lead)) return false;
+    const working = !inherited && workingReport(report.line);
     const now = this.clock.now();
     const grace = working ? Math.max(Date.parse(session.updatedAt), tasks.lastEnd) + WORKING_REPORT_GRACE_MS : 0;
     const deadline = Math.max(grace, tasks.graceUntil);
     const running = !!tasks.active?.helpers || (working && !!tasks.active?.commands);
     if (!running && now >= deadline) return false;
     const cancel = running ? undefined : this.clock.after(deadline - now, () => { this.wake(); this.settle(); });
-    this.heldReports.set(laneId, { turnId: report.turnId, lead, cancel });
+    this.heldReports.set(laneId, { turnId: heldTurnId, lead, cancel });
     if (lane.link.finished?.turnId === report.turnId && !lane.link.finished.held) {
       this.store.write(() => this.store.lanes.markHeld(laneId));
     }
@@ -854,13 +866,14 @@ export class LaneService implements AgentVerbs {
             }
             continue;
           }
-          if (!lane || !binding?.turnId || binding.outcome !== "completed") this.clearHeldReport(laneId);
+          if (!lane || !binding?.turnId) this.clearHeldReport(laneId);
           if (!lane || !binding?.turnId || binding.outcome === "running" || binding.outcome === null) return this.succeeded(laneId);
           if (lane.link.reportTurnId === binding.turnId) return this.succeeded(laneId);
           if (binding.outcome !== "completed") {
             const cause = this.commands.chatUnexpectedEnd(laneId, binding.turnId);
-            this.saveReport(laneId, binding.turnId, "failed", { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null },
-              cause);
+            const report: LaneReport = { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null };
+            if (this.holdReport(lane, report)) return this.succeeded(laneId);
+            this.saveReport(laneId, binding.turnId, "failed", report, cause);
             continue;
           }
           const finished = lane.link.finished?.turnId === binding.turnId ? lane.link.finished : undefined;
@@ -1133,7 +1146,7 @@ export class LaneService implements AgentVerbs {
         charged = true;
         return true;
       };
-      void this.say(target, text, reportPromptId(text), allowed, deliver).catch(() => undefined).then((receipt) => {
+      void this.say(target, text, reportPromptId(text), allowed, { deliver }).catch(() => undefined).then((receipt) => {
         delete ask.sending;
         if (receipt?.status === "accepted" && receipt.result?.turnId) {
           this.received(ask, receipt.result.turnId);
@@ -1292,25 +1305,25 @@ export class LaneService implements AgentVerbs {
       + `Replace OPTION with an option ID, or use --text '${questions[0]!.id}=your own answer'.\n${cli} lane pass ${lane} ${id} 'reason' 'suggestion'`;
   }
 
-  private send_(lane: Lane, text: string, allowed?: () => boolean): Promise<Receipt> {
-    return this.say({ sessionId: lane.sessionId, agentId: lane.link.agentId }, text, undefined, allowed);
+  private send_(lane: Lane, text: string, allowed?: () => boolean, chatSent?: () => void): Promise<Receipt> {
+    return this.say({ sessionId: lane.sessionId, agentId: lane.link.agentId }, text, undefined, allowed, { chatSent });
   }
 
   // `approvals`: a tool that needs approval asks the user in the app, as in a turn the user starts. Without it the
   // chat denies the tool at once.
   private async say(target: { sessionId: string; agentId: string }, text: string, commandId?: string, allowed?: () => boolean,
-    deliver?: () => boolean): Promise<Receipt> {
+    hooks?: Pick<CommandContext, "deliver" | "chatSent">): Promise<Receipt> {
     if (allowed?.() === false) return { status: "rejected", code: "FORBIDDEN" };
     const view = this.commands.chatView({ ...target, watchId: target.agentId });
     if (!view || (view.state === "error" && !view.canRetry)) return { status: "rejected", code: "UNAVAILABLE" };
     // The effort the chat shows (its saved setting, else the default), as a click on Send would carry.
     const effort = this.store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
     return this.run({ op: "chat.send", args: { ...target, generation: view.generation, text, approvals: true, effort } },
-      { admit: () => allowed?.() === false ? "FORBIDDEN" : undefined, laneReport: commandId ? true : undefined, deliver }, commandId);
+      { admit: () => allowed?.() === false ? "FORBIDDEN" : undefined, laneReport: commandId ? true : undefined, ...hooks }, commandId);
   }
 
   // Checked against the wire schema, like a browser's command, so a contract change fails here and not silently.
-  private run(command: { op: Command["op"]; args: unknown }, hooks?: Pick<CommandContext, "admit" | "opened" | "laneReport" | "deliver">,
+  private run(command: { op: Command["op"]; args: unknown }, hooks?: Pick<CommandContext, "admit" | "opened" | "laneReport" | "deliver" | "chatSent" | "laneCloser">,
     commandId: string = Bun.randomUUIDv7()): Promise<Receipt> {
     return this.commands.run(v.parse(CommandSchema, { type: "command", requestId: "lanes", commandId,
       serverLaunchId: this.launchId, ...command }), { ...context, ...hooks });
