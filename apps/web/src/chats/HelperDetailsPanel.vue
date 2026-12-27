@@ -39,19 +39,24 @@ async function refresh(stop = false) {
   if (!stop) readAt = now;
   else close.value?.focus();
   const id = selected.value;
+  const prior = detail.value;
   busy.value = true;
-  const result = await props.read(id, detail.value?.id === id ? detail.value?.version : undefined, stop);
+  const result = await props.read(id, prior?.id === id ? prior?.version : undefined, stop);
   busy.value = false;
-  if (closed || id !== selected.value) return;
+  if (closed) return;
+  if (id !== selected.value) { void refresh(); return; }
   if (!result) { error.value = stop ? "Could not stop this activity." : "Details are not available."; return; }
   rows.value = result.rows;
   more.value = !!result.more;
   error.value = result.stopFailed ? "Could not stop this activity." : "";
   if (result.detail) {
-    const prior = detail.value?.id === result.detail.id && detail.value.version === result.detail.version ? detail.value : undefined;
-    detail.value = { ...prior, ...result.detail };
+    const keep = prior?.id === result.detail.id && (stop || prior?.version === result.detail.version);
+    detail.value = { ...(keep && prior), ...result.detail };
     selected.value = result.detail.id;
-  } else if (detail.value?.version !== 0) detail.value = undefined;
+  } else if (!stop && prior?.version !== 0) {
+    detail.value = undefined;
+    if (id) error.value = "Details are not available.";
+  }
 }
 
 function select(id?: string) {
@@ -59,6 +64,7 @@ function select(id?: string) {
   selected.value = id;
   detail.value = undefined;
   error.value = "";
+  readAt = -Infinity;
   void refresh();
 }
 watch(() => props.entryId, select);
@@ -67,7 +73,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
 </script>
 
 <template>
-  <aside ref="pane" class="work-panel" aria-label="Helper details" @keydown.esc.stop="emit('close')">
+  <aside ref="pane" class="work-panel" aria-label="Helper details">
     <header><h2>Helper details</h2><button ref="close" class="icon-button" type="button"
       aria-label="Close helper details" @click="emit('close')"><X :size="16" :stroke-width="1.75" aria-hidden="true" /></button></header>
     <div class="work-body">
@@ -78,9 +84,9 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
           :data-state="row.state" @click="select(row.id)"><component :is="icons[row.state]" :size="16" aria-hidden="true" />
           <span class="helper-name" :title="name">{{ name }}</span><small>{{ row.kind === 'command' ? 'Command · ' : '' }}{{ row.state }}</small></button></li>
     </ul>
-    <p v-if="more">Showing the newest 40 helpers and commands.</p>
+    <p v-if="more">Showing the first 40 helpers and commands.</p>
     <p v-if="!busy && !rows.length && !selected">No helpers or commands yet.</p>
-    <p v-if="selected && !detail" role="status">{{ busy ? 'Reading details…' : 'Details are not available.' }}</p>
+    <p v-if="selected && !detail && !error" role="status">Reading details…</p>
     <section v-if="detail" :aria-label="detail.name">
       <div class="helper-heading"><h3 class="helper-name" :title="detail.name">{{ detail.name }}</h3><button v-if="detail.state === 'Running'" class="chats-ghost" type="button"
         :aria-label="`Stop ${detail.name}`" :disabled="busy" @click="refresh(true)">Stop</button></div>
@@ -88,6 +94,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
       <strong>{{ detail.kind === 'helper' ? 'Asked' : 'Command' }}</strong>
       <component :is="detail.kind === 'helper' ? 'p' : 'pre'">{{ detail.prompt ?? 'Not available' }}</component>
       <template v-if="detail.kind === 'helper'">
+        <p v-if="detail.resumed">This helper ran more than once. The steps cover all its runs.</p>
         <strong>Steps</strong><p v-if="detail.earlier">{{ detail.earlier }} earlier steps not shown</p>
         <ol v-if="detail.steps?.length" class="helper-steps" aria-label="Steps"><li v-for="(step, index) in detail.steps" :key="index">
           <Wrench :size="16" aria-hidden="true" /><span>{{ step }}</span></li></ol>

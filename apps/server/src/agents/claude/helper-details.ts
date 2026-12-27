@@ -10,13 +10,13 @@ export function helperExcerpt(value: string | undefined, max = 2000) {
 export async function helperSteps(port: ClaudePort, nativeId: string, id: string | undefined, cwd: string,
   detail: NonNullable<ChatHelpers["detail"]>) {
   if (!id || !/^[a-zA-Z0-9_-]{1,128}$/u.test(id)) return;
-  const messages = await port.history.subagentMessages?.(nativeId, id, cwd).catch(() => undefined);
+  const messages = await port.history.subagentMessages?.(nativeId, id, cwd).catch(() => { detail.version = undefined; return undefined; });
   if (!messages?.length) return;
   const steps: string[] = [];
   let earlier = 0, bytes = 0;
   for (const message of messages) {
     const { content } = record(message.message);
-    if (message.type === "user") detail.prompt ??= helperExcerpt(textContent(content));
+    if (message.type === "user" && !detail.resumed) detail.prompt ??= helperExcerpt(textContent(content));
     if (message.type !== "assistant" || !Array.isArray(content)) continue;
     for (const entry of content) {
       const { type, name, input } = record(entry);

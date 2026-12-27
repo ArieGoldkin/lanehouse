@@ -6,7 +6,7 @@ import { BROWSER_APP_PATH } from "@lanehouse/contracts";
 import { LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
 import { buildWeb } from "../build.ts";
-import { pairingLink, sidebar } from "./browser-fixture.ts";
+import { chooseRowAction, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
 let web: string;
@@ -100,6 +100,7 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     if (!browser) throw new Error("An installed headless browser is required.");
     world.webRoot = web;
     await world.setUp();
+    await world.openChat("Second conversation");
     await Bun.$`git -C ${world.root} init -q -b main`.quiet();
     await Bun.$`git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m initial`.quiet();
     const chat = await world.wire(async (peer) => {
@@ -186,8 +187,76 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     await endedChild.waitFor();
     expect(await panel.getByRole("list", { name: "Helpers and commands" }).getByRole("button").nth(2).getAttribute("aria-label"))
       .toBe(await endedChild.getAttribute("aria-label"));
+    await panel.getByRole("button", { name: "Close helper details" }).click();
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await chooseRowAction(page, "Second conversation", "Open beside");
+    const split = page.getByRole("group", { name: "Two chats side by side" });
+    await split.getByRole("separator", { name: "Resize the two chats" }).waitFor();
+    await details.click();
+    await panel.waitFor();
+    expect(await split.locator(".conversation-composer:visible").count()).toBe(1);
+    expect(await split.locator(".room-header:visible").count()).toBe(2);
+    expect(await split.getByRole("complementary", { name: "Helper details" }).count()).toBe(1);
+    expect(await split.locator(".composer-button:visible").evaluate((node) =>
+      node.getBoundingClientRect().right <= node.closest(".room-content")!.getBoundingClientRect().right)).toBe(true);
   } finally {
     await browser?.close();
     await world.tearDown();
   }
 }, 90_000);
+
+test("selection reads immediately, and Escape closes outside the pane without stealing the composer's keys", async () => {
+  const world = new LaneWorld();
+  const browser = await launchHeadlessBrowser();
+  try {
+    if (!browser) throw new Error("An installed headless browser is required.");
+    world.webRoot = web;
+    await world.setUp();
+    const chat = await world.openChat("Shed checks");
+    const query = await world.say(chat, "Check both sheds");
+    const pending = Promise.withResolvers<[]>();
+    Object.assign(world.fake.history, { subagentMessages: async (_session: string, id: string) => id === "second" ? pending.promise : [] });
+    Object.assign(query, { stopTask: async () => {} });
+    query.emit({ type: "system", subtype: "task_started", task_id: "first", run_id: "first-1",
+      task_type: "local_agent", description: "First helper", is_backgrounded: true });
+    query.emit({ type: "system", subtype: "task_notification", task_id: "first", run_id: "first-1", status: "completed" });
+    for (const [id, name] of [["second", "Second helper"], ["first", "First helper"]]) {
+      query.emit({ type: "system", subtype: "task_started", task_id: id, task_type: "local_agent",
+        run_id: `${id}-2`, description: name, prompt: `${name} instructions`, is_backgrounded: true });
+    }
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    const requests: string[] = [];
+    page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+      if (typeof payload === "string" && JSON.parse(payload).type === "chat.helpers") requests.push(payload);
+    }));
+    await page.goto(await pairingLink(world.dir));
+    await sidebar(page).getByRole("link", { name: "Shed checks", exact: true }).click();
+    await page.getByRole("button", { name: "Details", exact: true }).click();
+    const panel = page.getByRole("complementary", { name: "Helper details" });
+    await panel.getByRole("heading", { name: "First helper" }).waitFor();
+    await panel.getByText("This helper ran more than once. The steps cover all its runs.", { exact: true }).waitFor();
+    await panel.getByRole("button", { name: /^Second helper/u }).click();
+    await panel.getByText("Reading details…", { exact: true }).waitFor({ timeout: 800 });
+    await Bun.sleep(100);
+    expect(requests).toHaveLength(2);
+    pending.resolve([]);
+    await panel.getByRole("heading", { name: "Second helper" }).waitFor();
+    query.emit({ type: "system", subtype: "task_progress", task_id: "second", run_id: "second-2" });
+    await panel.getByRole("button", { name: "Stop Second helper" }).click();
+    await panel.getByText("Stopping", { exact: true }).first().waitFor();
+    expect(await panel.getByText("Second helper instructions", { exact: true }).isVisible()).toBe(true);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("dialog", { name: "Settings", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    expect(await panel.isVisible()).toBe(true);
+    await page.locator(".conversation-composer textarea").focus();
+    await page.keyboard.press("Escape");
+    expect(await panel.isVisible()).toBe(true);
+    await panel.getByText("Asked", { exact: true }).click();
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+  } finally {
+    await browser?.close();
+    await world.tearDown();
+  }
+}, 35_000);

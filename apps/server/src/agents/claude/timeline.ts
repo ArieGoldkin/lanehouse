@@ -299,8 +299,7 @@ export class Timeline {
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
-  readonly savedHelperReports = new Map<string, string>();
-  readonly savedHelpers = new Map<string, { id?: string; name: string; outcome: string; prompt?: string; result?: string; elapsed?: number }>();
+  readonly savedHelpers = new Map<string, { id?: string; name: string; outcome: string; prompt?: string; result?: string; elapsed?: number; resumed?: boolean }>();
   peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
   truncated = false;
   hasEarlierRows = false;
@@ -795,7 +794,7 @@ async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string
 
 export async function readHelperReport(port: ClaudePort, binding: Binding, cwd: string, id: string) {
   const messages = await readSavedMessages(port, binding, cwd);
-  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelperReports.get(id);
+  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelpers.get(id)?.result;
 }
 
 export async function readSavedHelper(port: ClaudePort, binding: Binding, cwd: string, id: string) {
@@ -924,10 +923,11 @@ export function projectHistory(
   };
   const handbacks = new Map<string, string>();
   const helperResults = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
+  const helperRuns = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
   for (const [index, item] of messages.entries()) {
     if (!belongsToHistory(item, binding.nativeId)) continue;
     const handback = item.type === "user" ? helperHandback(record(item).origin) : undefined;
-    if (handback?.text) handbacks.set(handback.id, handback.text);
+    if (handback?.full) handbacks.set(handback.id, handback.full);
     if (handback || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
@@ -948,7 +948,9 @@ export function projectHistory(
         if (helper && helperId) {
           timeline.historySource = source;
           timeline.helperNotice(helperId, helper.text, historyTurn, at);
-          if (helper.report) timeline.savedHelperReports.set(helperId, helper.report);
+          const earlier = helper.id && helperRuns.get(helper.id);
+          if (earlier && earlier !== helper) earlier.resumed = helper.resumed = true;
+          if (helper.id) helperRuns.set(helper.id, helper);
           timeline.savedHelpers.set(helperId, helper);
         }
         if (record(item).isQueuedCommand) continue;
@@ -1030,10 +1032,10 @@ function savedHelper(text: string, handbacks: Map<string, string>) {
   if (id) handbacks.delete(id);
   const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
   const outcome = summary[2]!.toLowerCase();
-  const shown = helperResult(name, outcome, report || helperText(result));
+  const shown = helperResult(name, outcome, helperText(report || result));
   const duration = Number(/<duration_ms>(\d+)<\/duration_ms>/u.exec(text)?.[1]);
-  return { id: id || undefined, name, outcome, result: report || result, elapsed: Number.isSafeInteger(duration) ? duration : undefined,
-    text: shown, report: shown.slice(helperResult(name, outcome).length + " · ".length) };
+  return { id: id || undefined, name, outcome, result: helperResult(name, outcome, (report || result)?.trim()) !== helperResult(name, outcome) ? report || result : undefined,
+    elapsed: Number.isSafeInteger(duration) ? duration : undefined, text: shown, resumed: false };
 }
 
 function wakeOrigin(item: SessionMessage) {

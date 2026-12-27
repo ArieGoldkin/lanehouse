@@ -253,16 +253,182 @@ test("a background launch links the chat command even when its events omit the t
     query.init();
     query.echo((await query.nextPrompt())!);
     query.final("msg-command", { type: "tool_use", name: "Bash", id: "toolu-command", input: { command: "printf shelf" } });
-    query.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-command", content: "Running in background" }] },
+    query.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-command",
+      content: "Command running in background with ID: background. Output is being written to: tasks/background.output" }] },
       tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "background" } });
     task(query, "background", "Print result", "local_bash");
     task(query, "foreground", "Internal wait", "local_bash", { is_backgrounded: false });
-    Object.assign(query, { taskOutput: async () => ({ output: "", truncated: false }) });
     const page = await read(peer, watchId);
     const selected = await read(peer, watchId, { id: page.rows.find(({ name }) => name === "Print result")!.id });
     expect(selected.detail).toMatchObject({ name: "Print result", prompt: "printf shelf", state: "Running" });
     expect(selected.detail?.output).toBeUndefined();
     expect(page.rows.map(({ name }) => name)).toEqual(["Print result"]);
+    let outputReads = 0;
+    Object.assign(query, { taskOutput: async () => { outputReads++; return { output: "shelf", truncated: false }; } });
+    end(query, "background");
+    const ended = (await read(peer, watchId, { id: selected.detail!.id })).detail!;
+    expect(ended).toMatchObject({ state: "Finished", output: "shelf" });
+    expect((await read(peer, watchId, { id: ended.id, version: ended.version })).detail?.output).toBeUndefined();
+    expect(outputReads).toBe(1);
+  }, true);
+});
+
+test("a Stop after progress carries status without replacing the last full detail version", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Check the shed");
+  task(query, "shed", "Shed", "local_agent", { prompt: "Look in the shed" });
+  Object.assign(query, { stopTask: async () => {} });
+  Object.assign(world.fake.history, { subagentMessages: async () => [step(1)] });
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const before = (await read(peer, watchId)).detail!;
+    query.emit({ type: "system", subtype: "task_progress", task_id: "shed", run_id: "shed-run" });
+    const stopped = (await read(peer, watchId, { id: before.id, version: before.version, stop: true })).detail;
+    expect(stopped).toMatchObject({ id: before.id, state: "Stopping" });
+    expect(stopped?.version).toBeUndefined();
+    expect((await read(peer, watchId, { id: before.id, version: before.version })).detail?.steps).toEqual(["Read shelf-1.txt"]);
+  }, true);
+});
+
+test("name-only summaries are replaced by the helper's answer, and restored history keeps the full result", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Count the tulips");
+  for (const name of ["Trim", "Count", "History"]) task(query, name, name);
+  const answer = "Twelve tulips.\nThree need replacing.";
+  const saved = answer + "\n" + "x".repeat(2000);
+  world.fake.save(query.options.sessionId!, world.root, [{ type: "user", uuid: crypto.randomUUID(), session_id: query.options.sessionId!,
+    parent_tool_use_id: null, origin: { kind: "task-notification", runId: "History-run" },
+    message: { role: "user", content: `<task-notification>\n<task-id>History</task-id>\n<status>completed</status>\n<summary>Agent "History" finished</summary>\n<result>${saved}</result>\n</task-notification>` } }] as unknown as SessionMessage[]);
+  Object.assign(world.fake.history, { subagentMessages: async () => [{ type: "assistant", message: { content: [{ type: "text", text: answer }] } }] });
+  for (const [name, status] of [["Trim", "stopped"], ["Count", "completed"], ["History", "completed"]]) {
+    query.emit({ type: "system", subtype: "task_notification", task_id: name, run_id: `${name}-run`, status, summary: name });
+  }
+  await world.wire(async (peer) => {
+    const { watchId, entries } = await world.view(peer, chat);
+    if (!entries.some(({ text }) => text.startsWith("History · Finished · Twelve tulips."))) {
+      await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> =>
+        !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+        frame.entries.some(({ text }) => text.startsWith("History · Finished · Twelve tulips.")));
+    }
+    const { rows } = await read(peer, watchId);
+    const select = async (name: string) => (await read(peer, watchId, { id: rows.find((row) => row.name === name)!.id })).detail;
+    expect((await select("Trim"))?.result).toBeUndefined();
+    expect((await select("Count"))?.result).toBe(answer);
+    expect((await select("History"))?.result).toBe(saved.slice(0, 1993) + "… (cut)");
+  }, true);
+});
+
+test("resumed helpers identify the shared history for both runs", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Check twice");
+  task(query, "shed", "Shed", "local_agent", { prompt: "First prompt" });
+  end(query, "shed");
+  task(query, "shed", "Shed", "local_agent", { run_id: "shed-run-2" });
+  Object.assign(world.fake.history, { subagentMessages: async () => [{ type: "user", message: { content: "First prompt" } }, step(1), step(2)] });
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const firstRead = await read(peer, watchId);
+    expect(firstRead.detail).toMatchObject({ resumed: true, steps: ["Read shelf-1.txt", "Read shelf-2.txt"] });
+    expect(firstRead.detail?.prompt).toBeUndefined();
+    expect((await read(peer, watchId, { id: firstRead.rows[1]!.id })).detail).toMatchObject({ resumed: true, prompt: "First prompt" });
+  }, true);
+});
+
+test("a running helper stays visible ahead of more than 160 newer ended entries", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Watch the gate");
+  task(query, "watch", "Keep watching");
+  for (let i = 0; i < 161; i++) { task(query, `ended${i}`, `Ended ${i}`, "local_bash"); end(query, `ended${i}`); }
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const result = await read(peer, watchId);
+    expect(result.rows).toHaveLength(40);
+    expect(result.more).toBe(true);
+    expect(result.rows[0]).toMatchObject({ name: "Keep watching", state: "Running" });
+  }, true);
+});
+
+test("a pending provider read excludes another read, times out, and releases the connection", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Watch the gate");
+  task(query, "watch", "Watch", "local_bash");
+  const called = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<{ output: string; truncated: boolean }>();
+  let calls = 0;
+  Object.assign(query, { taskOutput: () => { calls++; called.resolve(); return pending.promise; } });
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const requestId = crypto.randomUUID();
+    peer.send({ type: "chat.helpers", watchId, requestId });
+    await called.promise;
+    expect((await read(peer, watchId)).rows).toEqual([]);
+    expect(calls).toBe(1);
+    world.clock.advance(10_000);
+    expect((await peer.take("chat.helpers.result")).requestId).toBe(requestId);
+    Object.assign(query, { taskOutput: async () => ({ output: "recovered", truncated: false }) });
+    expect((await read(peer, watchId)).detail?.output).toBe("recovered");
+    pending.resolve({ output: "expired", truncated: false });
+  }, true);
+}, 5_000);
+
+test("failed steps retry and malformed provider IDs never reach history", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Inspect the shed");
+  task(query, "shed", "Shed");
+  end(query, "shed");
+  task(query, "../../invalid", "Invalid");
+  const reads: string[] = [];
+  Object.assign(world.fake.history, { subagentMessages: async (_session: string, id: string) => {
+    if (reads.push(id) === 1) throw new Error("Temporary failure");
+    return [step(1)];
+  } });
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const invalid = await read(peer, watchId);
+    expect(invalid.detail?.steps).toBeUndefined();
+    const id = invalid.rows.find(({ name }) => name === "Shed")!.id;
+    const failed = (await read(peer, watchId, { id })).detail!;
+    expect(failed.steps).toBeUndefined();
+    const retried = (await read(peer, watchId, { id, version: failed.version })).detail;
+    expect(retried?.steps).toEqual(["Read shelf-1.txt"]);
+    world.fake.save(query.options.sessionId!, world.root, [{ type: "user", uuid: crypto.randomUUID(), session_id: query.options.sessionId!,
+      parent_tool_use_id: null, origin: { kind: "task-notification", runId: "unseen-run" },
+      message: { role: "user", content: "<task-notification>\n<task-id>unseen</task-id>\n<summary>Agent \"Unseen\" finished</summary>\n</task-notification>" } }] as unknown as SessionMessage[]);
+    expect((await read(peer, watchId, { id: "helper:unseen-run" })).detail).toBeUndefined();
+    expect(reads).toEqual(["shed", "shed"]);
+  }, true);
+});
+
+test("the turn and process leave their interrupted helpers in the list", async () => {
+  const chat = await world.openChat();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, watchId } = await world.view(peer, chat);
+    await peer.command({ ...command("chat.send", { ...chat, generation, text: "Check the shelves", effort: "default" }), serverLaunchId });
+    const query = await world.fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    task(query, "bg", "Background");
+    task(query, "fg", "Foreground", "local_agent", { is_backgrounded: false });
+    task(query, "sh", "Foreground command", "local_bash", { is_backgrounded: false });
+    const { rows: before } = await read(peer, watchId);
+    expect(before.map(({ name }) => name)).toEqual(["Foreground", "Background"]);
+    Object.assign(query, { stopTask: async () => {} });
+    expect((await read(peer, watchId, { id: before[0]!.id, stop: true })).detail?.state).toBe("Stopping");
+    query.result();
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> =>
+      !(frame instanceof Uint8Array) && frame.type === "chat.view" && frame.turn?.outcome === "completed");
+    expect((await read(peer, watchId)).rows.map(({ name, state }) => [name, state])).toEqual([["Background", "Running"], ["Foreground", "Stopped"]]);
+    world.clock.advance(1);
+    await query.close();
+    const until = performance.now() + 1500;
+    let rows = (await read(peer, watchId)).rows;
+    while (rows.some(({ state }) => state === "Running") && performance.now() < until) {
+      await Bun.sleep(25);
+      rows = (await read(peer, watchId)).rows;
+    }
+    expect(rows.map(({ name, state }) => [name, state])).toEqual([["Background", "Stopped"], ["Foreground", "Stopped"]]);
+    world.clock.advance(10_000);
+    expect((await read(peer, watchId, { id: before[0]!.id })).stopFailed).toBe(false);
   }, true);
 });
 

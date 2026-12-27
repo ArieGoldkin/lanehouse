@@ -8,12 +8,12 @@ export type Task = {
   run?: string; kind?: "helper" | "command"; name?: string; ambient?: boolean; background?: boolean; ended?: string; summary?: string; notified?: true; tool?: string;
   cancelMissing?: () => void; absent?: boolean;
   key: string; id: string; nativeId: string; started: number; finished?: number; version: number; parent?: string;
-  prompt?: string; result?: string; resultId?: string; stopping?: () => void; stopFailed?: boolean;
+  prompt?: string; result?: string; resultId?: string; stopping?: () => void; stopFailed?: boolean; resumed?: boolean;
 };
 
 export function helperRow(task: Task, now: number): ChatHelpers["rows"][number] {
   return { id: task.key, kind: task.kind ?? "helper", name: task.name ?? (task.kind === "command" ? "Command" : "Helper"),
-    state: task.ended === "completed" ? "Finished" : task.ended === "failed" ? "Failed" : task.ended ? "Stopped"
+    state: task.ended === "completed" ? "Finished" : task.ended === "failed" ? "Failed" : task.finished !== undefined ? "Stopped"
       : task.stopping ? "Stopping" : "Running", elapsed: Math.max(0, (task.finished ?? now) - task.started) };
 }
 
@@ -28,8 +28,17 @@ export class HelperActivity {
     private readonly recent?: Map<string, Task>, private readonly nativeId = "") {}
 
   close() {
-    for (const task of this.tasks.values()) task.cancelMissing?.();
-    for (const task of this.tasks.values()) if (!task.ended) task.absent = true;
+    for (const task of this.tasks.values()) this.retire(task);
+  }
+
+  private retire(task: Task) {
+    task.cancelMissing?.();
+    if (task.finished !== undefined) return;
+    task.finished = this.clock.now();
+    task.absent = true;
+    task.stopping = undefined;
+    task.stopFailed = false;
+    task.version++;
   }
 
   owns(task: Task) { return this.tasks.get(task.id) === task; }
@@ -51,7 +60,7 @@ export class HelperActivity {
 
   finishTurn() {
     for (const [id, task] of this.active) if (task.kind === "helper" && !task.background) {
-      task.absent = true;
+      this.retire(task);
       this.active.delete(id);
     }
   }
@@ -134,8 +143,8 @@ export class HelperActivity {
     if (run && prior?.run && run < prior.run) return;
     const same = !run || !prior?.run || run === prior.run;
     const task: Task = same && prior ? prior : { kind: prior?.kind, name: prior?.name, ambient: prior?.ambient,
-      key: crypto.randomUUID(), id, nativeId: this.nativeId, started: now, version: 1, prompt: prior?.prompt };
-    if (!same && prior && !prior.ended) prior.absent = true;
+      key: crypto.randomUUID(), id, nativeId: this.nativeId, started: now, version: 1 };
+    if (!same && prior) { prior.resumed = task.resumed = true; prior.version++; this.retire(prior); }
     if (listed || !same || background && !task.background) {
       prior?.cancelMissing?.();
       task.cancelMissing = undefined;
@@ -168,13 +177,17 @@ export class HelperActivity {
     } else this.remove(id, task, now);
     if ((task.kind === "helper" || task.kind === "command" && task.background && !task.parent) && !task.ambient) {
       this.recent?.set(task.key, task);
-      if (this.recent && this.recent.size > 160) this.recent.delete(this.recent.keys().next().value!);
+      if (this.recent && this.recent.size > 160) {
+        const oldestEnded = [...this.recent.values()].find(({ finished }) => finished !== undefined);
+        if (oldestEnded) this.recent.delete(oldestEnded.key);
+      }
     }
     if (task.ended) {
       task.cancelMissing?.();
       task.cancelMissing = undefined;
       if (!task.notified) task.summary = helperText(frame.summary) ?? task.summary;
-      if (typeof frame.summary === "string" && !/^(?:this agent['’]s|the) report was delivered\b/iu.test(frame.summary)) {
+      const name = task.name ?? "Helper";
+      if (typeof frame.summary === "string" && helperResult(name, task.ended, frame.summary.trim()) !== helperResult(name, task.ended)) {
         task.result ??= frame.summary.slice(0, 2001);
       }
     }
@@ -194,10 +207,10 @@ export class HelperActivity {
       task.resultId = `helper:${!task.background && task.tool || task.run || id}`;
       const restore = notified && task.background && task.run && frame.handback !== "withheld" && text === helperResult(task.name ?? "Helper", outcome)
         ? (report: string) => {
-          task.summary = report;
-          task.result = report;
+          task.summary = helperText(report);
+          task.result = report.slice(0, 2001);
           task.version++;
-          return helperResult(task.name ?? "Helper", outcome, report);
+          return helperResult(task.name ?? "Helper", outcome, task.summary);
         } : undefined;
       return { id: task.resultId, runId: task.run ?? id, text, restore };
     }

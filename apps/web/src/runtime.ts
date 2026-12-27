@@ -446,7 +446,7 @@ export class ClientRuntime {
         resolve(result);
         queueMicrotask(() => this.resumeChatPreview());
       };
-      const cancel = this.schedule(finish, 8000);
+      const cancel = this.schedule(finish, 10_000);
       this.helperRead = { requestId, finish };
       this.send({ type: "chat.helpers", watchId, requestId, id, version, stop });
     });

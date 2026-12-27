@@ -533,6 +533,7 @@ const besideProject = computed(() => beside.value && roster.value.projects.get(b
 const split = computed(() => !phone.value && !!selected.value && !!besideProject.value && selected.value.id !== besideId.value);
 const roomElement = ref<HTMLElement>();
 const roomWidth = ref(splitMinimum);
+const frameWidth = ref(window.innerWidth);
 const actionErrorElement = ref<HTMLElement>();
 const actionErrorHeight = ref(0);
 watch(actionErrorElement, (element, _, cleanup) => {
@@ -552,10 +553,11 @@ const firstWidth = computed(() => Math.min(maxFirstWidth.value,
   Math.max(firstChatMinimum, Math.round((roomWidth.value - splitDividerWidth) * splitRatio.value))));
 watch(roomElement, (element, _, cleanup) => {
   if (!element) return;
-  const measure = () => { if (element.clientWidth) roomWidth.value = element.clientWidth; };
+  const measure = () => { if (element.clientWidth) roomWidth.value = element.clientWidth; frameWidth.value = element.parentElement!.clientWidth; };
   measure();
   const observer = new ResizeObserver(measure);
   observer.observe(element);
+  observer.observe(element.parentElement!);
   cleanup(() => observer.disconnect());
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
@@ -722,12 +724,14 @@ watch([peekId, peekAgentId], ([sessionId, targetAgent], _, onCleanup) => {
   }
 }, { flush: "sync" });
 const panelWidth = ref(Math.min(640, Math.max(300, storedWidth("panel-width", 430))));
+const sideRoomMinimum = computed(() => split.value && !splitExpanded.value ? splitMinimum : firstChatMinimum);
+const listColumn = computed(() => showRail.value ? 52 : listWidth.value + 8);
+const helperCover = computed(() => phone.value || frameWidth.value - listColumn.value < sideRoomMinimum.value + 300);
 // The panel narrows, down to 300 px, to leave the chat its width, and a split both of its chats.
 const sideColumn = computed(() => {
   if (phone.value) return "0px";
-  if (!panelChat.value && !helpers.value) return showTower.value ? `${sideWidth.value}px` : "0px";
-  const chats = split.value && !splitExpanded.value ? splitMinimum : firstChatMinimum;
-  return `clamp(300px, 100vw - ${(showRail.value ? 52 : listWidth.value + 8) + chats}px, ${panelWidth.value}px)`;
+  if (!panelChat.value && (!helpers.value || helperCover.value)) return showTower.value ? `${sideWidth.value}px` : "0px";
+  return `clamp(300px, 100vw - ${listColumn.value + sideRoomMinimum.value}px, ${panelWidth.value}px)`;
 });
 const entries = computed(() => paletteEntries(projects.value, hues.value, actionsForChat,
   state.value.chatProfiles, focusedProject.value,
@@ -1317,6 +1321,7 @@ function onKey(event: KeyboardEvent) {
   else if (pressed === "Escape" && shortcutAvailable(event)) {
     if (peek.value) closePeek();
     else if (flyer.value) { flyer.value = false; }
+    else if (helpers.value && !showPalette.value && !(event.target as Element | null)?.closest?.("dialog, [role=dialog], [role=alertdialog]")) closeHelpers();
   }
 }
 
@@ -1463,7 +1468,7 @@ onUnmounted(() => {
               :write-to="writeTo" @handled-write-to="writeTo = undefined"
               :activity="index === primarySlot ? agentActivity : state.activity?.find(({ agentId }) => agentId === pane.agent?.id)"
               :busy="busy" :hue="hues.get(pane.project.id)" :tower="tower && (!split || focusedSlot === index)"
-              :expanded="expanded" :phone-tower="phoneCover" :phone="phone" :changes="changes" :panel="!!panelChat && panelChat.id === pane.chat?.id" :phone-back-chat="phoneBackChat"
+              :expanded="expanded" :phone-tower="phoneCover || (helperCover && !!helpers && helpers.chatId === pane.chat?.id)" :phone="phone" :changes="changes" :panel="!!panelChat && panelChat.id === pane.chat?.id" :phone-back-chat="phoneBackChat"
               :visible="!form && (!onePane || focusedSlot === index)" :viewing="focused && !!pane.chat && shownChats.includes(pane.chat.id)"
               :visit="index === primarySlot ? visit : besideVisit" :pane-focused="!split || focusedSlot === index"
               :split="split" :pane-index="index" :id-suffix="split && index === 1 ? '-beside' : undefined"
@@ -1487,6 +1492,8 @@ onUnmounted(() => {
                   @click="newChat($event.currentTarget as HTMLElement)">New chat</button>
               </template>
             </ChatRoom>
+            <HelperDetailsPanel v-if="helperCover && helpers && helpers.chatId === pane?.chat?.id && (!onePane || focusedSlot === index)"
+              class="helper-cover" :data-chat-pane="split ? index : undefined" :entry-id="helpers.entryId" :read="readHelpers" @close="closeHelpers" />
           </template>
         </SplitChatLayout>
         <div v-else-if="!form && !onHome" class="room-empty">
@@ -1512,7 +1519,6 @@ onUnmounted(() => {
           @select-chat="selectSession" @select-agent="selectAgent" @close="tower = false" />
         <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live"
           :push-label="pushLabel(panelChat)" @push="openPush" @close="closePanel" @review="openReview" />
-        <HelperDetailsPanel v-if="phone && helpers" :key="helpers.chatId" :entry-id="helpers.entryId" :read="readHelpers" @close="closeHelpers" />
       </section>
 
       <ChatsPeek v-if="peek" :key="peek.id" ref="peekPanel" :chat="peek" :available="live"
@@ -1524,7 +1530,7 @@ onUnmounted(() => {
         @close="closePeek()" @leave="phone || closePeek(false)" @open="openPeekChat(peek.id)"
         @open-question="openRequest(peek.id, $event, 'question')"
         @open-approval="openRequest(peek.id, $event, 'approval')" />
-      <div v-if="(panelChat || helpers) && !phone" class="side-surface">
+      <div v-if="(panelChat || (helpers && !helperCover)) && !phone" class="side-surface">
         <PanelGrip class="side-grip" :label="helpers ? 'Resize helper details' : 'Resize changes'" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
         <HelperDetailsPanel v-if="helpers" :key="helpers.chatId" :entry-id="helpers.entryId" :read="readHelpers" @close="closeHelpers" />
