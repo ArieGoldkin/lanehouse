@@ -71,6 +71,52 @@ test("lane read names a Codex lane codex, as lane start does", async () => {
   expect((await lanehouse(lead, "lane", "read", lane)).out).toContain(`lane: ${lane} (check, codex)`);
 });
 
+test.each(["matching", "different"] as const)("a Codex lane hides the program input for a %s session", async (session) => {
+  const lead = await leadChat();
+  const marker = "program-input-secret";
+  const steps = [
+    { request: { kind: "command", command: "printf scoped-command", cwd: "/example/other",
+      reason: "Review the command", additionalPermissions: { network: { enabled: true }, fileSystem: { write: ["/example/out"] } } } },
+    { item: { type: "commandExecution", id: "exec-review", command: "read -r password",
+      status: "inProgress", processId: "68296" },
+      request: { kind: "writeStdin", approvalId: "input-1",
+        command: `write_stdin --session-id ${session === "matching" ? "68296" : "23901"} '${marker}'` } },
+  ];
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message",
+    "Review fixture " + JSON.stringify(steps));
+  expect(started.code).toBe(EXIT.ok);
+  const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+  const child = await world.wire(async (_peer, _launch, rows) => {
+    const row = rows.find((row) => row.entity === "lane" && row.value.id.startsWith(lane));
+    if (row?.entity !== "lane") throw new Error("Lane missing");
+    return { agentId: row.value.id, sessionId: row.value.sessionId };
+  });
+  const first = await lanehouse(lead, "lane", "wait", lane, "--timeout", "8");
+  expect(first.code).toBe(EXIT.ok);
+  await world.wire(async (peer, serverLaunchId) => {
+    const frame = await world.view(peer, child);
+    const card = frame.approvals![0]!;
+    const receipt = await peer.command({ ...command("approval.decide", { ...child, generation: frame.generation,
+      requestId: card.id, revision: card.revision, decision: "deny" }), serverLaunchId });
+    expect(receipt.status).toBe("applied");
+    await peer.find((message): message is Extract<ServerMessage, { type: "chat.view" }> =>
+      !(message instanceof Uint8Array) && message.type === "chat.view" && message.approvals?.[0]?.tool === "Program input");
+  });
+  const input = await lanehouse(lead, "lane", "read", lane);
+  expect(input.out).not.toContain(marker);
+  expect(input.out).not.toContain("write_stdin");
+  expect(input.out).toContain("Program input");
+  if (session === "matching") expect(input.out).toContain("read -r password");
+  else {
+    expect(input.out).not.toContain("read -r password");
+    expect(input.out).toContain("Program command unavailable");
+  }
+  expect(input.out).toContain("input not shown");
+  for (const part of ["kind not given", "printf scoped-command", "/example/other", "Review the command", "network", "/example/out"]) {
+    expect(first.out).toContain(part);
+  }
+});
+
 test("a Codex lane starts in its lead's chat mode", async () => {
   const lead = await leadChat();
   const configured = await world.wire(async (peer, launchId) => {

@@ -31,7 +31,8 @@ Lanes (\`{lanehouse} lane --help\`)
   Use it when the user should check the task first.
 - \`{lanehouse} lane list\`, \`lane read <lane>\`, \`lane send <lane> <text>\`, \`lane wait <lane>\`, \`lane close <lane>\`
 - \`{lanehouse} lane close <lane> --remove-worktree\` removes a clean lane worktree, including files Git ignores, and keeps its branch.
-- A lane ends a turn that finishes or needs you with a \`STATUS:\` line. \`lane wait\` returns for a question or when its turn ends.
+- A lane ends a turn that finishes or needs you with a \`STATUS:\` line. \`lane wait\` also returns for questions.
+- Read waiting permission cards with \`lane read\` or \`lane wait\` on that lane. Only the user answers them in the app.
 - \`lane send\` to a working lane exits 4: wait first.
 - {reports}
 - The user can start lanes in this project from the app too. You lead those as well: \`lane list\` shows them and their reports come to you.

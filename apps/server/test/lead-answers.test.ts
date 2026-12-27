@@ -93,6 +93,10 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
 const holdFor = (requestId: string, held: boolean) => until(holds, (list) =>
   list.some((item) => item.requestId === requestId && item.held) === held);
 
+test("lane help describes the optional waiting detail after the folder", async () => {
+  expect((await cli(await lead(), "--help")).out).toContain("optional waiting detail");
+});
+
 test.each(["same", "another"] as const)("wait for %s lane prints all parts, with repeat instructions and exact IDs", async (mode) => {
   const parent = await lead();
   const asking = await lane(parent);
@@ -281,17 +285,47 @@ test("a pending permission stays with the user while the lead can see the questi
   const wait = cli(parent, "wait", child.id, "--timeout", "1");
   await Bun.sleep(25);
   void child.query.ask([color]);
+  const waitResult = await wait;
+  expect((await cli(parent, "list")).out).toContain("\there\tquestion");
   const permission = { command: "printf 'permission text only'", description: "Print a line" };
   void child.query.options.canUseTool!("Bash", permission, {
     signal: new AbortController().signal, toolUseID: "toolu_permission", requestId: crypto.randomUUID(),
   });
-  const waitResult = await wait;
   expect(waitResult.out).toContain(color.question);
   expect(waitResult.out).not.toContain(permission.command);
   const mixed = await until(() => view(child), (frame) => !!frame.approvals?.length);
   expect(mixed.requests?.length).toBe(1);
   expect(mixed.approvals?.length).toBe(1);
   expect((await cli(parent, "answer", child.id, mixed.approvals![0]!.id, "--pick", "q1=o1")).code).toBe(EXIT.notFound);
+});
+
+test.each(["answer", "pass"] as const)("a waiting card refuses %s for the card and leaves the question actionable", async (verb) => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { request } = await pending(child);
+  void child.query.options.canUseTool!("Bash", { command: "mixed card marker" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_mixed", requestId: crypto.randomUUID(),
+  });
+  const mixed = await until(() => view(child), (frame) => !!frame.approvals?.length);
+  const cardId = mixed.approvals![0]!.id;
+  const args = verb === "answer" ? ["--pick", "q1=o1"] : ["reason", "suggestion"];
+  for (const id of [cardId, crypto.randomUUID()]) {
+    const refused = await cli(parent, verb, child.id, id, ...args);
+    expect(refused.code).toBe(EXIT.notFound);
+    expect(refused.err).toContain("Only the user can answer");
+  }
+  const wait = await cli(parent, "wait", child.id);
+  expect(wait.out).toContain(color.question);
+  expect(wait.out).toContain("mixed card marker");
+  expect(wait.out).not.toContain(cardId);
+  expect((await cli(parent, "list")).out).toContain("\tpermission card and question");
+  const sending = await cli(parent, "send", child.id, "another message");
+  expect(sending.code).toBe(EXIT.busy);
+  expect(sending.err).toContain("Only the user can answer");
+  expect((await cli(parent, verb, child.id, request.id, ...args)).code).toBe(EXIT.ok);
+  expect((await view(child)).approvals?.map(({ id }) => id)).toEqual([cardId]);
 });
 
 test("a recovered pending question is immediately the user's even if the lead had it before restart", async () => {

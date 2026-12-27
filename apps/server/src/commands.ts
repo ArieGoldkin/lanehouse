@@ -319,6 +319,10 @@ export class CommandService {
     return this.chats(target.agentId)?.view(target);
   }
 
+  chatLaneApprovals(target: { sessionId: string; agentId: string }) {
+    return this.chats(target.agentId)?.laneApprovals(target) ?? [];
+  }
+
   runningChatMode(agentId: string, atLaneStart = false) {
     return this.chats(agentId)?.runningMode(agentId, atLaneStart);
   }
