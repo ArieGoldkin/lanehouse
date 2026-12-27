@@ -1,0 +1,111 @@
+[
+  {
+    "type": "user",
+    "isMeta": true,
+    "isSidechain": false,
+    "origin": {
+      "kind": "peer",
+      "from": "fixture-peer-1",
+      "senderTaskId": "fixture-agent-1",
+      "body": "Report:\nCards sorted by color.\nThe red stack has eight.",
+      "handback": true,
+      "handbackReportText": "Cards sorted by color.\nThe red stack has eight.",
+      "name": "Sort the cards",
+      "handbackToolUseId": "toolu_fixture_1"
+    },
+    "message": {
+      "role": "user",
+      "content": "<agent-message from=\"fixture-peer-1\">\nReport:\nCards sorted by color.\nThe red stack has eight.\n</agent-message>"
+    }
+  },
+  {
+    "type": "user",
+    "isSidechain": false,
+    "origin": {
+      "kind": "task-notification",
+      "producer": "session-task",
+      "runId": "fixture-run-01"
+    },
+    "message": {
+      "role": "user",
+      "content": "<task-notification>\n<task-id>fixture-agent-1</task-id>\n<tool-use-id>toolu_fixture_1</tool-use-id>\n<output-file>/tmp/fixture-agent-1.log</output-file>\n<status>completed</status>\n<summary>Agent \"Sort the cards\" finished</summary>\n<note>Helper report handed back</note>\n<result>This agent's report was delivered to you as a message from \"fixture-peer-1\" (its SubagentHandback report).</result>\n<usage>fixture</usage>\n</task-notification>"
+    }
+  },
+  {
+    "type": "user",
+    "isMeta": true,
+    "isSidechain": false,
+    "origin": {
+      "kind": "peer",
+      "from": "fixture-peer-2",
+      "senderTaskId": "fixture-agent-2",
+      "body": "Report:\nFound six sheets.",
+      "handback": true,
+      "handbackReportText": "Found six sheets.",
+      "name": "Count the sheets",
+      "handbackToolUseId": "toolu_fixture_2"
+    },
+    "message": {
+      "role": "user",
+      "content": "<agent-message from=\"fixture-peer-2\">\nReport:\nFound six sheets.\n</agent-message>"
+    }
+  },
+  {
+    "type": "user",
+    "isSidechain": false,
+    "origin": {
+      "kind": "task-notification",
+      "producer": "session-task",
+      "runId": "fixture-run-02"
+    },
+    "message": {
+      "role": "user",
+      "content": "<task-notification>\n<task-id>fixture-agent-2</task-id>\n<tool-use-id>toolu_fixture_2</tool-use-id>\n<output-file>/tmp/fixture-agent-2.log</output-file>\n<status>completed</status>\n<summary>Agent \"Count the sheets\" finished</summary>\n<note>Helper report handed back</note>\n<result>This agent's report was delivered to you as a message from \"fixture-peer-2\" (its SubagentHandback report).</result>\n<usage>fixture</usage>\n</task-notification>"
+    }
+  },
+  {
+    "type": "user",
+    "isMeta": true,
+    "isSidechain": false,
+    "origin": {
+      "kind": "peer",
+      "from": "fixture-peer-3",
+      "senderTaskId": "fixture-agent-3",
+      "body": "Report:\nThe shelf is level.",
+      "handback": true,
+      "handbackReportText": "The shelf is level.",
+      "name": "Check the shelf",
+      "handbackToolUseId": "toolu_fixture_3"
+    },
+    "message": {
+      "role": "user",
+      "content": "<agent-message from=\"fixture-peer-3\">\nReport:\nThe shelf is level.\n</agent-message>"
+    }
+  },
+  {
+    "type": "user",
+    "isSidechain": false,
+    "origin": {
+      "kind": "task-notification",
+      "producer": "session-task",
+      "runId": "fixture-run-03"
+    },
+    "message": {
+      "role": "user",
+      "content": "<task-notification>\n<task-id>fixture-agent-3</task-id>\n<tool-use-id>toolu_fixture_3</tool-use-id>\n<output-file>/tmp/fixture-agent-3.log</output-file>\n<status>completed</status>\n<summary>Agent \"Check the shelf\" finished</summary>\n<note>Helper report handed back</note>\n<result>This agent's report was delivered to you as a message from \"fixture-peer-3\" (its SubagentHandback report).</result>\n<usage>fixture</usage>\n</task-notification>"
+    }
+  },
+  {
+    "type": "user",
+    "isSidechain": false,
+    "origin": {
+      "kind": "task-notification",
+      "producer": "session-task",
+      "runId": "fixture-run-04"
+    },
+    "message": {
+      "role": "user",
+      "content": "<task-notification>\n<task-id>fixture-agent-4</task-id>\n<tool-use-id>toolu_fixture_4</tool-use-id>\n<output-file>/tmp/fixture-agent-4.log</output-file>\n<status>completed</status>\n<summary>Background command \"Warm the cache\" completed (exit code 0)</summary>\n</task-notification>"
+    }
+  }
+]

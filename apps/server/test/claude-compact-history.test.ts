@@ -248,3 +248,21 @@ test("saved question results map answers to items without displaying provider in
     ]);
   });
 });
+
+test("cold SDK history keeps the short result of a completed foreground agent", async () => {
+  const { sessionId, start, reply } = transcript();
+  const toolUseId = "toolu_saved_helper";
+  const call = { ...reply, message: { ...reply.message,
+    content: [{ type: "tool_use", id: toolUseId, name: "Agent", input: { description: "Check sums" } }] } };
+  const result = { ...start, uuid: crypto.randomUUID(), parentUuid: call.uuid,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Raw result" }] },
+    toolUseResult: { status: "completed", content: [{ type: "text", text: "Sums agree\nAdditional detail" }] } };
+  await withTranscript(sessionId, [start, call, result], async (port, cwd) => {
+    const history = await port.history.compacted?.(sessionId, cwd);
+    expect(history).toBeDefined();
+    const timeline = projectHistory(history!, 0, { nativeId: sessionId, agentId: crypto.randomUUID(), turnId: start.uuid,
+      commandId: start.uuid, outcome: "completed", delivered: 1, stopped: 0, stopReason: null }, Date.now, () => new Map());
+    expect(timeline.rows.filter(({ role }) => role === "notice").map(({ text }) => text))
+      .toEqual(["Check sums · Finished · Sums agree"]);
+  });
+});

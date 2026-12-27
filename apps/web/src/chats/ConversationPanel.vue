@@ -26,6 +26,7 @@ import { shownEffort } from "./effort.ts";
 import ChatTurnActivity from "./ChatTurnActivity.vue";
 import ChatRetryLine from "./ChatRetryLine.vue";
 import ChatUsageLimit from "./ChatUsageLimit.vue";
+import ChatHelperActivity from "./ChatHelperActivity.vue";
 import ChatCompactionLine from "./ChatCompactionLine.vue";
 import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
@@ -43,6 +44,7 @@ const props = defineProps<{
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   leadPasses?: Chat["leadPasses"];
+  tasks?: Chat["tasks"];
   waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -1408,6 +1410,7 @@ const commandStatus = computed(() => {
       </Transition>
     </div>
     <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
+    <ChatHelperActivity v-if="tasks" :tasks="tasks" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>

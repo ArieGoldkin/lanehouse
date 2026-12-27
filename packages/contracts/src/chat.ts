@@ -348,9 +348,18 @@ const ChatActivitySchema = v.strictObject({
   startedAt: TimestampSchema,
   tool: v.optional(filled(CHAT_ACTIVITY_TOOL_UNITS)),
 });
+const ChatTasksSchema = v.strictObject({
+  agentId: IdSchema,
+  helpers: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
+  commands: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
+  names: v.pipe(v.array(v.pipe(filled(128), v.regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u))), v.maxLength(4)),
+});
+export type ChatTasks = v.InferOutput<typeof ChatTasksSchema>;
+
 export const ChatActivityFrameSchema = v.strictObject({
   type: v.literal("chat.activity"),
   active: v.array(ChatActivitySchema),
+  tasks: v.optional(v.array(ChatTasksSchema)),
   // 31: the last commit Lanehouse made for each open lane, short. In server memory, so a restart forgets it.
   commits: v.optional(v.array(v.strictObject({ agentId: IdSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{4,64}$/)) }))),
   dirty: v.optional(v.array(IdSchema)),

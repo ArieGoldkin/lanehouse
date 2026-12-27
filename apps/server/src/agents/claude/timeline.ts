@@ -67,6 +67,7 @@ export function record(value: unknown): Record<string, unknown> {
 
 export function internalSavedUser(item: SessionMessage) {
   if (item.type !== "user") return false;
+  if (helperHandback(record(item).origin)) return true;
   const { isCompactSummary, isCompletedLocalCommand } = record(item);
   if (isCompactSummary === true) return true;
   if (isCompletedLocalCommand !== true) return false;
@@ -287,6 +288,7 @@ export class Timeline {
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
+  readonly savedHelperReports = new Map<string, string>();
   peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
   truncated = false;
   hasEarlierRows = false;
@@ -364,6 +366,13 @@ export class Timeline {
 
   wakeNotice(id: string, text: string, turnId: string | undefined, at = this.timestamp()) {
     this.put({ id, role: "notice", text, turnId, at, streaming: false });
+  }
+
+  helperNotice(id: string, text: string, turnId?: string, at?: string) {
+    const prior = this.entries.get(id);
+    if (prior?.text === text) return false;
+    this.wakeNotice(id, text, prior?.turnId ?? turnId, prior?.at ?? at);
+    return true;
   }
 
   compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp(), olderReadable = false) {
@@ -488,7 +497,13 @@ export class Timeline {
       const hook = failed ? hookMessage(output, prior.tool.name)
         ?? (meta.refused_by === "hook" ? "The hook blocked this step." : undefined) : undefined;
       const spill = hook === undefined ? spilledOutput(output, detail) : undefined;
-      const legacy = isAgentTool(prior.tool.name) || !!prior.question;
+      const agent = isAgentTool(prior.tool.name);
+      if (agent && detail.status === "completed") {
+        const name = helperText(prior.tool.inputSummary) ?? "Helper";
+        this.helperNotice(`helper:${block.tool_use_id}`, helperResult(name, failed ? "failed" : "completed",
+          helperText(textContent(detail.content))), prior.turnId, providerTimestamp(frame.timestamp));
+      }
+      const legacy = agent || !!prior.question;
       const notice = !legacy && failed && isToolNotice(output);
       const partial = !legacy && !notice && (!!spill || outputTruncated(hook ?? output));
       const answers = new Map(Object.entries(prior.question && !failed ? record(detail.answers) : {}).slice(0, 4).flatMap(([question, answer]) =>
@@ -762,6 +777,11 @@ async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string
   return port.history.messages(binding.nativeId, cwd);
 }
 
+export async function readHelperReport(port: ClaudePort, binding: Binding, cwd: string, id: string) {
+  const messages = await readSavedMessages(port, binding, cwd);
+  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelperReports.get(id);
+}
+
 export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: string): Promise<ChatPeekSummary> {
   const messages = await readSavedMessages(port, binding, cwd, PEEK_HISTORY_FILE_BYTES);
   if (messages === "limit") return { state: "unavailable", reason: "HISTORY_LIMIT" };
@@ -879,8 +899,13 @@ export function projectHistory(
     timeline.settle(historyTurn);
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
+  const handbacks = new Map<string, string>();
+  const helperResults = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
   for (const [index, item] of messages.entries()) {
-    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
+    if (!belongsToHistory(item, binding.nativeId)) continue;
+    const handback = item.type === "user" ? helperHandback(record(item).origin) : undefined;
+    if (handback?.text) handbacks.set(handback.id, handback.text);
+    if (handback || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);
@@ -888,20 +913,29 @@ export function projectHistory(
       timeline.historySource = source;
       timeline.compact(item.uuid, item.compaction, historyTurn, at, item.olderReadable);
     } else if (item.type === "user") {
+      timeline.historySource = source;
       timeline.results(message.content, record(item));
       const text = textContent(message.content);
       const origin = wakeOrigin(item);
       if (origin) {
+        const key = label(origin.runId);
+        const helper = helperResults.get(key ?? item.uuid) ?? savedHelper(text, handbacks);
+        if (helper) helperResults.set(key ?? item.uuid, helper);
+        const helperId = helper && (key ? `helper:${key}` : item.uuid);
+        if (helper && helperId) {
+          timeline.historySource = source;
+          timeline.helperNotice(helperId, helper.text, historyTurn, at);
+          if (helper.report) timeline.savedHelperReports.set(helperId, helper.report);
+        }
         if (record(item).isQueuedCommand) continue;
-        if (wake && !wake.id) {
+        if (wake && !wake.id && !helperId) {
           wake.text = BACKGROUND_WAKE;
           if (lastWake === index) historyTurn = binding.turnId ?? historyTurn;
           continue;
         }
         endTurn();
-        const key = label(origin.runId);
         const summary = /^<summary>Background command "([^"\r\n]+)" (completed|failed|stopped)\b/mu.exec(text);
-        wake = { source, at, key, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
+        wake = { source, at, key, id: helperId, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
           : key ? BACKGROUND_WAKE : MONITOR_WAKE };
         historyTurn = (index === lastWake ? binding.turnId : undefined) ?? item.uuid;
         matchedCurrent ||= historyTurn === binding.turnId;
@@ -963,6 +997,19 @@ export function projectHistory(
   return timeline;
 }
 
+function savedHelper(text: string, handbacks: Map<string, string>) {
+  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (?:was )?(completed|finished|failed|stopped)(?: by (?:user|Claude))?\b([^<]*)/imu.exec(text);
+  const name = helperText(summary?.[1]);
+  if (!name || !summary) return;
+  const id = label(/<task-id>([^<]+)<\/task-id>/u.exec(text)?.[1]);
+  const report = id && handbacks.get(id);
+  if (id) handbacks.delete(id);
+  const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
+  const outcome = summary[2]!.toLowerCase();
+  const shown = helperResult(name, outcome, report || helperText(result));
+  return { text: shown, report: shown.slice(helperResult(name, outcome).length + " · ".length) };
+}
+
 function wakeOrigin(item: SessionMessage) {
   const origin = record(record(item).origin);
   return item.type === "user" && origin.kind === "task-notification" ? origin : undefined;
@@ -978,6 +1025,24 @@ export function questionItems(input: unknown): ChatEntryQuestion["items"] {
     const header = label(item.header, 64);
     return text.trim() ? [{ ...(header && { header }), text }] : [];
   });
+}
+
+export function helperText(value: unknown) {
+  return typeof value === "string" ? label(value.split(/[\r\n\p{Zl}\p{Zp}]/u, 1)[0]!
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "")) : undefined;
+}
+
+export function helperHandback(value: unknown) {
+  const origin = record(value);
+  const id = origin.kind === "peer" && label(origin.senderTaskId);
+  if (id && (origin.handback === true || typeof origin.handbackReportText === "string")) return { id, text: helperText(origin.handbackReportText) };
+}
+
+export function helperResult(name: string, status: string, summary?: string) {
+  const outcome = status === "failed" ? "Failed" : status === "killed" || status === "stopped" ? "Stopped" : "Finished";
+  const useful = summary && summary.toLowerCase() !== name.toLowerCase()
+    && !/^(?:this agent['’]s|the) report was delivered\b/iu.test(summary);
+  return `${name} · ${outcome}${useful ? ` · ${summary}` : ""}`;
 }
 
 export function label(value: unknown, max = 128) {
