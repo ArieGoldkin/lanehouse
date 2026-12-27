@@ -684,8 +684,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
 
   private setLiveCommands(runtime: Runtime, cwd: string, catalog: ChatCommandCatalog | undefined) {
     if (!catalog) return;
-    runtime.catalog = catalog;
-    this.savedCommands.record(cwd, catalog);
+    runtime.catalog = this.savedCommands.record(cwd, catalog);
   }
 
   private discoverLiveCatalog(room: Room, runtime: Runtime, cwd: string) {
@@ -1526,7 +1525,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             for (const field of runtime.compatibilityBeforeInit ?? []) this.compatibility.unknownField(runtime.compatibilityStart, field);
             runtime.compatibilityBeforeInit = undefined;
             runtime.catalog = runtime.commandUpdate ?? providerCatalog(frame.slash_commands, "live");
-            if (runtime.commandUpdate) this.savedCommands.record(cwd, runtime.commandUpdate);
+            if (runtime.commandUpdate) runtime.catalog = this.savedCommands.record(cwd, runtime.commandUpdate);
             this.discoverLiveCatalog(room, runtime, cwd);
           }
           runtime.initialized = true;

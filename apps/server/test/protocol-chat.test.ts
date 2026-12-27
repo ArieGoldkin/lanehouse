@@ -7540,7 +7540,7 @@ test("saved commands survive quiet refresh, retention, and restart", async () =>
     .toMatchObject({ source: "saved", rows });
 });
 
-test("saved commands use the newest folder within a project for an unseen worktree", async () => {
+test("saved commands use the latest report within a project, even when its rows repeat", async () => {
   shortCatalog();
   const git = (...args: string[]) => {
     const result = Bun.spawnSync(["git", "-C", root, "-c", "core.hooksPath=/dev/null", ...args], {
@@ -7558,11 +7558,12 @@ test("saved commands use the newest folder within a project for an unseen worktr
   await reportCommands(main, ["main-command"]);
   const worktree = await create("Sibling", sibling);
   await reportCommands(worktree, ["newer-worktree-command"], 1);
+  await reportCommands(await create("Main again"), ["main-command"], 2);
   await launch.stop();
   await start();
   const fallback = await create("Unseen", unseen);
   expect(await commandCatalog(fallback.peer, fallback.ready.watchId, "ready"))
-    .toMatchObject({ source: "saved", rows: [{ name: "newer-worktree-command" }] });
+    .toMatchObject({ source: "saved", rows: [{ name: "main-command" }] });
   const other = await openCatalogWorkspace(fallback.peer, fallback.welcome.chatProfiles![0]!.id);
   const cold = await commandCatalog(fallback.peer, (await watch(fallback.peer, other.target)).watchId, "ready");
   expect(cold.rows).toEqual([{ name: "builtin" }]);
@@ -7627,17 +7628,89 @@ test.each(["damaged", "oversized", "invalid"])("saved commands recover from a fi
   expect(JSON.parse(await fs.readFile(path, "utf8"))).toEqual([[root, [{ name: "recovered" }], false]]);
 });
 
-test("saved commands evict the oldest folder at the 16-folder limit", async () => {
+test("saved commands evict the least recently reported folder at the 16-folder limit", async () => {
   await launch.stop();
   const path = join(dir, "claude-commands.json");
-  const previous = Array.from({ length: 16 }, (_, index) => [join(dir, "folder-" + index), [{ name: "previous" }], false]);
-  await writeFile(path, JSON.stringify(previous), { mode: 0o600 });
+  const firstFolder = root;
+  const first = [firstFolder, [{ name: "recent" }], false];
+  const previous = Array.from({ length: 15 }, (_, index) => [join(dir, "folder-" + index), [{ name: "previous" }], false]);
+  await writeFile(path, JSON.stringify([first, ...previous]), { mode: 0o600 });
   shortCatalog();
   await start();
-  await reportCommands(await create(), ["newest"]);
+  await reportCommands(await create(), ["recent"]);
+  root = await mkdtemp(join(dir, "folder-17-"));
+  await reportCommands(await create(), ["newest"], 1);
   await launch.stop();
   expect(JSON.parse(await fs.readFile(path, "utf8")))
-    .toEqual([...previous.slice(1), [root, [{ name: "newest" }], false]]);
+    .toEqual([...previous.slice(1), first, [root, [{ name: "newest" }], false]]);
+});
+
+test("saved commands keep details for names that survive a names-only report", async () => {
+  const path = join(dir, "claude-commands.json");
+  const kept = { name: "plugin:review", description: "Review changes", argumentHint: "topic" };
+  await launch.stop();
+  await writeFile(path, JSON.stringify([[root, [kept, { name: "plugin:removed" }], false]]), { mode: 0o600 });
+  shortCatalog();
+  await start();
+  await reportCommands(await create(), ["plugin:review", "plugin:added"]);
+  await launch.stop();
+  expect(JSON.parse(await fs.readFile(path, "utf8"))).toEqual([[root, [kept, { name: "plugin:added" }], false]]);
+});
+
+test("saved commands ignore an empty report for both known and cold folders", async () => {
+  shortCatalog();
+  const path = join(dir, "claude-commands.json");
+  const firstFolder = root;
+  const room = await create();
+  const live = await reportCommands(room, ["plugin:review"]);
+  live.emit({ type: "system", subtype: "commands_changed", commands: [] });
+  await watch(room.peer, room.target);
+  root = await mkdtemp(join(dir, "cold-"));
+  await reportCommands(await create(), [], 1);
+  await launch.stop();
+  expect(JSON.parse(await fs.readFile(path, "utf8"))).toEqual([[firstFolder, [{ name: "plugin:review" }], false]]);
+});
+
+test.each(["public mode", "hard link", "symbolic link"])("saved commands reject a file with a %s", async (kind) => {
+  await launch.stop();
+  const path = join(dir, "claude-commands.json");
+  const target = kind === "public mode" ? path : join(dir, "linked-catalog.json");
+  await writeFile(target, JSON.stringify([[root, [{ name: "private-command" }], false]]),
+    { mode: kind === "public mode" ? 0o644 : 0o600 });
+  if (kind === "hard link") await fs.link(target, path);
+  if (kind === "symbolic link") await symlink(target, path);
+  shortCatalog();
+  await start();
+  const room = await create();
+  expect((await commandCatalog(room.peer, room.ready.watchId, "ready")).rows).toEqual([{ name: "builtin" }]);
+});
+
+test("saved commands finish the pending atomic write before server shutdown", async () => {
+  const path = join(dir, "claude-commands.json");
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const publish = fs.rename;
+  const replace = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (to === path) {
+      writing.resolve();
+      await release.promise;
+    }
+    return publish(from, to);
+  });
+  try {
+    shortCatalog();
+    await reportCommands(await create(), ["plugin:review"]);
+    await writing.promise;
+    const stopped = launch.stop();
+    const outcome = await Promise.race([stopped.then(() => "stopped"), Bun.sleep(850).then(() => "writing")]);
+    release.resolve();
+    await stopped;
+    expect(outcome).toBe("writing");
+    expect(JSON.parse(await fs.readFile(path, "utf8"))).toEqual([[root, [{ name: "plugin:review" }], false]]);
+  } finally {
+    release.resolve();
+    replace.mockRestore();
+  }
 });
 
 test("a workspace that changes during a probe fails once and can retry after backoff", async () => {

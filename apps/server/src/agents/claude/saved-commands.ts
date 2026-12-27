@@ -36,7 +36,7 @@ export class SavedCommands {
     for (const entry of entries.slice(-FOLDER_LIMIT)) {
       if (!Array.isArray(entry) || !is(RootSchema, entry[0]) || !Array.isArray(entry[1])) continue;
       const catalog = providerCatalog(entry[1]);
-      if (!catalog || (entry[1].length && !catalog.rows.length)) continue;
+      if (!catalog?.rows.length) continue;
       this.folders.set(entry[0], { ...catalog, source: "saved", overflow: catalog.overflow || entry[2] === true });
     }
   }
@@ -46,13 +46,18 @@ export class SavedCommands {
   }
 
   record(cwd: string, catalog: ChatCommandCatalog) {
+    if (!catalog.rows.length) return catalog;
     const previous = this.folders.get(cwd);
-    if (previous && previous.overflow === catalog.overflow && JSON.stringify(previous.rows) === JSON.stringify(catalog.rows)) return;
+    const known = new Map(previous?.rows.map((row) => [row.name, row]));
+    catalog = { ...catalog, rows: catalog.rows.map((row) => row.description || row.argumentHint ? row : known.get(row.name) ?? row) };
+    if (previous && [...this.folders.keys()].at(-1) === cwd && previous.overflow === catalog.overflow &&
+        JSON.stringify(previous.rows) === JSON.stringify(catalog.rows)) return catalog;
     this.folders.delete(cwd);
     this.folders.set(cwd, { ...catalog, source: "saved" });
     if (this.folders.size > FOLDER_LIMIT) this.folders.delete(this.folders.keys().next().value!);
     this.dirty = true;
     this.writing ??= this.flush();
+    return catalog;
   }
 
   private async flush() {
