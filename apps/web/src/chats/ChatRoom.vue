@@ -205,7 +205,7 @@ watch(() => props.chat?.id, () => {
 watch([() => props.chat?.id, leadRoom, () => props.lanesRequested], ([, lead, requested]) => {
   leadPanel.value = lead && requested ? "lanes" : "conversation";
 }, { immediate: true });
-watch([() => props.questionTarget, chatView, showBody, leadPanel], ([target, view, visible, panel]) => {
+watch([() => props.questionTarget, chatView, showBody, leadPanel, () => conversationPanel.value?.dictating], ([target, view, visible, panel, dictating]) => {
   if (!target || view?.sessionId !== target.sessionId || view.agentId !== target.agentId || view.state === "loading") return;
   if (review.value) {
     review.value = undefined;
@@ -217,6 +217,7 @@ watch([() => props.questionTarget, chatView, showBody, leadPanel], ([target, vie
     return;
   }
   if (showConversation.value) {
+    if (dictating) return;
     const panel = conversationPanel.value;
     const focused = target.kind === "approval" ? panel?.focusApproval() : panel?.focusQuestion();
     if (!focused) focusHeading();

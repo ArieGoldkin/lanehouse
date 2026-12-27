@@ -4,8 +4,8 @@ export type LocalRecognitionOptions = { langs: string[]; processLocally: true };
 export type RecognitionResult = { readonly isFinal: boolean; readonly 0?: { readonly transcript: string } };
 type Availability = "available" | "unavailable" | "downloadable" | "downloading";
 type VoiceState = "idle" | "checking" | "pack" | "installing" | "starting" | "listening" | "stopping"
-  | "unsupported" | "denied" | "retry";
-type LocalRecognition = {
+  | "unsupported" | "denied" | "retry" | "lost" | "limit";
+export type LocalRecognition = {
   lang: string;
   processLocally: boolean;
   continuous: boolean;
@@ -35,7 +35,11 @@ function browserRecognition() {
   return [browser.SpeechRecognition, browser.webkitSpeechRecognition].find((source) => typeof source?.available === "function");
 }
 
-export function useDictation(append: (text: string) => void, recognition = browserRecognition) {
+let owner: symbol | undefined;
+export function useDictation(append: ((text: string) => void) | undefined, recognition = browserRecognition, events?: {
+  begin?(): void; update?(text: string): void; finish?(keep: boolean): void; native?(): LocalRecognition | undefined;
+}) {
+  const id = Symbol();
   const status = ref<VoiceState>("idle");
   const preview = ref("");
   const sound = ref(false);
@@ -52,7 +56,9 @@ export function useDictation(append: (text: string) => void, recognition = brows
     clearInterval(interval);
     interval = undefined;
     clearTimeout(stopTimer);
-    if (keep && preview.value.trim()) append(preview.value.trim());
+    if (owner === id) owner = undefined;
+    if (keep && preview.value.trim()) append?.(preview.value.trim());
+    events?.finish?.(keep);
     preview.value = "";
     sound.value = false;
     elapsed.value = 0;
@@ -65,8 +71,7 @@ export function useDictation(append: (text: string) => void, recognition = brows
     try { recognizer?.abort(); } catch {}
   }
 
-  function start(source: RecognitionConstructor) {
-    const recognizer = new source();
+  function start(recognizer: LocalRecognition, native = false) {
     if (!("processLocally" in recognizer)) return finish("unsupported");
     try {
       recognizer.processLocally = true;
@@ -90,11 +95,17 @@ export function useDictation(append: (text: string) => void, recognition = brows
     recognizer.onresult = ({ results }) => {
       if (current !== recognizer) return;
       const words = Array.from(results).map((result) => result[0]?.transcript?.trim()).filter(Boolean).join(" ");
-      if (words) preview.value = words;
+      if (words) { preview.value = words; events?.update?.(words); }
     };
     recognizer.onerror = ({ error }) => {
       if (current !== recognizer) return;
-      if (error === "not-allowed") finish("denied");
+      if (native && error === "local-unavailable" && status.value !== "stopping") {
+        current = undefined;
+        status.value = "idle";
+        void activate(true);
+      } else if (error === "local-limit") finish("limit");
+      else if (error === "local-lost") finish("lost");
+      else if (error === "not-allowed") finish("denied");
       else if (error === "language-not-supported" || error === "service-not-allowed") finish("pack");
       else finish("retry");
     };
@@ -102,7 +113,7 @@ export function useDictation(append: (text: string) => void, recognition = brows
     recognizer.start();
   }
 
-  async function activate() {
+  async function activate(browserOnly = false) {
     if (status.value === "checking" || status.value === "installing" || status.value === "stopping") return;
     if (current) {
       const recognizer = current;
@@ -110,6 +121,15 @@ export function useDictation(append: (text: string) => void, recognition = brows
       stopTimer = setTimeout(() => { if (current === recognizer) close(); }, 3_000);
       try { recognizer.stop(); } catch { close(); }
       return;
+    }
+    if (owner && owner !== id) return;
+    owner = id;
+    if (!browserOnly) {
+      events?.begin?.();
+      const local = events?.native?.();
+      if (local) {
+        try { start(local, true); return; } catch { local.abort(); current = undefined; }
+      }
     }
     const source = recognition();
     if (!source?.available) return finish("unsupported");
@@ -124,7 +144,7 @@ export function useDictation(append: (text: string) => void, recognition = brows
       }
       const available = await source.available(english);
       if (attempt !== operation) return;
-      if (available === "available") start(source);
+      if (available === "available") start(new source());
       else if (available === "unavailable" || !source.install) finish("unsupported");
       else finish("pack");
     } catch {

@@ -1,0 +1,144 @@
+import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { chmod, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { release, userInfo } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DICTATION_CHUNK_BYTES, DICTATION_SECONDS, DictationFrameSchema, PROTOCOL_VERSION } from "@lanehouse/contracts";
+import { parse } from "valibot";
+import { detachedGroupStopper } from "./process-group.ts";
+
+type SpeechSocket = Pick<Bun.ServerWebSocket, "send" | "close" | "getBufferedAmount">;
+const source = fileURLToPath(new URL("./dictation.swift", import.meta.url));
+const env = { HOME: userInfo().homedir, PATH: "/usr/bin:/bin" };
+const exists = async (path: string) => Bun.file(path).exists();
+const privateProgram = (path: string) => {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return info?.isFile() && info.uid === process.getuid?.() && (info.mode & 0o7777) === 0o700;
+};
+
+export async function buildDictation(dir: string) {
+  if (process.platform !== "darwin" || Number(release().split(".")[0]) < 25) return;
+  const selected = Bun.spawn(["/usr/bin/xcode-select", "-p"], { env, stderr: "ignore" });
+  const developer = (await new Response(selected.stdout).text()).trim();
+  if (await selected.exited !== 0 || !lstatSync(developer, { throwIfNoEntry: false })?.isDirectory()) return;
+  const full = developer.endsWith("/Contents/Developer");
+  const compiler = join(developer, full ? "Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc" : "usr/bin/swiftc");
+  const sdk = join(developer, full ? "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" : "SDKs/MacOSX.sdk");
+  const tool = lstatSync(compiler, { throwIfNoEntry: false });
+  if (!tool) return;
+  const hash = new Bun.CryptoHasher("sha256").update(await readFile(source))
+    .update(JSON.stringify([compiler, tool.mtimeMs, lstatSync(sdk).mtimeMs, process.arch])).digest("hex");
+  const binary = join(dir, "dictation-" + hash);
+  if (!privateProgram(binary)) {
+    const failed = binary + ".failed";
+    if (await exists(failed)) return;
+    const output = binary + ".tmp";
+    const compile = Bun.spawn([compiler, "-sdk", sdk, "-parse-as-library", source, "-o", output],
+      { env, stdout: "ignore", stderr: "ignore", signal: AbortSignal.timeout(60_000) });
+    if (await compile.exited !== 0) {
+      await rm(output, { force: true });
+      await writeFile(failed, "", { mode: 0o600 });
+      return;
+    }
+    await chmod(output, 0o700);
+    await rename(output, binary);
+  }
+  const probe = Bun.spawn([binary, "--probe"], { env, stdout: "ignore", stderr: "ignore", signal: AbortSignal.timeout(5_000) });
+  if (await probe.exited === 0) return [binary];
+}
+
+export class Dictation {
+  available = false;
+  readonly peers = new Map<SpeechSocket, ReturnType<typeof take>>();
+  private command?: readonly string[];
+
+  constructor(helper?: Promise<readonly string[] | undefined>, private readonly verify = false) {
+    void helper?.then(command => {
+      this.command = command;
+      this.available = !!command;
+    }).catch(() => {});
+  }
+
+  open(socket: SpeechSocket, authorized: () => boolean) {
+    if (!authorized() || this.peers.size >= 3) return socket.close(1008, "Dictation unavailable");
+    this.peers.set(socket, take(socket, authorized, () => {
+      const command = this.command;
+      return command && (!this.verify || privateProgram(command[0]!)) ? command : undefined;
+    }, () => this.peers.delete(socket)));
+  }
+}
+
+function take(socket: SpeechSocket, authorized: () => boolean, command: () => readonly string[] | undefined, release: () => void) {
+  let input: ReturnType<typeof spawn>["stdin"];
+  let stopGroup: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+  let bytes = 0;
+  let ended = false;
+  let stopping = false;
+  let ready = false;
+  function dispose() {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    stopGroup?.();
+    release();
+    socket.close();
+  }
+  const send = (frame: unknown) => {
+    if (socket.getBufferedAmount() > 64 * 1024 || !socket.send(JSON.stringify(frame))) dispose();
+  };
+  const fail = () => { if (!ended) send({ failed: true }); dispose(); };
+  const arm = (run: () => void, ms: number) => { clearTimeout(timer); timer = setTimeout(run, ms).unref(); };
+  function finish(atLimit = false) {
+    if (stopping || ended) return;
+    stopping = true;
+    if (atLimit) send({ limit: true });
+    input?.end();
+    arm(fail, 2500);
+  }
+  function start(args: readonly string[]) {
+    const child = spawn(args[0]!, args.slice(1), { env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+    stopGroup = detachedGroupStopper(child.pid, () => {});
+    input = child.stdin;
+    child.stdin!.on("error", fail);
+    child.on("error", fail);
+    child.on("close", fail);
+    let output = "";
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      try {
+        const lines = (output + chunk).split("\n");
+        output = lines.pop()!;
+        if (output.length > 64 * 1024) return fail();
+        for (const line of lines) {
+          if (ended || !authorized()) return dispose();
+          if (line.length > 64 * 1024) return fail();
+          const frame = parse(DictationFrameSchema, JSON.parse(line));
+          if ("limit" in frame || "failed" in frame || ("ready" in frame) === ready) return fail();
+          if ("ready" in frame && !stopping) arm(() => finish(true), DICTATION_SECONDS * 1000);
+          ready = true;
+          send(frame);
+          if ("done" in frame) return dispose();
+        }
+      } catch { fail(); }
+    });
+  }
+  arm(fail, 3000);
+  return {
+    dispose, authorized,
+    message(body: string | Buffer) {
+      if (!authorized()) return dispose();
+      if (body === String(PROTOCOL_VERSION) && !input) {
+        const args = command();
+        return args ? start(args) : fail();
+      }
+      if (body === "stop" && input) return finish();
+      if (typeof body === "string" || !input || !body.length || body.length % 2 ||
+          body.length > DICTATION_CHUNK_BYTES || input.writableLength > 96_000) return fail();
+      if (stopping) return;
+      input.write(body);
+      bytes += body.length;
+      if (bytes >= DICTATION_CHUNK_BYTES * 25 * DICTATION_SECONDS) finish(true);
+    },
+  };
+}

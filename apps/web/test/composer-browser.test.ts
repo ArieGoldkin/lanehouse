@@ -663,3 +663,46 @@ test("reduced motion: a sent message and the chat do not move", async () => {
     expect(await fromEnd(page)).toBeLessThan(2);
   }, true);
 }, 60_000);
+
+test("dictation revisions appear at a real caret, and one undo keeps the original text", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.fill("left right");
+    await editor.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(5, 5));
+    const microphone = page.getByRole("button", { name: "Dictate", exact: true });
+    await microphone.click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "one");
+    expect(await editor.inputValue()).toBe("left one right");
+    await voiceEvent(page, "test-words", "two words");
+    expect(await editor.inputValue()).toBe("left two words right");
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).click();
+    await voiceEvent(page, "test-end");
+    await editor.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
+    expect(await editor.inputValue()).toBe("left right");
+  });
+});
+
+test("dictation waits for IME and preserves characters typed inside the transcript", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.fill("left right");
+    await editor.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(5, 5));
+    await page.getByRole("button", { name: "Dictate", exact: true }).click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "one");
+    await editor.evaluate((input: HTMLTextAreaElement) => {
+      input.setSelectionRange(8, 8);
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.setRangeText("字", 8, 8, "end");
+    });
+    await voiceEvent(page, "test-words", "corrected two");
+    expect(await editor.inputValue()).toBe("left one字 right");
+    await editor.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "left one字 two right");
+    await editor.press("Escape");
+    expect(await editor.inputValue()).toBe("left one字 right");
+  });
+});

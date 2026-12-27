@@ -14,6 +14,8 @@ import { useConversationHistory } from "./use-conversation-history.ts";
 import { useReplyAnnouncement } from "./reply-announcement.ts";
 import { useSlashCommands } from "./use-slash-commands.ts";
 import { useDictation } from "./dictation.ts";
+import { captureDictation, prepareDictation } from "./dictation-capture.ts";
+import { DictatedRange } from "./dictation-edit.ts";
 import AssistantMessage from "./AssistantMessage.vue";
 import ConversationLane from "./ConversationLane.vue";
 import ApprovalCard from "./ApprovalCard.vue";
@@ -166,7 +168,10 @@ function decide(...decision: Parameters<typeof decideApproval>) {
 watch(() => pendingApproval.value?.key, (key) => {
   const hadFocus = approvalCard.value?.containsFocus() || decidedHere;
   decidedHere = false;
-  if (key && voice.active.value) return;
+  if (key && voice.active.value) {
+    if (hadFocus) void nextTick(focusComposer);
+    return;
+  }
   void nextTick(() => {
     if (key) focusApproval();
     else if (hadFocus && idleRoomFocus() && !focusQuestion()) {
@@ -307,17 +312,38 @@ const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && run
 const workingWithDraft = computed(() => running.value && !!props.draft.text);
 const voiceDraft = props.draft;
 let sendAfterDictation = false;
-let appendComposedSpeech: (() => void) | undefined;
-const voice = useDictation((words) => {
-  const owner = voiceDraft;
-  function append() {
-    appendComposedSpeech = undefined;
-    const text = owner.text;
-    if (owner === props.draft) rememberComposerEdit(text, { start: text.length, end: text.length });
-    owner.text = text + (text && !/\s$/u.test(text) ? " " : "") + words;
-  }
-  if (owner.composing) appendComposedSpeech = append;
-  else append();
+let spoken: DictatedRange | undefined;
+let afterComposition: (() => void) | undefined;
+let replacingSpeech = false;
+function showSpeech(words: string) {
+  if (!spoken) return;
+  if (voiceDraft.composing) { afterComposition = () => showSpeech(words); return; }
+  const { start, length } = spoken;
+  const before = voiceDraft.text;
+  const text = spoken.replace(before, words);
+  if (text === before) return;
+  const input = editor.value;
+  if (voiceDraft === props.draft && input?.value === before) input.setRangeText(text.slice(start, start + spoken.length), start, start + length, "preserve");
+  rememberComposerEdit(before, { start, end: start + length });
+  replacingSpeech = true;
+  voiceDraft.text = text;
+  replacingSpeech = false;
+}
+const voice = useDictation(undefined, undefined, {
+  native: () => captureDictation(props.runtime),
+  begin: () => { spoken = new DictatedRange(editor.value?.selectionStart ?? voiceDraft.text.length); },
+  update: showSpeech,
+  finish(keep) {
+    const update = afterComposition;
+    function finishSpeech() {
+      if (!keep) showSpeech("");
+      else if (spoken?.length) spoken.commit(editor.value);
+      spoken = undefined;
+    }
+    afterComposition = undefined;
+    if (voiceDraft.composing) afterComposition = () => { if (keep) update?.(); finishSpeech(); };
+    else finishSpeech();
+  },
 });
 const canSubmit = computed(() => canWrite.value && !voice.active.value &&
   !props.draft.composing && !settingsPending.value);
@@ -434,6 +460,8 @@ const voiceMessage = computed(() => {
     case "unsupported": return "On-device dictation is unavailable in this browser.";
     case "denied": return "Microphone access was denied. Allow microphone access in your browser and retry.";
     case "retry": return "Dictation was unavailable. Check your microphone and try again.";
+    case "limit": return "Dictation stopped after ten minutes. Your draft was kept.";
+    case "lost": return "Dictation lost its connection. Your draft was kept.";
     case "pack": return "On-device dictation needs the English speech pack.";
     case "installing": return "Downloading the English speech pack…";
     case "checking": return "Checking on-device dictation…";
@@ -447,12 +475,14 @@ const dictationBlock = computed(() => props.readOnly || stopped.value ? "This me
   pendingQuestion.value ? "Answer the question before dictating." :
   queueSending.value || props.draft.feedback === "sending" ? "Wait for the message to finish sending before dictating." : "");
 const canDictate = computed(() => !dictationBlock.value && (voice.active.value || !props.draft.composing));
-watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft], ([active, blocked, focused, draft]) => {
+const questionDraftKept = "A question is waiting. Your draft was kept.";
+watch(pendingQuestion, (question) => { if (!question && composerFeedback.value === questionDraftKept) composerFeedback.value = ""; });
+watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft, () => props.live], ([active, blocked, focused, draft, live]) => {
   const sameComposer = !blocked && focused !== false && draft === voiceDraft;
   if (active && sameComposer) return;
   const shouldSend = sendAfterDictation && sameComposer && voice.status.value === "idle";
-  if (sendAfterDictation && pendingQuestion.value && focused !== false && draft === voiceDraft) {
-    composerFeedback.value = "A question is waiting. Your draft was kept.";
+  if (sendAfterDictation && pendingQuestion.value && focused !== false && draft === voiceDraft && (draft.text.trim() || active)) {
+    composerFeedback.value = questionDraftKept;
   }
   sendAfterDictation = false;
   if (active && (voice.status.value === "checking" || draft !== voiceDraft)) voice.close();
@@ -1084,8 +1114,8 @@ function focusComposer() {
   if (props.paneFocused !== false) editor.value?.focus({ preventScroll: true });
 }
 function focusQuestion() {
-  if (!questionDeck.value) return false;
-  if (!voice.active.value) questionDeck.value.focus();
+  if (!questionDeck.value || voice.active.value) return false;
+  questionDeck.value.focus();
   return true;
 }
 function idleRoomFocus() {
@@ -1096,13 +1126,13 @@ function idleRoomFocus() {
 }
 function focusApproval() {
   if (!approvalCard.value) return false;
-  if (voice.active.value) return true;
+  if (voice.active.value) return false;
   const focusDenyAfterSend = pendingApproval.value?.request.defaultToNo && props.paneFocused !== false &&
     !props.draft.composing && !trigger.value && editor.value?.ownerDocument.activeElement === editor.value;
   if (!props.readOnly && (idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
   return true;
 }
-defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport });
+defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active });
 
 function clearComposerNotices() {
   commandRefusal.value = undefined;
@@ -1127,7 +1157,10 @@ function takeComposerEdit(draft: Draft, before: string) {
 }
 
 watch([() => props.draft, () => props.draft.text], ([draft, text], [previous, before]) => {
-  if (draft === previous) trackRestoredEdit(draft, before, text, takeComposerEdit(draft, before));
+  if (draft !== previous) return;
+  const edit = takeComposerEdit(draft, before);
+  if (draft === voiceDraft && !replacingSpeech) spoken?.edit(before, text, edit);
+  trackRestoredEdit(draft, before, text, edit);
 }, { flush: "sync" });
 
 function beforeTextareaInput(event: Event) {
@@ -1153,8 +1186,10 @@ function endComposition() {
   const text = editor.value?.value;
   // Let v-model commit the composition before merging any text returned by a failed send.
   queueMicrotask(() => {
-    finishComposition(draft, text, takeComposerEdit(draft, draft.text));
-    appendComposedSpeech?.();
+    finishComposition(draft, text);
+    const speech = afterComposition;
+    afterComposition = undefined;
+    speech?.();
     const current = editor.value;
     if (current) commands.inspectTextarea(current, true);
   });
@@ -1376,7 +1411,6 @@ const commandStatus = computed(() => {
         {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Type / to see available chat commands.' : 'This command is available in the command-line app. Your draft was kept.' }}
       </p>
       <p v-if="voiceMessage" class="composer-message" :role="voice.active.value ? undefined : 'status'">{{ voiceMessage }}</p>
-      <p v-if="voice.preview.value" class="composer-message conversation-voice-preview">{{ voice.preview.value }}</p>
       <div v-if="canRetry && confirmRetry" class="composer-refusal" @keydown.esc.stop.prevent="cancelRetry">
         <span role="status">Resending may deliver this message twice.</span>
         <button ref="cancelRetryButton" class="chats-ghost" type="button" @click="cancelRetry">Cancel retry</button>
@@ -1409,6 +1443,7 @@ const commandStatus = computed(() => {
             :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
             @effort="configureChat({ effort: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
+            @pointerenter="prepareDictation(runtime)" @focus="prepareDictation(runtime)"
             :disabled="!canDictate || ['unsupported', 'checking', 'installing', 'stopping'].includes(voice.status.value)" @click="focusComposer(); voice.activate()">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>

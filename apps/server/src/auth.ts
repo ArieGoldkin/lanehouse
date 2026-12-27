@@ -334,7 +334,7 @@ export class LaunchAuth {
     return Response.json({ ticket }, { headers: RESPONSE_HEADERS });
   }
 
-  upgrade(request: Request, url: URL, hasCapacity: boolean, upgrade: (session?: string) => boolean): Response | undefined {
+  upgrade(request: Request, url: URL, hasCapacity: boolean, upgrade: (session?: string) => boolean, browserOnly = false): Response | undefined {
     const origin = request.headers.get("origin");
     const ticket = url.searchParams.get("ticket");
     const credential = origin ? this.findTicket(ticket, origin) :
@@ -354,6 +354,7 @@ export class LaunchAuth {
       return message(503, "Try again later", { "retry-after": "1" });
     }
     const session = credential === "bearer" ? undefined : this.tickets.get(credential)?.session;
+    if (browserOnly && !session) return message(401, "Unauthorized", UNAUTHORIZED);
     if (credential !== "bearer") this.tickets.delete(credential);
     const accepted = upgrade(session);
     this.store.audit("websocket", accepted ? "allow" : "deny", accepted ? "UPGRADED" : "UPGRADE");

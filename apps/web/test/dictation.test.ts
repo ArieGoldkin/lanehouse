@@ -185,3 +185,30 @@ test("does not start a recognizer that ignores the on-device setting", async () 
     scope.stop();
   }
 });
+
+test("a failed native start quietly retries with the local browser recognizer", async () => {
+  const scope = effectScope();
+  const native = new FakeRecognition();
+  const voice = scope.run(() => useDictation(() => {}, () => FakeRecognition, { native: () => native }))!;
+  try {
+    await voice.activate();
+    expect(FakeRecognition.last).toBe(native);
+    native.onerror?.({ error: "local-unavailable" });
+    await Promise.resolve();
+    expect(FakeRecognition.last).not.toBe(native);
+    expect(voice.status.value).toBe("listening");
+  } finally { scope.stop(); }
+});
+
+test("native microphone denial does not start a second recognizer", async () => {
+  const scope = effectScope();
+  const native = new FakeRecognition();
+  const voice = scope.run(() => useDictation(() => {}, () => FakeRecognition, { native: () => native }))!;
+  try {
+    await voice.activate();
+    native.onerror?.({ error: "not-allowed" });
+    await Promise.resolve();
+    expect(FakeRecognition.last).toBe(native);
+    expect(voice.status.value).toBe("denied");
+  } finally { scope.stop(); }
+});

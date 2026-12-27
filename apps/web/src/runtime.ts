@@ -1,6 +1,6 @@
 import {
   BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, BROWSER_SESSION_REFRESH_AFTER_HEADER, BROWSER_SESSION_USE_HEADER,
-  CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, ChatWatchFields, CommandSchema, CursorNumberSchema, IdSchema,
+  CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, DICTATION_PATH, ChatWatchFields, CommandSchema, CursorNumberSchema, IdSchema,
   PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
@@ -96,6 +96,7 @@ const DEFAULT_REFRESH_DELAY_MS = 24 * 60 * 60_000;
 type SessionUse = "open" | "activity";
 
 export class ClientRuntime {
+  dictationAvailable = false;
   state: RuntimeState = { connection: "connecting", rows: [] };
   private readonly roster = new Roster();
   private readonly listeners = new Set<(state: RuntimeState) => void>();
@@ -649,6 +650,18 @@ export class ClientRuntime {
     }
   }
 
+  async dictationAddress() {
+    const connection = this.socket;
+    const reply = await this.post("/api/ws-ticket", this.session ?? this.primary?.session);
+    if (!reply.ok || this.socket !== connection) return;
+    const { ticket } = await reply.json();
+    if (typeof ticket !== "string") return;
+    const address = new URL(DICTATION_PATH, this.dependencies.origin);
+    address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
+    address.searchParams.set("ticket", ticket);
+    return address;
+  }
+
   private get inactive() {
     const { connection } = this.state;
     return this.stopped || connection === "signed-out" || connection === "storage-blocked" || connection === "version-mismatch";
@@ -753,6 +766,9 @@ export class ClientRuntime {
     }
     const frame = parsed.output;
     switch (frame.type) {
+      case "dictation.available":
+        this.dictationAvailable = true;
+        return;
       case "welcome":
         throw new Error("Unexpected welcome");
       case "state.reset":
@@ -902,6 +918,7 @@ export class ClientRuntime {
   }
 
   private disconnect() {
+    this.dictationAvailable = false;
     this.cancelTimer?.();
     this.cancelTimer = undefined;
     const socket = this.socket;
