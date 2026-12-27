@@ -7,15 +7,14 @@ export const BACKGROUND_WAKE_GRACE_MS = 1_000;
 export type Task = {
   run?: string; kind?: "helper" | "command"; name?: string; ambient?: boolean; background?: boolean; ended?: string; summary?: string; notified?: true; tool?: string;
   cancelMissing?: () => void; absent?: boolean;
-  key: string; id: string; nativeId: string; started: number; finished?: number; duration?: number; version: number;
-  prompt?: string; result?: string; resultId?: string; output?: string; stopping?: () => void; stopFailed?: boolean;
+  key: string; id: string; nativeId: string; started: number; finished?: number; version: number; parent?: string;
+  prompt?: string; result?: string; resultId?: string; stopping?: () => void; stopFailed?: boolean;
 };
 
 export function helperRow(task: Task, now: number): ChatHelpers["rows"][number] {
   return { id: task.key, kind: task.kind ?? "helper", name: task.name ?? (task.kind === "command" ? "Command" : "Helper"),
     state: task.ended === "completed" ? "Finished" : task.ended === "failed" ? "Failed" : task.ended ? "Stopped"
-      : task.stopping ? "Stopping" : "Running", elapsed: task.ended && task.duration !== undefined ? task.duration
-      : Math.max(0, (task.finished ?? now) - task.started) };
+      : task.stopping ? "Stopping" : "Running", elapsed: Math.max(0, (task.finished ?? now) - task.started) };
 }
 
 export class HelperActivity {
@@ -51,7 +50,6 @@ export class HelperActivity {
   }
 
   finishTurn() {
-    for (const task of this.tasks.values()) if (task.kind === "command" && !task.background && !task.ended) task.absent = true;
     for (const [id, task] of this.active) if (task.kind === "helper" && !task.background) {
       task.absent = true;
       this.active.delete(id);
@@ -115,16 +113,16 @@ export class HelperActivity {
   finishForeground(content: unknown, frame: Record<string, unknown>, now: number) {
     const detail = record(frame.tool_use_result);
     if (!Array.isArray(content)) return;
-    for (const block of content.map(record)) {
-      if (block.type !== "tool_result") continue;
-      const match = [...this.tasks].find(([, task]) => task.kind && !task.background && task.tool &&
+    const results = content.map(record).filter(({ type }) => type === "tool_result");
+    if (results.length === 1 && typeof detail.backgroundTaskId === "string") {
+      this.record({ task_id: detail.backgroundTaskId, tool_use_id: results[0]!.tool_use_id }, false, now);
+    }
+    if (detail.status !== "completed") return;
+    for (const block of results) {
+      const match = [...this.tasks].find(([, task]) => task.kind === "helper" && !task.background && task.tool &&
         task.tool === block.tool_use_id);
       if (!match) continue;
-      const [id, task] = match;
-      if (task.kind === "helper" && detail.status !== "completed" || task.kind === "command" && detail.backgroundTaskId) continue;
-      if (task.kind === "command") task.output = textContent(block.content).slice(-8193);
-      const status = task.kind === "helper" ? "completed" : detail.interrupted ? "stopped" : block.is_error ? "failed" : "completed";
-      this.record({ task_id: id, patch: { status }, summary: textContent(detail.content) }, false, now);
+      this.record({ task_id: match[0], patch: { status: "completed" }, summary: textContent(detail.content) }, false, now);
     }
   }
 
@@ -144,6 +142,7 @@ export class HelperActivity {
       task.absent = false;
     }
     task.run = run ?? task.run;
+    task.parent = label(frame.parent_task_id) ?? task.parent;
     task.tool = label(frame.tool_use_id) ?? task.tool;
     const patch = record(frame.patch);
     const kind = frame.task_type;
@@ -161,15 +160,13 @@ export class HelperActivity {
       task.version++;
     }
     if (frame.subtype === "task_progress" || ended && !task.ended) task.version++;
-    const duration = frame.duration_ms ?? record(frame.usage).duration_ms;
-    if (typeof duration === "number" && Number.isSafeInteger(duration) && duration >= 0) task.duration = duration;
     if (ended) { task.finished ??= now; task.stopping = undefined; task.stopFailed = false; }
     task.ended ??= ended;
     this.tasks.set(id, task);
     if ((task.kind === "helper" || task.kind === "command" && task.background) && !task.ambient && !task.ended && !task.absent) {
       this.active.set(id, task);
     } else this.remove(id, task, now);
-    if (task.kind && !task.ambient) {
+    if ((task.kind === "helper" || task.kind === "command" && task.background && !task.parent) && !task.ambient) {
       this.recent?.set(task.key, task);
       if (this.recent && this.recent.size > 160) this.recent.delete(this.recent.keys().next().value!);
     }

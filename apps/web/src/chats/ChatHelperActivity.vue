@@ -13,7 +13,7 @@ const counts = computed(() => tasks && [
 <template>
   <p class="helper-activity">
     <span v-if="counts" role="status">{{ counts }}</span><span v-if="tasks?.names.length" class="helper-names"> · {{ tasks.names.join(", ") }}</span>
-    <button v-if="details" type="button" class="chats-ghost" @click="emit('details', $event.currentTarget as HTMLElement)">Details</button>
+    <button v-show="details" type="button" class="chats-ghost" @click="emit('details', $event.currentTarget as HTMLElement)">Details</button>
   </p>
 </template>
 

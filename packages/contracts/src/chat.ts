@@ -175,7 +175,7 @@ export const ChatStepOutputPageSchema = v.variant("state", [
 ]);
 export const ChatHelperFields = { watchId: IdSchema, requestId: IdSchema, id: v.optional(EntryIdSchema),
   version: v.optional(CursorNumberSchema), stop: v.optional(v.boolean()) };
-const helperRow = { id: EntryIdSchema, name: bounded(128), kind: v.picklist(["helper", "command"]),
+const helperRow = { id: EntryIdSchema, name: bounded(128), kind: v.picklist(["helper", "command"]), parent: v.optional(EntryIdSchema),
   state: v.picklist(["Running", "Stopping", "Finished", "Failed", "Stopped"]), elapsed: v.optional(CursorNumberSchema) };
 export const ChatHelpersSchema = v.strictObject({ type: v.literal("chat.helpers.result"), ...ChatWatchFields,
   requestId: IdSchema, rows: v.pipe(v.array(v.strictObject(helperRow)), v.maxLength(40)), more: v.optional(v.boolean()),

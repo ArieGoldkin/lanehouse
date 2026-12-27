@@ -1,18 +1,33 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, useId, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { Check, CircleStop, LoaderCircle, Wrench, X } from "lucide-vue-next";
 import type { ChatHelpers } from "@lanehouse/contracts";
 
 const props = defineProps<{ entryId?: string; read: (id?: string, version?: number, stop?: boolean) => Promise<ChatHelpers | undefined> }>();
 const emit = defineEmits<{ close: [] }>();
 const pane = ref<HTMLElement>();
 const close = ref<HTMLButtonElement>();
-const label = useId();
 const rows = ref<ChatHelpers["rows"]>([]);
 const detail = ref<ChatHelpers["detail"]>();
 const selected = ref(props.entryId);
 const more = ref(false);
 const error = ref("");
 const busy = ref(false);
+type Row = ChatHelpers["rows"][number];
+const running = (row: Row) => row.state === "Running" || row.state === "Stopping";
+const icons = { Running: LoaderCircle, Stopping: LoaderCircle, Finished: Check, Failed: X, Stopped: CircleStop };
+const grouped = computed(() => {
+  const used = new Set<string>();
+  function branch(row: Row, depth = 0): { row: Row; name: string; depth: number }[] {
+    if (used.has(row.id)) return [];
+    used.add(row.id);
+    const owner = depth === 0 && rows.value.find((other) => other.id === row.parent && running(other) !== running(row));
+    return [{ row, name: owner ? `${row.name} · under ${owner.name}` : row.name, depth }, ...rows.value.filter((child) =>
+      child.parent === row.id && running(child) === running(row)).flatMap((child) => branch(child, depth + 1))];
+  }
+  return rows.value.filter((row) => !rows.value.some((owner) => owner.id === row.parent && running(owner) === running(row))).flatMap((row) => branch(row))
+    .concat(rows.value.flatMap((row) => branch(row)));
+});
 let timer: ReturnType<typeof setInterval>;
 let readAt = -Infinity;
 let closed = false;
@@ -52,43 +67,51 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
 </script>
 
 <template>
-  <aside ref="pane" class="helper-details-panel" :aria-labelledby="label" @keydown.esc.stop="emit('close')">
-    <header><h3 :id="label">Helper details</h3><button ref="close" class="chats-ghost" type="button"
-      aria-label="Close helper details" @click="emit('close')">Close</button></header>
+  <aside ref="pane" class="work-panel" aria-label="Helper details" @keydown.esc.stop="emit('close')">
+    <header><h2>Helper details</h2><button ref="close" class="icon-button" type="button"
+      aria-label="Close helper details" @click="emit('close')"><X :size="16" :stroke-width="1.75" aria-hidden="true" /></button></header>
+    <div class="work-body">
     <p v-if="error" role="status">{{ error }}</p>
     <ul v-if="rows.length" class="helper-list" aria-label="Helpers and commands">
-      <li v-for="row in rows" :key="row.id"><button class="chats-ghost" type="button" :aria-pressed="selected === row.id" @click="select(row.id)">
-        {{ row.name }} · {{ row.kind }} · {{ row.state }}</button></li>
+      <li v-for="{ row, name, depth } in grouped" :key="row.id" :style="{ paddingInlineStart: `${Math.min(depth, 4) * 12}px` }">
+        <button class="chats-ghost" type="button" :aria-label="`${name} · ${row.kind} · ${row.state}`" :aria-pressed="selected === row.id"
+          :data-state="row.state" @click="select(row.id)"><component :is="icons[row.state]" :size="16" aria-hidden="true" />
+          <span class="helper-name" :title="name">{{ name }}</span><small>{{ row.kind === 'command' ? 'Command · ' : '' }}{{ row.state }}</small></button></li>
     </ul>
     <p v-if="more">Showing the newest 40 helpers and commands.</p>
     <p v-if="!busy && !rows.length && !selected">No helpers or commands yet.</p>
     <p v-if="selected && !detail" role="status">{{ busy ? 'Reading details…' : 'Details are not available.' }}</p>
     <section v-if="detail" :aria-label="detail.name">
-      <header><h4>{{ detail.name }}</h4><button v-if="detail.state === 'Running'" class="chats-ghost" type="button"
-        :aria-label="`Stop ${detail.name}`" :disabled="busy" @click="refresh(true)">Stop</button></header>
+      <div class="helper-heading"><h3 class="helper-name" :title="detail.name">{{ detail.name }}</h3><button v-if="detail.state === 'Running'" class="chats-ghost" type="button"
+        :aria-label="`Stop ${detail.name}`" :disabled="busy" @click="refresh(true)">Stop</button></div>
       <p><span>{{ detail.state }}</span> · {{ detail.elapsed === undefined ? 'Duration not available' : `${Math.floor(detail.elapsed / 1000)} s` }}</p>
       <strong>{{ detail.kind === 'helper' ? 'Asked' : 'Command' }}</strong>
-      <pre>{{ detail.prompt ?? 'Not available' }}</pre>
+      <component :is="detail.kind === 'helper' ? 'p' : 'pre'">{{ detail.prompt ?? 'Not available' }}</component>
       <template v-if="detail.kind === 'helper'">
         <strong>Steps</strong><p v-if="detail.earlier">{{ detail.earlier }} earlier steps not shown</p>
-        <ol v-if="detail.steps?.length"><li v-for="(step, index) in detail.steps" :key="index">{{ step }}</li></ol>
-        <p v-else>Steps not available</p>
-        <strong>Result</strong><pre>{{ detail.result ?? 'Not available' }}</pre>
+        <ol v-if="detail.steps?.length" class="helper-steps" aria-label="Steps"><li v-for="(step, index) in detail.steps" :key="index">
+          <Wrench :size="16" aria-hidden="true" /><span>{{ step }}</span></li></ol>
+        <p v-else>{{ running(detail) ? 'No steps yet' : 'Steps not available' }}</p>
+        <template v-if="!running(detail)"><strong>Result</strong><p>{{ detail.result ?? 'Not available' }}</p></template>
       </template>
-      <template v-else><strong>Output</strong><pre>{{ detail.output ?? 'Claude did not send the output' }}</pre></template>
+      <template v-else><strong>Output</strong><pre>{{ detail.output || 'Claude did not send the output' }}</pre></template>
     </section>
+    </div>
   </aside>
 </template>
 
 <style scoped>
-.helper-details-panel { position: absolute; inset: 0; z-index: 5; min-width: 0; overflow: auto; overscroll-behavior: contain;
-  padding: 12px; background: var(--bg); color: var(--text); border-inline-start: 1px solid var(--line); overflow-wrap: anywhere; }
-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-h3, h4, p, pre { margin: 0 0 6px; }
-pre { white-space: pre-wrap; }
-.helper-list { list-style: none; padding: 0; }
-button { text-align: start; min-height: 32px; white-space: normal; }
-button[aria-pressed="true"] { color: var(--text); font-weight: 650; }
-@media (min-width: 901px) { .helper-details-panel { inset-inline: 100% auto; width: min(400px, 35vw); } }
-@media (max-width: 700px) { button { min-height: 40px; } }
+.helper-list, .helper-steps { list-style: none; padding: 0; }
+.helper-list button { display: flex; width: 100%; min-width: 0; justify-content: start; text-align: start; }
+.helper-list button[aria-pressed="true"] { background: var(--active); color: var(--text); }
+.helper-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.helper-list small, .helper-steps svg { color: var(--muted); flex: none; }
+[data-state="Running"] svg, [data-state="Stopping"] svg { color: var(--accent); }
+[data-state="Finished"] svg { color: var(--green); }
+[data-state="Failed"] svg { color: var(--red); }
+[data-state="Stopped"] svg { color: var(--amber); }
+section { margin-block-start: 16px; padding-block-start: 12px; border-block-start: 1px solid var(--line); }
+.helper-heading, .helper-steps li { display: flex; align-items: center; gap: var(--chats-space-8); min-height: 30px; }
+p, pre, .helper-steps span { white-space: pre-wrap; overflow-wrap: anywhere; }
+p, pre, ol { margin-block: 3px 9px; }
 </style>

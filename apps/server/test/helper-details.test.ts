@@ -38,6 +38,7 @@ test("three helpers including a nested helper and one command stop independently
   task(query, "one", "One");
   task(query, "two", "Two");
   task(query, "nested", "Nested", "local_agent", { parent_task_id: "one", prompt: "Inspect the last shelf" });
+  task(query, "nested-command", "Wait inside nested", "local_bash", { parent_task_id: "nested", is_backgrounded: false });
   task(query, "watch", "Watch", "local_bash");
   const calls: string[] = [];
   const finishStop = Promise.withResolvers<void>();
@@ -50,20 +51,23 @@ test("three helpers including a nested helper and one command stop independently
     const { watchId } = await world.view(peer, chat);
     const { rows } = await read(peer, watchId);
     expect(rows.map(({ name }) => name)).toEqual(["Watch", "Nested", "Two", "One"]);
+    expect(rows[1]).toMatchObject({ parent: rows[3]!.id });
     const id = rows[1]!.id;
     await read(peer, watchId, { id, stop: true });
     expect((await read(peer, watchId, { id, stop: true })).rows.find((row) => row.id === id)?.state).toBe("Stopping");
     end(query, "two");
+    world.clock.advance(10);
     finishStop.resolve();
     await peer.find((message): message is Extract<ServerMessage, { type: "chat.view" }> =>
       !(message instanceof Uint8Array) && message.type === "chat.view" && message.entries.some(({ text }) => text.startsWith("Nested · Stopped")));
     const settled = await read(peer, watchId);
+    expect(settled.rows.map(({ name }) => name)).toEqual(["Watch", "One", "Nested", "Two"]);
     expect(Object.fromEntries(settled.rows.map(({ name, state }) => [name, state])))
       .toEqual({ Watch: "Running", Nested: "Stopped", Two: "Finished", One: "Running" });
     expect((await read(peer, watchId, { id: rows[2]!.id, stop: true })).stopFailed).toBe(true);
     expect(calls).toEqual(["nested"]);
     await read(peer, watchId, { id: rows[0]!.id, stop: true });
-    expect((await read(peer, watchId)).rows[0]?.state).toBe("Stopped");
+    expect((await read(peer, watchId)).rows.find(({ id }) => id === rows[0]!.id)?.state).toBe("Stopped");
   }, true);
   expect(calls).toEqual(["nested", "watch"]);
   expect(query.interrupts).toBe(0);
@@ -157,7 +161,9 @@ test("restart resolves a saved result line to the server-side helper ID and has 
     expect((await read(peer, watchId)).rows).toEqual([]);
     const saved = entries.find(({ id }) => id.startsWith("helper:"));
     expect(saved).toBeDefined();
-    expect((await read(peer, watchId, { id: saved!.id })).detail?.steps).toEqual(["Read shelf-1.txt"]);
+    const detail = (await read(peer, watchId, { id: saved!.id })).detail;
+    expect(detail?.steps).toEqual(["Read shelf-1.txt"]);
+    expect(detail?.elapsed).toBeUndefined();
     expect(reads).toHaveLength(1);
     const source = messages.find((row) => "runId" in row.origin && saved!.id === `helper:${row.origin.runId}`);
     expect(reads[0]).toBe(/<task-id>([^<]+)/u.exec(String(source?.message.content))?.[1]);
@@ -237,7 +243,7 @@ test("a helper missing from the full provider list cannot be stopped during the 
   expect(calls).toEqual([]);
 });
 
-test("a foreground command displays the command and streamed result without adding to background counts", async () => {
+test("a background launch links the chat command even when its events omit the tool ID, and empty output is unavailable", async () => {
   const chat = await world.openChat();
   await world.wire(async (peer, serverLaunchId) => {
     const { generation, watchId } = await world.view(peer, chat);
@@ -247,13 +253,29 @@ test("a foreground command displays the command and streamed result without addi
     query.init();
     query.echo((await query.nextPrompt())!);
     query.final("msg-command", { type: "tool_use", name: "Bash", id: "toolu-command", input: { command: "printf shelf" } });
-    task(query, "foreground", "Print result", "local_bash", { is_backgrounded: false, tool_use_id: "toolu-command" });
+    query.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-command", content: "Running in background" }] },
+      tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "background" } });
+    task(query, "background", "Print result", "local_bash");
+    task(query, "foreground", "Internal wait", "local_bash", { is_backgrounded: false });
+    Object.assign(query, { taskOutput: async () => ({ output: "", truncated: false }) });
     const page = await read(peer, watchId);
-    expect(page.detail).toMatchObject({ name: "Print result", prompt: "printf shelf", state: "Running" });
-    expect((await peer.take("chat.activity")).tasks).toBeUndefined();
-    query.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-command", content: "shelf" }] },
-      tool_use_result: { stdout: "shelf", stderr: "", interrupted: false } });
-    query.result();
-    expect((await read(peer, watchId)).detail).toMatchObject({ output: "shelf", state: "Finished" });
+    const selected = await read(peer, watchId, { id: page.rows.find(({ name }) => name === "Print result")!.id });
+    expect(selected.detail).toMatchObject({ name: "Print result", prompt: "printf shelf", state: "Running" });
+    expect(selected.detail?.output).toBeUndefined();
+    expect(page.rows.map(({ name }) => name)).toEqual(["Print result"]);
+  }, true);
+});
+
+test("a stopped helper keeps the elapsed time Lanehouse observed, even when Claude reports a shorter duration", async () => {
+  const chat = await world.openChat();
+  const query = await world.say(chat, "Watch the shelf");
+  task(query, "shelf", "Shelf helper");
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, chat);
+    const { id } = (await read(peer, watchId)).rows[0]!;
+    world.clock.advance(14_000);
+    expect((await read(peer, watchId, { id })).detail?.elapsed).toBe(14_000);
+    query.emit({ type: "system", subtype: "task_notification", task_id: "shelf", status: "stopped", usage: { duration_ms: 4000 } });
+    expect((await read(peer, watchId, { id })).detail).toMatchObject({ state: "Stopped", elapsed: 14_000 });
   }, true);
 });

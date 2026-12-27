@@ -33,7 +33,7 @@ const props = defineProps<{
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
   // `panel` is true while the work panel shows this chat's changes.
-  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean;
+  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperOpen?: boolean;
   actions: ActionsForChat;
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
@@ -48,6 +48,7 @@ const emit = defineEmits<{
   reviewBack: [path?: string, index?: number];
   push: [chat: Chat, origin: HTMLElement];
   "update:detailsDocked": [open: boolean];
+  helpers: [origin?: HTMLElement, id?: string];
 }>();
 const header = ref<HTMLElement>();
 const heading = ref<HTMLHeadingElement>();
@@ -115,7 +116,7 @@ const detailsButton = ref<HTMLButtonElement>();
 const detailsId = useId();
 const detailsOverlay = ref(false);
 const roomWidth = ref(0);
-const detailsAvailable = computed(() => !!props.chat && showChatBody.value && !props.expanded && (!props.split || props.paneFocused));
+const detailsAvailable = computed(() => !!props.chat && !props.helperOpen && showChatBody.value && !props.expanded && (!props.split || props.paneFocused));
 const detailsBeside = computed(() => {
   const roomForCard = 280 + 12;
   const conversation = showTerminal.value ? 2 * (640 + 2 * 16) : 640 + 2 * 24;
@@ -135,6 +136,7 @@ watch([header, () => props.split, () => props.visible], ([element], _, cleanup) 
 watch([() => props.chat?.id, () => props.phone, detailsAvailable, detailsBeside], () => { detailsOverlay.value = false; });
 
 function toggleDetails() {
+  if (props.helperOpen) { emit("helpers"); void nextTick(toggleDetails); return; }
   if (!showChatBody.value && leadRoom.value) {
     showLeadConversation();
     if (detailsBeside.value) {
@@ -312,7 +314,10 @@ async function leaveReview(target: "back" | "draft" | "pending") {
   else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
 }
 
-defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat });
+function readHelpers(id?: string, version?: number, stop?: boolean) {
+  return chatWatchId.value ? props.runtime.readHelpers(chatWatchId.value, id, version, stop) : Promise.resolve(undefined);
+}
+defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat, readHelpers });
 </script>
 
 <template>
@@ -428,7 +433,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"
-        :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" @open-lane="emit('openChat', $event)">
+        :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane"
+        @open-lane="emit('openChat', $event)" @helpers="(origin, id) => emit('helpers', origin, id)">
         <template v-if="laneCards.length" #cards>
           <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"
             :project-root="project.root" :lead-root="leadRoot" :worktrees="project.worktrees" :profiles="profiles ?? []" :models="chatView?.availableModels" :disabled="!live" />

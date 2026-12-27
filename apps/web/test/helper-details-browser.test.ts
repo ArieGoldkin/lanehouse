@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BROWSER_APP_PATH } from "@lanehouse/contracts";
 import { LaneWorld } from "../../server/test/lane-fixture.ts";
+import { command } from "../../server/test/wire-client.ts";
 import { buildWeb } from "../build.ts";
 import { pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
@@ -39,12 +40,15 @@ test("helper Details opens by keyboard, polls only while visible, and reopens af
     await page.goto(await pairingLink(world.dir));
     await sidebar(page).getByRole("link", { name: "Shelf checks", exact: true }).click();
     await page.setViewportSize({ width: 390, height: 820 });
+    await page.getByRole("button", { name: "Sessions", exact: true }).waitFor();
     const details = page.getByRole("button", { name: "Details", exact: true });
     await details.focus();
     await details.press("Enter");
     const panel = page.getByRole("complementary", { name: "Helper details" });
     await panel.getByText("Show <img src=x onerror=alert(1)>", { exact: true }).waitFor();
     expect(await panel.locator("img").count()).toBe(0);
+    await panel.getByText("No steps yet", { exact: true }).waitFor();
+    expect(await panel.getByText("Result", { exact: true }).count()).toBe(0);
     const colors: string[] = [];
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
@@ -69,11 +73,15 @@ test("helper Details opens by keyboard, polls only while visible, and reopens af
     await details.click();
     await panel.getByRole("button", { name: "Stop Shelf helper" }).click();
     const result = page.getByRole("button", { name: /^Shelf helper · Stopped/u });
-    await result.waitFor();
+    await panel.getByText("Stopped", { exact: true }).first().waitFor();
+    await panel.getByText("Result", { exact: true }).waitFor();
     await page.keyboard.press("Escape");
+    await result.waitFor();
+    expect(await result.evaluate((node) => getComputedStyle(node).borderTopWidth !== "0px" && !!node.querySelector("svg"))).toBe(true);
     await result.click();
     await panel.getByText("Stopped", { exact: true }).first().waitFor();
     await page.keyboard.press("Escape");
+    expect(await result.evaluate((button) => button === document.activeElement)).toBe(true);
     await details.click();
     await panel.getByRole("button", { name: "Shelf helper · helper · Stopped" }).waitFor();
     const guest = await browser.newPage();
@@ -84,3 +92,102 @@ test("helper Details opens by keyboard, polls only while visible, and reopens af
     await world.tearDown();
   }
 }, 45_000);
+
+test("helper details shares the Changes column, keeps the composer inside its chat and shows the grouped steps", async () => {
+  const world = new LaneWorld();
+  const browser = await launchHeadlessBrowser();
+  try {
+    if (!browser) throw new Error("An installed headless browser is required.");
+    world.webRoot = web;
+    await world.setUp();
+    await Bun.$`git -C ${world.root} init -q -b main`.quiet();
+    await Bun.$`git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m initial`.quiet();
+    const chat = await world.wire(async (peer) => {
+      const receipt = await peer.command(command("session.open", { projectRoot: world.root, profile: "conversation",
+        title: "Garden check", workspace: { kind: "new_worktree" } }));
+      expect(receipt.status).toBe("applied");
+      return { agentId: receipt.result!.agentId!, sessionId: receipt.result!.sessionId! };
+    });
+    const query = await world.say(chat, "Check the garden and report back");
+    const start = (id: string, description: string, fields = {}) => query.emit({ type: "system", subtype: "task_started",
+      task_id: id, run_id: id, task_type: "local_agent", description, is_backgrounded: true, ...fields });
+    start("shed", "Check the shed", { prompt: "Check the shed and report whether it is secure." });
+    start("finished", "Count the trees");
+    query.emit({ type: "system", subtype: "task_notification", task_id: "finished", status: "completed", summary: "Five trees" });
+    start("shelf", "A shelf helper with a deliberately long name that needs to fit", { parent_task_id: "shed" });
+    start("watch", "Watch the gate", { task_type: "local_bash" });
+    Object.assign(query, { taskOutput: async () => ({ output: "", truncated: false }) });
+    Object.assign(world.fake.history, { subagentMessages: async () => [{ type: "assistant", message: { content: [
+      { type: "tool_use", name: "Read", input: { file_path: "shed.txt" } },
+      { type: "tool_use", name: "Bash", input: { description: "List the tools", command: "ls tools" } },
+    ] } }] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, reducedMotion: "reduce" });
+    page.setDefaultTimeout(7000);
+    await page.goto(await pairingLink(world.dir));
+    await sidebar(page).getByRole("link", { name: "Garden check", exact: true }).click();
+    const details = page.getByRole("button", { name: "Details", exact: true });
+    const changesButton = page.getByRole("button", { name: "Changes", exact: true });
+    const changes = page.getByRole("complementary", { name: "Changes", exact: true });
+    const panel = page.getByRole("complementary", { name: "Helper details" });
+    await changesButton.click();
+    await changes.waitFor();
+    const changesBox = (await changes.boundingBox())!;
+    await details.click();
+    await panel.waitFor();
+    expect(await changes.count()).toBe(0);
+    expect(await panel.boundingBox()).toEqual(changesBox);
+    await panel.getByRole("button", { name: /^Watch the gate/u }).click();
+    await panel.getByText("Claude did not send the output", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Chat details", exact: true }).click();
+    await panel.waitFor({ state: "hidden" });
+    await page.locator(".chat-details:visible").waitFor();
+    await details.click();
+    await panel.waitFor();
+    expect(await page.locator(".chat-details:visible").count()).toBe(0);
+    await changesButton.click();
+    await changes.waitFor();
+    expect(await panel.count()).toBe(0);
+    await changes.getByRole("button", { name: "Close changes" }).click();
+
+    const shots = process.env.LANEHOUSE_HELPER_SHOTS;
+    if (shots) await mkdir(shots, { recursive: true });
+    const dismiss = page.getByRole("button", { name: "Dismiss", exact: true });
+    if (await dismiss.isVisible()) await dismiss.click();
+    for (const width of [1280, 900, 390]) {
+      await page.setViewportSize({ width, height: 820 });
+      if (width <= 900) await page.getByRole("button", { name: "Sessions", exact: true }).waitFor();
+      await details.click();
+      const shed = panel.getByRole("button", { name: /^Check the shed/u });
+      await shed.click();
+      const steps = panel.getByRole("list", { name: "Steps" });
+      await steps.getByText("Read shed.txt", { exact: true }).waitFor();
+      expect(await steps.locator("svg").count()).toBe(2);
+      const buttons = panel.getByRole("list", { name: "Helpers and commands" }).getByRole("button");
+      const names = await buttons.allTextContents();
+      expect(names[1]).toContain("Check the shed");
+      expect(names[2]).toContain("A shelf helper");
+      expect(names[3]).toContain("Count the trees");
+      expect(await buttons.nth(2).locator(".helper-name").evaluate((el) => getComputedStyle(el).textOverflow)).toBe("ellipsis");
+      if (width === 390) expect(await buttons.nth(2).locator(".helper-name").evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+      const colors = await buttons.evaluateAll((rows) => rows.map((row) => getComputedStyle(row.querySelector("svg")!).color));
+      expect(colors[0]).not.toBe(colors[3]);
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+        expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+        if (width === 1280) expect(await page.locator(".composer-button:visible").evaluate((node) =>
+          node.getBoundingClientRect().right <= node.closest(".room-content")!.getBoundingClientRect().right)).toBe(true);
+        if (shots) await page.screenshot({ path: join(shots, `details-${width}-${colorScheme}.png`), animations: "disabled" });
+      }
+      await panel.getByRole("button", { name: "Close helper details" }).click();
+    }
+    query.emit({ type: "system", subtype: "task_notification", task_id: "shelf", status: "completed", summary: "Shelf clear" });
+    await details.click();
+    const endedChild = panel.getByRole("button", { name: /under Check the shed · helper · Finished$/u });
+    await endedChild.waitFor();
+    expect(await panel.getByRole("list", { name: "Helpers and commands" }).getByRole("button").nth(2).getAttribute("aria-label"))
+      .toBe(await endedChild.getAttribute("aria-label"));
+  } finally {
+    await browser?.close();
+    await world.tearDown();
+  }
+}, 90_000);

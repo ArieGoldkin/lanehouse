@@ -1906,23 +1906,26 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const space = this.workspace(target);
     const room = space && this.rooms.get(target.agentId) as Room | undefined;
     if (!room?.watchIds?.has(target.watchId) || !space || this.closed) return;
-    const all = [...room.helperRows?.values() ?? []].filter((task) => !task.ambient && (!task.absent || task.ended)).reverse();
+    const all = [...room.helperRows?.values() ?? []].filter((task) => !task.ambient && (!task.absent || task.ended) &&
+      (task.kind === "helper" || !task.parent)).reverse().sort((a, b) => Number(!!a.ended) - Number(!!b.ended) ||
+      (b.finished ?? b.started) - (a.finished ?? a.started));
     const scoped = room.binding.ordinal ? `${room.binding.ordinal}:` : "";
     const task = id ? all.find((task) => task.key === id || saved && task.nativeId === room.binding.nativeId && scoped + task.resultId === id) : all[0];
     const runtime = room.runtime?.closing ? undefined : room.runtime;
     const accepted = stop && task && id === task.key && runtime?.helpers.stop(task, runtime.handle);
-    const rows = all.slice(0, 40).map((task) => helperRow(task, this.clock.now()));
+    const rows = all.slice(0, 40).map((task) => ({ ...helperRow(task, this.clock.now()),
+      parent: all.find((other) => other.id === task.parent && other.nativeId === task.nativeId && other.started <= task.started)?.key }));
     const response = { rows, more: all.length > rows.length, stopFailed: !!(stop && !accepted || task?.stopFailed) };
     if (task) {
       const detail = { ...helperRow(task, this.clock.now()), version: task.version };
       if (stop || task.kind !== "command" && version === task.version) return { ...response, detail };
       if (task.kind === "command") {
         const tool = room.timeline.rows.find(({ id }) => id === `tool:${task.tool}`)?.tool;
-        const live = task.output === undefined && runtime?.helpers.owns(task) ? await runtime.handle?.taskOutput?.(task.id).catch(() => undefined) : undefined;
-        const text = stepText(task.output ?? live?.output ?? tool?.output ?? "").toWellFormed();
+        const live = runtime?.helpers.owns(task) ? await runtime.handle?.taskOutput?.(task.id).catch(() => undefined) : undefined;
+        const text = stepText(live?.output ?? "").toWellFormed();
         const cut = "… (earlier output cut)\n";
-        const output = live?.truncated || task.output?.length === 8193 || !task.output && (tool?.omittedLines || tool?.partial) || text.length > 8192
-          ? cut + text.slice(cut.length - 8192).replace(/^[\uDC00-\uDFFF]/u, "") : live?.output === "" || task.output === "" ? "" : text || undefined;
+        const output = text && (live?.truncated || text.length > 8192
+          ? cut + text.slice(cut.length - 8192).replace(/^[\uDC00-\uDFFF]/u, "") : text) || undefined;
         return { ...response, detail: { ...detail, prompt: helperExcerpt(tool?.command), output } };
       }
       const full = { ...detail, prompt: helperExcerpt(task.prompt), result: helperExcerpt(task.result) };
@@ -1939,8 +1942,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!helper) return response;
     const detail: NonNullable<ChatHelpers["detail"]> = { id, name: helper.name, kind: "helper", version: 0,
       state: helper.outcome === "failed" ? "Failed" : helper.outcome === "stopped" ? "Stopped" : "Finished",
-      prompt: helperExcerpt(helper.prompt), result: helperExcerpt(helper.result),
-      elapsed: helper.elapsed !== undefined && Number.isSafeInteger(helper.elapsed) && helper.elapsed >= 0 ? helper.elapsed : undefined };
+      prompt: helperExcerpt(helper.prompt), result: helperExcerpt(helper.result) };
     await helperSteps(this.port, binding.nativeId, helper.id, space.cwd, detail);
     return { ...response, detail };
   }

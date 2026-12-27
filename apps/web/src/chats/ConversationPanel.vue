@@ -27,7 +27,6 @@ import ChatTurnActivity from "./ChatTurnActivity.vue";
 import ChatRetryLine from "./ChatRetryLine.vue";
 import ChatUsageLimit from "./ChatUsageLimit.vue";
 import ChatHelperActivity from "./ChatHelperActivity.vue";
-import HelperDetailsPanel from "./HelperDetailsPanel.vue";
 import ChatCompactionLine from "./ChatCompactionLine.vue";
 import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
@@ -57,7 +56,7 @@ const props = defineProps<{
   lane?: boolean;
   projectRoot?: string;
 }>();
-const emit = defineEmits<{ openLane: [sessionId: string] }>();
+const emit = defineEmits<{ openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
 const leadHintNow = computed(() => leadHint(view.value?.sessionId));
 // A lane's report can be the message that tells Claude, so nothing was sent from here.
@@ -845,6 +844,7 @@ const stepOutput = ref<{ entryId: string; title: string; watchId: string; origin
 function openStepOutput(entry: ChatEntry, origin: HTMLElement) {
   const watchId = props.watchId;
   if (!watchId || !props.live) return;
+  emit("helpers");
   stepOutput.value = { entryId: entry.id, title: entry.tool?.description ?? entry.tool?.inputSummary ?? entry.tool?.name ?? "Step output",
     watchId, origin };
 }
@@ -861,16 +861,7 @@ async function closeStepOutput() {
 }
 watch(() => props.watchId, () => { if (stepOutput.value) void closeStepOutput(); });
 
-const helperPanel = ref<{ origin: HTMLElement; id?: string }>();
-function showHelpers(origin: HTMLElement, id?: string) { helperPanel.value = { origin, id }; }
-function closeHelpers() {
-  helperPanel.value?.origin.focus({ preventScroll: true });
-  helperPanel.value = undefined;
-}
-watch(() => props.watchId, () => { helperPanel.value = undefined; });
-function readHelpers(id?: string, version?: number, stop?: boolean) {
-  return props.watchId ? props.runtime.readHelpers(props.watchId, id, version, stop) : Promise.resolve(undefined);
-}
+function showHelpers(origin: HTMLElement, id?: string) { stepOutput.value = undefined; emit("helpers", origin, id); }
 
 async function copy(entry: ChatEntry) {
   try {
@@ -1358,8 +1349,8 @@ const commandStatus = computed(() => {
               @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
             <ChatCompactionLine v-else-if="row.entry.compaction" :entry="row.entry" />
-            <button v-else-if="row.entry.helper && live && !readOnly" class="chats-ghost conversation-banner" type="button"
-              @click="showHelpers($event.currentTarget as HTMLElement, row.entry.id)">{{ row.entry.text }}</button>
+            <button v-else-if="row.entry.helper" class="conversation-banner helper-result" type="button" title="Open helper details" :disabled="!live || readOnly"
+              @click="showHelpers($event.currentTarget as HTMLElement, row.entry.id)"><span>{{ row.entry.text }}</span><ChevronRight :size="14" aria-hidden="true" /></button>
             <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
               :entry="row.entry" :time-label="timeLabel(row.entry.at)"
               v-bind="row.entry.role === 'assistant' ? { html: rendered.get(row.entry.id), copied: copied === row.entry.id } : {}"
@@ -1382,7 +1373,6 @@ const commandStatus = computed(() => {
       </p>
     </div>
     <StepOutputPanel v-if="stepOutput" :title="stepOutput.title" :read="readStepOutput" @close="closeStepOutput" />
-    <HelperDetailsPanel v-if="helperPanel" :entry-id="helperPanel.id" :read="readHelpers" @close="closeHelpers" />
     <div class="sr-only question-announcement" role="status" aria-live="polite">
       <span v-if="pendingQuestion" :key="pendingQuestion.key">{{ codex ? "Codex" : "Claude" }} asked a question.</span>
       <span v-else-if="replied" :key="replied.key">{{ replied.text }}</span>
@@ -1525,7 +1515,6 @@ const commandStatus = computed(() => {
 
 <style scoped>
 .conversation {
-  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 0;
@@ -1584,7 +1573,6 @@ const commandStatus = computed(() => {
 .conversation-work[open] > .work-summary .work-chevron { transform: rotate(90deg); }
 .work-steps { display: grid; gap: 2px; padding-block-start: 4px; }
 @media (min-width: 701px) { .conversation:has(> .step-output-panel[open]) { margin-inline-end: min(410px, 38vw); } }
-@media (min-width: 901px) { .conversation:has(> .helper-details-panel) { margin-inline-end: min(400px, 35vw); } }
 @media (max-width: 700px) { .work-summary { min-height: 40px; } }
 .conversation-empty { margin: auto; color: var(--muted); text-align: center; }
 .conversation-banner {
@@ -1600,6 +1588,8 @@ const commandStatus = computed(() => {
   color: var(--muted);
 }
 .conversation-banner[data-turn="failed"], .conversation-error { color: var(--red); }
+.helper-result { text-align: start; cursor: pointer; justify-content: space-between; }
+.helper-result:is(:hover, :focus-visible) { background: var(--hover); color: var(--text); }
 .conversation-banner svg { flex: none; }
 .sign-in-banner, .conversation-error { width: min(calc(100% - 32px), var(--chat-column)); font-size: var(--chats-text-small); }
 .conversation-session-boundary {
