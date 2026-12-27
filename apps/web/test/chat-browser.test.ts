@@ -3341,7 +3341,7 @@ test("slash caret menu with a match does not send on modified Enter", async () =
   });
 }, 45_000);
 
-test("slash caret matching filters middle words and Enter sends each unmatched draft once", async () => {
+test.each(["middle", "leading"] as const)("slash caret matching filters middle words and Enter sends the %s unmatched draft once", async (location) => {
   await withSlashComposer(async (page, box, menu, fake, sends) => {
     await box.fill("Use /re");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
@@ -3349,27 +3349,23 @@ test("slash caret matching filters middle words and Enter sends each unmatched d
       await box.fill("Use " + word);
       expect(await menu.count(), word).toBe(0);
     }
-    await box.fill("Use /unique");
+    const text = location === "middle" ? "Use /unique" : "/unmatched";
+    if (location === "leading") {
+      await box.fill("/unique");
+      await menu.getByRole("option", { name: /\/other/ }).waitFor();
+    }
+    await box.fill(text);
+    if (location === "leading") await visible(page, "No matching commands.");
+    await page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled")).waitFor();
     await box.press("Enter");
     const query = await fake.liveQuery(0);
-    const middle = (await query.nextPrompt())!;
-    expect(middle.message.content).toBe("Use /unique");
+    const prompt = (await query.nextPrompt())!;
+    expect(prompt.message.content).toBe(text);
     query.init();
-    query.echo(middle);
+    query.echo(prompt);
     query.result();
     await visible(page, "Message sent.");
-
-    await box.fill("/unique");
-    await menu.getByRole("option", { name: /\/other/ }).waitFor();
-    await box.fill("/unmatched");
-    await visible(page, "No matching commands.");
-    await box.press("Enter");
-    const leading = (await query.nextPrompt())!;
-    expect(leading.message.content).toBe("/unmatched");
-    query.echo(leading);
-    query.result();
-    await visible(page, "Message sent.");
-    expect(sends).toEqual(["chat.send", "chat.send"]);
+    expect(sends).toEqual(["chat.send"]);
   });
 }, 45_000);
 
