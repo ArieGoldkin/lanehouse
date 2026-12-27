@@ -897,6 +897,12 @@ function fill(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
 }
 
+function typeSlash(input: HTMLTextAreaElement) {
+  input.value = "/";
+  input.setSelectionRange(1, 1);
+  input.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "/" }));
+}
+
 async function filterPalette(host: Element, text: string) {
   await settleChatDialog();
   const input = host.querySelector<HTMLInputElement>('[aria-label="Search commands"]')!;
@@ -1907,7 +1913,7 @@ test("the command menu explains when a restart is required and offers refresh fo
   const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false,
     commandCatalog: catalog }));
   composer(host).focus();
-  fill(composer(host), "/");
+  typeSlash(composer(host));
   await nextTick();
   expect(host.querySelector(".command-status")?.textContent).toBe("Claude commands need a Lanehouse restart to load.");
   expect(host.querySelector(".command-menu-heading button")?.textContent).toBeUndefined();
@@ -2156,11 +2162,11 @@ test("a Codex chat's typed / menu has no Claude commands and says where Codex's 
   runtime.requestChatCommands = mock(() => {});
   expect(host.querySelector('button[aria-label="Commands"]')).toBeNull();
   composer(host).focus();
-  fill(composer(host), "/");
+  typeSlash(composer(host));
   await nextTick();
   expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
   expect(host.querySelectorAll('.command-menu [role="option"]')).toHaveLength(0);
-  expect(host.querySelector(".command-input")?.getAttribute("aria-label")).toBe("Codex command");
+  expect(composer(host).labels?.item(0)?.textContent).toBe("Message");
   expect(runtime.requestChatCommands).not.toHaveBeenCalled();
 });
 

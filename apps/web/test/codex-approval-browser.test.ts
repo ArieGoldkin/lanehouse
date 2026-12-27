@@ -70,6 +70,16 @@ test("the page reviews the folder, extra grants and program input before it send
       { request: { kind: "command", environmentId: "remote", approvalId: "remote-1", command: "printf elsewhere" } },
     ];
     const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.fill("Use ");
+    await page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled")).waitFor();
+    await page.keyboard.type("/help");
+    expect(await page.locator(".command-menu").count()).toBe(0);
+    await editor.fill("");
+    await page.keyboard.type("/");
+    await page.locator(".command-menu").getByRole("status").waitFor();
+    expect(await editor.isVisible()).toBe(true);
+    expect(await editor.inputValue()).toBe("/");
+    await editor.press("Escape");
     await editor.fill("Review fixture " + JSON.stringify(steps));
     await page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled")).waitFor();
     await editor.press("Enter");
