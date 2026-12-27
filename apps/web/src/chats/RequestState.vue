@@ -8,6 +8,10 @@ const answers = inject<ComputedRef<ReadonlyMap<string, RequestState> | undefined
 const answer = computed(() => props.laneId ? answers?.value?.get(props.laneId) : undefined);
 const failed = computed(() => answer.value?.state === "unavailable" ? answer.value : undefined);
 const request = computed(() => answer.value?.state === "read" ? answer.value.request : failed.value?.last?.request);
+const checks = computed(() => request.value?.checks);
+const showChecks = computed(() => checks.value && (props.panel || !checks.value.incomplete || !!checks.value.failed));
+const hideMerge = computed(() => request.value?.merge === "Checks have not passed" ? checks.value?.failed :
+  request.value?.merge === "Waiting for checks" && (props.panel || !checks.value?.incomplete) && (checks.value?.running || checks.value?.waiting));
 const different = "Not the lane's current commit";
 const time = (value: string) => {
   const date = new Date(value);
@@ -35,9 +39,9 @@ const detail = computed(() => {
   <component :is="panel ? 'div' : 'span'" v-if="request || failed" class="request-state" data-lane-request>
     <template v-if="request">
       <a :href="request.url" target="_blank" rel="noopener noreferrer">#{{ request.number }} <span class="request-word">{{ request.state }}</span></a>
-      <span v-if="request.merge && !(request.merge === 'Checks have not passed' ? request.checks?.failed : request.merge === 'Waiting for checks' && (request.checks?.running || request.checks?.waiting))" class="request-word">{{ request.merge }}</span>
-      <span v-if="request.different && !request.checks?.old" class="request-word">{{ different }}</span>
-      <RequestChecks v-if="request.checks" :checks="request.checks" :different="request.different" :panel="panel" />
+      <span v-if="request.merge && !hideMerge" class="request-word">{{ request.merge }}</span>
+      <span v-if="request.different && (!checks?.old || !showChecks)" class="request-word">{{ different }}</span>
+      <RequestChecks v-if="checks && showChecks" :checks="checks" :different="request.different" :panel="panel" />
     </template>
     <span v-if="failed && panel" class="request-error">{{ detail }}</span>
     <span v-else-if="failed" role="img" aria-label="Request status unavailable" title="Request status unavailable"> ·</span>

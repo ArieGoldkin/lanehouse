@@ -293,7 +293,7 @@ export function isRequestCheckLink(link: string, request: string) {
   return !!url && !url.username && !url.password && url.origin === URL.parse(request)?.origin;
 }
 const checks = v.strictObject({ passed: CursorNumberSchema, failed: CursorNumberSchema, running: CursorNumberSchema,
-  waiting: CursorNumberSchema, cancelled: CursorNumberSchema, old: v.optional(v.literal(true)),
+  waiting: CursorNumberSchema, cancelled: CursorNumberSchema, old: v.optional(v.literal(true)), incomplete: v.optional(v.literal(true)),
   failures: v.pipe(v.array(v.strictObject({ name: visibleText(800), url: v.optional(visibleText(2048)) })), v.maxLength(10)) });
 const laneRequest = v.pipe(v.strictObject({ ...requestLink, state: v.picklist(["Open", "Draft", "Merged", "Closed"]),
   merge: v.optional(mergeWord), different: v.optional(v.literal(true)), checks: v.optional(checks) }),

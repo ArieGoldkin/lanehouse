@@ -75,14 +75,15 @@ function decode(result: Awaited<ReturnType<typeof spawnGit>>) {
   const graphqlErrors = Array.isArray(errors) ? errors.map(record) : [];
   const secondary = /secondary rate limit/iu.test(message) || graphqlErrors.some((error) => typeof error?.message === "string" && /secondary rate limit/iu.test(error.message));
   const graphqlLimited = secondary || graphqlErrors.some((error) => error?.type === "RATE_LIMITED");
+  const noGraphqlData = status === 200 && !graphqlLimited && graphqlErrors.length > 0 && record(body)?.data == null;
   const noStatus = !Number.isFinite(status);
   const problem: Problem | undefined = status === 429 || status === 403 && (graphqlLimited || Number.isFinite(retryAt) || /rate limit/iu.test(message)) ? "limited" :
     status === 401 || noStatus && (result.code === 4 || /not (?:logged in|authenticated)|unauthenticated|no account|auth login|no token/iu.test(message)) ? "login" :
     status === 403 || status === 404 ? "access" :
     noStatus && (/connect|timed out|resolve host|network|no such host/iu.test(message) || result.timedOut) ? "offline" :
-    status >= 400 || result.tooLarge || !body ? "error" : undefined;
+    status >= 400 || result.tooLarge || !body || noGraphqlData ? "error" : undefined;
   return { body, problem, graphqlLimited, retryAt: Number.isFinite(retryAt) && Math.abs(retryAt) <= 8.64e15 ? retryAt : secondary ? Date.now() + 60_000 : undefined,
-    next: header("x-next-page"), code: result.code, retryWithoutChecks: result.tooLarge || status === 502 || status === 504 };
+    next: header("x-next-page"), code: result.code, retryWithoutChecks: result.tooLarge || status === 502 || status === 504 || noGraphqlData };
 }
 
 export type Call = (argv: string[]) => Promise<ReturnType<typeof decode>>;

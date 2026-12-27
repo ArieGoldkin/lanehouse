@@ -157,8 +157,43 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     expect(await title.inputValue()).toBe("Keep the typed title");
     expect(await description.inputValue()).toBe("Keep the typed description");
     await openForm.getByRole("button", { name: "Cancel" }).click();
+    const incomplete = githubChecks([githubRun("unknown", "UNRECOGNIZED"), githubRun("lint", "FAILURE"), githubRun("unit", "SUCCESS")], undefined, commit);
+    await tools.reply(githubReply({ ...incomplete, number: 16597, headRefOid: commit }));
+    await refresh();
+    await changes.getByText("Checks not fully known", { exact: true }).waitFor({ timeout: 5000 });
+    await changes.getByText("1 check failed", { exact: true }).waitFor();
+    expect(await changes.getByText(/passed/iu).count()).toBe(0);
+    showingFixtures = true;
+    const empty = { passed: 0, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
+    const cases = [
+      { checks: { ...empty, running: 1 }, merge: "Waiting for checks", label: "Checks running", compact: "#16597 · running", hidden: true },
+      { checks: { ...empty, waiting: 1 }, merge: "Waiting for checks", label: "Checks waiting", compact: "#16597 · waiting", hidden: true },
+      { checks: { ...empty, failed: 1, failures: [{ name: "lint" }] }, merge: "Needs approval", label: "1 check failed", compact: "#16597 · 1 failed" },
+      { checks: { ...empty, passed: 1 }, merge: "Can merge", label: "Checks passed", compact: "#16597 Open" },
+      { checks: { ...empty, cancelled: 1 }, merge: "Branch is behind", label: "Checks cancelled", compact: "#16597 Open" },
+      { checks: { ...empty, passed: 1, old: true }, merge: "Conflicts", label: "Old checks passed", compact: "#16597 Open" },
+      { checks: { ...empty, failed: 1, old: true, failures: [{ name: "lint" }] }, merge: "Conflicts", label: "1 old check failed", compact: "#16597 Open" },
+      { checks: { ...empty, passed: 1, old: true }, different: true, merge: "Blocked", label: "its checks passed", compact: "#16597 Open" },
+      { checks: { ...empty, passed: 1, running: 1, incomplete: true }, merge: "Conflicts", label: "Checks not fully known", compact: "#16597 Open" },
+    ] as const;
+    for (const value of cases) {
+      const different = "different" in value ? value.different : undefined;
+      showRequest!({ number: 16597, state: "Open", url: "https://github.com/example/repository/pull/16597", merge: value.merge,
+        different, checks: { ...value.checks, failures: [...value.checks.failures] } });
+      await changes.getByText(value.label, { exact: true }).waitFor({ timeout: 5000 })
+        .catch(async (cause) => { throw new Error(await changes.innerText({ timeout: 2000 }), { cause }); });
+      expect(await changes.getByText(value.merge, { exact: true }).count()).toBe("hidden" in value ? 0 : 1);
+      expect(await sideRequest.innerText()).toBe(value.compact);
+      if (different) await changes.getByText("Not the lane's current commit", { exact: true }).waitFor();
+    }
+    showingFixtures = false;
+    await tools.reply(githubReply({ ...reading, number: 16597 }));
+    await refresh();
+    await changes.getByText("12 checks failed", { exact: true }).waitFor();
+    await changes.getByRole("button", { name: "Close changes", exact: true }).click();
+    await changes.waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 390, height: 844 });
-    if (!(await changes.isVisible())) await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
+    await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await hostLink(changes).waitFor();
     const remainder = changes.getByText("and 2 more", { exact: true });
     await remainder.waitFor({ timeout: 5000 }).catch(async (cause) => { throw new Error(await changes.innerText({ timeout: 2000 }), { cause }); });
@@ -173,30 +208,6 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     expect(checkLayout?.offset).toBeLessThanOrEqual(1);
     expect(checkLayout?.spacing).toBeGreaterThanOrEqual(7);
     expect(await page.getByRole("link", { name: /open pull request/iu }).count()).toBe(0);
-    await page.setViewportSize({ width: 1280, height: 900 });
-    if (!(await changes.isVisible())) await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
-    showingFixtures = true;
-    const empty = { passed: 0, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
-    const cases = [
-      { checks: { ...empty, running: 1 }, merge: "Waiting for checks", label: "Checks running", compact: "#16597 · running", hidden: true },
-      { checks: { ...empty, waiting: 1 }, merge: "Waiting for checks", label: "Checks waiting", compact: "#16597 · waiting", hidden: true },
-      { checks: { ...empty, failed: 1, failures: [{ name: "lint" }] }, merge: "Needs approval", label: "1 check failed", compact: "#16597 · 1 failed" },
-      { checks: { ...empty, passed: 1 }, merge: "Can merge", label: "Checks passed", compact: "#16597 Open" },
-      { checks: { ...empty, cancelled: 1 }, merge: "Branch is behind", label: "Checks cancelled", compact: "#16597 Open" },
-      { checks: { ...empty, passed: 1, old: true }, merge: "Conflicts", label: "Old checks passed", compact: "#16597 Open" },
-      { checks: { ...empty, failed: 1, old: true, failures: [{ name: "lint" }] }, merge: "Conflicts", label: "1 old check failed", compact: "#16597 Open" },
-      { checks: { ...empty, passed: 1, old: true }, different: true, merge: "Blocked", label: "its checks passed", compact: "#16597 Open" },
-    ] as const;
-    for (const value of cases) {
-      const different = "different" in value ? value.different : undefined;
-      showRequest!({ number: 16597, state: "Open", url: "https://github.com/example/repository/pull/16597", merge: value.merge,
-        different, checks: { ...value.checks, failures: [...value.checks.failures] } });
-      await changes.getByText(value.label, { exact: true }).waitFor({ timeout: 5000 })
-        .catch(async (cause) => { throw new Error(await changes.innerText({ timeout: 2000 }), { cause }); });
-      expect(await changes.getByText(value.merge, { exact: true }).count()).toBe("hidden" in value ? 0 : 1);
-      expect(await sideRequest.innerText()).toBe(value.compact);
-      if (different) await changes.getByText("Not the lane's current commit", { exact: true }).waitFor();
-    }
     await context.close();
   } finally {
     await browser.close();

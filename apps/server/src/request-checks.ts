@@ -29,19 +29,20 @@ function check(row: Raw, github: boolean, blocked: boolean) {
   const started = typeof date === "string" ? Date.parse(date) || 0 : 0;
   const order = typeof row.id === "number" ? row.id :
     typeof workflow?.runNumber === "number" ? workflow.runNumber * 1000 + (typeof workflow.runAttempt === "number" ? workflow.runAttempt : 0) : started;
-  return { name, state, order, identity: JSON.stringify([group, name]), link: row.detailsUrl ?? row.targetUrl ?? row.web_url };
+  return { name, state, order, identity: JSON.stringify([group, workflow?.event, name]), link: row.detailsUrl ?? row.targetUrl ?? row.web_url };
 }
 
-function summarize(rows: unknown[], url: string, github: boolean, blocked = false): Checks | undefined {
-  const latest = new Map<string, NonNullable<ReturnType<typeof check>>>();
+function summarize(rows: unknown[], url: string, github: boolean, blocked = false): Checks {
+  const counts: Checks = { passed: 0, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
+  const latest = new Map<string, NonNullable<ReturnType<typeof check>>[]>();
   for (const row of rows) {
     const item = check(record(row) ?? {}, github, blocked);
-    if (!item) return;
+    if (!item) { counts.incomplete = true; continue; }
     const previous = latest.get(item.identity);
-    if (!previous || item.order > previous.order) latest.set(item.identity, item);
+    if (!previous || item.order > previous[0]!.order) latest.set(item.identity, [item]);
+    else if (github && item.order === previous[0]!.order) previous.push(item);
   }
-  const counts: Checks = { passed: 0, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
-  for (const { name, state, link } of latest.values()) {
+  for (const { name, state, link } of [...latest.values()].flat()) {
     if (state === "ignored") continue;
     counts[state]++;
     if (state === "failed" && counts.failures.length < 10) {
@@ -53,14 +54,14 @@ function summarize(rows: unknown[], url: string, github: boolean, blocked = fals
   return counts;
 }
 
-const present = (checks?: Checks) => checks && (checks.passed || checks.failed || checks.running || checks.waiting || checks.cancelled) ? checks : undefined;
+const present = (checks: Checks) => checks.incomplete || checks.passed || checks.failed || checks.running || checks.waiting || checks.cancelled ? checks : undefined;
 function checkProblem({ problem, graphqlLimited, retryAt }: Awaited<ReturnType<Call>>): Answer | undefined {
   if (problem === "login") return { problem };
   if (problem === "limited" || graphqlLimited) return { problem: "limited", retryAt };
 }
 
 const rollup = (after = "") => `statusCheckRollup{contexts(first:50${after}){nodes{__typename ... on CheckRun{name status conclusion detailsUrl
-  startedAt completedAt checkSuite{id workflowRun{runNumber runAttempt workflow{id}}}} ... on StatusContext{context state targetUrl createdAt}}
+  startedAt completedAt checkSuite{id workflowRun{event runNumber runAttempt workflow{id}}}} ... on StatusContext{context state targetUrl createdAt}}
   pageInfo{hasNextPage endCursor}}}`;
 export const githubCommit = `commits(last:1){nodes{commit{id oid ${rollup()}}}}`;
 type CommitChecks = { branch: string; request: Request; sha: string; id: unknown; rows: unknown[]; seen: Set<string> };
@@ -112,7 +113,7 @@ export async function gitlabChecks(call: Call, project: string, request: Request
   const { id, sha, status } = pipeline ?? {};
   if (detail.problem || detail.code || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 ||
       !commitId(sha) || typeof status !== "string") return { request };
-  if (previous?.id === id && previous.sha === sha && previous.status === status && !previous.checks.running &&
+  if (previous?.id === id && previous.sha === sha && previous.status === status && !previous.checks.running && !previous.checks.incomplete &&
       ["success", "failed", "canceled", "skipped", "manual", "blocked"].includes(status)) {
     const checks = present(previous.checks);
     return { request: checks ? { ...request, checks, checksSha: sha } : request, pipeline: previous };
@@ -130,7 +131,18 @@ export async function gitlabChecks(call: Call, project: string, request: Request
     page = next;
   }
   const checks = summarize(rows, request.url, false, status === "manual" || status === "blocked");
+  const word = status.toUpperCase();
+  const state = Object.hasOwn(states, word) ? states[word as keyof typeof states] : undefined;
+  if (state === "failed" && !checks.failed) {
+    const link = pipeline?.web_url;
+    checks.failed = 1;
+    checks.failures.push({ name: "Pipeline", ...(typeof link === "string" && isRequestCheckLink(link, request.url) && { url: link }) });
+  }
+  if (state === "running" || state === "waiting" || state === "cancelled") checks[state] ||= 1;
+  if (state !== "running" && state !== "waiting") checks.running = 0;
+  if (state === "ignored") checks.passed = 0;
+  if (!state) checks.incomplete = true;
   const summary = present(checks);
   return { request: summary ? { ...request, checks: summary, checksSha: sha } : request,
-    pipeline: checks && { id, sha, status, checks } };
+    pipeline: { id, sha, status, checks } };
 }

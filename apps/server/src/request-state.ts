@@ -84,10 +84,11 @@ export class RequestStates {
   }
 
   private async run(due: Slot[], signal: AbortSignal) {
-    const resolve = async (slot: Slot) => {
+    const resolve = async (slot: Slot, fallback?: Target) => {
       const target = await slot.lane.resolve(signal).catch((error: unknown) => error instanceof PushRefusal && error.hidden ? undefined : "error" as const);
       if (signal.aborted || this.slots.get(slot.lane.id) !== slot) return;
       if (target === "error") {
+        if (fallback) return fallback;
         slot.readAt = this.now();
         slot.retry = slot.readAt + 120_000;
         slot.due = 0;
@@ -130,7 +131,7 @@ export class RequestStates {
         const retry = answer.problem === "offline" || answer.problem === "error" || answer.problem === "limited";
         const retryAt = retry ? Math.max(now + 1000, answer.retryAt ?? now + Math.min(900_000, 30_000 * 2 ** slot.failures++)) : 0;
         if (answer.problem === "limited") this.hostLimits.set(host, Math.max(retryAt, this.hostLimits.get(host) ?? 0));
-        const current = (slot.lane.readOnly || answer.request?.checks) && !paused ? await resolve(slot) : before;
+        const current = (slot.lane.readOnly || answer.request?.checks) && !paused ? await resolve(slot, before) : before;
         if (!current || signal.aborted || this.slots.get(slot.lane.id) !== slot) return;
         // The host answer belongs to the branch we asked for, even if the checkout moved meanwhile.
         if (current.branch !== before.branch || current.web !== before.web) { slot.due = 0; return; }

@@ -91,7 +91,7 @@ const githubCases: { label: string; runs: object[]; checks: Checks | undefined }
   { label: "cancelled", runs: [githubRun("unit", "CANCELLED")], checks: { ...counts, cancelled: 1 } },
   { label: "empty", runs: [], checks: undefined },
   { label: "skipped only", runs: [githubRun("unit", "SKIPPED")], checks: undefined },
-  { label: "a missing name", runs: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }], checks: undefined },
+  { label: "a missing name", runs: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }], checks: { ...counts, incomplete: true } },
 ];
 test.each(githubCases)("GitHub reads $label in the same branch query", ({ runs, checks }) => fixture(async (tools, read) => {
   await tools.reply(githubReply(githubChecks(runs)));
@@ -111,6 +111,21 @@ test("GitHub uses the newest run per workflow and keeps same-named checks from o
   expect((await read()).get("lane/fixture")?.request).toMatchObject({ checks: {
     ...counts, passed: 1, failed: 1, failures: [{ name: "test" }],
   } });
+}));
+
+test("GitHub keeps matching check names from distinct events and equal run orders", () => fixture(async (tools, read) => {
+  const run = (name: string, conclusion: string, event: string, runNumber: number) => githubRun(name, conclusion, {
+    checkSuite: { workflowRun: { event, runNumber, runAttempt: 1, workflow: { id: "shared-workflow" } } },
+  });
+  await tools.reply(githubReply(githubChecks([run("event", "FAILURE", "push", 10), run("event", "SUCCESS", "pull_request", 11),
+    run("matrix", "SUCCESS", "push", 12), run("matrix", "FAILURE", "push", 12)])));
+  expect((await read()).get("lane/fixture")?.request?.checks).toEqual({ ...counts, passed: 2, failed: 2, failures: [{ name: "event" }, { name: "matrix" }] });
+  expect((await tools.call()).argv.join(" ")).toContain("workflowRun{event ");
+}));
+
+test("GitHub retains known failures alongside unreadable contexts", () => fixture(async (tools, read) => {
+  await tools.reply(githubReply(githubChecks([githubRun("unreadable", "UNRECOGNIZED"), githubRun("test", "FAILURE"), githubRun("build", "SUCCESS")])));
+  expect((await read()).get("lane/fixture")?.request?.checks).toEqual({ ...counts, passed: 1, failed: 1, failures: [{ name: "test" }], incomplete: true });
 }));
 
 test("GitHub reads overflow for the selected commit and keeps the request through check-only errors", () => fixture(async (tools, read) => {
@@ -169,6 +184,16 @@ test("GitHub honors a secondary GraphQL rate limit without a RATE_LIMITED type",
   expect(result?.retryAt ?? 0).toBeGreaterThan(Date.now() + 59_000);
 }));
 
+test("GitHub retries a GraphQL error without data once using the base query", () => fixture(async (tools, read) => {
+  await tools.reply({ ...githubReply(githubRow), withChecks: { code: 1, body: { errors: [{ message: "Could not read the check rollup" }] } } });
+  const result = (await read()).get("lane/fixture");
+  expect(result).toMatchObject({ request: { number: 42, state: "Open" } });
+  expect(result?.request?.checks).toBeUndefined();
+  const calls = await tools.calls();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]?.argv.join(" ")).not.toContain("statusCheckRollup");
+}));
+
 test("GitHub omits checks from merged and closed requests", () => fixture(async (tools, read) => {
   for (const state of ["MERGED", "CLOSED"]) {
     await tools.reply(githubReply({ ...githubChecks([githubRun("unit", "FAILURE")], "fixture-check-cursor"), state }));
@@ -187,7 +212,7 @@ const gitlabJobs = (page = 1, id = 8) => `${gitlabProject}/pipelines/${id}/jobs?
 const gitlabMr = { iid: 42, state: "opened", draft: false, sha, project_id: 3, target_project_id: 3, source_project_id: 3,
   source_branch: "lane/fixture", detailed_merge_status: "ci_must_pass" };
 const gitlabJob = (name: string, status: string, fields: object = {}) => ({ id: 5, name, status, stage: "test", allow_failure: false, ...fields });
-const gitlabReply = (jobs: object[], status = "success", extra: object = {}) => ({ body: [gitlabMr], endpoints: {
+const gitlabReply = (jobs: readonly object[], status = "success", extra: object = {}) => ({ body: [gitlabMr], endpoints: {
   [gitlabDetail]: { body: { head_pipeline: { id: 8, status, sha } } }, [gitlabJobs()]: { body: jobs }, ...extra,
 } });
 
@@ -204,25 +229,48 @@ test("GitLab reads later lanes’ MR lists before a check read can hit the host 
   expect(calls[2]?.argv.at(-1)).toBe(gitlabDetail);
 }));
 
-const gitlabCases: { label: string; jobs: object[]; checks: Checks | undefined }[] = [
+const gitlabCases: { label: string; jobs: object[]; status?: string; checks: Checks | undefined }[] = [
   { label: "passed", jobs: [gitlabJob("unit", "success")], checks: { ...counts, passed: 1 } },
-  { label: "failed", jobs: [gitlabJob("unit", "failed")], checks: { ...counts, failed: 1, failures: [{ name: "unit" }] } },
-  { label: "running", jobs: [gitlabJob("unit", "running")], checks: { ...counts, running: 1 } },
-  { label: "waiting", jobs: [gitlabJob("deploy", "manual")], checks: { ...counts, waiting: 1 } },
-  { label: "mixed", jobs: [gitlabJob("unit", "success"), gitlabJob("lint", "failed", { allow_failure: true }), gitlabJob("build", "pending"),
+  { label: "failed", status: "failed", jobs: [gitlabJob("unit", "failed")], checks: { ...counts, failed: 1, failures: [{ name: "unit" }] } },
+  { label: "running", status: "running", jobs: [gitlabJob("unit", "running")], checks: { ...counts, running: 1 } },
+  { label: "waiting", status: "manual", jobs: [gitlabJob("deploy", "manual")], checks: { ...counts, waiting: 1 } },
+  { label: "mixed", status: "running", jobs: [gitlabJob("unit", "success"), gitlabJob("lint", "failed", { allow_failure: true }), gitlabJob("build", "pending"),
     gitlabJob("deploy", "manual"), gitlabJob("types", "failed"), gitlabJob("publish", "skipped")],
     checks: { ...counts, passed: 1, failed: 1, running: 1, waiting: 1, failures: [{ name: "types" }] } },
-  { label: "cancelled", jobs: [gitlabJob("unit", "canceled")], checks: { ...counts, cancelled: 1 } },
+  { label: "cancelled", status: "canceled", jobs: [gitlabJob("unit", "canceled")], checks: { ...counts, cancelled: 1 } },
   { label: "no jobs", jobs: [], checks: undefined },
   { label: "skipped only", jobs: [gitlabJob("unit", "skipped")], checks: undefined },
-  { label: "a missing job name", jobs: [{ id: 5, status: "failed" }], checks: undefined },
+  { label: "a missing job name", jobs: [{ id: 5, status: "failed" }], checks: { ...counts, incomplete: true } },
 ];
-test.each(gitlabCases)("GitLab reads $label from the selected MR’s jobs", ({ jobs, checks }) => fixture(async (tools, read) => {
-  await tools.reply(gitlabReply(jobs));
+test.each(gitlabCases)("GitLab reads $label from the selected MR’s jobs", ({ jobs, status, checks }) => fixture(async (tools, read) => {
+  await tools.reply(gitlabReply(jobs, status));
   const result = (await read(gitlabWeb)).get("lane/fixture");
   expect(result?.request).toMatchObject({ state: "Open" });
   expect(result?.request?.checks).toEqual(checks);
   expect((await tools.calls()).slice(1).map(({ argv }) => argv.at(-1))).toEqual([gitlabDetail, gitlabJobs()]);
+}));
+
+test.each([{ jobs: [] }, { jobs: [gitlabJob("unit", "success")] }])("GitLab shows the pipeline’s own failure when its jobs do not fail (%j)", ({ jobs }) => fixture(async (tools, read) => {
+  const url = gitlabWeb + "/-/pipelines/8";
+  await tools.reply(gitlabReply(jobs, "failed", { [gitlabDetail]: { body: { head_pipeline: { id: 8, status: "failed", sha, web_url: url } } } }));
+  expect((await read(gitlabWeb)).get("lane/fixture")?.request?.checks).toEqual({ ...counts, passed: jobs.length, failed: 1, failures: [{ name: "Pipeline", url }] });
+}));
+
+test("GitLab shows an active pipeline even when its listed jobs have settled", () => fixture(async (tools, read) => {
+  await tools.reply(gitlabReply([gitlabJob("unit", "success")], "running"));
+  expect((await read(gitlabWeb)).get("lane/fixture")?.request?.checks).toEqual({ ...counts, passed: 1, running: 1 });
+}));
+
+test("GitLab does not count a dangling created job as running on an ended pipeline", () => fixture(async (tools, read) => {
+  await tools.reply(gitlabReply([gitlabJob("unit", "success"), gitlabJob("deploy", "created")], "success"));
+  const result = (await read(gitlabWeb)).get("lane/fixture");
+  expect(result?.request?.checks).toEqual({ ...counts, passed: 1 });
+  expect(result?.pipeline?.checks.running).toBe(0);
+}));
+
+test("GitLab retains known failures alongside unreadable job rows", () => fixture(async (tools, read) => {
+  await tools.reply(gitlabReply([gitlabJob("unit", "failed"), gitlabJob("build", "unrecognized")], "failed"));
+  expect((await read(gitlabWeb)).get("lane/fixture")?.request?.checks).toEqual({ ...counts, failed: 1, failures: [{ name: "unit" }], incomplete: true });
 }));
 
 test("GitLab counts unstarted jobs behind a blocking manual job as waiting rather than running", () => fixture(async (tools, read) => {

@@ -333,6 +333,22 @@ test("request commit comparison uses the checkout tip read after the host answer
   } finally { answer.resolve(); stop(); }
 });
 
+test("a failed second checkout read keeps the good host answer and first commit", async () => {
+  let shown: RequestState | undefined;
+  const resolve = mock(async () => target("lane"));
+  resolve.mockImplementationOnce(async () => target("lane"));
+  resolve.mockImplementationOnce(async () => { throw new Error("could not read the tip again"); });
+  const checks = { passed: 1, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
+  const reads = mock(async () => new Map([["lane", { request: { ...request, checks, checksSha: sha } }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", resolve }], Date.now, reads);
+  const stop = states.attach((_, result) => { shown = result; });
+  try {
+    await wait(() => shown !== undefined);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(shown).toMatchObject({ state: "read", request: { state: "Open", checks: { passed: 1, old: undefined } } });
+  } finally { stop(); }
+});
+
 test("connected pages share reads, focus skips fresh answers and only open requests are polled", async () => {
   let now = Date.now();
   const lanes = ["open", "empty", "closed"].map((id) => ({ id, resolve: async () => target(id) }));

@@ -53,7 +53,10 @@ const runsOn = computed(() => {
 const laneRequests = inject<ComputedRef<ReadonlyMap<string, RequestReading> | undefined>>("laneRequests");
 const answer = computed(() => props.chat.lane && laneRequests?.value?.get(props.chat.lane.id));
 const request = computed(() => answer.value?.state === "read" ? answer.value.request : answer.value?.state === "unavailable" ? answer.value.last?.request : undefined);
-const checks = computed(() => request.value?.checks?.old ? undefined : request.value?.checks);
+const checks = computed(() => {
+  const result = request.value?.checks;
+  return result?.old || result?.incomplete && !result.failed ? undefined : result;
+});
 const attention = computed(() => checks.value?.failed ? `${checks.value.failed} failed` : checks.value?.running ? "running" : checks.value?.waiting ? "waiting" : "");
 const requestTitle = computed(() => request.value && `#${request.value.number} ${request.value.state}${attention.value ? ` · ${attention.value}` : ""}`);
 const description = computed(() => {

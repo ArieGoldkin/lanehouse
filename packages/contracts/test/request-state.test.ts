@@ -22,6 +22,8 @@ test("the request wire accepts bounded check summaries and rejects unsafe failur
     state: "read", checkedAt: new Date().toISOString(), request: { number: 42, state: "Open", url: "https://github.com/example/repository/pull/42", checks: value },
   } }).success;
   expect(parse(checks)).toBe(true);
+  expect(parse({ ...checks, incomplete: true })).toBe(true);
+  expect(parse({ ...checks, incomplete: false })).toBe(false);
   expect(parse({ ...checks, failures: Array(11).fill(checks.failures[0]) })).toBe(false);
   expect(parse({ ...checks, failures: [{ name: "bad\u202e" }] })).toBe(false);
   expect(parse({ ...checks, failures: [{ name: "build", url: "http://github.com/example" }] })).toBe(false);
