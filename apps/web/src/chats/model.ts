@@ -1,5 +1,5 @@
 import { canRemoveWorktree, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, SETUP_ROLE, statusDescription,
-  type Agent, type ChatProfile, type Entity, type Lane, type Project, type Session, type Status, type Terminal, type Worktree } from "@lanehouse/contracts";
+  type Agent, type ChatActivityFrame, type ChatProfile, type Entity, type Lane, type Project, type Session, type Status, type Terminal, type Worktree } from "@lanehouse/contracts";
 import type { ChatMarks } from "../runtime.ts";
 import { lanesRoute, projectRoute } from "../routes.ts";
 
@@ -11,6 +11,8 @@ export const statusLabels: Record<Status["value"], string> = {
   waiting: "Waiting", ready: "Ready", exited: "Exited", unknown: "Unknown",
 };
 
+type LeadAsk = NonNullable<ChatActivityFrame["leadAsks"]>[number];
+type LaneDisplay = Lane & { askedLead?: true; codexChat?: true };
 export type Chat = Session & {
   projectLabel: string;
   branch?: string;
@@ -24,7 +26,8 @@ export type Chat = Session & {
   stopped: boolean;
   // The chat's open lane, as the server computed it (the web never derives a lane's state).
   // A lane on a Codex chat (agent profile codex-chat) is marked, so its kind shows as Codex.
-  lane?: Lane & { codexChat?: true };
+  lane?: LaneDisplay;
+  leadPasses?: LeadAsk[];
   // The lane that started this one, for a lane another lane started. `closed`: that lane is not open any more.
   // `title`: absent when the server no longer sends that lane.
   laneFrom?: { id: string; title?: string; closed: boolean };
@@ -62,7 +65,7 @@ export function stoppedConversation(agent?: Agent) {
   return agent?.mode === "protocol" && agent.status.value === "unknown" && agent.status.reason === "failed";
 }
 
-export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [] }: ChatMarks = {}) {
+export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [] }: ChatMarks = {}) {
   const commitOf = new Map(commits.map(({ agentId, commit }) => [agentId, commit]));
   const projects = new Map<string, ChatProject>();
   const worktrees = new Map<string, Worktree>();
@@ -70,6 +73,8 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
   const agents = new Map<string, Agent[]>();
   const terminals = new Map<string, Terminal[]>();
   const programsWaiting = new Set<string>();
+  const approvalWaiting = new Set<string>();
+  const questionsWaiting = new Map<string, string[]>();
   const lanes = new Map<string, Lane>();
   const closedLanes: Lane[] = [];
   for (const row of rows) {
@@ -79,7 +84,15 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       case "session": sessions.push(row.value); break;
       case "agent": collect(agents, row.value); break;
       case "terminal": collect(terminals, row.value); break;
-      case "request": if (row.value.kind === "approval" && row.value.programInput) programsWaiting.add(row.value.agentId); break;
+      case "request": if (row.value.kind === "approval") {
+        approvalWaiting.add(row.value.agentId);
+        if (row.value.programInput) programsWaiting.add(row.value.agentId);
+      } else {
+        const { agentId, id } = row.value;
+        const waiting = questionsWaiting.get(agentId) ?? [];
+        waiting.push(id);
+        questionsWaiting.set(agentId, waiting);
+      } break;
       case "lane": if (row.value.state === "closed") closedLanes.push(row.value); else lanes.set(row.value.sessionId, row.value); break;
     }
   }
@@ -103,6 +116,13 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
     const owner = isLead ? protocol : chatAgents.find(({ role }) => role === "lead") ?? protocol;
     const shell = preferredTerminal(chatTerminals.filter(({ agentId }) => !agentId));
     const status = owner?.status.value ?? (shell ? terminalStatus(shell) : "unknown");
+    const lane = lanes.get(session.id);
+    const asks = lane ? leadAsks.filter(({ agentId }) => agentId === lane.id) : [];
+    const leadPasses = asks.filter(({ pass }) => pass);
+    const questions = lane && questionsWaiting.get(lane.id);
+    const held = asks.filter(({ held }) => held).map(({ requestId }) => requestId);
+    const askedLead = lane && !approvalWaiting.has(lane.id) && (lane.state === "reported" ? held.length > 0
+      : !!questions?.length && questions.every((id) => held.includes(id)));
     const chat: Chat = {
       ...session, projectLabel: project.label, branch: worktrees.get(session.worktreeId)?.branch,
       ...(worktrees.get(session.worktreeId)?.origin === "lanehouse" && { worktree: true, worktreeRow: worktrees.get(session.worktreeId) }),
@@ -114,8 +134,9 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
       ...(protocol && dirty.includes(protocol.id) && { dirtyAtDone: true as const }),
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
-      ...(lanes.has(session.id) && { lane: { ...lanes.get(session.id)!,
-        ...(protocol?.profile === "codex-chat" && { codexChat: true as const }) } }),
+      ...(leadPasses.length > 0 && { leadPasses }),
+      ...(lane && { lane: { ...lane, ...(protocol?.profile === "codex-chat" && { codexChat: true as const }),
+        ...(askedLead && { askedLead: true as const }) } }),
     };
     if (isLead) project.leadChat = chat;
     if (chat.lane) project.lanes.push(chat);
@@ -220,7 +241,8 @@ const LANE_STATE_WORDS: Record<Lane["state"], string> = {
   starting: "starting", working: "working", waiting_on_you: "waiting on you", reported: "reported",
   ended_without_status: "no status", stopped: "stopped", closed: "closed",
 };
-export function laneStage(lane: Lane) {
+export function laneStage(lane: LaneDisplay) {
+  if (lane.askedLead) return "Asked the lead";
   return lane.state === "reported" && lane.report ? lane.report.word : LANE_STATE_WORDS[lane.state];
 }
 
@@ -260,7 +282,8 @@ export function laneDescription(lane: Lane) {
 }
 
 // The lane states that put a lane in front of a person. Reported DONE is finished; working and starting work.
-export function laneNeedsYou(lane: Lane) {
+export function laneNeedsYou(lane: LaneDisplay) {
+  if (lane.askedLead) return false;
   switch (lane.state) {
     case "waiting_on_you": case "ended_without_status": case "stopped": return true;
     case "reported": return lane.report?.kind !== "DONE";
@@ -365,6 +388,7 @@ export function laneRowAction(chat: Chat, canClose: boolean): "answer" | "close"
 export function lanePhrase(chat: Chat, working = "Working"): string {
   const { lane } = chat;
   if (codexAsks(lane)) return CODEX_ASKS_LABEL;
+  if (lane?.askedLead) return "Asked the lead";
   const request = pendingRequest(chat);
   if (request) return request.kind === "question" ? "Asks you a question"
     : chat.programInput ? "Program input needs approval" : "Asks for your approval";

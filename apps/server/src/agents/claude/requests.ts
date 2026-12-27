@@ -1,4 +1,4 @@
-import type { ChatEntryQuestion, ChatQuestion, ChatQuestionReply } from "../../../../../packages/contracts/src/index.ts";
+import { LEAD_ANSWER, type ChatEntryQuestion, type ChatQuestion, type ChatQuestionReply } from "../../../../../packages/contracts/src/index.ts";
 import { limit, record } from "./timeline.ts";
 export { DECLINED } from "./timeline.ts";
 
@@ -76,9 +76,9 @@ export function heldQuestions(input: Record<string, unknown>, remainingBytes = R
 }
 
 // The SDK answer for a reply, or INVALID_COMMAND when the reply does not fit the questions.
-export function replyAnswers(held: HeldQuestions, reply: ChatQuestionReply, unanswered: boolean): ReplyAnswers | "INVALID_COMMAND" {
+export function replyAnswers(held: HeldQuestions, reply: ChatQuestionReply, unanswered: boolean, lead = false): ReplyAnswers | "INVALID_COMMAND" {
   if (reply.kind !== "answers" || reply.answers.length !== held.questions.length) return "INVALID_COMMAND";
-  const result: ReplyAnswers = { answers: {}, items: [] };
+  const result: ReplyAnswers = { answers: Object.create(null), items: [] };
   let skipped = 0;
   for (const [index, question] of held.questions.entries()) {
     const answers = reply.answers.filter(({ questionId }) => questionId === question.id);
@@ -97,11 +97,12 @@ export function replyAnswers(held: HeldQuestions, reply: ChatQuestionReply, unan
       if (picks) return "INVALID_COMMAND";
       skipped++;
       text = NO_PREFERENCE;
-      if (unanswered) (result.annotations ??= {})[original.text] = { unanswered: "skipped" };
+      if (unanswered) (result.annotations ??= Object.create(null))[original.text] = { unanswered: "skipped" };
     } else {
       if (question.multiSelect ? picks < 1 : picks !== 1) return "INVALID_COMMAND";
       text = [...positions.map((at) => original.labels[at]!), ...(other ? [other] : [])].join(", ");
     }
+    if (lead) text = LEAD_ANSWER + text;
     result.answers[original.text] = text;
     result.items.push({
       ...(original.header && { header: original.header }),

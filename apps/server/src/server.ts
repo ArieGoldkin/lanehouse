@@ -136,7 +136,7 @@ export async function startServer({
       await service.close();
     };
     const savedPort = explicitRange ? null : store.appPort();
-    const lanes = new LaneService(store, service, auth.launchId);
+    const lanes = new LaneService(store, service, auth.launchId, commands?.chatClock);
     service.laneCards = lanes;
     const http = createHttp(webRoot, auth, hub, service, (request, listener) =>
       agentApi(request, identities, lanes, () => listener.timeout(request, 0)));

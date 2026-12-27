@@ -61,6 +61,7 @@ async function roster() {
   await world.setLead(lead, null);
   const parent = await lane(lead, "Menus on Reka", { reply: "Started." });
   const child = await lane(parent, "Menu tests", { codex: true });
+  await world.finishLaneWake(parent, "Favourite colour?");
   const other = await lane(lead, "Peek working time");
   const closed = await lane(lead, "Close a lane", { reply: "Started." });
   const orphan = await lane(closed, "Docs pass", { reply: "Docs are done." });
@@ -157,15 +158,20 @@ test("a child lane is one step in under its parent; a closed parent's child is a
   expect(await nameLeft(2)).toBeCloseTo(await nameLeft(0), 1);
 }, 60_000);
 
-test("the child's question is in the sidebar and its own chat, not in its parent's, which shows no lane rows and no Lanes switch", async () => {
+test("the parent sees a folded question and the child keeps the answer card", async () => {
   await roster();
   const page = await open("Menus on Reka");
   const chat = page.getByRole("region", { name: "Chat", exact: true });
   await chat.getByText("Started.", { exact: true }).waitFor();
+  await chat.getByRole("button", { name: /Menu tests asks.*Favourite colour\?/u }).waitFor();
+  expect(await chat.locator(".question-deck").count()).toBe(0);
   expect(await chat.locator("[data-lane-row]").count()).toBe(0);
   expect(await chat.getByRole("button", { name: "Lanes", exact: true }).count()).toBe(0);
   expect(await chat.getByRole("button", { name: "Submit", exact: false }).count()).toBe(0);
-  await page.locator('[data-chat-row][data-group="needs"]').and(page.getByRole("link", { name: "Menu tests", exact: true })).waitFor();
+  const row = page.locator('[data-chat-row][data-group="needs"]').and(page.getByRole("link", { name: "Menu tests", exact: true }));
+  await row.waitFor();
+  await row.press("Enter");
+  await chat.locator(".question-deck").getByText("Favourite colour?", { exact: true }).waitFor();
 }, 60_000);
 
 test("on a phone the child takes the same step in and nothing runs past the screen", async () => {
@@ -304,6 +310,7 @@ test("rows say the name and STATUS, their tooltips the model and effort; a repor
 
 test("Details opens the latest report by keyboard, keeps a finishing lane focused and opens it when its report is unavailable", async () => {
   const { lead } = await named("NEEDS_CONTEXT");
+  world.clock.advance(180_000);
   const before = world.fake.queries.length;
   const working = await lane(lead, "Cover the edge");
   const query = await world.fake.liveQuery(before);

@@ -471,7 +471,7 @@ export class Timeline {
   results(content: unknown, frame: Record<string, unknown> = {}) {
     if (!Array.isArray(content)) return;
     const results = content.filter((value) => record(value).type === "tool_result");
-    const detail = results.length === 1 ? record(frame.tool_use_result) : {};
+    const detail = results.length === 1 ? record(frame.tool_use_result ?? frame.toolUseResult) : {};
     const metadata = Array.isArray(frame.tool_result_meta) ? frame.tool_result_meta.map(record) : [];
     for (const value of results) {
       const block = record(value);
@@ -491,6 +491,8 @@ export class Timeline {
       const legacy = isAgentTool(prior.tool.name) || !!prior.question;
       const notice = !legacy && failed && isToolNotice(output);
       const partial = !legacy && !notice && (!!spill || outputTruncated(hook ?? output));
+      const answers = new Map(Object.entries(prior.question && !failed ? record(detail.answers) : {}).slice(0, 4).flatMap(([question, answer]) =>
+        typeof answer === "string" ? questionItems({ questions: [{ question }] }).map(({ text }) => [text, limit(answer, 600)] as const) : []));
       const presented = legacy ? { output: preview(output) }
         : notice ? { output: undefined, omittedLines: undefined, partial: undefined, totalBytes: undefined }
         : spill ? { output: spill.tail && stepPreview(spill.tail).output, omittedLines: undefined }
@@ -500,7 +502,8 @@ export class Timeline {
         ...prior, streaming: false, tool: { ...prior.tool, ...presented, failure,
           ...(partial && { partial: true, omittedLines: undefined, totalBytes: spill?.totalBytes }), status: failed ? "failed" : "succeeded" },
         ...(prior.question && { question: { ...prior.question,
-          state: !failed ? "answered" : output.trim() === DECLINED ? "declined" : "cancelled" } }),
+          state: !failed ? "answered" : output.trim() === DECLINED ? "declined" : "cancelled",
+          ...(!failed && answers.size && { items: prior.question.items.map((item) => ({ ...item, answer: item.answer ?? answers.get(item.text) })) }) } }),
       });
     }
   }

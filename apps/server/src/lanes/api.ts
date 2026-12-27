@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import * as v from "valibot";
-import { cleanChatTitle, SentEffortSchema } from "../../../../packages/contracts/src/domain.ts";
+import { cleanChatTitle, IdSchema, SentEffortSchema } from "../../../../packages/contracts/src/domain.ts";
 import { PROTOCOL_VERSION } from "../../../../packages/contracts/src/wire.ts";
+import { ChatQuestionAnswerSchema } from "../../../../packages/contracts/src/chat.ts";
 import { RESPONSE_HEADERS } from "../auth.ts";
 import type { AgentIdentities } from "./identity.ts";
 
@@ -21,6 +22,8 @@ export type AgentReply = { ok: true; text: string } | { ok: false; code: AgentEr
 
 const lane = v.pipe(v.string(), v.regex(/^[0-9a-fA-F-]{8,36}$/u));
 const text = v.pipe(v.string(), v.minLength(1), v.maxLength(16000), v.check((value) => value.trim().length > 0));
+export const PASS_TEXT_LIMIT = 500;
+const explanation = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(PASS_TEXT_LIMIT), v.regex(/^[^\p{Cc}]+$/u));
 const path = v.pipe(v.string(), v.maxLength(1024), v.regex(/^\/[^\x00-\x1f\x7f]*$/u));
 // A lane's name is its chat's title, so it is cleaned as one; a line break is refused, not removed.
 export const LaneNameSchema = v.pipe(v.string(), v.regex(/^[^\x00-\x1f\x7f\u2028\u2029]*$/u), v.transform(cleanChatTitle),
@@ -46,6 +49,9 @@ const RequestSchema = v.union([
   v.strictObject({ verb: v.literal("list") }),
   StartSchema,
   v.strictObject({ verb: v.literal("send"), lane, text }),
+  v.strictObject({ verb: v.literal("answer"), lane, request: IdSchema,
+    answers: v.pipe(v.array(v.omit(ChatQuestionAnswerSchema, ["skipped"])), v.minLength(1), v.maxLength(4)) }),
+  v.strictObject({ verb: v.literal("pass"), lane, request: IdSchema, reason: explanation, suggestion: explanation }),
   v.strictObject({ verb: v.literal("wait"), lane,
     timeout: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(540))) }),
   v.strictObject({ verb: v.literal("read"), lane }),
@@ -53,6 +59,8 @@ const RequestSchema = v.union([
 ]);
 export type AgentRequest = v.InferOutput<typeof RequestSchema>;
 export type StartArgs = Omit<v.InferOutput<typeof StartSchema>, "verb">;
+export type LeadAnswer = Extract<AgentRequest, { verb: "answer" }>;
+export type LeadPass = Extract<AgentRequest, { verb: "pass" }>;
 
 // The verbs an agent may call. Each one is a server function the browser's buttons call too.
 export type AgentVerbs = {
@@ -61,6 +69,8 @@ export type AgentVerbs = {
   start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply>;
   draft(agentId: string, args: StartArgs): AgentReply;
   send(agentId: string, lane: string, text: string, isCurrent?: () => boolean): Promise<AgentReply>;
+  answer(agentId: string, args: LeadAnswer, isCurrent: () => boolean): Promise<AgentReply>;
+  pass(agentId: string, args: LeadPass): AgentReply;
   // `signal` aborts when the caller's connection is gone.
   wait(agentId: string, lane: string, timeoutS?: number, signal?: AbortSignal): Promise<AgentReply>;
   read(agentId: string, lane: string): Promise<AgentReply>;
@@ -117,6 +127,8 @@ function dispatch(request: AgentRequest, agentId: string, verbs: AgentVerbs, sig
       return verbs.draft(agentId, args);
     }
     case "send": return verbs.send(agentId, request.lane, request.text, isCurrent);
+    case "answer": return verbs.answer(agentId, request, isCurrent);
+    case "pass": return verbs.pass(agentId, request);
     case "wait": return verbs.wait(agentId, request.lane, request.timeout, signal);
     case "read": return verbs.read(agentId, request.lane);
     case "close": return verbs.close(agentId, request.lane, request.removeWorktree);

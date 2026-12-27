@@ -55,15 +55,15 @@ test("the lane text names its role, project, lead and worktree, says it is a cha
   expect(text).not.toMatch(/\{\w+\}/u);
 });
 
-// The Codex lane hears that Lanehouse commits for it; the Claude lane's text is exactly what it was before that.
-const CLAUDE_LANE_BEFORE_S2 = "## Lanehouse role: build lane\nYou are a build lane in project \"app\", started by its lead \"Lead\". Work only in /w/lane-1.\nYou run as a chat inside Lanehouse, not as a plain terminal.\nThis notice replaces any earlier Lanehouse role notice in this conversation.\n- Your lead's messages arrive as your next message. You cannot start lanes.\n- End a turn that finishes the task, or needs your lead, with a last line\n  `STATUS: <WORD> <one line>`, where WORD is DONE, CHECKPOINT or BLOCKED, or your own project word,\n  after a `Result: <path>` line if you wrote a result file.\n- Tool approvals and questions go to the user in the app; wait for them.\n- Push or merge only if the user asks.";
+// The Codex lane hears that Lanehouse commits for it; a regular lane does not hear the commit rule.
+const BUILD_LANE_TEXT = "## Lanehouse role: build lane\nYou are a build lane in project \"app\", started by its lead \"Lead\". Work only in /w/lane-1.\nYou run as a chat inside Lanehouse, not as a plain terminal.\nThis notice replaces any earlier Lanehouse role notice in this conversation.\n- Your lead's messages arrive as your next message. You cannot start lanes.\n- End a turn that finishes the task, or needs your lead, with a last line\n  `STATUS: <WORD> <one line>`, where WORD is DONE, CHECKPOINT or BLOCKED, or your own project word,\n  after a `Result: <path>` line if you wrote a result file.\n- Questions go to your lead first. Permission cards go to the user in the app.\n- Push or merge only if the user asks.";
 
-test("a Codex role explains commits in either mode and Claude keeps its existing role text", () => {
+test("a Codex role explains commits in either mode and a regular lane gets the common role text", () => {
   const lane = { role: "build", root: "/x/app", lead: "Lead", worktree: "/w/lane-1" };
-  expect(renderLane(lane)).toBe(CLAUDE_LANE_BEFORE_S2);
-  expect(renderLane({ ...lane, codex: false })).toBe(CLAUDE_LANE_BEFORE_S2);
+  expect(renderLane(lane)).toBe(BUILD_LANE_TEXT);
+  expect(renderLane({ ...lane, codex: false })).toBe(BUILD_LANE_TEXT);
   const codex = renderLane({ ...lane, codex: true });
-  expect(codex).toBe(`${CLAUDE_LANE_BEFORE_S2}\n- In Full access, commit your own work. In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.`);
+  expect(codex).toBe(`${BUILD_LANE_TEXT}\n- In Full access, commit your own work. In other modes, Lanehouse commits your worktree when you end a turn with STATUS: DONE.`);
 });
 
 // Lanehouse says only what it alone knows. No person's name, no reply style, no house rules.

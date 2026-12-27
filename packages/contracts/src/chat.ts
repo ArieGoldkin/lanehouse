@@ -80,6 +80,7 @@ export const ChatEntryQuestionSchema = v.strictObject({
     header: v.optional(filled(64)), text: filled(300), answer: v.optional(bounded(600)),
   })), v.maxLength(4)),
 });
+export const LEAD_ANSWER = "Answered by the lead, not by the user. This is not the user's approval. ";
 export const ChatQuestionAnswerSchema = v.strictObject({
   questionId: ChoiceIdSchema,
   optionIds: v.pipe(v.array(ChoiceIdSchema), v.maxLength(4)),
@@ -205,7 +206,7 @@ export const ChatEntrySchema = v.pipe(v.strictObject({
   compaction: v.optional(ChatCompactionSchema),
   // This message is a lane's automatic report, which Lanehouse wrote. `lane` is the first 8 characters of its id.
   report: v.optional(v.strictObject({ lane: v.pipe(v.string(), v.regex(/^[0-9a-f]{8}$/u)),
-    title: v.pipe(v.string(), v.maxLength(120)), word: filled(240), line: v.pipe(v.string(), v.maxLength(240)) })),
+    title: v.pipe(v.string(), v.maxLength(120)), word: filled(240), line: v.pipe(v.string(), v.maxLength(240)), question: v.optional(v.literal(true)) })),
 }), v.check(({ compaction, role, streaming }) => !compaction || role === "notice" && !streaming));
 // New segments namespace timeline rows. Prompt command IDs remain the receipt identity.
 export function chatPromptCommandId(id: string) {
@@ -355,6 +356,10 @@ export const ChatActivityFrameSchema = v.strictObject({
   dirty: v.optional(v.array(IdSchema)),
   // 31: the chats whose queue is paused with messages in it.
   paused: v.optional(v.array(IdSchema)),
+  leadAsks: v.optional(v.array(v.strictObject({
+    agentId: IdSchema, requestId: IdSchema, held: v.optional(v.literal(true)),
+    pass: v.optional(v.strictObject({ reason: filled(500), suggestion: filled(500) })),
+  }))),
 });
 export type ChatActivity = v.InferOutput<typeof ChatActivitySchema>;
 export type ChatActivityFrame = v.InferOutput<typeof ChatActivityFrameSchema>;

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { SETUP_ROLE, type Entity, type Lane } from "@lanehouse/contracts";
-import { countChats, chatStatus, laneFromText, laneNeedsYou, laneStage, projectChats } from "../src/chats/model.ts";
+import { countChats, chatStatus, lanePhrase, laneFromText, laneNeedsYou, laneStage, projectChats } from "../src/chats/model.ts";
 
 // A fixed roster: one project with a lead, one plain chat and a lane in each state the server sends.
 const stamp = "2026-12-12T12:00:00.000Z";
@@ -191,4 +191,37 @@ test("a lane's children follow it, oldest first; a closed lane's child stays at 
 
 test("a lane with no parent on the wire, as in a project whose lead closed, shows no origin", () => {
   expect(model.projects.get(projectId)!.lanes.every((chat) => !chat.laneFrom && !chat.lanesStarted)).toBe(true);
+});
+
+test("a lead hold quiets a question or report until the lead passes or a permission takes priority", () => {
+  const held = [lanes.waiting, lanes.blocked].map(({ lane: row }) => ({
+    agentId: row.value.id, requestId: crypto.randomUUID(), held: true as const,
+  }));
+  const question: Entity = { entity: "request", value: { id: held[0]!.requestId, agentId: held[0]!.agentId,
+    generation: crypto.randomUUID(), revision: 0, kind: "question", surface: "typed" } };
+  const marked = projectChats([...rows, question], { leadAsks: held });
+  for (const entry of [lanes.waiting, lanes.blocked]) {
+    const chat = marked.chats.get(entry.session.value.id)!;
+    expect(lanePhrase(chat)).toBe("Asked the lead");
+    expect(chatStatus(chat).group).toBe("idle");
+  }
+  const permission: Entity = { entity: "request", value: {
+    id: crypto.randomUUID(), agentId: lanes.waiting.lane.value.id, generation: crypto.randomUUID(),
+    revision: 0, kind: "approval", surface: "typed",
+  } };
+  const withApproval = projectChats([...rows, question, permission], { leadAsks: held });
+  expect(chatStatus(withApproval.chats.get(lanes.waiting.session.value.id)!).group).toBe("needs");
+  expect(chatStatus(chatOf(lanes.blocked)!).group).toBe("needs");
+});
+
+test("a hold on one question cannot hide a second question from the user", () => {
+  const agentId = lanes.waiting.lane.value.id;
+  const pending = (id: string): Entity => ({ entity: "request", value: {
+    id, agentId, generation: crypto.randomUUID(), revision: 0, kind: "question", surface: "typed",
+  } });
+  const first = crypto.randomUUID();
+  const second = crypto.randomUUID();
+  const leadAsks = [{ agentId, requestId: second, held: true as const }];
+  const chat = projectChats([...rows, pending(first), pending(second)], { leadAsks }).chats.get(lanes.waiting.session.value.id)!;
+  expect(chatStatus(chat).group).toBe("needs");
 });

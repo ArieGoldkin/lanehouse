@@ -74,7 +74,6 @@ export function renderLane(input: { role: string; root: string; lead?: string; w
 // A turn with no STATUS line that failed or a restart cut (`cause`) says so instead.
 export function renderWake(input: { id: string; title: string; line: string; resultPath: string | null; last: boolean }
   | { id: string; title: string; cause: UnexpectedEnd; last: boolean }, stateDir: string) {
-  const plain = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
   const text = "cause" in input
     ? fill(CUT_WAKE_TEXT, { id: input.id, title: singleLine(input.title),
       cause: typeof input.cause === "string" ? CUT_CAUSE_TEXT[input.cause] : plain(input.cause.detail).replace(/\.$/u, ""),
@@ -84,6 +83,7 @@ export function renderWake(input: { id: string; title: string; line: string; res
   return input.last ? `${text}\n${fill(LAST_WAKE_TEXT, { lanehouse: shimWord(stateDir) })}` : text;
 }
 
+export const plain = (text: string) => text.replace(/(?:(?![\u200c\u200d])[\s\p{Cc}\p{Cf}])+/gu, " ").trim();
 export function projectName(root: string) { return singleLine(basename(root) || root); }
 
 function singleLine(text: string) { return text.replace(/"/gu, "").replace(/\s+/gu, " ").trim().slice(0, 120); }
@@ -153,7 +153,7 @@ export class RoleNotices {
 const CODEX_LANE_PROFILE = "codex-chat";
 
 // The server's own `lanehouse`, by path.
-function shimWord(stateDir: string) { return shellWord(join(stateDir, "bin", "lanehouse")); }
+export function shimWord(stateDir: string) { return shellWord(join(stateDir, "bin", "lanehouse")); }
 
 // A path as one shell word: as is when it is plain, else single-quoted.
 function shellWord(path: string) { return /^[\w./-]+$/u.test(path) ? path : `'${path.replace(/'/gu, `'\\''`)}'`; }

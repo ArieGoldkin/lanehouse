@@ -5,7 +5,7 @@ import type { ChatQuestionReply, ChatQuestionRequest } from "@lanehouse/contract
 
 // `agent` names who asks ("Claude asks", "Codex asks").
 const props = defineProps<{ request: ChatQuestionRequest; disabled: boolean; sending: boolean; recovered?: boolean; error?: string;
-  agent?: string }>();
+  agent?: string; leadPass?: { reason: string; suggestion: string } }>();
 const emit = defineEmits<{ answer: [reply: ChatQuestionReply] }>();
 const deck = ref<HTMLElement>();
 const heading = useId();
@@ -102,6 +102,10 @@ defineExpose({ focus, containsFocus, hasDraft });
         {{ index + 1 }} of {{ request.questions.length }}
       </span>
     </header>
+    <div v-if="leadPass" class="question-body">
+      <p>Passed by the lead. <span>{{ leadPass.reason }}</span></p>
+      <p>Suggested answer: <span>{{ leadPass.suggestion }}</span></p>
+    </div>
     <nav v-if="request.questions.length > 1" class="question-nav" aria-label="Questions">
       <button v-for="(state, position) in progress" :key="position" class="chats-ghost" type="button"
         :aria-current="index === position ? 'step' : undefined" :aria-label="`Question ${position + 1}, ${state}`"

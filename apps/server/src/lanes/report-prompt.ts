@@ -22,6 +22,8 @@ function digestId(time: string, text: string) {
 export function reportOf(entryId: string, text: string): ChatEntry["report"] {
   const id = chatPromptCommandId(entryId);
   if (id !== digestId(id.slice(0, 8) + id.slice(9, 13), text)) return;
+  const ask = /^Automatic question from Lanehouse about lane ([0-9a-f]{8}) "([^"\n]*)"\.[^\n]*\n[^\n]*\nLane question text begins\nq1 ([^\n]+)/u.exec(text);
+  if (ask) return { lane: ask[1]!, title: ask[2]!.slice(0, 120), word: "asks", line: ask[3]!.slice(0, 240).toWellFormed(), question: true };
   const [, lane, title, line] = /^Lane ([0-9a-f]{8}) "([^"]*)" ended its turn with: (.*)$/mu.exec(text) ?? [];
   const status = statusToken(line);
   return lane && status ? { lane, title: title!, word: status.word, line: status.rest.trim() } : undefined;

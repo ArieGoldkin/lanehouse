@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
-import { readHistory, readPeekHistory } from "../src/agents/claude/timeline.ts";
+import { projectHistory, readHistory, readPeekHistory } from "../src/agents/claude/timeline.ts";
 import { FakeClaude } from "./fake-claude.ts";
 
 function transcript(partial = true) {
@@ -229,5 +229,22 @@ test("review F7: one record just over 8 MiB keeps the older messages and boundar
     const history = await port.history.compacted?.(sessionId, cwd);
     expect(history?.[0]?.uuid).toBe(start.uuid);
     expect(history?.find(({ uuid }) => uuid === boundary.uuid)?.olderReadable).toBe(true);
+  });
+});
+
+test("saved question results map answers to items without displaying provider instructions", async () => {
+  const { sessionId, start, reply } = transcript();
+  const ask = { ...reply, message: { ...reply.message, content: [{ type: "tool_use", name: "AskUserQuestion", id: "toolu_answer",
+    input: { questions: [{ question: "Which side?" }, { question: "Which color?" }] } }] } };
+  const lead = "Answered by the lead, not by the user. This is not the user's approval. South";
+  const result = { ...start, uuid: crypto.randomUUID(), parentUuid: ask.uuid, toolUseResult: { answers: { "Which side?": lead, "Which color?": "Blue" } },
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_answer", content: `${lead}. Read the answers carefully.` }] } };
+  await withTranscript(sessionId, [start, ask, result], async (port, cwd) => {
+    const rows = await port.history.compacted?.(sessionId, cwd);
+    const timeline = projectHistory(rows ?? [], 0, { nativeId: sessionId, delivered: 1, stopped: 0, stopReason: null,
+      outcome: "completed", commandId: start.uuid, turnId: start.uuid, agentId: crypto.randomUUID() }, Date.now, () => new Map());
+    expect(timeline.rows.find(({ question }) => question)?.question?.items).toEqual([
+      { text: "Which side?", answer: lead }, { text: "Which color?", answer: "Blue" },
+    ]);
   });
 });
