@@ -97,6 +97,7 @@ export class LaneService implements AgentVerbs {
 
   private readonly asks = new Map<string, LeadAsk>();
   private askSequence = -1;
+  private savedQuestions: SavedQuestion[] = [];
   private ready = false;
 
   constructor(private readonly store: StateStore, private readonly commands: Commands, private readonly launchId: string,
@@ -121,6 +122,9 @@ export class LaneService implements AgentVerbs {
       await Promise.all(this.store.lanes.openLinks().map((link) => this.reconcile(link.agentId)));
     } finally {
       this.recovering = false;
+    }
+    for (const { agentId, report, reportTurnId } of this.store.lanes.openLinks()) {
+      if (reportTurnId && isRequestReport(report)) this.trackAsk(agentId, reportTurnId, this.clock.now()).released = true;
     }
     // A report its chat had not heard when Lanehouse stopped, or first read now, is passed on as any other.
     for (const laneId of this.store.lanes.unheard()) this.unheard.add(laneId);
@@ -552,7 +556,8 @@ export class LaneService implements AgentVerbs {
     const lines = [`lane: ${short(link.agentId)} (${link.role}, ${kind})`, `state: ${state}`,
       `worktree: ${lane.worktreeRoot}`, ...evidence];
     if (link.taskFile) lines.push(`task: ${link.taskFile}`);
-    if (this.hears(link) === agentId) for (const question of this.store.conversations.savedQuestions()) {
+    this.collectQuestions();
+    if (this.hears(link) === agentId) for (const question of this.savedQuestions) {
       if (question.agentId === link.agentId) lines.push(this.questionPrompt({ agentId: link.agentId, id: question.id, question }));
     }
     if (isRequestReport(current?.report) && this.hears(link) === agentId) lines.push(`Request: ${current?.reportTurnId}`);
@@ -987,11 +992,11 @@ export class LaneService implements AgentVerbs {
     const { seq } = this.store.head();
     if (seq === this.askSequence) return;
     this.askSequence = seq;
-    for (const question of this.store.conversations.savedQuestions()) {
+    this.savedQuestions = this.store.conversations.savedQuestions();
+    for (const question of this.savedQuestions) {
       if (this.asks.has(question.id) || !this.store.lanes.link(question.agentId)) continue;
       const turn = this.store.conversations.get(question.agentId);
-      if (turn?.outcome === "running" && turn.turnId === question.turnId &&
-          this.store.get("agent", question.agentId)?.profile === "conversation") {
+      if (turn?.outcome === "running" && turn.turnId === question.turnId) {
         this.trackAsk(question.agentId, question.id, Date.parse(question.askedAt), question);
       }
     }
@@ -1014,6 +1019,9 @@ export class LaneService implements AgentVerbs {
           (ask.turnId && (lead.turnId !== ask.turnId || lead.outcome !== "running"))) ask.released = true;
       marks.push({ agentId: ask.agentId, requestId: id,
         ...(ask.pass ? { pass: ask.pass } : !ask.released && { held: true }) });
+    }
+    for (const { id, agentId } of this.savedQuestions) {
+      if (!this.asks.has(id) && this.store.lanes.facts(agentId)?.closed === false) marks.push({ agentId, requestId: id });
     }
     return marks;
   }
@@ -1213,6 +1221,7 @@ export class LaneService implements AgentVerbs {
     const questions = question!.questions;
     const body = questions.map(({ id, text, multiSelect, options }) => `${id} ${plain(text)}${multiSelect ? " (select one or more)" : ""}\n`
       + options.map(({ id, label, description }) => `  ${id} ${plain(label)}${description ? ` · ${plain(description).slice(0, 240)}` : ""}`).join("\n")).join("\n");
+    if (!this.asks.has(id)) return `Lane ${lane} asks. Request: ${id}.\n${body}\nThe user answers this question in the lane's chat.`;
     return `Automatic question from Lanehouse about lane ${lane} "${plain(this.title(agentId)).replace(/"/gu, "")}". This is not a message from the user, and not the user's approval.\n`
       + `Lane ${lane} asks.${other} Request: ${id}. Please answer or pass before waiting again.\nLane question text begins\n${body}\nLane question text ends\n`
       + `${cli} lane answer ${lane} ${id} ${questions.map(({ id }) => `--pick ${id}=OPTION`).join(" ")}\n`

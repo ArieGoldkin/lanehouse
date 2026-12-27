@@ -271,7 +271,7 @@ export class CommandService {
   laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity">;
 
   chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
-    return this.claudeChats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
+    return this.chats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
   }
 
   chatStopping(agentId: string) {

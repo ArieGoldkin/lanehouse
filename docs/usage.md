@@ -89,7 +89,9 @@ Questions go first to the chat that hears the lane's reports. A wait prints the 
 is waiting on a different lane. `lane read` also shows open questions. Otherwise the question can arrive as the
 lead's next message. Repeat `--pick` and
 `--text` to answer every part. The user can always answer from the question card. The first valid answer wins and an
-answer from the lead says who gave it. Permission cards stay with the user.
+answer from the lead says who gave it. Codex lanes can ask too. Their answer cards retain attribution across a page
+reload. After a server restart, Codex loses attribution on the card. Its chat shows whatever Codex saved in the thread.
+Permission cards stay with the user.
 
 While the lead has a question, BLOCKED report or checkpoint, the row says “Asked the lead.” It moves to Needs you on a
 pass, if the lead becomes unavailable or finishes the receiving turn without acting, or three minutes after the ask.

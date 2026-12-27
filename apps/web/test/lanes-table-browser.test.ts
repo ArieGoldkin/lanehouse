@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
+import { command } from "../../server/test/wire-client.ts";
 import { pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -49,7 +50,11 @@ async function lane(caller: Chat, title: string, { reply, codex }: { reply?: str
   else if (!codex) {
     const query = await world.fake.liveQuery(before);
     query.init();
-    query.echo((await query.nextPrompt())!);
+    const prompt = (await query.nextPrompt())!;
+    query.echo(prompt);
+    const native = query.options.sessionId!;
+    world.fake.save(native, query.options.cwd!, [{ type: "user", uuid: prompt.uuid!, session_id: native,
+      message: prompt.message, parent_agent_id: null, parent_tool_use_id: null }]);
   }
   return { ...chat, id: row.id.slice(0, 8) };
 }
@@ -210,4 +215,118 @@ test("the lead's question preview folds command details and survives a page relo
   expect(await detail.isVisible()).toBe(false);
   await row.click();
   await detail.waitFor();
+}, 60_000);
+
+const alertsOn = (page: Page) => page.evaluate(() => (window as unknown as { alerts: string[] }).alerts);
+const workerLink = (page: Page, title: string) => sidebar(page).getByRole("link", { name: title, exact: true });
+
+test("a Codex question alerts only after its hold ends and keeps its live answer through reload", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  const page = await open(1440, true);
+  await lanehouse(lead, "start", "--role", "build", "--agent", "codex", "--here", "--name", "Colour lane", "--message", "ask me");
+  const child = (await lanes()).find(({ title }) => title === "Colour lane")!;
+  const row = workerLink(page, "Colour lane");
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  expect(await alertsOn(page)).toEqual([]);
+  await world.finishLaneWake(lead, "Favourite colour?");
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Answer needed"));
+  expect(await alertsOn(page)).toEqual(["Answer needed"]);
+  await row.press("Enter");
+  await page.locator(".question-deck").getByText("Favourite colour?", { exact: true }).waitFor();
+  const view = await world.wire((peer) => world.view(peer, { sessionId: child.sessionId, agentId: child.id }));
+  await lanehouse(lead, "answer", child.id.slice(0, 8), view.requests![0]!.id, "--pick", "q1=o2");
+  const attribution = page.locator(".question-record dd").filter({ hasText: /^Answered by the lead.*Blue$/u });
+  await attribution.waitFor();
+  await page.reload();
+  await attribution.waitFor();
+  await world.launch.stop();
+  await page.locator('[data-connection="reconnecting"]').waitFor();
+  await world.start();
+  await page.getByText(/chosen Favourite colour\?/u).waitFor();
+  await attribution.waitFor({ state: "detached" });
+}, 60_000);
+
+test("an unled lane alerts on a new question, and opening the page again is quiet", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const page = await open(1440, true);
+  await world.setLead(null, lead);
+  void query.ask([{ question: "Which menu?", options: [{ label: "Main" }] }]);
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Answer needed"));
+  expect(await alertsOn(page)).toEqual(["Answer needed"]);
+  await page.evaluate(() => localStorage.removeItem("lanehouse.chats.notification-claims"));
+  await page.reload();
+  await workerLink(page, "Menu question").getByText("Asks you a question", { exact: true }).waitFor();
+  // A real new alert serves as a barrier for the notification queue after reload.
+  void query.options.canUseTool!("Bash", { command: "printf sample" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_reload_permission", requestId: crypto.randomUUID(),
+  });
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Approval needed"));
+  expect(await alertsOn(page)).toEqual(["Approval needed"]);
+}, 60_000);
+
+test.each(["question", "BLOCKED", "CHECKPOINT"] as const)("a held %s alerts after server restart with the page open", async (kind) => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  const child = await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const page = await open(1440, true);
+  const row = workerLink(page, "Menu question");
+  const questions = [{ question: "Which menu?", options: [{ label: "Main" }] }];
+  if (kind === "question") void query.ask(questions);
+  else {
+    query.final("msg_report", { type: "text", text: `STATUS: ${kind} Need the owner` });
+    query.result();
+  }
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  expect(await alertsOn(page)).toEqual([]);
+  if (kind === "question") {
+    const { requests } = await world.wire((peer) => world.view(peer, { agentId: child.agentId, sessionId: child.sessionId }));
+    const native = query.options.sessionId!;
+    const saved = world.fake.sessions.get(native)!;
+    world.fake.save(native, query.options.cwd!, [...saved.messages, { type: "assistant", uuid: crypto.randomUUID(), session_id: native,
+      message: { content: [{ type: "tool_use", id: requests![0]!.entryId!.slice(5), name: "AskUserQuestion", input: { questions } }] },
+      parent_agent_id: null, parent_tool_use_id: null }]);
+  }
+  await world.launch.stop();
+  await world.start();
+  const alert = kind === "question" ? "Answer needed" : "Chat completed";
+  await page.waitForFunction((title) => (window as unknown as { alerts: string[] }).alerts.includes(title), alert);
+  expect(await alertsOn(page)).toEqual([alert]);
+  expect(await row.getByText("Asked the lead", { exact: true }).count()).toBe(0);
+}, 60_000);
+
+test("a working lane's prior reply stays quiet when it asks, and a new DONE report alerts", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  const child = await lane(lead, "Menu question", { reply: "The last reply." });
+  const target = { agentId: child.agentId, sessionId: child.sessionId };
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, target);
+    if (view.turn?.outcome !== "completed") await peer.find((frame): frame is typeof view => !(frame instanceof Uint8Array)
+      && frame.type === "chat.view" && frame.watchId === view.watchId && frame.turn?.outcome === "completed");
+    expect(await peer.command({ ...command("chat.send", { ...target, generation: view.generation, text: "Keep working", effort: "default", approvals: true }),
+      serverLaunchId })).toMatchObject({ status: "accepted" });
+  });
+  const query = world.queries.get(child.agentId)!;
+  query.echo((await query.nextPrompt())!);
+  const page = await open(1440, true);
+  const row = workerLink(page, "Menu question");
+  const decision = query.ask([{ question: "Which menu?", options: [{ label: "Main" }] }]);
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  const view = await world.wire((peer) => world.view(peer, target));
+  await lanehouse(lead, "answer", child.id, view.requests![0]!.id, "--pick", "q1=o1");
+  await decision;
+  query.final("msg_done", { type: "text", text: "STATUS: DONE Covered both menus" });
+  query.result();
+  await row.getByText("DONE Covered both menus", { exact: false }).waitFor();
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Chat completed"));
+  expect(await alertsOn(page)).toEqual(["Chat completed"]);
 }, 60_000);

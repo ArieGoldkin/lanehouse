@@ -83,7 +83,7 @@ export function renderWake(input: { id: string; title: string; line: string; res
   return input.last ? `${text}\n${fill(LAST_WAKE_TEXT, { lanehouse: shimWord(stateDir) })}` : text;
 }
 
-export const plain = (text: string) => text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
+export const plain = (text: string) => text.replace(/(?:(?![\u200c\u200d])[\s\p{Cc}\p{Cf}])+/gu, " ").trim();
 export function projectName(root: string) { return singleLine(basename(root) || root); }
 
 function singleLine(text: string) { return text.replace(/"/gu, "").replace(/\s+/gu, " ").trim().slice(0, 120); }
