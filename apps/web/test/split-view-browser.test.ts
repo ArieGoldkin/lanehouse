@@ -107,7 +107,7 @@ async function closeFromRow(page: Page, title: string) {
   await chooseRowAction(page, title, "Close…");
 }
 
-test("switching a chat or split pane saves speech to its original draft", async () => {
+test.each(["while speaking", "after Enter"])("switching a pane %s saves the last words to its original draft", async (when) => {
   await withSplitBrowser(async (page, _, dir) => {
     await createChat(page, dir, "Other draft");
     await createChat(page, dir, "Spoken draft");
@@ -115,10 +115,15 @@ test("switching a chat or split pane saves speech to its original draft", async 
       class Recognition {
         static available = async () => "available";
         processLocally = false;
+        onend?: () => void;
         onresult?: (result: { results: { 0: { transcript: string } }[] }) => void;
         start() { this.onresult?.({ results: [{ 0: { transcript: "kept speech" } }] }); }
-        stop() {}
-        abort() {}
+        finish = () => {
+          this.onresult?.({ results: [{ 0: { transcript: "kept speech and the end" } }] });
+          this.onend?.();
+        };
+        stop() { document.addEventListener("test-finish", this.finish, { once: true }); }
+        abort() { document.removeEventListener("test-finish", this.finish); }
       }
       Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
     });
@@ -138,9 +143,15 @@ test("switching a chat or split pane saves speech to its original draft", async 
     await leftEditor.click();
     await leftEditor.press("Control+Meta+m");
     await left.getByText("kept speech", { exact: true }).waitFor();
+    if (when === "after Enter") {
+      await leftEditor.press("Enter");
+      await left.getByText("Finishing dictation…", { exact: true }).waitFor();
+    }
     await rightEditor.click();
+    await page.evaluate(() => document.dispatchEvent(new Event("test-finish")));
     expect(await rightEditor.inputValue()).toBe("");
-    expect(await leftEditor.inputValue()).toBe("kept speech kept speech");
+    expect(await leftEditor.inputValue()).toBe("kept speech kept speech and the end");
+    expect(await left.locator(".queue-item, .conversation-entry[data-role=user]").count()).toBe(0);
   });
 }, 60_000);
 

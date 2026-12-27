@@ -169,8 +169,10 @@ test("the round button finishes empty dictation safely and queues heard words on
     await round.and(page.locator(":enabled:not([aria-disabled])")).focus();
     await page.keyboard.down("Enter");
     await page.getByText("Finishing dictation…", { exact: true }).waitFor();
+    expect(await editor.evaluate((element) => element === document.activeElement)).toBe(true);
     await voiceEvent(page, "test-end");
     await mic.waitFor();
+    expect(await editor.evaluate((element) => element === document.activeElement)).toBe(true);
     await stop.waitFor();
     await stop.focus();
     await page.keyboard.down("Enter");
@@ -200,6 +202,62 @@ test("the round button finishes empty dictation safely and queues heard words on
     expect(query.interrupts).toBe(1);
     await voiceEvent(page, "test-end");
     expect(await editor.inputValue()).toBe("words during Stop");
+  });
+}, 60_000);
+
+test("native Enter finishes dictation without deciding a network approval that arrives during it", async () => {
+  await withChat(async (page, fake) => {
+    const query = await longTurn(page, fake);
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.press("Control+Meta+m");
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "words during approval");
+    const useTool = query.options.canUseTool!;
+    const input = { host: "example.invalid", port: 443 };
+    const toolUseID = crypto.randomUUID();
+    query.final("network-request", { type: "tool_use", id: toolUseID, name: "SandboxNetworkAccess", input });
+    let decision: string | null | undefined;
+    const approval = useTool("SandboxNetworkAccess", input, {
+      toolUseID, requestId: crypto.randomUUID(), defaultToNo: true, signal: new AbortController().signal,
+    } as Parameters<typeof useTool>[2]).then((result) => { decision = result?.behavior ?? null; });
+    const deny = page.locator(".approval-card").getByRole("button", { name: "Deny", exact: true });
+    await deny.waitFor();
+    await page.keyboard.press("Enter");
+    await page.getByText("Finishing dictation…", { exact: true }).waitFor();
+    await voiceEvent(page, "test-end");
+    await page.locator(".queue-item").getByText("words during approval").waitFor();
+    expect(await editor.evaluate((element) => element === document.activeElement)).toBe(true);
+    expect(await deny.isVisible()).toBe(true);
+    expect(decision).toBeUndefined();
+    await deny.click();
+    await approval;
+    expect(decision).toBe("deny");
+  });
+}, 60_000);
+
+test("native Enter during the stop for a new question leaves the question unanswered", async () => {
+  await withChat(async (page, fake) => {
+    const query = await longTurn(page, fake);
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.press("Control+Meta+m");
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "words before a question");
+    let answered = false;
+    void query.ask([{ question: "Which color?", header: "Color", multiSelect: false,
+      options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cool" }] }])
+      .then(() => { answered = true; });
+    const deck = page.locator(".question-deck");
+    await deck.getByRole("heading", { name: "Which color?" }).waitFor();
+    await page.keyboard.press("Enter");
+    await page.getByText("Finishing dictation…", { exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "words before a question and the ending");
+    await voiceEvent(page, "test-end");
+    expect(await editor.inputValue()).toBe("words before a question and the ending");
+    expect(await editor.evaluate((element) => element === document.activeElement)).toBe(true);
+    expect(await deck.isVisible()).toBe(true);
+    expect(answered).toBe(false);
   });
 }, 60_000);
 

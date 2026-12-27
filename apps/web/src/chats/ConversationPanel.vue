@@ -166,6 +166,7 @@ function decide(...decision: Parameters<typeof decideApproval>) {
 watch(() => pendingApproval.value?.key, (key) => {
   const hadFocus = approvalCard.value?.containsFocus() || decidedHere;
   decidedHere = false;
+  if (key && voice.active.value) return;
   void nextTick(() => {
     if (key) focusApproval();
     else if (hadFocus && idleRoomFocus() && !focusQuestion()) {
@@ -174,7 +175,8 @@ watch(() => pendingApproval.value?.key, (key) => {
       else focusComposer();
     }
   });
-}, { immediate: true });
+});
+onMounted(() => { if (pendingApproval.value) focusApproval(); });
 
 // By chat, request and revision, not generation: a question that survives a generation change keeps its deck and
 // the answer typed into it. The answer itself carries the generation current when it is sent.
@@ -370,6 +372,11 @@ function pressComposer() {
 const { held: enterHeld, hold: holdEnter } = useHold();
 // The small Stop is held when the reply it would stop is another one than a moment ago.
 const { held: stopHeld, hold: holdStop } = useHold();
+const HELD_ENTER_MESSAGE = "Your draft was kept. Press Enter again in a moment or click Send.";
+const OFFLINE_MESSAGE = "Waiting for the server…";
+watch(() => props.live, (live) => {
+  if (live && composerFeedback.value === OFFLINE_MESSAGE) composerFeedback.value = "";
+});
 let stoppedTurn: string | undefined;
 watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
@@ -377,7 +384,13 @@ watch(runningTurn, (turn, before) => {
 }, { flush: "sync" });
 function enter(dictated = false) {
   if (voice.active.value) {
-    if (voice.status.value === "stopping" || props.draft.composing || enterHeld.value) return;
+    if (props.draft.composing) return;
+    if (enterHeld.value) {
+      composerFeedback.value = HELD_ENTER_MESSAGE;
+      return;
+    }
+    if (voice.status.value === "stopping") return;
+    focusComposer();
     sendAfterDictation = true;
     if (voice.status.value === "checking") voice.close();
     else void voice.activate();
@@ -387,12 +400,12 @@ function enter(dictated = false) {
     if (chatStarting.value && props.draft.text.trim()) earlyEnter.value = true;
     else if (dictated && props.draft.text.trim() && !(running.value ? canQueue.value : canSend.value)) {
       if (props.live && running.value && queueFull.value) queueError.value = queueRefusal.value.CAPACITY!;
-      else composerFeedback.value = !props.live ? "Waiting for the server…"
+      else composerFeedback.value = !props.live ? OFFLINE_MESSAGE
         : props.draft.text.length > MAX_DRAFT ? "Shorten your draft to 16,000 characters before sending."
         : "Your draft was kept. Try again when this chat can take a message.";
     }
     else submit();
-  } else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
+  } else if (props.draft.text.trim()) composerFeedback.value = HELD_ENTER_MESSAGE;
 }
 // The button that has the focus can go away or stop working when a reply ends: the box takes the focus.
 watch(composerMode, () => {
@@ -438,8 +451,12 @@ watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft]
   const sameComposer = !blocked && focused !== false && draft === voiceDraft;
   if (active && sameComposer) return;
   const shouldSend = sendAfterDictation && sameComposer && voice.status.value === "idle";
+  if (sendAfterDictation && pendingQuestion.value && focused !== false && draft === voiceDraft) {
+    composerFeedback.value = "A question is waiting. Your draft was kept.";
+  }
   sendAfterDictation = false;
-  if (active) voice.close();
+  if (active && (voice.status.value === "checking" || draft !== voiceDraft)) voice.close();
+  else if (active) void voice.activate();
   else if (shouldSend) enter(true);
 });
 onMounted(() => window.addEventListener("keydown", voiceKey));
@@ -833,6 +850,7 @@ async function queueDraft(staleSend = false) {
     return;
   }
   draft.queueing = { text };
+  composerFeedback.value = "";
   queueError.value = "";
   const { sessionId, agentId, generation } = current;
   // The hint shown when this message was queued; a newer one stays.
@@ -1067,7 +1085,7 @@ function focusComposer() {
 }
 function focusQuestion() {
   if (!questionDeck.value) return false;
-  questionDeck.value.focus();
+  if (!voice.active.value) questionDeck.value.focus();
   return true;
 }
 function idleRoomFocus() {
@@ -1078,6 +1096,7 @@ function idleRoomFocus() {
 }
 function focusApproval() {
   if (!approvalCard.value) return false;
+  if (voice.active.value) return true;
   const focusDenyAfterSend = pendingApproval.value?.request.defaultToNo && props.paneFocused !== false &&
     !props.draft.composing && !trigger.value && editor.value?.ownerDocument.activeElement === editor.value;
   if (!props.readOnly && (idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
@@ -1367,7 +1386,7 @@ const commandStatus = computed(() => {
         <span v-if="answerFeedback && !activityShowsAnswerSend" class="composer-message" role="status" :data-feedback="answerFeedback">
           {{ answerDelivery.rejectionDetail || (answerDelivery.rejection ? rejectedSend[answerDelivery.rejection] : feedback[answerFeedback]) }}
         </span>
-        <span v-if="interruptPending || turnInterrupt === 'stopping'" class="composer-message" role="status">Stopping…</span>
+        <span v-if="(interruptPending || turnInterrupt === 'stopping') && composerFeedback !== HELD_ENTER_MESSAGE" class="composer-message" role="status">Stopping…</span>
         <span v-else-if="settingsError" class="composer-message" role="status" data-feedback="failed">{{ settingsError }}</span>
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
