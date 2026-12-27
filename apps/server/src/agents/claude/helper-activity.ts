@@ -148,6 +148,10 @@ export class HelperActivity {
     if (listed || !same || background && !task.background) {
       prior?.cancelMissing?.();
       task.cancelMissing = undefined;
+      if (task.absent && !task.ended && task.finished !== undefined) {
+        task.finished = undefined;
+        task.version++;
+      }
       task.absent = false;
     }
     task.run = run ?? task.run;

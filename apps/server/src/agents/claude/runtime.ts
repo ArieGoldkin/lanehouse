@@ -29,7 +29,7 @@ import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
 import { BACKGROUND_WAKE_GRACE_MS, HelperActivity, helperRow, type Task } from "./helper-activity.ts";
-import { helperExcerpt, helperSteps } from "./helper-details.ts";
+import { helperExcerpt, helperSteps, readHelperProvider } from "./helper-details.ts";
 import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHelperReport, readHistory, readPeekHistory, readSavedHelper, readStepResult, record, stepText, textContent, Timeline } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
@@ -1901,13 +1901,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     } : undefined;
   }
 
-  helperDetails(target: Target & { watchId: string }, id?: string, version?: number, stop?: boolean, saved?: boolean) {
-    const deadline = Promise.withResolvers<undefined>();
-    const cancel = this.clock.after(10_000, () => deadline.resolve(undefined));
-    return Promise.race([this.readHelperDetails(target, id, version, stop, saved), deadline.promise]).finally(cancel);
-  }
-
-  private async readHelperDetails(target: Target & { watchId: string }, id?: string, version?: number, stop?: boolean, saved?: boolean) {
+  async helperDetails(target: Target & { watchId: string }, id?: string, version?: number, stop?: boolean, saved?: boolean) {
     const space = this.workspace(target);
     const room = space && this.rooms.get(target.agentId) as Room | undefined;
     if (!room?.watchIds?.has(target.watchId) || !space || this.closed) return;
@@ -1928,7 +1922,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if ((task.kind !== "command" || task.finished !== undefined) && version === task.version) return { ...response, detail };
       if (task.kind === "command") {
         const tool = room.timeline.rows.find(({ id }) => id === `tool:${task.tool}`)?.tool;
-        const live = runtime?.helpers.owns(task) ? await runtime.handle?.taskOutput?.(task.id).catch(() => undefined) : undefined;
+        const live = runtime?.helpers.owns(task) ? await readHelperProvider(this.clock, () => runtime.handle?.taskOutput?.(task.id)) : undefined;
         const text = stepText(live?.output ?? "").toWellFormed();
         const cut = "… (earlier output cut)\n";
         const output = text && (live?.truncated || text.length > 8192
@@ -1936,7 +1930,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         return { ...response, detail: { ...detail, prompt: helperExcerpt(tool?.command), output } };
       }
       const full = { ...detail, prompt: helperExcerpt(task.prompt), result: helperExcerpt(task.result) };
-      await helperSteps(this.port, task.nativeId, task.id, space.cwd, full);
+      await helperSteps(this.clock, this.port, task.nativeId, task.id, space.cwd, full);
       return { ...response, detail: full };
     }
     if (stop || !id || !saved || version === 0) return response;
@@ -1945,12 +1939,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const binding = ordinal === room.binding.ordinal ? room.binding : this.store.conversations.segment(target.agentId, ordinal);
     if (!binding) return response;
     const helper = room.binding.ordinal === ordinal && room.timeline.savedHelpers.get(entry[2]!) ||
-      await readSavedHelper(this.port, binding, space.cwd, entry[2]!);
+      await readHelperProvider(this.clock, () => readSavedHelper(this.port, binding, space.cwd, entry[2]!));
     if (!helper) return response;
     const detail: NonNullable<ChatHelpers["detail"]> = { id, name: helper.name, kind: "helper", version: 0,
       state: helper.outcome === "failed" ? "Failed" : helper.outcome === "stopped" ? "Stopped" : "Finished",
       prompt: helperExcerpt(helper.prompt), result: helperExcerpt(helper.result), resumed: helper.resumed || undefined };
-    await helperSteps(this.port, binding.nativeId, helper.id, space.cwd, detail);
+    await helperSteps(this.clock, this.port, binding.nativeId, helper.id, space.cwd, detail);
     return { ...response, detail };
   }
 

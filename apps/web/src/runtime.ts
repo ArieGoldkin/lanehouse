@@ -446,7 +446,8 @@ export class ClientRuntime {
         resolve(result);
         queueMicrotask(() => this.resumeChatPreview());
       };
-      const cancel = this.schedule(finish, 10_000);
+      // A saved result can need both a history lookup and a steps read at ten seconds each.
+      const cancel = this.schedule(finish, 22_000);
       this.helperRead = { requestId, finish };
       this.send({ type: "chat.helpers", watchId, requestId, id, version, stop });
     });

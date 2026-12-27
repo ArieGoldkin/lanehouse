@@ -130,6 +130,15 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     const changesButton = page.getByRole("button", { name: "Changes", exact: true });
     const changes = page.getByRole("complementary", { name: "Changes", exact: true });
     const panel = page.getByRole("complementary", { name: "Helper details" });
+    const resultCard = page.getByRole("button", { name: /^Count the trees · Finished/u });
+    const resultHeading = panel.getByRole("heading", { name: "Count the trees" });
+    await resultCard.click();
+    await resultHeading.waitFor();
+    await panel.getByRole("button", { name: /^Check the shed/u }).click();
+    await panel.getByRole("heading", { name: "Check the shed" }).waitFor();
+    await resultCard.click();
+    await resultHeading.waitFor();
+    await panel.getByRole("button", { name: "Close helper details" }).click();
     await changesButton.click();
     await changes.waitFor();
     const changesBox = (await changes.boundingBox())!;
@@ -204,6 +213,40 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     await world.tearDown();
   }
 }, 90_000);
+
+test("Chat details opens from Helper Details without toggling off the docked card", async () => {
+  const world = new LaneWorld();
+  const browser = await launchHeadlessBrowser();
+  try {
+    if (!browser) throw new Error("An installed headless browser is required.");
+    world.webRoot = web;
+    await world.setUp();
+    const chat = await world.openChat("Wide garden check");
+    const query = await world.say(chat, "Check the shed");
+    query.emit({ type: "system", subtype: "task_started", task_id: "shed", task_type: "local_agent", description: "Shed", is_backgrounded: true });
+    const page = await browser.newPage({ viewport: { width: 1920, height: 900 } });
+    page.setDefaultTimeout(5000);
+    await page.goto(await pairingLink(world.dir));
+    await sidebar(page).getByRole("link", { name: "Wide garden check", exact: true }).click();
+    const card = page.getByRole("complementary", { name: "Chat details", exact: true });
+    const panel = page.getByRole("complementary", { name: "Helper details" });
+    const chatDetails = page.getByRole("button", { name: "Chat details", exact: true });
+    const preference = () => page.evaluate(() => localStorage.getItem("lanehouse.chats.chat-details"));
+    await card.waitFor();
+    const original = await preference();
+    await page.getByRole("button", { name: "Details", exact: true }).click();
+    await panel.getByRole("heading", { name: "Shed" }).waitFor();
+    await card.waitFor({ state: "hidden" });
+    await chatDetails.click();
+    await panel.waitFor({ state: "hidden" });
+    expect(await preference()).toBe(original);
+    await card.waitFor();
+    expect(await chatDetails.getAttribute("aria-pressed")).toBe("true");
+  } finally {
+    await browser?.close();
+    await world.tearDown();
+  }
+}, 35_000);
 
 test("selection reads immediately, and Escape closes outside the pane without stealing the composer's keys", async () => {
   const world = new LaneWorld();

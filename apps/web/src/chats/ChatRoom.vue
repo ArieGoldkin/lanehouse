@@ -136,7 +136,14 @@ watch([header, () => props.split, () => props.visible], ([element], _, cleanup) 
 watch([() => props.chat?.id, () => props.phone, detailsAvailable, detailsBeside], () => { detailsOverlay.value = false; });
 
 function toggleDetails() {
-  if (props.helperOpen) { emit("helpers"); void nextTick(toggleDetails); return; }
+  if (props.helperOpen) {
+    emit("helpers");
+    void nextTick(() => {
+      roomWidth.value = header.value?.clientWidth ?? roomWidth.value;
+      if (!detailsShown.value) toggleDetails();
+    });
+    return;
+  }
   if (!showChatBody.value && leadRoom.value) {
     showLeadConversation();
     if (detailsBeside.value) {

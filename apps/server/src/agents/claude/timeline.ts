@@ -299,7 +299,7 @@ export class Timeline {
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
-  readonly savedHelpers = new Map<string, { id?: string; name: string; outcome: string; prompt?: string; result?: string; elapsed?: number; resumed?: boolean }>();
+  readonly savedHelpers = new Map<string, { id?: string; name: string; outcome: string; prompt?: string; result?: string; resumed?: boolean }>();
   peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
   truncated = false;
   hasEarlierRows = false;
@@ -513,8 +513,7 @@ export class Timeline {
         const name = helperText(prior.tool.inputSummary) ?? "Helper";
         const key = `helper:${block.tool_use_id}`;
         this.savedHelpers.set(key, { id: label(detail.agentId), name, outcome: failed ? "failed" : "completed",
-          prompt: typeof detail.prompt === "string" ? detail.prompt : undefined, result: textContent(detail.content),
-          elapsed: typeof detail.totalDurationMs === "number" ? detail.totalDurationMs : undefined });
+          prompt: typeof detail.prompt === "string" ? detail.prompt : undefined, result: textContent(detail.content) });
         this.helperNotice(key, helperResult(name, failed ? "failed" : "completed",
           helperText(textContent(detail.content))), prior.turnId, providerTimestamp(frame.timestamp));
       }
@@ -1033,9 +1032,8 @@ function savedHelper(text: string, handbacks: Map<string, string>) {
   const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
   const outcome = summary[2]!.toLowerCase();
   const shown = helperResult(name, outcome, helperText(report || result));
-  const duration = Number(/<duration_ms>(\d+)<\/duration_ms>/u.exec(text)?.[1]);
   return { id: id || undefined, name, outcome, result: helperResult(name, outcome, (report || result)?.trim()) !== helperResult(name, outcome) ? report || result : undefined,
-    elapsed: Number.isSafeInteger(duration) ? duration : undefined, text: shown, resumed: false };
+    text: shown, resumed: false };
 }
 
 function wakeOrigin(item: SessionMessage) {

@@ -86,9 +86,11 @@ test("a saved foreground helper has the same details identity when opened after 
     port.history.compacted = async (id) => installed.history.compacted?.(id, cwd) as ReturnType<typeof port.history.compacted>;
     const binding = { agentId: crypto.randomUUID(), nativeId: sessionId, commandId: null, turnId: null,
       outcome: "completed" as const, delivered: 1, stopped: 0, stopReason: null };
-    expect(await readSavedHelper(port, binding, cwd, "helper:toolu_shelf")).toMatchObject({
-      id: "a123abc", prompt: "Check all the shelves", elapsed: 1200, result: "Checked shelves",
+    const saved = await readSavedHelper(port, binding, cwd, "helper:toolu_shelf");
+    expect(saved).toMatchObject({
+      id: "a123abc", prompt: "Check all the shelves", result: "Checked shelves",
     });
+    expect(saved).not.toHaveProperty("elapsed");
   });
 });
 

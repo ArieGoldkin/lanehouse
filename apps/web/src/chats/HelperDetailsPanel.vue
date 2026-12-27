@@ -3,13 +3,13 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { Check, CircleStop, LoaderCircle, Wrench, X } from "lucide-vue-next";
 import type { ChatHelpers } from "@lanehouse/contracts";
 
-const props = defineProps<{ entryId?: string; read: (id?: string, version?: number, stop?: boolean) => Promise<ChatHelpers | undefined> }>();
+const props = defineProps<{ selection: { entryId?: string }; read: (id?: string, version?: number, stop?: boolean) => Promise<ChatHelpers | undefined> }>();
 const emit = defineEmits<{ close: [] }>();
 const pane = ref<HTMLElement>();
 const close = ref<HTMLButtonElement>();
 const rows = ref<ChatHelpers["rows"]>([]);
 const detail = ref<ChatHelpers["detail"]>();
-const selected = ref(props.entryId);
+const selected = ref(props.selection.entryId);
 const more = ref(false);
 const error = ref("");
 const busy = ref(false);
@@ -67,7 +67,7 @@ function select(id?: string) {
   readAt = -Infinity;
   void refresh();
 }
-watch(() => props.entryId, select);
+watch(() => props.selection, ({ entryId }) => select(entryId));
 onMounted(() => { close.value?.focus(); void refresh(); timer = setInterval(() => void refresh(), 3100); });
 onUnmounted(() => { closed = true; clearInterval(timer); });
 </script>
