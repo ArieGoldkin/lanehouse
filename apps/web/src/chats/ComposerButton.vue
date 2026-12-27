@@ -22,12 +22,12 @@ import { computed, watch } from "vue";
 import { ArrowUp, ArrowUpFromLine, Square } from "lucide-vue-next";
 
 // The composer's one button. It keeps its place, and what it does follows the chat. `turn`: the running reply it stops.
-const props = defineProps<{ mode: ComposerMode; turn?: string; disabled: boolean }>();
+const props = defineProps<{ mode: ComposerMode; turn?: string; disabled: boolean; dictating?: boolean }>();
 const emit = defineEmits<{ press: []; heldSend: [] }>();
 const NAMES: Record<ComposerMode, string> = {
   empty: "Send, nothing written yet", send: "Send", stop: "Stop", queue: "Queue message", stopping: "Stopping", force: "Stop chat",
 };
-const name = computed(() => NAMES[props.mode]);
+const name = computed(() => props.dictating ? `Finish dictation and ${props.mode === "queue" ? "queue" : "send"}` : NAMES[props.mode]);
 const icon = computed(() => props.mode === "queue" ? "queue" : props.mode === "empty" || props.mode === "send" ? "send" : "stop");
 
 // A press aimed at the state before must not do what the new one does. An empty box did nothing, so Send starts at once.
@@ -39,6 +39,7 @@ watch([() => props.mode, () => props.turn], ([mode, turn], [before, previous]) =
 
 let start: { mode: ComposerMode; turn?: string; keyboard: boolean } | undefined;
 function startPress(event: Event) {
+  if (event instanceof KeyboardEvent && event.repeat) return event.preventDefault();
   start = { mode: props.mode, turn: props.turn, keyboard: event.type === "keydown" };
 }
 function cancelPress() { start = undefined; }

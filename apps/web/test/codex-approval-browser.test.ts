@@ -86,6 +86,23 @@ test("the page reviews the folder, extra grants and program input before it send
     const card = page.locator(".approval-card");
     await card.getByRole("heading", { name: "Approve Shell" }).waitFor();
     expect(sends).toEqual([true]);
+    await page.evaluate(() => {
+      class Recognition {
+        static available = async () => "available";
+        processLocally = false;
+        onend?: () => void;
+        onresult?: (result: { results: { 0: { transcript: string } }[] }) => void;
+        start() { this.onresult?.({ results: [{ 0: { transcript: "follow-up draft" } }] }); }
+        stop() { this.onend?.(); }
+        abort() {}
+      }
+      Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+    });
+    await editor.press("Control+Meta+m");
+    await page.getByText("follow-up draft", { exact: true }).waitFor();
+    await editor.press("Control+Meta+m");
+    expect(await editor.inputValue()).toBe("follow-up draft");
+    expect(sends).toEqual([true]);
     expect(await card.getByLabel("Command", { exact: true }).textContent()).toBe("printf sample\n");
     for (const line of ["Working folder", "/sample/work", "Extra permissions", "and everything in it", "/sample/out",
       "Network access", "The reason is longer than shown.", "New request fields", '{"flag":true}']) {

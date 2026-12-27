@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { effectScope } from "vue";
 import { useDictation, type LocalRecognitionOptions, type RecognitionResult } from "../src/chats/dictation.ts";
 
@@ -26,6 +26,93 @@ class FakeRecognition {
   stop() { this.onend?.(); }
   abort() { this.aborted = true; this.onend?.(); }
 }
+
+function heard(recognizer: FakeRecognition, transcript: string) {
+  recognizer.onresult?.({ results: [{ isFinal: false, 0: { transcript } }] });
+}
+
+test("recognition errors and disposal each keep heard words once, followed by no late words", async () => {
+  const scope = effectScope();
+  const inputs: string[] = [];
+  const voice = scope.run(() => useDictation((text) => inputs.push(text), () => FakeRecognition))!;
+  try {
+    await voice.activate();
+    const failed = FakeRecognition.last!;
+    heard(failed, "keep after error");
+    failed.onerror?.({ error: "no-speech" });
+    failed.onend?.();
+    expect(voice.status.value).toBe("retry");
+    await voice.activate();
+    const disposed = FakeRecognition.last!;
+    heard(disposed, "keep on disposal");
+    scope.stop();
+    heard(disposed, "too late");
+    disposed.onend?.();
+    expect(disposed.aborted).toBe(true);
+    expect(inputs).toEqual(["keep after error", "keep on disposal"]);
+  } finally {
+    scope.stop();
+  }
+});
+
+test("explicit finish waits three seconds, keeps the latest words and aborts a stuck recognizer", async () => {
+  class SlowRecognition extends FakeRecognition {
+    override stop() {}
+  }
+  const timer = spyOn(globalThis, "setTimeout");
+  const scope = effectScope();
+  const inputs: string[] = [];
+  const voice = scope.run(() => useDictation((text) => inputs.push(text), () => SlowRecognition))!;
+  try {
+    await voice.activate();
+    const recognizer = FakeRecognition.last!;
+    heard(recognizer, "first words");
+    await voice.activate();
+    heard(recognizer, "first words and last");
+    recognizer.onresult?.({ results: [] });
+    expect(inputs).toEqual([]);
+    const fallback = timer.mock.calls.find(([, delay]) => delay === 3_000);
+    expect(fallback).toBeDefined();
+    fallback![0]();
+    expect(voice.status.value).toBe("idle");
+    expect(recognizer.aborted).toBe(true);
+    heard(recognizer, "too late");
+    recognizer.onend?.();
+    expect(inputs).toEqual(["first words and last"]);
+  } finally {
+    scope.stop();
+    timer.mockRestore();
+  }
+});
+
+test("a natural end keeps the new session's words even if the previous stop timer fires", async () => {
+  class SlowRecognition extends FakeRecognition {
+    override stop() {}
+  }
+  const timer = spyOn(globalThis, "setTimeout");
+  const scope = effectScope();
+  const inputs: string[] = [];
+  const voice = scope.run(() => useDictation((text) => inputs.push(text), () => SlowRecognition))!;
+  try {
+    await voice.activate();
+    const first = FakeRecognition.last!;
+    heard(first, "first session");
+    await voice.activate();
+    const fallback = timer.mock.calls.find(([, delay]) => delay === 3_000);
+    expect(fallback).toBeDefined();
+    first.onend?.();
+    await voice.activate();
+    const second = FakeRecognition.last!;
+    heard(second, "natural end");
+    fallback![0]();
+    expect(voice.active.value).toBe(true);
+    second.onend?.();
+    expect(inputs).toEqual(["first session", "natural end"]);
+  } finally {
+    scope.stop();
+    timer.mockRestore();
+  }
+});
 
 test("local dictation reports unsupported recognition and microphone denial", async () => {
   const scope = effectScope();

@@ -107,6 +107,54 @@ async function closeFromRow(page: Page, title: string) {
   await chooseRowAction(page, title, "Close…");
 }
 
+test.each(["while speaking", "after Enter"])("switching a pane %s saves the last words to its original draft", async (when) => {
+  await withSplitBrowser(async (page, _, dir) => {
+    await createChat(page, dir, "Other draft");
+    await createChat(page, dir, "Spoken draft");
+    await page.evaluate(() => {
+      class Recognition {
+        static available = async () => "available";
+        processLocally = false;
+        onend?: () => void;
+        onresult?: (result: { results: { 0: { transcript: string } }[] }) => void;
+        start() { this.onresult?.({ results: [{ 0: { transcript: "kept speech" } }] }); }
+        finish = () => {
+          this.onresult?.({ results: [{ 0: { transcript: "kept speech and the end" } }] });
+          this.onend?.();
+        };
+        stop() { document.addEventListener("test-finish", this.finish, { once: true }); }
+        abort() { document.removeEventListener("test-finish", this.finish); }
+      }
+      Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+    });
+    const message = page.getByRole("textbox", { name: "Message", exact: true });
+    await page.getByRole("button", { name: "Dictate", exact: true }).click();
+    await page.getByText("kept speech", { exact: true }).waitFor();
+    await sidebar(page).getByText("Other draft", { exact: true }).click();
+    expect(await message.inputValue()).toBe("");
+    await sidebar(page).getByText("Spoken draft", { exact: true }).click();
+    expect(await message.inputValue()).toBe("kept speech");
+
+    const split = await openBeside(page, "Other draft");
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation');
+    const leftEditor = left.getByRole("textbox", { name: "Message", exact: true });
+    const rightEditor = right.getByRole("textbox", { name: "Message", exact: true });
+    await leftEditor.click();
+    await leftEditor.press("Control+Meta+m");
+    await left.getByText("kept speech", { exact: true }).waitFor();
+    if (when === "after Enter") {
+      await leftEditor.press("Enter");
+      await left.getByText("Finishing dictation…", { exact: true }).waitFor();
+    }
+    await rightEditor.click();
+    await page.evaluate(() => document.dispatchEvent(new Event("test-finish")));
+    expect(await rightEditor.inputValue()).toBe("");
+    expect(await leftEditor.inputValue()).toBe("kept speech kept speech and the end");
+    expect(await left.locator(".queue-item, .conversation-entry[data-role=user]").count()).toBe(0);
+  });
+}, 60_000);
+
 test("real first presses activate controls in the unfocused header", async () => {
   await withSplitBrowser(async (page, _, dir) => {
     await createChat(page, dir, "Beside chat");
