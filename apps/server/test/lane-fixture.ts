@@ -134,12 +134,12 @@ export class LaneWorld {
     return query!;
   }
 
-  async finishLaneWake(chat: Chat, text: string) {
-    const query = this.queries.get(chat.agentId)!;
+  async finishLaneWake({ agentId, sessionId }: Chat, text: string) {
+    const query = this.queries.get(agentId)!;
     const prompt = (await query.nextPrompt())!;
     expect(JSON.stringify(prompt.message.content)).toContain(text);
     await this.wire(async (peer) => {
-      const { turn } = await this.view(peer, chat);
+      const { turn } = await this.view(peer, { agentId, sessionId });
       expect(turn?.outcome).toBe("running");
       query.echo(prompt);
       query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: "I saw the lane's update." });
