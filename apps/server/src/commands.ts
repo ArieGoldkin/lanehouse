@@ -792,7 +792,9 @@ export class CommandService {
       return { worktree, root: workspace.projectRoot, turn: facts.turnId };
     };
     return this.merges.run(frame, { session, gone, lane, stopping: this.mergeStop.signal, refresh: () => this.requests.refresh(laneId) },
-      this.store.directory, this.options.requestEnvironment ?? this.options.pushEnvironment ?? process.env);
+      this.store.directory, this.options.requestEnvironment ?? this.options.pushEnvironment ?? process.env)
+      .catch(() => frame.action === "preview" ? { state: "refused", detail: "Could not safely verify the request or its Git login." } as const
+        : { state: "unknown" } as const);
   }
 
   async worktreePush(frame: PushRequest, session: string, gone: AbortSignal, waiting: () => void): Promise<PushResponse> {

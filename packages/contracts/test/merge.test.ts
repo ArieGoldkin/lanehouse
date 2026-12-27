@@ -26,4 +26,17 @@ test("merge results exclude credentials and require a valid merge commit for suc
   expect(safeParse(ServerMessageSchema, { ...response, result: { state: "merged", commit: shown.commit } }).success).toBe(true);
   expect(safeParse(ServerMessageSchema, { ...response, result: { state: "merged" } }).success).toBe(false);
   expect(safeParse(ServerMessageSchema, { ...response, result: { state: "unknown", token: "secret" } }).success).toBe(false);
+  expect(safeParse(ServerMessageSchema, { ...response, result: { state: "unknown", lost: true } }).success).toBe(true);
+});
+
+test("merge preview uses the same account bounds as the request reader", () => {
+  const result = { ...shown, state: "preview", number: 42, url: "https://github.com/example/repo/pull/42",
+    repository: "github.com/example/repo", title: "Review", target: "main", subject: "Fixture", passed: 1,
+    method: "squash", login: "gh", otherPushLogin: false, changesRequested: true };
+  const parse = (account: string) => safeParse(ServerMessageSchema, {
+    type: "worktree.merge.result", requestId: id, result: { ...result, account },
+  }).success;
+  expect(parse("a".repeat(56) + "_company")).toBe(true);
+  expect(parse("a".repeat(57) + "_company")).toBe(false);
+  expect(parse("account K")).toBe(false);
 });

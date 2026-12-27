@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
-import type { LaneRequest, RequestState } from "../../../packages/contracts/src/index.ts";
+import { GITHUB_ACCOUNT, type LaneRequest, type RequestState } from "../../../packages/contracts/src/index.ts";
 import { spawnGit } from "./worktrees.ts";
 import { prepareStateDirectory } from "./state.ts";
 import { commitId, githubChecks, githubCommit, gitlabChecks, record, type Pipeline, type Raw } from "./request-checks.ts";
@@ -104,7 +104,7 @@ async function githubRequests(call: Call, web: string, path: string, branches: s
     if (response.retryWithoutChecks && response.problem === "error" && !response.graphqlLimited) response = await fetchPage(query.replaceAll(" " + githubCommit, ""));
     const data = record(record(response.body)?.data);
     const login = record(data?.viewer)?.login;
-    const account = typeof login === "string" && /^[\w.-]{1,64}$/u.test(login) ? login : undefined;
+    const account = typeof login === "string" && GITHUB_ACCOUNT.test(login) ? login : undefined;
     const next: typeof pending = [];
     pending.forEach(({ branch, cursor, newest }, i) => {
       const page = record(record(data?.repository)?.["b" + i]);

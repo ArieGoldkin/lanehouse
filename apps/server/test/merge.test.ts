@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MergeResponse } from "../../../packages/contracts/src/index.ts";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
 import { StateStore } from "../src/store.ts";
-import { fakeRequestTools, githubChecks, githubReply, githubRun } from "./request-cli-fixture.ts";
+import { fakeMergeTools, githubChecks, githubReply, githubRun } from "./request-cli-fixture.ts";
 
 setDefaultTimeout(25_000);
 
@@ -15,11 +15,13 @@ const mergedSha = "b".repeat(40);
 const uuid = "630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42";
 const token = "fixture-merge-private-cli";
 const id = () => crypto.randomUUID();
-let root: string, directory: string, checkout: string, sha: string, toolRoot: string;
+let root: string, directory: string, checkout: string, sha: string;
 let store: StateStore, holder: HolderProjection, service: CommandService;
-let tools: Awaited<ReturnType<typeof fakeRequestTools>>;
+let tools: Awaited<ReturnType<typeof fakeMergeTools>>;
 const [projectId, worktreeId, laneId, sessionId] = [id(), id(), id(), id()] as const;
 let turnId: string, allowed: boolean;
+const finishedFacts = () => ({ closed: false, stopped: false, pending: false, turnId,
+  outcome: "completed" as const, report: { turnId, kind: "DONE" as const } });
 const signal = new AbortController().signal;
 function git(cwd: string, ...args: string[]) {
   const child = Bun.spawnSync([Bun.which("git")!, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
@@ -54,10 +56,7 @@ async function shown(session = "page") {
 
 beforeEach(async () => {
   directory = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-merge-")));
-  const fixtures = join(import.meta.dir, "../../../.develop");
-  await mkdir(fixtures, { recursive: true });
-  toolRoot = await mkdtemp(join(fixtures, "merge-tools-"));
-  tools = await fakeRequestTools(directory, toolRoot);
+  tools = await fakeMergeTools(directory);
   root = join(directory, "repo");
   checkout = join(directory, "lane");
   git(directory, "init", "-q", "-b", "main", root);
@@ -80,8 +79,7 @@ beforeEach(async () => {
     store.put({ entity: "agent", value: { id: laneId, sessionId, worktreeId, role: "build", profile: "conversation",
       mode: "protocol", capabilities: [], status: { value: "ready", source: "protocol", observedAt } } });
   });
-  spyOn(store.lanes, "facts").mockImplementation(() => ({ closed: false, stopped: false, pending: false,
-    turnId, outcome: "completed", report: { turnId, kind: "DONE" } }));
+  spyOn(store.lanes, "facts").mockImplementation(finishedFacts);
   await respond();
 });
 afterEach(async () => {
@@ -89,7 +87,7 @@ afterEach(async () => {
   holder.close();
   store.close();
   await rm(directory, { recursive: true, force: true });
-  await rm(toolRoot, { recursive: true, force: true });
+  await tools.close();
 });
 
 test("confirmation sends one exact guarded PUT, polls the UUID and refreshes", async () => {
@@ -113,7 +111,12 @@ for (const [name, changes, reason] of [
   ["head", { headRefOid: "c".repeat(40) }, /new commit/i], ["target", { baseRefName: "release" }, /target/i],
   ["queue", { isMergeQueueEnabled: true }, /queue/i], ["stack", { stack: { id: "stack" } }, /stack/i],
   ["conflict", { mergeable: "CONFLICTING" }, /GitHub blocks/i], ["rules", { mergeStateStatus: "BLOCKED" }, /GitHub blocks/i],
-  ["hooks", { mergeStateStatus: "HAS_HOOKS" }, /GitHub blocks/i], ["draft", { isDraft: true }, /draft/i],
+  ["hooks", { mergeStateStatus: "HAS_HOOKS" }, /^This request must be merged on GitHub\.$/u],
+  ["computing", { mergeStateStatus: "UNKNOWN" }, /^GitHub is still checking this request\. Try again in a moment\.$/u],
+  ["unstable", { mergeStateStatus: "UNSTABLE" }, /^Not all checks have passed\.$/u],
+  ["behind", { mergeStateStatus: "BEHIND" }, /Branch is behind/u],
+  ["review", { mergeStateStatus: "BLOCKED", mergeable: "UNKNOWN", reviewDecision: "REVIEW_REQUIRED" }, /Needs approval/u],
+  ["source", { headRefName: "another-branch" }, /source branch/u], ["draft", { isDraft: true }, /draft/i],
   ["closed", { state: "CLOSED" }, /closed/i], ["merged", { state: "MERGED" }, /already merged/i],
 ] as const) {
   test("Confirm refuses changed " + name, async () => {
@@ -274,3 +277,84 @@ test("pending polling has a 60-second deadline and sends no second PUT", async (
     expect(await writes()).toHaveLength(1);
   } finally { clock.mockRestore(); }
 });
+
+test("M1 F4: managed account is shown and review requests do not block CLEAN", async () => {
+  await respond({ gh: host(fields({ reviewDecision: "CHANGES_REQUESTED" }), "operator_company") });
+  const open = await shown();
+  expect(open).toMatchObject({ account: "operator_company", changesRequested: true });
+  expect(await run(open)).toEqual({ state: "merged", commit: mergedSha });
+});
+
+for (const action of ["confirm", "check"] as const) {
+  for (const state of ["MERGED", "CLOSED"] as const) {
+    test(`M2 W1: ${action} reads ${state} before a newer head`, async () => {
+      const open = await shown();
+      if (action === "check") {
+        await respond({ put: { output: "", code: 1 } });
+        expect(await run(open)).toEqual({ state: "unknown" });
+      }
+      const refresh = spyOn(service.requests, "refresh");
+      await respond({ gh: host(fields({ state, headRefOid: "c".repeat(40), mergeCommit: { oid: mergedSha } })) });
+      expect(await run(open, action)).toMatchObject({ state: "refused", url: open.url,
+        detail: state === "MERGED" ? "Already merged as bbbbbbbb." : "This request is closed." });
+      expect(refresh).toHaveBeenCalledWith(laneId);
+      expect(await writes()).toHaveLength(action === "check" ? 1 : 0);
+    });
+  }
+}
+
+test("M3: unreadable host leaves Check retryable and expired or restarted receipts report uncertainty", async () => {
+  const open = await shown();
+  await respond({ put: { output: "", code: 1 } });
+  expect(await run(open)).toEqual({ state: "unknown" });
+  await respond({ gh: { status: 502, code: 1 } });
+  expect(await run(open, "check")).toEqual({ state: "unknown" });
+  const restarted = new CommandService(store, holder, id(), { requestEnvironment: tools.env });
+  try {
+    expect(await restarted.worktreeMerge({ ...initial, requestId: id(), action: "check", previewId: open.previewId, commit: sha },
+      "page", signal, () => true)).toEqual({ state: "unknown", lost: true });
+  } finally { await restarted.close(); }
+  const clock = spyOn(performance, "now").mockReturnValue(performance.now() + 361_000);
+  try { expect(await run(open, "check")).toEqual({ state: "unknown", lost: true }); }
+  finally { clock.mockRestore(); }
+  expect(await writes()).toHaveLength(1);
+});
+
+test("W2: push defaults and LFS filters do not prevent reviewing a merge", async () => {
+  git(root, "config", "push.default", "simple");
+  git(root, "config", "filter.lfs.required", "true");
+  expect(await preview()).toMatchObject({ state: "preview" });
+});
+
+test("W2: unsafe origin config reports the push guard's exact reason", async () => {
+  git(root, "config", "url.https://github.com/another/.insteadOf", "https://github.com/example/");
+  expect(await preview()).toMatchObject({ state: "refused", detail: expect.stringMatching(/Git setting url\.\*\.insteadof.*prevents a safe push/u) });
+});
+
+test("W3: an unreadable lane lookup resolves to a fixed refusal", async () => {
+  spyOn(store.lanes, "facts").mockImplementationOnce(() => { throw new Error("internal fixture text"); });
+  expect(await preview()).toEqual({ state: "refused", detail: "Could not safely verify the request or its Git login." });
+});
+
+for (const guard of ["checkout", "lane", "expiry"] as const) {
+  test("W6: Confirm repeats the " + guard + " check just before sending", async () => {
+    const open = await shown();
+    let calls = 0;
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    spyOn(store.lanes, "facts").mockImplementation(() => {
+      const facts = finishedFacts();
+      if (++calls === 2) {
+        if (guard === "checkout") git(checkout, "commit", "-qm", "Changed during confirmation", "--allow-empty");
+        if (guard === "lane") turnId = crypto.randomUUID();
+        if (guard === "expiry") now += 301_000;
+      }
+      return facts;
+    });
+    try {
+      expect(await run(open)).toMatchObject({ state: "refused", detail: expect.stringMatching(
+        guard === "checkout" ? /commit.*changed/u : guard === "lane" ? /worked again/u : /Open the window again/u) });
+      expect(await writes()).toHaveLength(0);
+    } finally { clock.mockRestore(); }
+  });
+}

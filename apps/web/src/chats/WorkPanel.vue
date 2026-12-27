@@ -14,6 +14,7 @@ const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?:
 const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string]; push: [chat: Chat, origin: HTMLElement];
   merge: [chat: Chat, origin: HTMLElement] }>();
 const panel = ref<HTMLElement>();
+const headingElement = ref<HTMLElement>();
 const reviewButton = ref<HTMLButtonElement>();
 function focusReview(path?: string, index?: number) {
   const file = path === undefined ? undefined :
@@ -21,7 +22,8 @@ function focusReview(path?: string, index?: number) {
       (index === undefined || button.dataset.index === String(index)));
   (file ?? reviewButton.value)?.focus({ preventScroll: true });
 }
-defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement), focusReview });
+defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement), focusReview,
+  focusHeading: () => headingElement.value?.focus({ preventScroll: true }) });
 
 const read = useChangesOf(() => props.changes, () => [props.chat], () => props.live, true);
 function focusIn(event: FocusEvent) {
@@ -73,7 +75,7 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
 <template>
   <aside ref="panel" class="work-panel" aria-label="Changes" @focusin="focusIn">
     <header>
-      <h2>Changes<span v-if="named"> in {{ chat.title }}</span></h2>
+      <h2 ref="headingElement" tabindex="-1">Changes<span v-if="named"> in {{ chat.title }}</span></h2>
       <button class="icon-button" type="button" aria-label="Close changes" @click="emit('close')">
         <X :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>

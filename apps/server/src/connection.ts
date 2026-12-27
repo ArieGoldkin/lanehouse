@@ -100,6 +100,7 @@ export class ConnectionHub {
   }
 
   revokeSession(session: string) {
+    this.commands.merges.expire(this.hasSession);
     for (const peer of this.speech?.peers.values() ?? []) if (!peer.authorized()) peer.dispose();
     for (const peer of this.peers) {
       if (peer.session === session) peer.close(1008, "Browser session revoked");

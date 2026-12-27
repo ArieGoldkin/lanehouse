@@ -1,5 +1,5 @@
-import { greenChecks, type MergeRequest, type MergeResponse, type Worktree } from "../../../packages/contracts/src/index.ts";
-import { mergeCheckout } from "./push.ts";
+import { GITHUB_ACCOUNT, greenChecks, type MergeRequest, type MergeResponse, type Worktree } from "../../../packages/contracts/src/index.ts";
+import { mergeCheckout, PushRefusal } from "./push.ts";
 import { commitId, githubChecks, githubCommit, record, type Raw } from "./request-checks.ts";
 import { parseRequest, requestCli, type Answer, type Call } from "./request-hosts.ts";
 
@@ -12,6 +12,7 @@ type Slot = { session: string; laneId: string; worktreeId: string; turn: string;
 type Operation = { lane: Lane; slot?: Slot; credential?: string; stop: AbortSignal };
 const again = "Open the window again to confirm.";
 const refused = (detail: string, url?: string): MergeResponse => ({ state: "refused", detail, ...(url && { url }) });
+const alreadyMerged = (oid: unknown, url: string) => refused(commitId(oid) ? "Already merged as " + oid.slice(0, 8) + "." : "Already merged.", url);
 const unknown: MergeResponse = { state: "unknown" };
 const clean = (value: unknown, credential: string, limit = 240) => typeof value === "string"
   ? value.replaceAll(credential, "[redacted]").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "�").slice(0, limit) : "";
@@ -33,21 +34,24 @@ async function read(call: Call, local: Checkout, number: number) {
   const repositoryMoved = typeof repository?.nameWithOwner !== "string" || repository.nameWithOwner.toLowerCase() !== (owner + "/" + repo).toLowerCase();
   const errors = record(response.body)?.errors;
   const denied = !repository && Array.isArray(errors) && errors.some((error) => ["NOT_FOUND", "FORBIDDEN"].includes(String(record(error)?.type)));
-  return { raw, row: row?.number === number ? row : undefined, account: typeof account === "string" && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u.test(account) ? account : "",
+  return { raw, row: row?.number === number ? row : undefined, account: typeof account === "string" && GITHUB_ACCOUNT.test(account) ? account : "",
     method: typeof repository?.viewerDefaultMergeMethod === "string" ? repository.viewerDefaultMergeMethod.toLowerCase() : "",
     permission: repository?.viewerPermission, repositoryMoved, problem: denied ? "access" : response.problem ?? (errors ? "error" : undefined) };
 }
 
 function blocked(raw: Raw, row: NonNullable<Awaited<ReturnType<typeof read>>["row"]>) {
-  if (row.state === "Merged") return "Already merged.";
-  if (row.state === "Closed") return "This request is closed.";
   if (row.state === "Draft") return "This request is a draft.";
   if (raw.isMergeQueueEnabled === true) return "This branch uses a merge queue. Add the request on GitHub.";
   if (raw.stack != null) return "This request is in a stack. Open it on GitHub.";
+  if (raw.mergeStateStatus === "HAS_HOOKS") return "This request must be merged on GitHub.";
+  if (raw.mergeStateStatus === "UNSTABLE") return "Not all checks have passed.";
+  if (raw.mergeStateStatus === "UNKNOWN" || (raw.mergeStateStatus === "CLEAN" && raw.mergeable === "UNKNOWN")) {
+    return "GitHub is still checking this request. Try again in a moment.";
+  }
   if (raw.isMergeQueueEnabled !== false || raw.stack !== null || raw.mergeStateStatus !== "CLEAN" || raw.mergeable !== "MERGEABLE") {
     const reason = raw.reviewDecision === "REVIEW_REQUIRED" ? "Needs approval" :
       raw.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested" : row.merge;
-    return "GitHub blocks this merge" + (reason && reason !== "Can merge" ? ": " + reason : "") + ".";
+    return "GitHub blocks this merge" + (reason && !["Can merge", "Merge state not known yet"].includes(reason) ? ": " + reason : "") + ".";
   }
 }
 
@@ -63,7 +67,7 @@ async function submit(endpoint: string, shown: Preview, call: Call, credential: 
   }
   const body = record(gate.body);
   const details = record(body?.details);
-  if (gate.status === 200 && body?.status === "merged") return refused("Already merged.", shown.url);
+  if (gate.status === 200 && body?.status === "merged") return alreadyMerged(details?.sha, shown.url);
   if (gate.status === 200 && body?.status === "enqueued") return refused("Check the merge queue on GitHub.", shown.url);
   const uuid = details?.uuid ?? body?.uuid;
   if (gate.status !== 202 || typeof uuid !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(uuid)) return unknown;
@@ -92,12 +96,14 @@ export class RequestMerges {
   }
 
   async run(frame: MergeRequest, context: Context, directory: string, env: NodeJS.ProcessEnv): Promise<MergeResponse> {
-    const lane = context.lane();
-    if (!lane) return refused("The page signed out or the lane worked again. " + again);
     const slot = frame.action === "preview" ? undefined : this.slots.get(frame.previewId);
     if (frame.action !== "preview" && (!slot || slot.session !== context.session || slot.laneId !== frame.laneId ||
         slot.worktreeId !== frame.worktreeId || slot.expires <= performance.now() || slot.shown.commit !== frame.commit ||
-        slot.shown.number !== frame.number || (frame.action === "confirm") !== !!slot.credential)) return refused(again);
+        slot.shown.number !== frame.number || (frame.action === "confirm") !== !!slot.credential)) {
+      return frame.action === "check" ? { state: "unknown", lost: true } : refused(again);
+    }
+    const lane = context.lane();
+    if (!lane) return frame.action === "check" ? unknown : refused("The page signed out or the lane worked again. " + again);
     if (slot && frame.action === "confirm" && slot.turn !== lane.turn) return refused("The lane worked again. " + again);
     const key = frame.action === "confirm" && slot?.shown.url.toLowerCase();
     if (key && this.merging.has(key)) return refused("A merge is already running for this request.", slot?.shown.url);
@@ -107,7 +113,11 @@ export class RequestMerges {
     if (key) this.merging.add(key);
     try {
       return await this.resolve(frame, context, { lane, slot, credential, stop }, directory, env);
-    } catch { return refused("Could not safely verify the request or its Git login."); }
+    } catch (error) {
+      if (frame.action === "check") return unknown;
+      const detail = error instanceof PushRefusal ? error.message : "Could not safely verify the request or its Git login.";
+      return refused(credential ? clean(detail, credential, 512) : detail.slice(0, 512));
+    }
     finally {
       if (key) { this.merging.delete(key); context.refresh(); }
     }
@@ -117,13 +127,15 @@ export class RequestMerges {
     const { lane, slot, credential, stop } = operation;
     const checkout = () => mergeCheckout(lane.worktree, lane.root, directory, env, stop);
     const local = await checkout();
-    if (!local) return refused("Could not verify the lane's GitHub request.");
+    if (!local) return frame.action === "check" ? unknown : refused("Could not verify the lane's GitHub request.");
     const url = local.web + "/pull/" + frame.number;
-    if (slot && (slot.address !== local.address || slot.branch !== local.branch)) return refused("The Git address or branch changed. " + again, slot.shown.url);
+    const unreadable = (detail: string) => frame.action === "check" ? unknown : refused(detail, url);
+    if (slot && (slot.address !== local.address || slot.branch !== local.branch)) {
+      return frame.action === "check" ? unknown : refused("The Git address or branch changed. " + again, slot.shown.url);
+    }
     if (slot && frame.action === "confirm" && slot.version !== local.version) return refused("The Git login changed. " + again, url);
-    if (slot && frame.action === "confirm" && slot.shown.commit !== local.commit) return refused("The lane's commit is not the request's commit. Push it first.", url);
     const cli = requestCli(local, directory, { ...env, PATH: local.path }, local.safe);
-    if (!cli) return refused("Install gh and sign in to GitHub.", url);
+    if (!cli) return unreadable("Install gh and sign in to GitHub.");
     await cli.prepare();
     let identity = slot && credential ? slot.shown.login : "project";
     let value = credential ?? await local.fill();
@@ -136,18 +148,23 @@ export class RequestMerges {
       answer = value ? await read(call, local, frame.number) : undefined;
     }
     if (value && url.includes(value)) return refused("Could not safely show the merge destination.");
-    if (!value || !answer || answer.problem === "login") return refused("Sign in to GitHub with gh auth login.", url);
-    if (answer.problem === "limited") return refused("GitHub is limiting requests. Try again later.", url);
+    if (!value || !answer || answer.problem === "login") return unreadable("Sign in to GitHub with gh auth login.");
+    if (answer.problem === "limited") return unreadable("GitHub is limiting requests. Try again later.");
     const { raw, row, account } = answer;
-    if (!account || account.includes(value)) return refused("Could not verify the GitHub account.", url);
-    if (answer.problem || !raw || !row) return refused("Could not read the request on GitHub.", url);
-    if (answer.repositoryMoved) return refused("Could not verify the GitHub repository address.", url);
-    if (slot && slot.shown.commit !== row.sha) return refused("The request has a new commit. Nothing was merged. " + again, url);
-    if (frame.action === "check") {
+    if (!account || account.includes(value)) return unreadable("Could not verify the GitHub account.");
+    if (answer.problem || !raw || !row) return unreadable("Could not read the request on GitHub.");
+    if (answer.repositoryMoved) return unreadable("Could not verify the GitHub repository address.");
+    if (row.state === "Merged" || row.state === "Closed") {
+      if (frame.action === "check") context.refresh();
+      if (row.state === "Closed") return refused("This request is closed.", url);
       const oid = record(raw.mergeCommit)?.oid;
-      if (row.state === "Merged" && commitId(oid) && raw.baseRefName === slot?.shown.target) return { state: "merged", commit: oid };
-      return row.state === "Open" ? { state: "open" } : unknown;
+      if (frame.action === "check" && slot && row.sha === slot.shown.commit &&
+          raw.baseRefName === slot.shown.target && commitId(oid)) return { state: "merged", commit: oid };
+      return alreadyMerged(oid, url);
     }
+    if (slot && frame.action === "confirm" && slot.shown.commit !== local.commit) return refused("The lane's commit is not the request's commit. Push it first.", url);
+    if (slot && slot.shown.commit !== row.sha) return refused("The request has a new commit. Nothing was merged. " + again, url);
+    if (frame.action === "check") return row.state === "Open" ? { state: "open" } : unknown;
     return this.ready(frame, context, operation, { local, answer, call, checkout, value, identity, cli });
   }
 
@@ -177,7 +194,8 @@ export class RequestMerges {
     if (frame.action === "preview") {
       const shown: Preview = { state: "preview", previewId: crypto.randomUUID(), number: frame.number, url,
         repository: new URL(local.web).host + new URL(local.web).pathname, title: clean(raw.title, value), subject: clean(row.commit?.messageHeadline, value),
-        target, method, account, commit: row.sha, passed: row.checks.passed, login: identity, otherPushLogin: local.own && identity === "gh" };
+        target, method, account, commit: row.sha, passed: row.checks.passed, login: identity, otherPushLogin: local.own && identity === "gh",
+        ...(raw.reviewDecision === "CHANGES_REQUESTED" && { changesRequested: true }) };
       if (JSON.stringify(shown).includes(value)) return refused("Could not safely show the merge preview.");
       if (this.slots.size >= 64) this.slots.delete(this.slots.keys().next().value!);
       this.slots.set(shown.previewId, { shown, session: context.session, laneId: frame.laneId, worktreeId: frame.worktreeId,

@@ -317,10 +317,11 @@ const laneRequest = v.pipe(v.strictObject({ ...requestLink, state: v.picklist(["
   merge: v.optional(mergeWord), different: v.optional(v.literal(true)), checks: v.optional(checks) }),
 v.check(({ url, checks }) => checks?.failures.every((failure) => failure.url === undefined || isRequestCheckLink(failure.url, url)) ?? true));
 const requestRead = { checkedAt: TimestampSchema, request: v.optional(laneRequest) };
+export const GITHUB_ACCOUNT = /^[\w.-]{1,64}$/u;
 const requestState = v.variant("state", [
   v.strictObject({ state: v.literal("read"), ...requestRead }),
   v.strictObject({ state: v.literal("unavailable"), reason: v.picklist(["missing", "login", "access", "offline", "error", "limited"]),
-    host: v.pipe(pushText(255), v.regex(/^[a-z0-9.-]+(?::\d+)?$/u)), account: v.optional(v.pipe(pushText(64), v.regex(/^[\w.-]+$/u))),
+    host: v.pipe(pushText(255), v.regex(/^[a-z0-9.-]+(?::\d+)?$/u)), account: v.optional(v.pipe(v.string(), v.regex(GITHUB_ACCOUNT))),
     retryAt: v.optional(TimestampSchema), last: v.optional(v.strictObject(requestRead)) }),
   v.strictObject({ state: v.literal("hidden") }),
 ]);
@@ -348,11 +349,11 @@ export type PushResponse = v.InferOutput<typeof pushResponse>;
 const mergeResponse = v.union([
   v.strictObject({ state: v.literal("preview"), previewId: IdSchema, number: mergeNumber, url: requestLink.url,
     repository: pushText(1024), title: pushText(256), target: pushText(255), commit: mergeCommit, subject: pushText(256),
-    passed: CursorNumberSchema, method: v.picklist(["merge", "squash", "rebase"]), account: pushText(39),
-    login: v.picklist(["project", "gh"]), otherPushLogin: v.boolean() }),
+    passed: CursorNumberSchema, method: v.picklist(["merge", "squash", "rebase"]), account: v.pipe(v.string(), v.regex(GITHUB_ACCOUNT)),
+    login: v.picklist(["project", "gh"]), otherPushLogin: v.boolean(), changesRequested: v.optional(v.literal(true)) }),
   v.strictObject({ state: v.literal("refused"), detail: pushText(512), url: v.optional(requestLink.url) }),
   v.strictObject({ state: v.literal("merged"), commit: mergeCommit }),
-  v.strictObject({ state: v.literal("unknown") }),
+  v.strictObject({ state: v.literal("unknown"), lost: v.optional(v.literal(true)) }),
   v.strictObject({ state: v.literal("open") }),
 ]);
 export type MergeRequest = v.InferOutput<typeof mergeRequest>;

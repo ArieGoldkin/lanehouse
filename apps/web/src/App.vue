@@ -352,6 +352,8 @@ watch(() => JSON.stringify(pushCandidates.value.map(({ id, latestReply, commit }
 function pushLabel(chat: Chat) {
   const hint = pushHints.get(chat.id);
   if (!live.value || !pushEligible(chat) || !hint) return undefined;
+  const request = chat.lane && state.value.laneRequests?.get(chat.lane.id);
+  if (request?.state === "read" && request.request?.state === "Merged" && !request.request.different) return;
   if (typeof hint === "string") return "Push branch…";
   if (hint.update !== undefined) return `Push ${hint.update} new ${hint.update === 1 ? "commit" : "commits"}`;
   const open = openLaneRequest(chat.lane?.id);
@@ -387,7 +389,7 @@ async function openMerge(chat: Chat, origin: HTMLElement) {
   } finally { openingMerge.value = false; }
 }
 
-function closeMerge(action?: "review" | "close-lane") {
+function closeMerge(action?: "review" | "close-lane" | "discard" | "heading") {
   const current = mergeWindow.value;
   if (!current) return;
   mergeWindow.value = undefined;
@@ -397,7 +399,10 @@ function closeMerge(action?: "review" | "close-lane") {
   } else if (action === "close-lane") {
     const chat = roster.value.chats.get(current.chat.id);
     if (chat) askCloseChat(chat);
-  } else void nextTick(() => current.origin.focus({ preventScroll: true }));
+  } else if (action !== "discard") {
+    void nextTick(() => action === "heading" || !current.origin.isConnected
+      ? workPanel.value?.focusHeading() : current.origin.focus({ preventScroll: true }));
+  }
 }
 
 function runMerge(action: "confirm" | "check") {

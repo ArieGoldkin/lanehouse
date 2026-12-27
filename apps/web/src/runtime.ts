@@ -483,7 +483,10 @@ export class ClientRuntime {
     if (this.state.connection !== "live") return Promise.resolve(undefined);
     const requestId = crypto.randomUUID();
     return new Promise((resolve) => {
-      this.mergeReads.set(requestId, (result) => { this.mergeReads.delete(requestId); resolve(result); });
+      const finish = (result?: MergeResponse) => { cancel(); this.mergeReads.delete(requestId); resolve(result); };
+      const cancel = this.schedule(() => finish(input.action === "preview" ? undefined : { state: "unknown" }),
+        input.action === "confirm" ? 110_000 : 50_000);
+      this.mergeReads.set(requestId, finish);
       this.send({ ...input, type: "worktree.merge", requestId });
     });
   }

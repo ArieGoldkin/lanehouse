@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 export async function fakeRequestTools(dir: string, toolRoot = dir) {
@@ -56,6 +57,20 @@ process.exit(reply.code ?? 0);
     call: async () => JSON.parse(await readFile(join(dir, "request-call"), "utf8")),
     calls: async (): Promise<{ argv: string[] }[]> => (await readFile(join(dir, "request-calls"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)),
   };
+}
+
+export async function fakeMergeTools(dir: string) {
+  // Keep the fake executable outside temporary checkouts that the production path guard excludes.
+  const root = await mkdtemp(join(homedir(), "lanehouse-merge-fixture-"));
+  try {
+    const tools = await fakeRequestTools(dir, root);
+    tools.env.PATH = join(root, "request-tools");
+    await symlink(Bun.which("git")!, join(tools.env.PATH, "git"));
+    return { ...tools, close: () => rm(root, { recursive: true, force: true }) };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export const sha = "a".repeat(40);

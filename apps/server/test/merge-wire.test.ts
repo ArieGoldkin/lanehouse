@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { AGENT_API_PATH } from "../src/lanes/api.ts";
 import { runAgentCli, EXIT } from "../src/lanes/cli.ts";
 import { PROTOCOL_VERSION, SUBPROTOCOL, type ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { LaneWorld } from "./lane-fixture.ts";
+import { RequestMerges } from "../src/merge.ts";
 
 let world: LaneWorld;
 const id = crypto.randomUUID();
@@ -83,4 +84,13 @@ test("chat and lane token holders cannot mint a ticket or invoke a merge through
     expect((await post("/api/ws-ticket", token)).status).toBe(401);
     expect((await post(AGENT_API_PATH, token, { verb: "worktree.merge", args: preview })).status).toBe(400);
   }
+});
+
+test("F2: signing out sweeps merge previews immediately", async () => {
+  const bearer = await browserToken();
+  const expire = spyOn(RequestMerges.prototype, "expire");
+  try {
+    expect((await post("/api/session/sign-out", bearer)).status).toBe(204);
+    expect(expire).toHaveBeenCalledTimes(1);
+  } finally { expire.mockRestore(); }
 });

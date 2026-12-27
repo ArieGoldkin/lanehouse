@@ -4,21 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { LaneWorld } from "../../server/test/lane-fixture.ts";
-import { fakeRequestTools, githubChecks, githubReply, githubRun } from "../../server/test/request-cli-fixture.ts";
+import { fakeMergeTools, githubChecks, githubReply, githubRun } from "../../server/test/request-cli-fixture.ts";
 import type { LaneRequest } from "@lanehouse/contracts";
 import { buildWeb } from "../build.ts";
-import { pairingLink, sidebar } from "./browser-fixture.ts";
+import { openSettings, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
-test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown result at phone width", async () => {
+test.each(["keyboard and button states", "early pointer", "intervening dialog", "real server and fake CLI"])("Merge in Changes: %s", async (scenario) => {
   const dir = await mkdtemp(join(tmpdir(), "lanehouse-merge-page-"));
   const world = new LaneWorld();
   const browser = await launchHeadlessBrowser();
   if (!browser) throw new Error("An installed headless browser is required.");
+  const tools = await fakeMergeTools(dir);
   try {
     world.webRoot = join(dir, "web");
     await buildWeb(false, world.webRoot);
-    const tools = await fakeRequestTools(dir);
     world.requestEnvironment = tools.env;
     await world.setUp();
     const git = (cwd: string, ...args: string[]) =>
@@ -41,7 +41,17 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     await git(tree.value.checkout, "add", "change.txt");
     await git(tree.value.checkout, "commit", "-qm", "Fixture commit");
     const commit = (await git(tree.value.checkout, "rev-parse", "HEAD").text()).trim();
-    await tools.reply(githubReply({ ...githubChecks([githubRun("unit", "SUCCESS")], undefined, commit), headRefOid: commit }));
+    const row = { ...githubChecks([githubRun("unit", "SUCCESS")], undefined, commit), headRefOid: commit,
+      headRefName: (await git(tree.value.checkout, "branch", "--show-current").text()).trim(),
+      baseRefName: "main", title: "Fixture", stack: null, isMergeQueueEnabled: false, reviewDecision: "CHANGES_REQUESTED" };
+    function host(request: object) {
+      return { ...githubReply(request), merge: {
+        gh: { body: { data: { viewer: { login: "fixture_company" }, repository: { nameWithOwner: "example/repository",
+          viewerDefaultMergeMethod: "SQUASH", viewerPermission: "WRITE", pullRequest: request } } } },
+        put: { output: "", code: 1 },
+      } };
+    }
+    await tools.reply(host(row));
     await world.reply({ sessionId: lane.value.sessionId, agentId: lane.value.id }, "Ready.\n\nSTATUS: DONE fixture ready", before);
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -53,8 +63,12 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     let showRequest: ((request: LaneRequest | undefined) => void) | undefined;
     let override = false;
     let refuse = false;
+    let lost = false;
+    let releasePreview: (() => void) | undefined;
+    let disconnect: (() => void) | undefined;
     await page.routeWebSocket((address) => address.pathname === "/ws", (socket) => {
       const upstream = socket.connectToServer();
+      disconnect = () => socket.close();
       upstream.onMessage((message) => {
         if (!override || typeof message !== "string" || JSON.parse(message).type !== "worktree.request.state") socket.send(message);
       });
@@ -62,13 +76,16 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
         const input = typeof message === "string" && JSON.parse(message);
         if (input?.type !== "worktree.merge") { upstream.send(message); return; }
         actions.push(input.action);
+        if (scenario === "real server and fake CLI") { upstream.send(message); return; }
         const result = input.action === "preview" ? refuse
           ? { state: "refused", detail: "GitHub blocks this merge: <img onerror=alert(1)>", url }
           : { state: "preview", previewId, url, repository, number: 42, commit, title: "<img onerror=alert(1)> Fixture",
             target: "main", subject: "Fixture commit", passed: 1, account: "fixture-l0gin", login: "gh", otherPushLogin: true, method: "squash" }
-          : input.action === "confirm" ? { state: "unknown" } : { state: "merged", commit: merged };
+          : input.action === "confirm" ? { state: "unknown" } : lost ? { state: "unknown", lost: true } : { state: "merged", commit: merged };
         if (input.action !== "preview") expect(input).toMatchObject({ previewId, number: 42, commit });
-        socket.send(JSON.stringify({ type: "worktree.merge.result", requestId: input.requestId, result }));
+        const reply = () => socket.send(JSON.stringify({ type: "worktree.merge.result", requestId: input.requestId, result }));
+        if (scenario === "intervening dialog" && !releasePreview) releasePreview = reply;
+        else reply();
       });
       showRequest = (request) => socket.send(JSON.stringify({ type: "worktree.request.state", laneId: lane.value.id,
         result: { state: "read", checkedAt: new Date().toISOString(), request } }));
@@ -85,6 +102,64 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     await sidebar(page).getByRole("link", { name: "Fixture lane", exact: true }).click();
     await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await launch.waitFor({ timeout: 5000 });
+    const dialog = page.getByRole("dialog", { name: "Merge pull request" });
+    const confirm = dialog.getByRole("button", { name: "Merge into main", exact: true });
+
+    if (scenario === "intervening dialog") {
+      await launch.click();
+      const settings = await openSettings(page);
+      releasePreview!();
+      await page.waitForFunction(() => [...document.querySelectorAll("button")].some((button) =>
+        button.textContent?.trim() === "Merge…" && !button.disabled));
+      expect(await page.locator("dialog[open][aria-labelledby='merge-title']").count()).toBe(0);
+      await settings.press("Escape");
+      await launch.click();
+      await dialog.waitFor();
+      expect(actions).toEqual(["preview", "preview"]);
+      return;
+    }
+
+    if (scenario === "early pointer") {
+      await page.evaluate(() => {
+        const now = performance.now();
+        Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+      });
+      await launch.click();
+      await confirm.click();
+      await page.waitForTimeout(150);
+      expect(actions).toEqual(["preview"]);
+      await page.evaluate(() => {
+        const now = performance.now();
+        Object.defineProperty(performance, "now", { configurable: true, value: () => now + 501 });
+      });
+      await confirm.click();
+      await dialog.getByRole("button", { name: "Check request" }).waitFor();
+      expect(actions).toEqual(["preview", "confirm"]);
+      return;
+    }
+
+    if (scenario === "real server and fake CLI") {
+      await launch.click();
+      await dialog.getByText("Changes requested", { exact: true }).waitFor();
+      expect(await dialog.innerText()).toContain("fixture_company");
+      await confirm.press("Enter");
+      const check = dialog.getByRole("button", { name: "Check request" });
+      await check.waitFor();
+      await tools.reply({ ...host(row), merge: { gh: { status: 502, code: 1 } } });
+      await check.click();
+      await check.waitFor();
+      await tools.reply(host({ ...row, state: "MERGED", mergeCommit: { oid: merged } }));
+      await check.click();
+      await dialog.getByText("Merged into main as bbbbbbbb.", { exact: true }).waitFor();
+      await page.locator("[data-lane-request] a").filter({ hasText: /#42.*Merged/u }).last().waitFor();
+      await dialog.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      const changes = page.getByRole("complementary", { name: "Changes", exact: true });
+      expect(await changes.getByRole("heading", { name: "Changes" }).evaluate((node) => node === document.activeElement)).toBe(true);
+      expect(await changes.getByRole("button", { name: "Open pull request", exact: true }).count()).toBe(0);
+      expect((await tools.calls()).filter(({ argv }) => argv.includes("PUT"))).toHaveLength(1);
+      return;
+    }
     const checks = { passed: 1, failed: 0, cancelled: 0, running: 0, waiting: 0, failures: [] };
     const ready: LaneRequest = { number: 42, state: "Open", merge: "Can merge", url, checks };
     override = true;
@@ -106,7 +181,6 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await launch.click();
-    const dialog = page.getByRole("dialog", { name: "Merge pull request" });
     await dialog.getByRole("link", { name: /#42.*Fixture/u }).waitFor();
     expect(await dialog.locator("img").count()).toBe(0);
     expect(await dialog.innerText()).toContain("fixture-l0gin");
@@ -114,7 +188,6 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     expect(await dialog.getByRole("heading", { name: "Merge pull request" }).evaluate((node) => node === document.activeElement)).toBe(true);
     expect(await dialog.evaluate((node) => node.getBoundingClientRect().width <= window.innerWidth - 12 && node.scrollWidth <= node.clientWidth + 1)).toBe(true);
     await page.keyboard.press("Enter");
-    const confirm = dialog.getByRole("button", { name: "Merge into main", exact: true });
     await confirm.focus();
     expect(await confirm.evaluate((button) => {
       const event = new KeyboardEvent("keydown", { key: "Enter", repeat: true, cancelable: true, bubbles: true });
@@ -130,17 +203,37 @@ test("Changes alone offers a keyboard-safe GitHub merge and checks an unknown re
     expect(actions).toEqual(["preview", "confirm", "check"]);
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
-    expect(await launch.evaluate((node) => node === document.activeElement)).toBe(true);
+    expect(await page.getByRole("heading", { name: "Changes", exact: true })
+      .evaluate((node) => node === document.activeElement)).toBe(true);
     refuse = true;
     await launch.click();
     await dialog.getByText("GitHub blocks this merge: <img onerror=alert(1)>", { exact: true }).waitFor();
     expect(await dialog.locator("img").count()).toBe(0);
     await dialog.getByRole("link", { name: /GitHub/u }).waitFor();
     expect(actions).toEqual(["preview", "confirm", "check", "preview"]);
+    await dialog.press("Escape");
+    refuse = false;
+    lost = true;
+    await launch.click();
+    await confirm.press("Enter");
+    await dialog.getByRole("button", { name: "Check request" }).click();
+    await dialog.getByText("The merge result is not known here. Check the request on GitHub.").waitFor();
+    expect(await dialog.getByRole("link", { name: "Open request on GitHub" }).getAttribute("href")).toBe(url);
+    await dialog.press("Escape");
+    await world.say({ sessionId: lane.value.sessionId, agentId: lane.value.id }, "Work again.", "Still reviewing.");
+    await launch.waitFor({ state: "hidden" });
+    showRequest!(ready);
+    expect(await launch.count()).toBe(0);
+    await world.say({ sessionId: lane.value.sessionId, agentId: lane.value.id }, "Report back.", "Ready.\n\nSTATUS: DONE ready again");
+    await launch.waitFor();
+    await context.setOffline(true);
+    disconnect!();
+    await launch.waitFor({ state: "hidden" });
     await context.close();
   } finally {
     await browser.close();
     await world.tearDown();
+    await tools.close();
     await rm(dir, { recursive: true, force: true });
   }
 }, 120_000);
