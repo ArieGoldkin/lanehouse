@@ -20,7 +20,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 45;
+export const PROTOCOL_VERSION = 48;
 export const CONTROL_FRAME_BYTES = 64 * 1024;
 export const TERMINAL_FRAME_BYTES = 16 * 1024;
 export const CursorSchema = v.strictObject({ streamId: IdSchema, afterSeq: CursorNumberSchema });
@@ -287,8 +287,17 @@ const requestLink = { number: v.pipe(CursorNumberSchema, v.minValue(1)),
   url: v.pipe(pushText(2048), v.regex(/^https:\/\/[a-z0-9.-]+(?::\d+)?\/[a-z0-9_.%/-]+$/iu)) };
 const mergeWord = v.picklist(["Can merge", "Conflicts", "Waiting for checks", "Checks have not passed", "Needs approval",
   "Blocked", "Branch is behind", "Merge state not known yet"]);
-const laneRequest = v.strictObject({ ...requestLink, state: v.picklist(["Open", "Draft", "Merged", "Closed"]),
-  merge: v.optional(mergeWord), different: v.optional(v.literal(true)) });
+export function isRequestCheckLink(link: string, request: string) {
+  if (link.length > 2048 || !/^https:\/\//iu.test(link) || /[\\\s\p{Cc}\p{Cf}]/u.test(link)) return false;
+  const url = URL.parse(link);
+  return !!url && !url.username && !url.password && url.origin === URL.parse(request)?.origin;
+}
+const checks = v.strictObject({ passed: CursorNumberSchema, failed: CursorNumberSchema, running: CursorNumberSchema,
+  waiting: CursorNumberSchema, cancelled: CursorNumberSchema, old: v.optional(v.literal(true)), incomplete: v.optional(v.literal(true)),
+  failures: v.pipe(v.array(v.strictObject({ name: visibleText(800), url: v.optional(visibleText(2048)) })), v.maxLength(10)) });
+const laneRequest = v.pipe(v.strictObject({ ...requestLink, state: v.picklist(["Open", "Draft", "Merged", "Closed"]),
+  merge: v.optional(mergeWord), different: v.optional(v.literal(true)), checks: v.optional(checks) }),
+v.check(({ url, checks }) => checks?.failures.every((failure) => failure.url === undefined || isRequestCheckLink(failure.url, url)) ?? true));
 const requestRead = { checkedAt: TimestampSchema, request: v.optional(laneRequest) };
 const requestState = v.variant("state", [
   v.strictObject({ state: v.literal("read"), ...requestRead }),
