@@ -313,6 +313,7 @@ const workingWithDraft = computed(() => running.value && !!props.draft.text);
 const voiceDraft = props.draft;
 let sendAfterDictation = false;
 let spoken: DictatedRange | undefined;
+let speechScroll: number | undefined;
 let afterComposition: (() => void) | undefined;
 let replacingSpeech = false;
 let pendingSpeechUndo: { range: DictatedRange; text: string } | undefined;
@@ -334,11 +335,23 @@ function showSpeech(words: string) {
     const { selectionStart, selectionEnd, selectionDirection, scrollTop } = input;
     const end = start + length;
     const newEnd = start + spoken.length;
-    const follow = scrollTop + input.clientHeight >= input.scrollHeight - 2;
-    input.setRangeText(text.slice(start, newEnd), start, end, "preserve");
-    // Native "preserve" can extend a selection at the old end into the replaced text.
-    if (selectionStart === end) input.setSelectionRange(newEnd, newEnd + selectionEnd - selectionStart, selectionDirection);
-    input.scrollTop = follow ? input.scrollHeight : scrollTop;
+    const follow = speechScroll !== undefined && Math.abs(scrollTop - Math.min(speechScroll, input.scrollHeight - input.clientHeight)) <= 2;
+    const move = (offset: number) => offset >= end ? offset + newEnd - end : Math.min(offset, newEnd);
+    const caret = selectionStart === selectionEnd && selectionStart > start && selectionStart < end ? newEnd : undefined;
+    input.setRangeText(text.slice(start, newEnd), start, end, "end");
+    input.setSelectionRange(caret ?? move(selectionStart), caret ?? move(selectionEnd), selectionDirection);
+    if (follow && newEnd < text.length && input.scrollHeight > input.clientHeight) {
+      // Measure the wrapped speech endpoint without modifying the editor's undo history.
+      const mirror = input.cloneNode() as HTMLTextAreaElement;
+      mirror.removeAttribute("id");
+      Object.assign(mirror.style, { position: "fixed", visibility: "hidden", overflow: "hidden",
+        boxSizing: "border-box", width: `${input.clientWidth}px` });
+      mirror.value = text.slice(0, newEnd);
+      input.after(mirror);
+      input.scrollTop = mirror.scrollHeight - input.clientHeight;
+      mirror.remove();
+    } else input.scrollTop = follow ? input.scrollHeight : scrollTop;
+    speechScroll = follow ? input.scrollTop : undefined;
   }
   rememberComposerEdit(before, { start, end: start + length });
   replacingSpeech = true;
@@ -347,7 +360,10 @@ function showSpeech(words: string) {
 }
 const voice = useDictation(undefined, undefined, {
   native: () => captureDictation(props.runtime),
-  begin: () => { spoken = new DictatedRange(editor.value?.selectionStart ?? voiceDraft.text.length); },
+  begin: () => {
+    spoken = new DictatedRange(editor.value?.selectionStart ?? voiceDraft.text.length);
+    speechScroll = editor.value?.scrollTop;
+  },
   update: showSpeech,
   finish(keep) {
     const update = afterComposition;

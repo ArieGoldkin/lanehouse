@@ -114,6 +114,25 @@ test.each([["missing", undefined], ["crashing", "crash"], ["silent", "silent"], 
   expect(take.events).toEqual([{ failed: true }]);
 });
 
+test.each(["crash", "silent"])("a %s helper that fails before ready is offered again only after a minute", async behavior => {
+  const dictation = new Dictation(Promise.resolve([process.execPath, "--no-env-file", fixture, behavior]));
+  await Promise.resolve();
+  const clock = spyOn(performance, "now").mockReturnValue(100);
+  const frames: string[] = [];
+  const socket = { send: (frame: string) => frames.push(frame), close() {}, getBufferedAmount: () => 0 };
+  try {
+    expect(dictation.available).toBe(true);
+    dictation.open(socket, () => true);
+    dictation.peers.get(socket)!.message(String(PROTOCOL_VERSION));
+    if (behavior === "silent") dictation.peers.get(socket)!.message("stop");
+    await waitFor(() => frames.length > 0, "missing startup failure");
+    clock.mockReturnValue(60_099);
+    expect(dictation.available).toBe(false);
+    clock.mockReturnValue(60_100);
+    expect(dictation.available).toBe(true);
+  } finally { clock.mockRestore(); }
+});
+
 test("oversized PCM frame ends its helper", async () => {
   const { url, token } = await start("good");
   const take = await open(url, await session(url, token));

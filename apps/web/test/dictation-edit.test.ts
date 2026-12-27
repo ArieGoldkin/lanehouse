@@ -24,5 +24,20 @@ test("typing into dictated text freezes it and appends later words", () => {
   take.edit(before, edited, { start: 8, end: 8 });
   expect(take.replace(edited, "onetwo three")).toBe("left one, typed, two three right");
   expect(take.replace("left one, typed, two three right", "")).toBe(edited);
-  expect(take.replace(edited, "corrected two three")).toBe("left one, typed, two corrected two three right");
+  expect(take.replace(edited, "corrected two three")).toBe("left one, typed, two three right");
+});
+
+test("a repeated frozen phrase aligns near the end of the frozen words", () => {
+  const take = new DictatedRange(0);
+  const before = take.replace("", "we can go we can go");
+  const edited = "we can go, we can go";
+  take.edit(before, edited, { start: 9, end: 9 });
+  expect(take.replace(edited, "We can go we can go and then stop")).toBe(edited + " and then stop");
+});
+
+test("a frozen word does not match only the end of a different word", () => {
+  const take = new DictatedRange(0);
+  const before = take.replace("", "one");
+  take.edit(before, "o,ne", { start: 1, end: 1 });
+  expect(take.replace("o,ne", "two someone important")).toBe("o,ne someone important");
 });

@@ -34,7 +34,7 @@ async function send(page: Page, text: string) {
 }
 
 async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, reducedMotion = false,
-  localSpeech?: "good" | "before-words" | "late-failure") {
+  localSpeech?: "good" | "before-words" | "late-failure" | "silent") {
   if (!webRoot) throw new Error("Browser test build is unavailable");
   const fake = new FakeClaude();
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-composer-")));
@@ -720,7 +720,7 @@ test("dictation waits for IME and preserves characters typed inside the transcri
     await voiceEvent(page, "test-words", "corrected two");
     expect(await editor.inputValue()).toBe("left one字 right");
     await editor.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
-    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "left one字 corrected two right");
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "left one字 two right");
     await editor.press("Escape");
     expect(await editor.inputValue()).toBe("left one字 right");
   });
@@ -874,6 +874,76 @@ test("composer review C8 inserts speech inside brackets without padding punctuat
   });
 }, 60_000);
 
+test.each([
+  { name: "start", from: 5, to: 5, expected: [5, 5], typed: "left xalpha beta right" },
+  { name: "inside", from: 7, to: 7, expected: [16, 16], typed: "left alpha beta xright" },
+  { name: "end", from: 9, to: 9, expected: [16, 16], typed: "left alpha beta xright" },
+  { name: "an inside selection", from: 6, to: 8, expected: [6, 8], typed: "left axha beta right" },
+  { name: "a backward selection crossing the end", from: 11, to: 8, expected: [8, 18], typed: "left alpxght" },
+  { name: "an outside selection", from: 10, to: 12, expected: [17, 19], typed: "left alpha beta rxht" },
+])("dictation correction preserves $name without selecting extra text", async ({ from, to, expected, typed }) => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.pressSequentially("left right");
+    await arrow(editor, "ArrowLeft", 5);
+    await dictate(page);
+    await voiceEvent(page, "test-words", "one");
+    await editor.press("Home");
+    await arrow(editor, "ArrowRight", from);
+    await arrow(editor, from <= to ? "Shift+ArrowRight" : "Shift+ArrowLeft", Math.abs(to - from));
+    await voiceEvent(page, "test-words", "alpha beta");
+    const selection = await editor.evaluate((input: HTMLTextAreaElement) => [input.selectionStart, input.selectionEnd] as const);
+    expect(selection).toEqual(expected);
+    if (from > to) expect(await editor.evaluate((input: HTMLTextAreaElement) => input.selectionDirection)).toBe("backward");
+    await page.keyboard.type("x");
+    expect(await editor.inputValue()).toBe(typed);
+  });
+}, 60_000);
+
+test("dictation only adds new words after a real edit and a change early in the transcript", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await dictate(page);
+    await voiceEvent(page, "test-words", "please check the logs now");
+    await editor.press("Home");
+    await arrow(editor, "ArrowRight", 6);
+    await page.keyboard.type(",");
+    await voiceEvent(page, "test-words", "Kindly do check the Logs NOW, and restart");
+    expect(await editor.inputValue()).toBe("please, check the logs now and restart");
+    await voiceEvent(page, "test-words", "Try viewing all records today then reboot");
+    expect(await editor.inputValue()).toBe("please, check the logs now then reboot");
+  });
+}, 60_000);
+
+test("dictation follows the growing take ahead of typed text until the user scrolls away", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    for (let i = 0; i < 24; i++) {
+      await editor.pressSequentially("typed");
+      await editor.press("Shift+Enter");
+    }
+    await editor.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
+    await dictate(page);
+    const scroll = () => editor.evaluate((input: HTMLTextAreaElement) =>
+      [input.scrollTop, input.scrollHeight - input.clientHeight] as const);
+    const initial = "many words are spoken here ".repeat(90);
+    await voiceEvent(page, "test-words", initial);
+    const [top, bottom] = await scroll();
+    expect(top).toBeGreaterThan(100);
+    expect(bottom - top).toBeGreaterThan(100);
+    await editor.hover();
+    await page.mouse.wheel(0, -2500);
+    await page.waitForFunction(() => document.querySelector("textarea")!.scrollTop === 0);
+    await voiceEvent(page, "test-words", initial + "and there are more");
+    expect((await scroll())[0]).toBe(0);
+    await finishTake(page);
+    expect((await scroll())[0]).toBe(0);
+  });
+}, 60_000);
+
 async function installMicrophone(page: Page, denied = false) {
   await page.evaluate(refuse => {
     navigator.mediaDevices.getUserMedia = async () => {
@@ -899,6 +969,23 @@ async function installMicrophone(page: Page, denied = false) {
     };
   }, denied);
 }
+
+test("a startup timeout leaves the next dictation click to the ready browser recognizer", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    await installMicrophone(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.pressSequentially("typed draft");
+    await editor.press("Control+Meta+m");
+    await visible(page, "Dictation couldn’t start. Nothing was heard.");
+    // Pointer entry prepares the helper before the retry click.
+    await page.getByRole("button", { name: "Retry dictation", exact: true }).click({ delay: 200 });
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "browser words");
+    expect(await editor.inputValue()).toBe("typed draft browser words");
+    expect(await page.locator("html").getAttribute("data-mic")).toBe("stopped");
+  }, false, "silent");
+}, 60_000);
 
 test.each([false, true])("local capture waits for the click and handles microphone denial: %s", async denied => {
   await withChat(async page => {

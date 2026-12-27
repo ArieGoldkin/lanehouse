@@ -7,16 +7,26 @@ export class DictatedRange {
   constructor(public start: number) {}
 
   private newWords(words: string) {
-    // Revisions can join or split the frozen text. Keep unmatched words whole.
-    let seen = 0, next = 0;
-    while (seen < this.frozen.length && next < words.length) {
-      if (/\s/u.test(this.frozen[seen]!)) seen++;
-      else if (/\s/u.test(words[next]!)) next++;
-      else if (this.frozen[seen] === words[next]) { seen++; next++; }
-      else break;
-    }
-    if (next < words.length && /\S/u.test(words[next]!)) next -= words.slice(0, next).match(/\S*$/u)![0].length;
-    return words.slice(next).trimStart();
+    if (!this.frozen) return words;
+    const tokens = (text: string) => [...text.matchAll(/\S+/gu)].map(({ 0: raw, index }) =>
+      ({ word: raw.toLowerCase().replace(/\p{P}/gu, ""), end: index + raw.length })).filter(({ word }) => word);
+    const frozen = tokens(this.frozen);
+    if (!frozen.length) return words;
+    const next = tokens(words);
+    // Compare without spaces to allow revisions that join or split a word.
+    const anchor = frozen.slice(-3).map(({ word }) => word).join("");
+    const joined = next.map(({ word }) => word).join("");
+    const boundary = next[frozen.length - 1]?.end ?? words.length;
+    const edges = new Set([0]);
+    let offset = 0;
+    const matches = next.filter(({ word }) => {
+      offset += word.length;
+      edges.add(offset);
+      return edges.has(offset - anchor.length) && joined.endsWith(anchor, offset);
+    });
+    const end = matches.reduce<number | undefined>((best, { end }) =>
+      best === undefined || Math.abs(end - boundary) < Math.abs(best - boundary) ? end : best, undefined);
+    return words.slice(end ?? boundary).trimStart();
   }
 
   replace(text: string, words: string) {
@@ -48,7 +58,7 @@ export class DictatedRange {
   commit(input?: HTMLTextAreaElement) {
     const document = input?.ownerDocument;
     if (!input || document?.activeElement !== input || !document.execCommand) return;
-    const { value, selectionStart, selectionEnd } = input;
+    const { value, selectionStart, selectionEnd, selectionDirection, scrollTop } = input;
     const end = this.start + this.length;
     const limit = input.getAttribute("maxlength");
     if (limit !== null) input.removeAttribute("maxlength");
@@ -61,7 +71,8 @@ export class DictatedRange {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
       if (limit !== null) input.setAttribute("maxlength", limit);
-      input.setSelectionRange(selectionStart, selectionEnd);
+      input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+      input.scrollTop = scrollTop;
     }
   }
 }

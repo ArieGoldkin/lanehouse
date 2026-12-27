@@ -60,6 +60,7 @@ export class Dictation {
   private probing = false;
   private installed?: boolean;
   private nextProbeAt = 0;
+  private retryTakeAt = 0;
 
   constructor(helper?: Promise<readonly string[] | undefined>, private readonly buildSignal?: AbortSignal) {
     void helper?.then(command => {
@@ -67,7 +68,7 @@ export class Dictation {
     }).catch(() => {});
   }
 
-  get available() { return !!this.command && this.installed !== false; }
+  get available() { return !!this.command && this.installed !== false && performance.now() >= this.retryTakeAt; }
 
   hasCapacity() {
     return this.peers.size + Number(this.probing) < 3;
@@ -91,13 +92,14 @@ export class Dictation {
     if (!authorized() || !this.hasCapacity()) return socket.close(1008, "Dictation unavailable");
     this.peers.set(socket, take(socket, authorized, () => {
       const command = this.command;
-      if (!command || this.installed === false || (this.buildSignal && !privateProgram(command[0]!))) return;
+      if (!command || !this.available || (this.buildSignal && !privateProgram(command[0]!))) return;
       return this.installed ? [...command, "--prepared"] : command;
-    }, () => this.peers.delete(socket)));
+    }, () => this.peers.delete(socket), () => { this.retryTakeAt = performance.now() + 60_000; }));
   }
 }
 
-function take(socket: SpeechSocket, authorized: () => boolean, command: () => readonly string[] | undefined, release: () => void) {
+function take(socket: SpeechSocket, authorized: () => boolean, command: () => readonly string[] | undefined,
+  release: () => void, failedStart: () => void) {
   let input: ReturnType<typeof spawn>["stdin"];
   let stopGroup: ReturnType<typeof detachedGroupStopper> | undefined;
   let timer: ReturnType<typeof setTimeout>;
@@ -119,42 +121,43 @@ function take(socket: SpeechSocket, authorized: () => boolean, command: () => re
     if (socket.getBufferedAmount() > 64 * 1024 || !socket.send(JSON.stringify(frame))) dispose();
   };
   const fail = () => { if (!ended) send({ failed: true }); dispose(); };
+  const helperFailed = () => { if (input && !ready && !ended) failedStart(); fail(); };
   const arm = (run: () => void, ms: number) => { clearTimeout(timer); timer = setTimeout(run, ms).unref(); };
   function finish(atLimit = false) {
     if (stopping || ended) return;
     stopping = true;
     if (atLimit) send({ limit: true });
     input?.end();
-    arm(fail, 2500);
+    arm(helperFailed, 2500);
   }
   function start(args: readonly string[]) {
     const child = spawn(args[0]!, args.slice(1), { env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
     stopGroup = detachedGroupStopper(child.pid, () => {});
     input = child.stdin;
-    child.stdin!.on("error", fail);
-    child.on("error", fail);
+    child.stdin!.on("error", helperFailed);
+    child.on("error", helperFailed);
     child.on("exit", () => stopGroup?.disarm());
-    child.on("close", fail);
+    child.on("close", helperFailed);
     let output = "";
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       try {
         const lines = (output + chunk).split("\n");
         output = lines.pop()!;
-        if (output.length > 64 * 1024) return fail();
+        if (output.length > 64 * 1024) return helperFailed();
         for (const line of lines) {
           if (ended || !authorized()) return dispose();
-          if (line.length > 64 * 1024) return fail();
+          if (line.length > 64 * 1024) return helperFailed();
           const frame = parse(DictationFrameSchema, JSON.parse(line));
-          if ("limit" in frame || "failed" in frame || ("ready" in frame) === ready) return fail();
+          if ("limit" in frame || "failed" in frame || ("ready" in frame) === ready) return helperFailed();
           if ("ready" in frame && !stopping) arm(() => finish(true), DICTATION_SECONDS * 1000);
           ready = true;
           send(frame);
           if ("done" in frame) return dispose();
         }
-      } catch { fail(); }
+      } catch { helperFailed(); }
     });
   }
-  arm(fail, 3000);
+  arm(helperFailed, 3000);
   return {
     dispose, authorized,
     message(body: string | Buffer) {
