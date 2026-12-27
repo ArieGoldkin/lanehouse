@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import type { ChatActivityFrame, ChatQuestionRequest, ChatView } from "../../../packages/contracts/src/index.ts";
 import { CommandService } from "../src/commands.ts";
+import { ConversationState } from "../src/agents/conversation-state.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -92,6 +93,10 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
 
 const holdFor = (requestId: string, held: boolean) => until(holds, (list) =>
   list.some((item) => item.requestId === requestId && item.held) === held);
+
+test("lane help describes the optional waiting detail after the folder", async () => {
+  expect((await cli(await lead(), "--help")).out).toContain("optional waiting detail");
+});
 
 test.each(["same", "another"] as const)("wait for %s lane prints all parts, with repeat instructions and exact IDs", async (mode) => {
   const parent = await lead();
@@ -281,17 +286,82 @@ test("a pending permission stays with the user while the lead can see the questi
   const wait = cli(parent, "wait", child.id, "--timeout", "1");
   await Bun.sleep(25);
   void child.query.ask([color]);
+  const waitResult = await wait;
+  expect((await cli(parent, "list")).out).toContain("\there\tquestion");
   const permission = { command: "printf 'permission text only'", description: "Print a line" };
   void child.query.options.canUseTool!("Bash", permission, {
     signal: new AbortController().signal, toolUseID: "toolu_permission", requestId: crypto.randomUUID(),
   });
-  const waitResult = await wait;
   expect(waitResult.out).toContain(color.question);
-  expect(waitResult.out).not.toContain(permission.command);
   const mixed = await until(() => view(child), (frame) => !!frame.approvals?.length);
   expect(mixed.requests?.length).toBe(1);
   expect(mixed.approvals?.length).toBe(1);
   expect((await cli(parent, "answer", child.id, mixed.approvals![0]!.id, "--pick", "q1=o1")).code).toBe(EXIT.notFound);
+});
+
+test.each(["user", "lead"] as const)("an answer by the %s keeps its answer receipt beside a card", async (who) => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { frame, request } = await pending(child);
+  void child.query.options.canUseTool!("Bash", { command: "waiting beside the question" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_answered_beside_card", requestId: crypto.randomUUID(),
+  });
+  const mixed = await until(() => view(child), (current) => !!current.approvals?.length);
+  const reply = () => cli(parent, "answer", child.id, request.id, "--pick", "q1=o1");
+  if (who === "user") expect((await browserAnswer(child, frame, request)).status).toBe("applied");
+  else expect((await reply()).code).toBe(EXIT.ok);
+  expect(await reply()).toMatchObject({ code: EXIT.error, err: "This question was already answered." });
+  expect((await view(child)).approvals?.map(({ id }) => id)).toEqual([mixed.approvals![0]!.id]);
+});
+
+test("lane list distinguishes a live card from a stale question of the same lane", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { request, frame } = await pending(child);
+  expect((await browserAnswer(child, frame, request)).status).toBe("applied");
+  using saved = spyOn(ConversationState.prototype, "savedQuestions").mockReturnValue([{
+    ...request, agentId: child.agentId, nativeId: child.query.options.sessionId!,
+    turnId: crypto.randomUUID(), answerLabels: [["A", "B"]],
+  }]);
+  void child.query.options.canUseTool!("Bash", { command: "current card" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_card_current_turn", requestId: crypto.randomUUID(),
+  });
+  await until(() => view(child), (current) => !!current.approvals?.length);
+  expect((await cli(parent, "list")).out.split("\t").slice(2)).toEqual(["waiting_on_you", "", "here", "permission card"]);
+  expect(saved).toHaveBeenCalled();
+});
+
+test.each(["answer", "pass"] as const)("a waiting card refuses %s for the card and leaves the question actionable", async (verb) => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { request } = await pending(child);
+  void child.query.options.canUseTool!("Bash", { command: "mixed card marker" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_mixed", requestId: crypto.randomUUID(),
+  });
+  const mixed = await until(() => view(child), (frame) => !!frame.approvals?.length);
+  const cardId = mixed.approvals![0]!.id;
+  const args = verb === "answer" ? ["--pick", "q1=o1"] : ["reason", "suggestion"];
+  for (const id of [cardId, crypto.randomUUID()]) {
+    const refused = await cli(parent, verb, child.id, id, ...args);
+    expect(refused.code).toBe(EXIT.notFound);
+    expect(refused.err).toContain("Only the user can answer");
+  }
+  const wait = await cli(parent, "wait", child.id);
+  expect(wait.out).toContain(color.question);
+  expect(wait.out).toContain("mixed card marker");
+  expect(wait.out).not.toContain(cardId);
+  expect((await cli(parent, "list")).out).toContain("\tpermission card and question");
+  const sending = await cli(parent, "send", child.id, "another message");
+  expect(sending.code).toBe(EXIT.busy);
+  expect(sending.err).toContain("Only the user can answer");
+  expect((await cli(parent, verb, child.id, request.id, ...args)).code).toBe(EXIT.ok);
+  expect((await view(child)).approvals?.map(({ id }) => id)).toEqual([cardId]);
 });
 
 test("a recovered pending question is immediately the user's even if the lead had it before restart", async () => {
@@ -524,6 +594,9 @@ test("a project lead gets a routing refusal for a nested question without losing
   const leaf = await lane(middle, "Leaf lane");
   void leaf.query.ask([color]);
   const { request } = await pending(leaf);
+  const row = (await cli(parent, "list")).out.split("\n").find((line) => line.startsWith(leaf.id));
+  expect(row?.split("\t").slice(2)).toEqual(["waiting_on_you", "", "here"]);
+  expect((await cli(middle, "list")).out).toContain("\there\tquestion");
   for (const args of [["answer", "--pick", "q1=o1"], ["pass", "Reason", "Suggestion"]]) {
     const refusal = await cli(parent, args[0]!, leaf.id, request.id, ...args.slice(1));
     expect(refusal.code).toBe(EXIT.error);

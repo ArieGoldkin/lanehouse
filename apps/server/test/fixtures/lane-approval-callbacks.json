@@ -1,0 +1,52 @@
+[
+  {
+    "name": "ask rule",
+    "tool": "Bash",
+    "input": { "command": "touch rule-check.txt", "description": "Check rule" },
+    "options": { "decisionReasonType": "rule", "serverPolicyAskOnly": false, "displayName": "Bash", "description": "Check rule" }
+  },
+  {
+    "name": "hook and rule",
+    "tool": "Bash",
+    "input": { "command": "touch hook-and-rule-check.txt", "description": "Check hook and rule" },
+    "options": { "decisionReasonType": "rule", "serverPolicyAskOnly": false, "displayName": "Bash", "description": "Check hook and rule" }
+  },
+  {
+    "name": "own check",
+    "tool": "Bash",
+    "input": { "command": "touch own-check.txt", "description": "Check path" },
+    "options": {
+      "blockedPath": "/work/project/own-check.txt", "displayName": "Bash", "description": "Check path",
+      "suggestions": [
+        { "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "touch own-check.txt" }], "behavior": "allow", "destination": "localSettings" },
+        { "type": "addDirectories", "directories": ["/work/project"], "destination": "session" },
+        { "type": "setMode", "mode": "acceptEdits", "destination": "session" }
+      ]
+    }
+  },
+  {
+    "name": "outside folder",
+    "tool": "Bash",
+    "input": { "command": "touch /work/outside-card.txt", "description": "Check outside path" },
+    "options": {
+      "blockedPath": "/work/outside-card.txt", "displayName": "Bash", "description": "Check outside path",
+      "suggestions": [
+        { "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "touch /work/outside-card.txt" }], "behavior": "allow", "destination": "localSettings" },
+        { "type": "addDirectories", "directories": ["/work"], "destination": "session" },
+        { "type": "setMode", "mode": "acceptEdits", "destination": "session" }
+      ]
+    }
+  },
+  {
+    "name": "hook ask",
+    "tool": "Bash",
+    "input": { "command": "touch hook-check.txt", "description": "Check hook" },
+    "options": { "decisionReason": "The hook requests a check.", "decisionReasonType": "hook", "displayName": "Bash", "description": "Check hook" }
+  },
+  {
+    "name": "plan",
+    "tool": "ExitPlanMode",
+    "input": { "plan": "PRIVATE PLAN TEXT", "planFilePath": "/work/plans/example.md" },
+    "options": { "displayName": "ExitPlanMode", "requiresUserInteraction": true }
+  }
+]

@@ -951,7 +951,7 @@ test("wait and list show a report only for the lane's last ended turn, never an 
   const waiting = await lanehouse(lead, "lane", "wait", id);
   expect(waiting).toEqual({ code: EXIT.ok, out: expect.stringContaining(`Lane ${id} asks.`), err: "" });
   expect(waiting.out).not.toContain("STATUS: DONE previous");
-  expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tresearch\twaiting_on_you\t\there`);
+  expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tresearch\twaiting_on_you\t\there\tquestion`);
 });
 
 test("a failed turn leaves the lane stopped; close interrupts a running turn, then closes the chat", async () => {

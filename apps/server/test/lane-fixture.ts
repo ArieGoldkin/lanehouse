@@ -30,6 +30,7 @@ export class LaneWorld {
   // The built page, for a browser test.
   webRoot?: string;
   requestEnvironment?: Record<string, string>;
+  chatWorkspaceGate?: (root: string) => boolean | Promise<boolean>;
   // What a new Claude chat starts on: none by default here (these tests are about lanes, not the new-chat default);
   // undefined: Lanehouse's own default, as the product runs.
   claudeChatDefaults: ChatSettings | undefined = {};
@@ -51,6 +52,7 @@ export class LaneWorld {
     this.launch = await startServer({
       stateDir: this.dir, webRoot: this.webRoot ?? this.dir, holder: this.holder, ...this.ports.range,
       commands: { claude: this.fake, chatClock: this.clock, workspaceAllowed: () => true,
+        chatWorkspaceGate: this.chatWorkspaceGate,
         requestEnvironment: this.requestEnvironment ?? { PATH: "" },
         ...(this.claudeChatDefaults && { claudeChatDefaults: this.claudeChatDefaults }),
         // A Codex chat lane runs on the fake app server.

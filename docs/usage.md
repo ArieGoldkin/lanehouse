@@ -69,9 +69,9 @@ Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothi
 ```sh
 lanehouse role                     # lead <project>, lane <role> <project> parent "<lead>", chat, or none
 lanehouse lane start --role research --name "Say hello" --here --message "hey"
-lanehouse lane wait <lane>         # returns for a question or a report the lane can pass on; at most 540 seconds
+lanehouse lane wait <lane>         # returns for a question, a permission card on that lane, or its report; at most 540 seconds
 lanehouse lane read <lane>         # its state, git evidence, STATUS line, result path and last reply
-lanehouse lane list                # id, role, state, STATUS line and worktree folder (or `here`), tab-separated
+lanehouse lane list                # id, role, state, STATUS line, folder (or `here`), optional waiting detail, tab-separated
 lanehouse lane send <lane> <text> | close <lane> [--remove-worktree]
 lanehouse lane answer <lane> <request> --pick q1=o1,o3 --text "q2=Use the existing menu"
 lanehouse lane pass <lane> <request-or-report> "<reason>" "<suggestion>"
@@ -91,7 +91,8 @@ lead's next message. Repeat `--pick` and
 `--text` to answer every part. The user can always answer from the question card. The first valid answer wins and an
 answer from the lead says who gave it. Codex lanes can ask too. Their answer cards retain attribution across a page
 reload. After a server restart, Codex loses attribution on the card. Its chat shows whatever Codex saved in the thread.
-Permission cards stay with the user.
+The chat that hears a lane can see its waiting permission cards in `lane read` or when `lane wait` returns for that lane.
+Only the user can answer a permission card in the app. Cards reach the lead through those commands without waking it.
 
 While the lead has a question, BLOCKED report or checkpoint, the row says “Asked the lead.” It moves to Needs you on a
 pass, if the lead becomes unavailable or finishes the receiving turn without acting, or three minutes after the ask.

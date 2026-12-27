@@ -64,7 +64,7 @@ export const LANE_HELP = `Usage: lanehouse lane <verb>   (for a project's lead c
         [--name "<name>"] [--model <model>] [--effort <level>]
         the lead only: puts a Start a lane card in your chat instead: the user edits it and starts the lane, or
         cancels it
-  list                                tab-separated: id, role, state, STATUS line, worktree folder (or here)
+  list                                tab-separated: id, role, state, STATUS line, folder (or here), optional waiting detail
   send <lane> <text>
   answer <lane> <request> [--pick q1=o1,o3] [--text 'q2=Own text']
   pass <lane> <request> <reason> <suggestion>   up to ${PASS_TEXT_LIMIT} characters each

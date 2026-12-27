@@ -1692,8 +1692,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // checked again at approval. The reviewed input is captured before the caller can change it.
     const filePlan = body.reviewable && body.summary.kind === "plan" && !hasInlinePlan(input);
     const captured = filePlan ? {} : review.file?.command ? { ...input, command: undefined } : input;
+    const { decisionReasonType } = record(options);
     const ask: Ask = {
       ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve, unbind: () => {},
+      laneReasonType: decisionReasonType === "hook" || decisionReasonType === "rule" ? decisionReasonType : undefined,
       fromSubagent: !!review.body.subagent,
       row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
       input: body.reviewable ? Object.freeze(structuredClone(captured)) : undefined,
