@@ -45,6 +45,11 @@ const why = await unavailable();
   expect(helper).toBeDefined();
   const probe = Bun.spawnSync([...helper!, "--probe"], { timeout: 8000 });
   expect(probe.exitCode).toBe(0);
+  for (const bytes of [0, 3200]) {
+    const silent = Bun.spawnSync([...helper!, "--prepared"], { stdin: new Uint8Array(bytes), timeout: 8000 });
+    expect(silent.exitCode).toBe(0);
+    expect(silent.stdout.toString().trim().split("\n").map(line => JSON.parse(line))).toEqual([{ ready: true }, { done: true }]);
+  }
   const wav = join(folder!, "sentence.wav");
   const speech = Bun.spawnSync(["/usr/bin/say", "-v", "Samantha", "-o", wav,
     "--file-format=WAVE", "--data-format=LEI16@16000", "The yellow bird sits on a wooden fence."], { timeout: 10_000 });

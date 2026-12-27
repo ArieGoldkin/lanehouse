@@ -45,6 +45,7 @@ import Speech
             try await analyzer.finalizeAndFinish(through: end)
         } else {
             await analyzer.cancelAndFinishNow()
+            return try emit(["done": true])
         }
         try await results.value
         try emit(["done": true])

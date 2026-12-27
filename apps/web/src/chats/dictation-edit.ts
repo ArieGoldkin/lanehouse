@@ -14,19 +14,33 @@ export class DictatedRange {
     if (!frozen.length) return words;
     const next = tokens(words);
     // Compare without spaces to allow revisions that join or split a word.
-    const anchor = frozen.slice(-3).map(({ word }) => word).join("");
     const joined = next.map(({ word }) => word).join("");
-    const boundary = next[frozen.length - 1]?.end ?? words.length;
-    const edges = new Set([0]);
-    let offset = 0;
-    const matches = next.filter(({ word }) => {
-      offset += word.length;
-      edges.add(offset);
-      return edges.has(offset - anchor.length) && joined.endsWith(anchor, offset);
+    const cuts = [0];
+    const starts = next.map(({ word, end }) => {
+      const start = cuts.length - 1;
+      for (let i = 1; i < word.length; i++) cuts.push(cuts[start]!);
+      cuts.push(end);
+      return start;
     });
-    const end = matches.reduce<number | undefined>((best, { end }) =>
-      best === undefined || Math.abs(end - boundary) < Math.abs(best - boundary) ? end : best, undefined);
-    return words.slice(end ?? boundary).trimStart();
+    const prefix = frozen.map(({ word }) => word).join("");
+    if (joined.startsWith(prefix)) return words.slice(cuts[prefix.length]).trimStart();
+    const earlier = prefix.slice(0, -frozen.at(-1)!.word.length);
+    if (earlier && joined.startsWith(earlier)) return words.slice(cuts[earlier.length]).trimStart();
+    // Shorten the anchor first. If the last word changed, try just before it.
+    for (let limit = frozen.length; limit > Math.max(0, frozen.length - 3); limit--) {
+      const boundary = next[limit - 1]?.end ?? words.length;
+      for (let size = Math.min(3, limit); size > 0; size--) {
+        const anchor = frozen.slice(limit - size, limit).map(({ word }) => word).join("");
+        const latest = size > 1 && next[limit - 1]?.word !== frozen[limit - 1]!.word
+          ? next[limit]?.end ?? words.length : boundary;
+        const matches = starts.filter(start => joined.startsWith(anchor, start))
+          .map(start => cuts[start + anchor.length]!).filter(end => end <= latest);
+        const end = matches.reduce<number | undefined>((best, end) =>
+          best === undefined || Math.abs(end - boundary) < Math.abs(best - boundary) ? end : best, undefined);
+        if (end !== undefined) return words.slice(end).trimStart();
+      }
+    }
+    return words.slice(next[frozen.length - 1]?.end ?? words.length).trimStart();
   }
 
   replace(text: string, words: string) {

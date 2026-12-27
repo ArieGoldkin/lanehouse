@@ -917,6 +917,35 @@ test("dictation only adds new words after a real edit and a change early in the 
   });
 }, 60_000);
 
+test.each([
+  { name: "joins words", before: "open the web socket is ready", revised: "open the websocket is ready and then restart",
+    expected: "open, the web socket is ready and then restart" },
+  { name: "finishes a partial word", before: "Please check the lo", revised: "Please check the login page and",
+    expected: "Please, check the lo login page and" },
+  { name: "finishes a partial word after backspace", before: "Please check the lo", revised: "Please check the login page",
+    expected: "Please check the login page" },
+])("the sent draft keeps new words when recognition $name", async ({ name, before, revised, expected }) => {
+  await withChat(async (page, fake) => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await dictate(page);
+    await voiceEvent(page, "test-words", before);
+    if (name.endsWith("backspace")) {
+      await arrow(editor, "Backspace", 2);
+    } else {
+      await editor.press("Home");
+      await arrow(editor, "ArrowRight", before.indexOf(" "));
+      await page.keyboard.type(",");
+    }
+    await voiceEvent(page, "test-words", revised);
+    expect(await editor.inputValue()).toBe(expected);
+    await editor.press("Enter");
+    await voiceEvent(page, "test-end");
+    const query = await fake.liveQuery(0);
+    expect(JSON.stringify(await query.nextPrompt())).toContain(expected);
+  });
+}, 60_000);
+
 test("dictation follows the growing take ahead of typed text until the user scrolls away", async () => {
   await withChat(async page => {
     await installRecognition(page);
