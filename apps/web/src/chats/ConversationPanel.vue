@@ -1319,10 +1319,11 @@ const commandStatus = computed(() => {
       </div>
       <label class="sr-only" :for="'conversation-message' + (idSuffix ?? '')">Message</label>
       <textarea :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
+        :aria-haspopup="commandEnabled && !codex ? 'listbox' : undefined"
         :aria-controls="trigger && !codex ? listId : undefined" :aria-autocomplete="trigger && !codex ? 'list' : undefined"
         :aria-activedescendant="trigger && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
         placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
-        @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
+        @focus="commands.fromTextarea" @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">
@@ -1533,6 +1534,7 @@ const commandStatus = computed(() => {
     max-height: max(3.1em, var(--waiting-draft-height, 18cqh));
   }
 }
+.conversation .conversation-composer .command-menu ~ textarea { max-height: 3.1em; }
 @media (max-width: 700px) {
   .conversation-activity-row:has(.turn-stop) { flex-basis: 40px; }
   .conversation-activity-row .turn-stop { min-width: 40px; min-height: 40px; }

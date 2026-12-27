@@ -2584,7 +2584,7 @@ test("/clear waits for a pending approval and keeps its row above the new sessio
     const approval = fake.approve("Bash", input);
     const card = page.locator(".approval-card");
     await card.getByRole("heading", { name: "Approve Bash" }).waitFor();
-    await composer.fill("/clear");
+    await composer.pressSequentially("/clear");
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     expect(await send.count()).toBe(0);
 
@@ -3053,9 +3053,9 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await option.waitFor();
     expect(await composer.inputValue()).toBe("/kit:au");
     const optionId = await option.getAttribute("id");
-    await composer.fill("/kit:auto-");
+    await composer.pressSequentially("to-");
     expect(await option.getAttribute("id")).toBe(optionId);
-    await composer.fill("/kit:au");
+    for (let step = 0; step < 3; step++) await composer.press("Backspace");
     await composer.dispatchEvent("compositionstart");
     expect(await send.isDisabled()).toBe(true);
     await composer.dispatchEvent("compositionend");
@@ -3067,7 +3067,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
       await setTerminalTheme(page, scheme);
       // The theme menu takes focus. Restore the leading-token edit for the screenshot.
       if (!await menu.isVisible()) {
-        await composer.press("End");
+        await composer.press("ArrowLeft");
         await composer.press("ArrowRight");
       }
       await option.waitFor();
@@ -3107,7 +3107,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
       await setTerminalTheme(page, scheme);
       await page.setViewportSize({ width: 390, height: 740 });
       await composer.tap();
-      await composer.fill("/kit:au");
+      await composer.pressSequentially("/kit:au");
       await option.waitFor();
       await expectNoPhoneOverflow(page, form);
       expect(await send.isVisible()).toBe(true);
@@ -3140,7 +3140,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await visible(page, "Use /clear, /reset, or /new without arguments.");
     expect(await composer.inputValue()).toBe("/clear extra");
     await composer.fill("");
-    await composer.fill("/reset");
+    await composer.pressSequentially("/reset");
     const clear = page.getByRole("option", { name: /\/clear/ });
     await clear.click();
     expect(await composer.inputValue()).toBe("/clear ");
@@ -3149,7 +3149,8 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await armed.waitFor();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await armed.waitFor({ state: "hidden" });
-    await composer.fill("/new");
+    await composer.fill("");
+    await composer.pressSequentially("/new");
     if (await menu.isVisible()) await composer.press("Escape");
     await send.click();
     await armed.waitFor();
@@ -3196,6 +3197,7 @@ async function withSlashComposer(run: (
   const rows = [
     { name: "review", argumentHint: "<topic>" }, { name: "review-more" },
     { name: "other", description: "Unique wording" }, { name: "resume" },
+    ...["mcp", "config", "effort", "output-style", "rename", "agents"].map((name) => ({ name })),
     ...Array.from({ length: 20 }, (_, index) => ({ name: "reference-" + index })),
   ];
   const catalogGate = Promise.withResolvers<void>();
@@ -3245,6 +3247,146 @@ async function withSlashComposer(run: (
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+test.each([
+  { width: 390, height: 508, open: "typing" },
+  { width: 390, height: 508, open: "tap" },
+  { width: 1280, height: 600, open: "typing" },
+  { width: 1280, height: 600, open: "tap" },
+] as const)("slash review keeps a long draft visible at $width x $height when opening by $open", async ({ width, height, open }) => {
+  await withSlashComposer(async (page, box, menu) => {
+    await page.setViewportSize({ width, height });
+    const prefix = Array.from({ length: 13 }, (_, index) => "Draft line " + (index + 1)).join("\n") + "\nUse ";
+    await box.fill(prefix + (open === "tap" ? "/re" : ""));
+    if (open === "tap") {
+      await box.evaluate((node: HTMLTextAreaElement) => {
+        node.setSelectionRange(0, 0);
+        node.dispatchEvent(new Event("select", { bubbles: true }));
+      });
+      await menu.waitFor({ state: "hidden" });
+      const y = await box.evaluate((node: HTMLTextAreaElement) => {
+        node.scrollTop = node.scrollHeight;
+        return 0.5 + parseFloat(getComputedStyle(node).paddingTop) +
+          13.5 * parseFloat(getComputedStyle(node).lineHeight) - node.scrollTop;
+      });
+      await box.tap({ position: { x: 120, y } });
+    } else {
+      await box.pressSequentially("/");
+    }
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+    const field = await box.evaluate((node: HTMLTextAreaElement) => {
+      const rect = node.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      const line = parseFloat(style.lineHeight);
+      const row = node.value.slice(0, node.selectionStart).split("\n").length;
+      const caret = rect.top + parseFloat(style.paddingTop) + (row - 1) * line - node.scrollTop;
+      return { row, caret, line, top: rect.top, bottom: rect.bottom, height: rect.height };
+    });
+    expect(field.row).toBe(14);
+    const header = (await page.locator(".room-header").boundingBox())!;
+    const send = (await page.getByRole("button", { name: "Send", exact: true }).boundingBox())!;
+    expect(header.y).toBeGreaterThanOrEqual(0);
+    expect(send.y + send.height).toBeLessThanOrEqual(height);
+    expect(field.caret).toBeGreaterThanOrEqual(field.top - 1);
+    expect(field.caret + field.line).toBeLessThanOrEqual(Math.min(field.bottom + 1, height));
+    await box.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    expect((await box.boundingBox())!.height).toBeGreaterThan(field.height);
+  });
+}, 45_000);
+
+test("slash review Tab and Shift leave an unfinished word alone", async () => {
+  await withSlashComposer(async (page, box, menu) => {
+    await box.fill("Use /re");
+    await box.evaluate((node) => {
+      const before = document.createElement("button");
+      before.type = "button";
+      node.closest("form")!.before(before);
+      before.focus();
+    });
+    await menu.waitFor({ state: "hidden" });
+    await page.keyboard.press("Tab");
+    expect(await box.evaluate((node) => node === document.activeElement)).toBe(true);
+    await page.keyboard.press("Shift");
+    const choices = await menu.count();
+    await page.keyboard.press("Tab");
+    expect(await box.inputValue()).toBe("Use /re");
+    expect(choices).toBe(0);
+    expect(await box.evaluate((node) => node === document.activeElement)).toBe(false);
+  });
+}, 45_000);
+
+test("slash review walking past a lone slash leaves the arrows free", async () => {
+  await withSlashComposer(async (_page, box, menu) => {
+    await box.fill("one\nx /\nthree");
+    await box.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(3, 3));
+    await box.press("ArrowDown");
+    expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart)).toBe(7);
+    expect(await menu.count()).toBe(0);
+    await box.press("ArrowDown");
+    expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart)).toBeGreaterThan(8);
+    await box.press("ArrowUp");
+    await box.press("Backspace");
+    await box.pressSequentially("/");
+    await menu.waitFor();
+  });
+}, 45_000);
+
+test("slash review excludes management commands in the middle even at the end", async () => {
+  await withSlashComposer(async (_page, box, menu) => {
+    await box.pressSequentially("/mcp");
+    await menu.getByRole("option", { name: "/mcp", exact: true }).waitFor();
+    for (const name of ["mcp", "config", "effort", "output-style", "rename", "agents"]) {
+      await box.fill("Use ");
+      await box.pressSequentially("/" + name);
+      expect(await menu.count(), name).toBe(0);
+    }
+  });
+}, 45_000);
+
+test.each(["paste", "insert"] as const)("slash review %s leaves the list closed until typing", async (edit) => {
+  await withSlashComposer(async (page, box, menu) => {
+    await box.focus();
+    if (edit === "paste") {
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+      await page.evaluate(() => navigator.clipboard.writeText("Use /re"));
+      await box.press("ControlOrMeta+v");
+    } else {
+      await page.keyboard.insertText("Use /re");
+    }
+    await page.waitForFunction(() => document.querySelector("textarea")?.value === "Use /re");
+    expect(await menu.count()).toBe(0);
+    await box.pressSequentially("v");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+  });
+}, 45_000);
+
+test("slash review undo and redo leave the list closed", async () => {
+  await withSlashComposer(async (_page, box, menu) => {
+    await box.fill("Use /re  today");
+    await box.press("Home");
+    for (let step = 0; step < 7; step++) await box.press("ArrowRight");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+    await box.press("Tab");
+    expect(await box.inputValue()).toBe("Use /review  today");
+    await box.press("ControlOrMeta+z");
+    expect(await box.inputValue()).toBe("Use /re  today");
+    const undo = await menu.count();
+    await box.press("ControlOrMeta+Shift+z");
+    expect(await box.inputValue()).toBe("Use /review  today");
+    expect([undo, await menu.count()]).toEqual([0, 0]);
+    await box.press("ArrowLeft");
+    await box.pressSequentially("w");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+  });
+}, 45_000);
+
+test("slash review the Message textarea advertises the listbox before it opens", async () => {
+  await withSlashComposer(async (_page, box, menu) => {
+    expect(await menu.count()).toBe(0);
+    expect(await box.getAttribute("aria-haspopup")).toBe("listbox");
+  });
+}, 45_000);
 
 test("slash caret completion keeps both lines and both words editable with browser undo", async () => {
   await withSlashComposer(async (page, box, menu, fake) => {
@@ -3306,11 +3448,11 @@ test("slash caret navigation across a complete word stays closed when the catalo
 test("slash caret Escape leaves a second identical word eligible for completion", async () => {
   await withSlashComposer(async (page, box, menu) => {
     const option = menu.getByRole("option", { name: "/review", exact: true });
-    await box.fill("Use /re");
+    await box.pressSequentially("Use /re");
     await option.waitFor();
     await box.press("Escape");
     await menu.waitFor({ state: "hidden" });
-    await page.keyboard.insertText(" /re");
+    await page.keyboard.type(" /re");
     await option.waitFor();
     await box.press("Tab");
     expect(await box.inputValue()).toBe("Use /re /review ");
@@ -3322,7 +3464,8 @@ test("slash caret Escape leaves a second identical word eligible for completion"
 
 test("slash caret menu leaves Shift+ArrowUp to select text in the editor", async () => {
   await withSlashComposer(async (_page, box, menu) => {
-    await box.fill("Earlier\nUse /re");
+    await box.fill("Earlier\nUse ");
+    await box.pressSequentially("/re");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
     await box.press("Shift+ArrowUp");
     expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart < node.selectionEnd)).toBe(true);
@@ -3332,7 +3475,7 @@ test("slash caret menu leaves Shift+ArrowUp to select text in the editor", async
 
 test("slash caret menu with a match does not send on modified Enter", async () => {
   await withSlashComposer(async (_page, box, menu, fake, sends) => {
-    await box.fill("Use /re");
+    await box.pressSequentially("Use /re");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
     await box.press("ControlOrMeta+Enter");
     expect(await box.inputValue()).toBe("Use /re");
@@ -3343,18 +3486,21 @@ test("slash caret menu with a match does not send on modified Enter", async () =
 
 test.each(["middle", "leading"] as const)("slash caret matching filters middle words and Enter sends the %s unmatched draft once", async (location) => {
   await withSlashComposer(async (page, box, menu, fake, sends) => {
-    await box.fill("Use /re");
+    await box.pressSequentially("Use /re");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
     for (const word of ["/clear", "/reset", "/new", "/help", "/resume", "a/b", "and/or", "1/2", "12/31/26", "/usr/bin", "https://x", "/unique"]) {
-      await box.fill("Use " + word);
+      await box.fill("Use ");
+      await box.pressSequentially(word);
       expect(await menu.count(), word).toBe(0);
     }
     const text = location === "middle" ? "Use /unique" : "/unmatched";
     if (location === "leading") {
-      await box.fill("/unique");
+      await box.fill("");
+      await box.pressSequentially("/unique");
       await menu.getByRole("option", { name: /\/other/ }).waitFor();
     }
-    await box.fill(text);
+    await box.fill("");
+    await box.pressSequentially(text);
     if (location === "leading") await visible(page, "No matching commands.");
     await page.getByRole("button", { name: "Send", exact: true }).and(page.locator(":enabled")).waitFor();
     await box.press("Enter");
@@ -3397,7 +3543,7 @@ test("slash caret suggestions wait for IME and keep the phone editor in view", a
 test("slash caret replacement falls back to the model and respects the draft limit", async () => {
   await withSlashComposer(async (page, box, menu) => {
     const review = menu.getByRole("option", { name: "/review", exact: true });
-    await box.fill("Use /re");
+    await box.pressSequentially("Use /re");
     await review.waitFor();
     await page.evaluate(() => { document.execCommand = () => false; });
     await box.press("Enter");
@@ -3406,7 +3552,8 @@ test("slash caret replacement falls back to the model and respects the draft lim
     await box.press("Space");
     expect(await box.inputValue()).toBe("Use /review  ");
     const long = "x".repeat(15_996) + " /re";
-    await box.fill(long);
+    await box.fill(long.slice(0, -3));
+    await box.pressSequentially("/re");
     await review.waitFor();
     await box.press("Tab");
     expect(await box.inputValue()).toBe(long);
@@ -3444,7 +3591,7 @@ test("an approval arriving with the slash menu open preserves the draft and keyb
     await visible(page, "Message sent.");
 
     const menu = page.getByRole("listbox", { name: "Claude commands" });
-    await composer.fill("/rev");
+    await composer.pressSequentially("/rev");
     await visible(page, "Claude updates this list when it loads command changes.");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
     expect(await composer.evaluate((node) => node === document.activeElement)).toBe(true);

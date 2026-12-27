@@ -24,18 +24,18 @@ export function useSlashCommands({
   const active = ref(0);
   let dismissed: { start: number; word: string }[] = [];
   let inspectedText: string | undefined;
+  let selection = "";
   const listId = useId();
   const middle = computed(() => !!candidate.value && !!draft().text.slice(0, candidate.value.start).trim());
   const matches = computed(() => {
     const rows = catalog()?.rows ?? [];
-    const suffix = middle.value ? draft().text.slice(candidate.value?.end) : "";
-    const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + suffix))
+    const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + " arg"))
       : [CLEAR_COMMAND, HELP_COMMAND, ...rows];
     return rankCommands(commands, candidate.value?.query ?? "", !middle.value);
   });
   const trigger = computed(() => {
     const match = candidate.value;
-    if (!match || (match.moved && isComplete(match))) return;
+    if (!match || (match.moved && (match.end === match.start + 1 || isComplete(match)))) return;
     if (!middle.value || matches.value.total) return match;
   });
   const hint = computed(() => {
@@ -49,6 +49,25 @@ export function useSlashCommands({
   watch([enabled, () => draft().text], ([ready, text]) => {
     if (!ready || text !== inspectedText) candidate.value = undefined;
   });
+  watch(() => !!trigger.value, (open) => {
+    const field = editor.value;
+    if (!open || !field || field.scrollHeight <= field.clientHeight) return;
+    // Measure the wrapped caret line after the menu reduces the editor's height.
+    const doc = field.ownerDocument;
+    const style = getComputedStyle(field);
+    const mirror = doc.createElement("div");
+    Object.assign(mirror.style, {
+      position: "fixed", visibility: "hidden", boxSizing: "border-box", width: `${field.clientWidth}px`,
+      padding: style.padding, font: style.font, whiteSpace: "pre-wrap", overflowWrap: "break-word", tabSize: style.tabSize,
+    });
+    mirror.textContent = field.value + "\u200b";
+    doc.body.append(mirror);
+    const caret = doc.createRange();
+    caret.setStart(mirror.firstChild!, field.selectionStart);
+    caret.setEnd(mirror.firstChild!, field.selectionStart + 1);
+    field.scrollTop = caret.getBoundingClientRect().top - mirror.getBoundingClientRect().top - field.clientHeight / 3;
+    mirror.remove();
+  }, { flush: "post" });
   watch(active, async () => {
     await nextTick();
     const row = matches.value.rows[active.value];
@@ -84,16 +103,24 @@ export function useSlashCommands({
   }
 
   function fromTextarea(event: Event) {
-    if (!(event as InputEvent).isComposing) inspectTextarea(event.target as HTMLTextAreaElement, event.type === "input");
+    const field = event.target as HTMLTextAreaElement;
+    const previous = selection;
+    selection = field.selectionStart + ":" + field.selectionEnd;
+    const input = event as InputEvent;
+    if (input.isComposing || event.type === "focus") return;
+    if (event.type === "input") {
+      const typing = (input.inputType === "insertText" && input.data?.length === 1) || /^deleteContent/.test(input.inputType);
+      inspectTextarea(field, true, typing);
+    } else if (selection !== previous) inspectTextarea(field);
   }
 
-  function inspectTextarea(element: HTMLTextAreaElement, typing = false) {
+  function inspectTextarea(element: HTMLTextAreaElement, typing = false, allow = true) {
     if (draft().composing || !element.matches(":focus")) return;
     // Native input runs with the new value even before Vue's model listener.
     const { value: text, selectionStart, selectionEnd } = element;
     updateDismissal(text, selectionStart);
     inspectedText = text;
-    const match = enabled() && selectionStart === selectionEnd ? findTrigger(text, selectionStart) : undefined;
+    const match = allow && enabled() && selectionStart === selectionEnd ? findTrigger(text, selectionStart) : undefined;
     const previous = candidate.value;
     if (!match) {
       candidate.value = undefined;
