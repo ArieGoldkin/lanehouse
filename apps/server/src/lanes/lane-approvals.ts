@@ -15,15 +15,22 @@ function commandLine(command: string, units = command.length) {
   return `Command: ${oneLine(command.slice(0, end))}${end < units ? " (shortened: 1,000 character limit)" : ""}`;
 }
 
-function targetLines(summary: Extract<LaneApproval["body"], { reviewable: true }>["summary"], command?: string): string[] {
+type Summary = Extract<LaneApproval["body"], { reviewable: true }>["summary"];
+
+function commandScope({ cwd, permissions, sandboxDisabled }: Extract<Summary, { kind: "command" }>) {
+  return [
+    ...(cwd ? [`Folder: ${oneLine(cwd)}`] : []),
+    ...(sandboxDisabled ? ["Extra permissions: sandbox disabled"] : []),
+    ...(permissions ?? []).map((grant) => `Extra permissions: ${grant.access === "network" ? "network" : `${grant.access} ${oneLine(grant.path)}`}`)];
+}
+
+function targetLines(summary: Summary, command?: string): string[] {
   switch (summary.kind) {
     case "command": {
-      const { command: shown, cwd, permissions, sandboxDisabled } = summary;
+      const { command: shown } = summary;
       return [typeof shown === "string" ? commandLine(shown) : command !== undefined ? commandLine(command, shown.units)
         : `Command: ${oneLine(shown.excerpt)} (shortened: only the card preview is available)`,
-      ...(cwd ? [`Folder: ${oneLine(cwd)}`] : []),
-      ...(sandboxDisabled ? ["Extra permissions: sandbox disabled"] : []),
-      ...(permissions ?? []).map((grant) => `Extra permissions: ${grant.access === "network" ? "network" : `${grant.access} ${oneLine(grant.path)}`}`)];
+      ...commandScope(summary)];
     }
     case "file_edit":
     case "file_write": return [`Path: ${oneLine(summary.path)} (file contents not shown)`];
@@ -33,17 +40,24 @@ function targetLines(summary: Extract<LaneApproval["body"], { reviewable: true }
   }
 }
 
-function cardLines({ body, reasonType, command, programInput }: LaneApproval) {
-  const { tool, reason, subagent, blockedPath, unknownFields } = body;
+function cardLines({ body, reasonType, command, programInput, fromSubagent, hideCommand }: LaneApproval) {
+  const { tool, reason, blockedPath, unknownFields } = body;
+  const { commandReason, protectedFile, ...moreFacts } = body.facts ?? {};
+  const summary = body.reviewable ? body.summary : undefined;
   const kind = tool === PLAN_EXIT_TOOL ? "plan" : reasonType === "hook" ? "asked by a hook"
     : reasonType === "rule" ? "asked by a permission rule" : "kind not given";
   const lines = [`Tool: ${oneLine(tool)}`, `Kind: ${kind}`];
-  if (programInput) {
-    const program = body.reviewable && body.summary.kind === "command" && body.summary.runningProgram;
-    lines.push(program ? commandLine(program) : "Program command unavailable", "Program input not shown");
+  if (programInput || hideCommand || (!body.reviewable && body.cause === "command_kind")) {
+    const program = summary?.kind === "command" ? summary.runningProgram : undefined;
+    if (programInput) lines.push(program ? commandLine(program) : "Program command unavailable", "Program input not shown");
+    else lines.push("Command not shown");
+    if (summary?.kind === "command") lines.push(...commandScope(summary));
+    if (reason || body.reasonTruncated) lines.push("Reason not shown");
   } else {
     if (reason) lines.push(`Reason: ${oneLine(reason)}`);
     if (body.reasonTruncated) lines.push("Reason shortened: only the card preview is available");
+    if (commandReason) lines.push(`Command reason: ${oneLine(commandReason)}`);
+    if (protectedFile) lines.push(`Protected file: ${oneLine(protectedFile)}`);
     if (blockedPath) lines.push(`Blocked path: ${oneLine(blockedPath)}`);
     if (body.reviewable) lines.push(...targetLines(body.summary, command));
     else if (body.excerpt && tool !== PLAN_EXIT_TOOL && (isReviewableApprovalTool(tool) || tool === "Shell")) {
@@ -51,7 +65,11 @@ function cardLines({ body, reasonType, command, programInput }: LaneApproval) {
     }
   }
   if (!body.reviewable) lines.push(`Cannot show in full: ${body.cause.replaceAll("_", " ")} (Deny only in the app)`);
-  if (subagent) lines.push("Helper: yes");
+  if (fromSubagent) lines.push("Helper: yes");
+  if (Object.keys(moreFacts).length || (summary?.kind === "url" && summary.prompt) ||
+      (summary?.kind === "command" && (summary.background !== undefined || summary.timeoutMs !== undefined || summary.description !== undefined))) {
+    lines.push("More details are on the card in the app");
+  }
   if (unknownFields?.length) lines.push(`Details Lanehouse does not know: ${unknownFields.map(({ name }) => oneLine(name)).join(", ")}`);
   if (!body.reviewable && body.moreUnknownFields) lines.push("More unfamiliar details were omitted");
   return lines;

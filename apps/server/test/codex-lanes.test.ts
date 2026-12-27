@@ -76,10 +76,12 @@ test.each(["matching", "different"] as const)("a Codex lane hides the program in
   const marker = "program-input-secret";
   const steps = [
     { request: { kind: "command", command: "printf scoped-command", cwd: "/example/other",
-      reason: "Review the command", additionalPermissions: { network: { enabled: true }, fileSystem: { write: ["/example/out"] } } } },
+      reason: "Review the command " + "x".repeat(600), additionalPermissions: { network: { enabled: true }, fileSystem: { write: ["/example/out"] } } } },
     { item: { type: "commandExecution", id: "exec-review", command: "read -r password",
       status: "inProgress", processId: "68296" },
       request: { kind: "writeStdin", approvalId: "input-1",
+        cwd: "/example/program", reason: "hidden-input-reason",
+        additionalPermissions: { fileSystem: { read: ["/example/program-data"] }, network: { enabled: true } },
         command: `write_stdin --session-id ${session === "matching" ? "68296" : "23901"} '${marker}'` } },
   ];
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message",
@@ -106,15 +108,49 @@ test.each(["matching", "different"] as const)("a Codex lane hides the program in
   expect(input.out).not.toContain(marker);
   expect(input.out).not.toContain("write_stdin");
   expect(input.out).toContain("Program input");
-  if (session === "matching") expect(input.out).toContain("read -r password");
-  else {
+  if (session === "matching") {
+    expect(input.out).toContain("read -r password");
+    expect(input.out).toContain("Folder: /example/program");
+    expect(input.out).toContain("Extra permissions: read /example/program-data");
+    expect(input.out).toContain("Extra permissions: network");
+  } else {
     expect(input.out).not.toContain("read -r password");
     expect(input.out).toContain("Program command unavailable");
   }
   expect(input.out).toContain("input not shown");
+  expect(input.out).toContain("Reason not shown");
+  expect(input.out).not.toContain("hidden-input-reason");
   for (const part of ["kind not given", "printf scoped-command", "/example/other", "Review the command", "network", "/example/out"]) {
     expect(first.out).toContain(part);
   }
+});
+
+test.each(["unknown", "missing"] as const)("a Codex command request with %s kind hides its contents", async (kind) => {
+  const lead = await leadChat();
+  const marker = "ambiguous-input-marker";
+  const request = { ...(kind === "unknown" && { kind: "futureInput" }), command: `write_stdin --session-id 68296 '${marker}'` };
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message",
+    "Review fixture " + JSON.stringify([{ request }]));
+  expect(started.code).toBe(EXIT.ok);
+  const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+  for (const result of [await lanehouse(lead, "lane", "wait", lane, "--timeout", "8"), await lanehouse(lead, "lane", "read", lane)]) {
+    expect(result.code).toBe(EXIT.ok);
+    expect(result.out).not.toContain(marker);
+    expect(result.out).toContain("Command not shown");
+  }
+});
+
+test("a shortened Codex reason says which text was cut", async () => {
+  const lead = await leadChat();
+  const request = { kind: "command", command: "printf sample", reason: "r".repeat(512) + "hidden-reason-tail" };
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message",
+    "Review fixture " + JSON.stringify([{ request }]));
+  expect(started.code).toBe(EXIT.ok);
+  const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+  const { out } = await lanehouse(lead, "lane", "wait", lane, "--timeout", "8");
+  expect(out).toContain("Reason: " + "r".repeat(512));
+  expect(out).toContain("Reason shortened");
+  expect(out).not.toContain("hidden-reason-tail");
 });
 
 test("a Codex lane starts in its lead's chat mode", async () => {

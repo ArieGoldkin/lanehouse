@@ -456,7 +456,6 @@ export class LaneService implements AgentVerbs {
     const { sessionId, link } = target.lane;
     const authorized = () => isCurrent() && this.hearing(link.agentId) === agentId;
     if (!authorized()) return this.wrongHearer(link.agentId);
-    if (this.cardRefuses(agentId, target.lane, args.request)) return fail("NOT_FOUND", USER_ANSWERS_CARD);
     const passed = () => this.asks.get(args.request)?.agentId === link.agentId && passLocked(this.asks.get(args.request));
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
     const view = this.commands.chatView({ sessionId, agentId: link.agentId, watchId: link.agentId });
@@ -465,7 +464,8 @@ export class LaneService implements AgentVerbs {
       generation: view.generation, revision: 0, reply: { kind: "answers", answers: args.answers } }, () => authorized() && !passed());
     if (receipt.status === "applied") return { ok: true, text: "Answered the lane's question." };
     if (receipt.code === "QUESTION_ANSWERED") return fail("FAILED", "This question was already answered.");
-    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", view.requests?.some(({ id }) => id === args.request)
+    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", this.cards(agentId, target.lane).length
+      ? USER_ANSWERS_CARD : view.requests?.some(({ id }) => id === args.request)
       ? "If the question is still open, answer it in the lane's chat." : "This question is no longer pending.");
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
     if (!authorized()) return isCurrent() && this.scope(agentId).ok ? this.wrongHearer(link.agentId) : notLead();
@@ -477,12 +477,12 @@ export class LaneService implements AgentVerbs {
     if (!target.ok) return target.reply;
     const { agentId: laneId } = target.lane.link;
     if (this.hearing(laneId) !== agentId) return this.wrongHearer(laneId);
-    if (this.cardRefuses(agentId, target.lane, args.request)) return fail("NOT_FOUND", USER_ANSWERS_CARD);
     this.leadActivity();
     const report = this.store.lanes.link(laneId);
     const isReport = report?.reportTurnId === args.request && isRequestReport(report.report) && this.state(target.lane) === "reported";
     const ask = this.asks.get(args.request) ?? (isReport ? this.trackAsk(laneId, args.request, this.clock.now()) : undefined);
-    if (!ask || ask.agentId !== laneId || !this.askOpen(ask)) return fail("NOT_FOUND", "This request is no longer pending.");
+    if (!ask || ask.agentId !== laneId || !this.askOpen(ask)) return fail("NOT_FOUND", this.cards(agentId, target.lane).length
+      ? USER_ANSWERS_CARD : "This request is no longer pending.");
     if (ask.pass) return fail("FAILED", "This request was already passed to the user.");
     ask.pass = { reason: args.reason, suggestion: args.suggestion };
     ask.released = true;
@@ -795,11 +795,6 @@ export class LaneService implements AgentVerbs {
     const { agentId } = lane.link;
     return this.state(lane) === "waiting_on_you" && this.hearing(agentId) === caller
       ? this.commands.chatLaneApprovals({ agentId, sessionId: lane.sessionId }) : [];
-  }
-
-  private cardRefuses(caller: string, lane: Lane, requestId: string) {
-    const request = this.store.get("request", requestId);
-    return !(request?.kind === "question" && request.agentId === lane.link.agentId) && this.cards(caller, lane).length > 0;
   }
 
   private summary(lane: Lane, state: LaneState) {

@@ -101,10 +101,11 @@ export type Ask<R, Res> = Pending<R, Res> & ({
   row: ChatEntryApproval;
   toolUseID: string;
   laneReasonType?: "hook" | "rule";
+  hideLaneCommand?: boolean;
   programInput?: { itemId: string; command?: string | null; sessionId?: string };
 });
 export type LaneApproval = {
-  body: ApprovalBody; reasonType?: "hook" | "rule"; command?: string; programInput: boolean;
+  body: ApprovalBody; reasonType?: "hook" | "rule"; command?: string; programInput: boolean; fromSubagent: boolean; hideCommand?: boolean;
 };
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
@@ -729,8 +730,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     for (const { id, revision } of room.asks.values()) {
       const ask = this.liveApproval(room, { requestId: id, generation: room.generation, revision });
       if (!ask || !this.store.get("request", id)) continue;
-      cards.push({ body: ask.body, reasonType: ask.laneReasonType, programInput: !!ask.programInput,
-        command: ask.programInput ? undefined : ask.file?.command?.toString("utf8", 0, 4_000) });
+      cards.push({ body: ask.body, reasonType: ask.laneReasonType, programInput: !!ask.programInput, fromSubagent: ask.fromSubagent,
+        hideCommand: ask.hideLaneCommand, command: ask.programInput || ask.hideLaneCommand ? undefined : ask.file?.command?.toString("utf8", 0, 4_000) });
     }
     return cards;
   }

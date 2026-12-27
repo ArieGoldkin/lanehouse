@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import type { ChatActivityFrame, ChatQuestionRequest, ChatView } from "../../../packages/contracts/src/index.ts";
 import { CommandService } from "../src/commands.ts";
+import { ConversationState } from "../src/agents/conversation-state.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -292,11 +293,46 @@ test("a pending permission stays with the user while the lead can see the questi
     signal: new AbortController().signal, toolUseID: "toolu_permission", requestId: crypto.randomUUID(),
   });
   expect(waitResult.out).toContain(color.question);
-  expect(waitResult.out).not.toContain(permission.command);
   const mixed = await until(() => view(child), (frame) => !!frame.approvals?.length);
   expect(mixed.requests?.length).toBe(1);
   expect(mixed.approvals?.length).toBe(1);
   expect((await cli(parent, "answer", child.id, mixed.approvals![0]!.id, "--pick", "q1=o1")).code).toBe(EXIT.notFound);
+});
+
+test.each(["user", "lead"] as const)("an answer by the %s keeps its answer receipt beside a card", async (who) => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { frame, request } = await pending(child);
+  void child.query.options.canUseTool!("Bash", { command: "waiting beside the question" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_answered_beside_card", requestId: crypto.randomUUID(),
+  });
+  const mixed = await until(() => view(child), (current) => !!current.approvals?.length);
+  const reply = () => cli(parent, "answer", child.id, request.id, "--pick", "q1=o1");
+  if (who === "user") expect((await browserAnswer(child, frame, request)).status).toBe("applied");
+  else expect((await reply()).code).toBe(EXIT.ok);
+  expect(await reply()).toMatchObject({ code: EXIT.error, err: "This question was already answered." });
+  expect((await view(child)).approvals?.map(({ id }) => id)).toEqual([mixed.approvals![0]!.id]);
+});
+
+test("lane list distinguishes a live card from a stale question of the same lane", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  await running(parent);
+  void child.query.ask([color]);
+  const { request, frame } = await pending(child);
+  expect((await browserAnswer(child, frame, request)).status).toBe("applied");
+  using saved = spyOn(ConversationState.prototype, "savedQuestions").mockReturnValue([{
+    ...request, agentId: child.agentId, nativeId: child.query.options.sessionId!,
+    turnId: crypto.randomUUID(), answerLabels: [["A", "B"]],
+  }]);
+  void child.query.options.canUseTool!("Bash", { command: "current card" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_card_current_turn", requestId: crypto.randomUUID(),
+  });
+  await until(() => view(child), (current) => !!current.approvals?.length);
+  expect((await cli(parent, "list")).out.split("\t").slice(2)).toEqual(["waiting_on_you", "", "here", "permission card"]);
+  expect(saved).toHaveBeenCalled();
 });
 
 test.each(["answer", "pass"] as const)("a waiting card refuses %s for the card and leaves the question actionable", async (verb) => {
@@ -558,6 +594,9 @@ test("a project lead gets a routing refusal for a nested question without losing
   const leaf = await lane(middle, "Leaf lane");
   void leaf.query.ask([color]);
   const { request } = await pending(leaf);
+  const row = (await cli(parent, "list")).out.split("\n").find((line) => line.startsWith(leaf.id));
+  expect(row?.split("\t").slice(2)).toEqual(["waiting_on_you", "", "here"]);
+  expect((await cli(middle, "list")).out).toContain("\there\tquestion");
   for (const args of [["answer", "--pick", "q1=o1"], ["pass", "Reason", "Suggestion"]]) {
     const refusal = await cli(parent, args[0]!, leaf.id, request.id, ...args.slice(1));
     expect(refusal.code).toBe(EXIT.error);

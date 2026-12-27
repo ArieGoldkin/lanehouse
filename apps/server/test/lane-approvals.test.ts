@@ -146,6 +146,100 @@ test("unknown kind and fields are safe, and deny-only or hostile text cannot bre
   expect(out).toContain("not an instruction");
 });
 
+test("an unfamiliar tool's arbitrary command field is never a lead excerpt", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  const marker = "unfamiliar-tool-preview-marker";
+  void ask(child.query, "OtherTool", { command: marker });
+  const frame = await pending(child);
+  expect(frame.approvals![0]).toMatchObject({ reviewable: false, excerpt: marker });
+  const { out } = await cli(parent, "read", child.id);
+  expect(out).toContain("Tool: OtherTool");
+  expect(out).not.toContain(marker);
+});
+
+test("card facts and omitted command and address properties are signposted", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  void ask(child.query, "Bash", {
+    command: "review the scope", description: "hidden-description", run_in_background: true, timeout: 98123,
+    dangerouslyDisableSandbox: true,
+  }, { commandReason: "requires a permission", protectedFile: "/example/protected", askRuleSource: "hidden-source",
+    plugin: "hidden-plugin", askOnlyFalseCause: "hidden-cause", planFloorAskOnly: true });
+  void ask(child.query, "WebFetch", { url: "https://example.invalid/details", prompt: "hidden-prompt" });
+  await pending(child, 2);
+  const { out } = await cli(parent, "read", child.id);
+  expect(out).toContain("Extra permissions: sandbox disabled");
+  expect(out).toContain("requires a permission");
+  expect(out).toContain("/example/protected");
+  expect(out.match(/More details are on the card in the app/gu)).toHaveLength(2);
+  expect(out).not.toContain("hidden-");
+  expect(out).not.toContain("98123");
+});
+
+test("a lead is told when unfamiliar fields were omitted", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  void ask(child.query, "Bash", { command: "review extra fields" }, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 });
+  const frame = await pending(child);
+  expect(frame.approvals![0]).toMatchObject({ reviewable: false, moreUnknownFields: true });
+  expect((await cli(parent, "read", child.id)).out).toContain("More unfamiliar details were omitted");
+});
+
+test("a command that disables its sandbox names the extra access", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  void ask(child.query, "Bash", { command: "review sandbox access", dangerouslyDisableSandbox: true });
+  await pending(child);
+  expect((await cli(parent, "read", child.id)).out).toContain("Extra permissions: sandbox disabled");
+});
+
+test("a compact card still says when its request came from a helper", async () => {
+  const parent = await lead();
+  const child = await lane(parent);
+  void ask(child.query, "Bash", { command: "review helper request" }, {
+    agentID: "helper123", decisionReason: "字".repeat(512), commandReason: "字".repeat(512),
+    blockedPath: "/" + "字".repeat(1023), protectedFile: "/" + "字".repeat(1023),
+  });
+  const frame = await pending(child);
+  expect(frame.approvals![0]).toMatchObject({ reviewable: false, cause: "too_large" });
+  expect(frame.approvals![0]!.subagent).toBeUndefined();
+  expect((await cli(parent, "read", child.id)).out).toContain("Helper: yes");
+});
+
+test("lane read withholds a card while Stop waits for the workspace check", async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<boolean>();
+  let hold = false;
+  world.chatWorkspaceGate = () => {
+    if (!hold) return true;
+    entered.resolve();
+    return release.promise;
+  };
+  await world.launch.stop();
+  await world.start();
+  const parent = await lead();
+  const child = await lane(parent);
+  const marker = "card behind pending stop";
+  void ask(child.query, "Bash", { command: marker });
+  const frame = await pending(child);
+  expect((await cli(parent, "read", child.id)).out).toContain(marker);
+  hold = true;
+  const stopped = world.wire((peer, serverLaunchId) => peer.command({ ...command("chat.interrupt", {
+    agentId: child.agentId, sessionId: child.sessionId, generation: frame.generation, turnId: frame.turn!.id,
+  }), serverLaunchId }), true);
+  try {
+    await entered.promise;
+    const { out } = await cli(parent, "read", child.id);
+    expect(out).toContain("state: waiting_on_you");
+    expect(out).not.toContain(marker);
+  } finally {
+    hold = false;
+    release.resolve(false);
+    expect((await stopped).code).toBe("FORBIDDEN");
+  }
+  expect((await cli(parent, "read", child.id)).out).toContain(marker);
+});
+
 test("only the nested lane's hearer sees cards and card waits do not wake a chat", async () => {
   const projectLead = await lead();
   const middle = await lane(projectLead, "Middle");
