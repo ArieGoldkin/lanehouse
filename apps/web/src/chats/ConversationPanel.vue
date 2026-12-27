@@ -1266,12 +1266,17 @@ const commands = useSlashCommands({
 });
 const { trigger, active, matches, hint, listId } = commands;
 watch(canRetry, (allowed) => { if (!allowed) confirmRetry.value = false; });
+const quietCommandNotice = computed(() => {
+  if (catalog.value?.state !== "ready" || catalog.value.source === "live") return;
+  return catalog.value.source === "saved" ? "Commands from plugins and this project update when the chat next runs."
+    : "Commands from plugins and this project show after the first message.";
+});
 const commandStatus = computed(() => {
   if (catalog.value?.restartRequired) return "Claude commands need a Lanehouse restart to load.";
   if (catalog.value?.state === "failed") return "Claude commands could not load.";
   if (!catalog.value || catalog.value.state === "loading") return "Loading Claude commands…";
   if (!matches.value.total) return "No matching commands.";
-  return matches.value.total + (matches.value.total === 1 ? " match" : " matches");
+  return quietCommandNotice.value ?? matches.value.total + (matches.value.total === 1 ? " match" : " matches");
 });
 </script>
 
@@ -1431,6 +1436,7 @@ const commandStatus = computed(() => {
         </div>
         <p role="status" class="command-status">{{ commandStatus }}</p>
         <p v-if="catalog?.source === 'live'" class="command-status">Claude updates this list when it loads command changes.</p>
+        <p v-else-if="!matches.total && quietCommandNotice" class="command-status">{{ quietCommandNotice }}</p>
         <ul :id="listId" role="listbox" aria-label="Claude commands">
           <li v-for="(row, index) in matches.rows" :id="commands.optionId(row.name)" :key="row.name"
             role="option" :aria-selected="index === active" @pointermove="active = index"

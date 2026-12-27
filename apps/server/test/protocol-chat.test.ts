@@ -2235,11 +2235,11 @@ async function retentionObserver() {
   return { reader, snapshot: await reader.snapshot() };
 }
 
-async function assertAbsentFromStateFiles(text: string) {
+async function assertAbsentFromStateFiles(text: string, except?: string) {
   const files = (await readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
   for (const entry of files) {
     const path = join(entry.parentPath, entry.name);
-    expect(Buffer.from(await Bun.file(path).arrayBuffer()).includes(text), relative(dir, path)).toBe(false);
+    if (path !== except) expect(Buffer.from(await Bun.file(path).arrayBuffer()).includes(text), relative(dir, path)).toBe(false);
   }
   return files.map((entry) => entry.name);
 }
@@ -7460,31 +7460,184 @@ test("terminal-only commands are refused before Claude runs and the receipt is r
   expect(await settle(reader.peer, blocked.commandId)).toMatchObject({ status: "rejected", code: "CHAT_COMMAND_TERMINAL" });
 });
 
-test("cold and live catalog descriptions stay out of nested state files and server output", async () => {
+test("cold and live catalog descriptions stay private, with only live descriptions saved", async () => {
+  const coldDescription = "Cold catalog fixture " + crypto.randomUUID();
   const description = "Sensitive catalog fixture " + crypto.randomUUID();
+  const saved = join(dir, "claude-commands.json");
   const nested = await mkdtemp(join(dir, "retention-"));
   await writeFile(join(nested, "scan-fixture"), "file to verify recursive traversal", { mode: 0o600 });
   const capture = captureServerOutput();
   try {
     const { peer, ready, send } = await create();
     const commands = [{ name: "catalog-fixture", description }];
-    (await fake.probe(0)).emit({ type: "system", subtype: "init", cwd: root, slash_commands: commands });
-    expect((await commandCatalog(peer, ready.watchId, "ready")).rows).toEqual(commands);
+    const cold = [{ name: "catalog-fixture", description: coldDescription }];
+    (await fake.probe(0)).emit({ type: "system", subtype: "init", cwd: root, slash_commands: cold });
+    expect((await commandCatalog(peer, ready.watchId, "ready")).rows).toEqual(cold);
     await peer.command(send());
     const live = await nextQuery();
     await live.nextPrompt();
     live.emit({ type: "system", subtype: "commands_changed", commands });
     live.init();
     expect(await commandCatalog(peer, ready.watchId, "ready")).toMatchObject({ source: "live", rows: commands });
-    expect(await assertAbsentFromStateFiles(description)).toEqual(expect.arrayContaining([
+    const deadline = performance.now() + 2_000;
+    while (!existsSync(saved) && performance.now() < deadline) await Bun.sleep(10);
+    expect(existsSync(saved)).toBe(true);
+    expect(await assertAbsentFromStateFiles(description, saved)).toEqual(expect.arrayContaining([
       "lanehouse.sqlite", "lanehouse.sqlite-wal", "scan-fixture",
     ]));
     await launch.stop();
-    await assertAbsentFromStateFiles(description);
+    await assertAbsentFromStateFiles(coldDescription);
+    await assertAbsentFromStateFiles(description, saved);
+    expect(await fs.readFile(saved, "utf8")).toContain(description);
+    expect((await fs.stat(saved)).mode & 0o777).toBe(0o600);
     expect(capture.leaks(description)).toEqual([]);
+    expect(capture.leaks(coldDescription)).toEqual([]);
   } finally {
     capture.restore();
   }
+});
+
+function shortCatalog() {
+  fake.onProbe = (probe) => probeCatalog(probe, "builtin");
+}
+
+async function reportCommands(room: Awaited<ReturnType<typeof create>>, names: string[], index = 0) {
+  expect(await room.peer.command(room.send())).toMatchObject({ status: "accepted" });
+  const query = await nextQuery(index);
+  const prompt = (await query.nextPrompt())!;
+  query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: names });
+  query.echo(prompt);
+  query.result();
+  await view(room.peer, (frame) => frame.turn?.outcome === "completed");
+  return query;
+}
+
+test("saved commands survive quiet refresh, retention, and restart", async () => {
+  shortCatalog();
+  const room = await create();
+  await commandCatalog(room.peer, room.ready.watchId, "ready");
+  const query = await reportCommands(room, ["builtin", "plugin:review"]);
+  const rows = [{ name: "builtin" }, { name: "plugin:review" }];
+  clock.advance(600_001);
+  expect(query.closed).toBe(true);
+  const quiet = await watch(room.peer, room.target);
+  expect(await commandCatalog(room.peer, quiet.watchId, "ready")).toMatchObject({ source: "saved", rows });
+  await (await fake.probe(1)).nextPrompt();
+  await drain();
+  const nextProbe = fake.probe(2);
+  room.peer.send({ type: "chat.commands.request", watchId: quiet.watchId, refresh: true });
+  const refreshed = await nextProbe;
+  expect(refreshed.options.cwd).toBe(root);
+  await refreshed.nextPrompt();
+  await drain();
+  expect(await commandCatalog(room.peer, (await watch(room.peer, room.target)).watchId, "ready"))
+    .toMatchObject({ source: "saved", rows });
+
+  await launch.stop();
+  await start();
+  const { peer } = await connect();
+  expect(await commandCatalog(peer, (await watch(peer, room.target)).watchId, "ready"))
+    .toMatchObject({ source: "saved", rows });
+});
+
+test("saved commands use the newest folder within a project for an unseen worktree", async () => {
+  shortCatalog();
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", "-C", root, "-c", "core.hooksPath=/dev/null", ...args], {
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  };
+  git("init", "--template=");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initial");
+  const sibling = join(dir, "sibling");
+  const unseen = join(dir, "unseen");
+  git("worktree", "add", "--detach", sibling);
+  git("worktree", "add", "--detach", unseen);
+  const main = await create();
+  await reportCommands(main, ["main-command"]);
+  const worktree = await create("Sibling", sibling);
+  await reportCommands(worktree, ["newer-worktree-command"], 1);
+  await launch.stop();
+  await start();
+  const fallback = await create("Unseen", unseen);
+  expect(await commandCatalog(fallback.peer, fallback.ready.watchId, "ready"))
+    .toMatchObject({ source: "saved", rows: [{ name: "newer-worktree-command" }] });
+  const other = await openCatalogWorkspace(fallback.peer, fallback.welcome.chatProfiles![0]!.id);
+  const cold = await commandCatalog(fallback.peer, (await watch(fallback.peer, other.target)).watchId, "ready");
+  expect(cold.rows).toEqual([{ name: "builtin" }]);
+  expect(cold).not.toHaveProperty("source");
+});
+
+test("saved commands use the latest complete report and skip identical writes", async () => {
+  shortCatalog();
+  const room = await create();
+  const query = await reportCommands(room, ["plugin:removed", "builtin"]);
+  const rows = [{ name: "plugin:new", description: "New command", argumentHint: "topic" }, { name: "builtin" }];
+  query.emit({ type: "system", subtype: "commands_changed", commands: rows });
+  const updated = await watch(room.peer, room.target);
+  expect(await commandCatalog(room.peer, updated.watchId, "ready"))
+    .toMatchObject({ source: "live", rows });
+  await launch.stop();
+  const path = join(dir, "claude-commands.json");
+  const before = await fs.stat(path);
+  await start();
+  const next = await create();
+  fake.onQuery = (live) => {
+    live.initializationResult = async () => ({
+      commands: rows.map(({ name, description = "", argumentHint = "" }) => ({ name, description, argumentHint })),
+      models: [], agents: [], output_style: "default", available_output_styles: [], account: {},
+    });
+  };
+  await reportCommands(next, ["plugin:new", "builtin"], 1);
+  await launch.stop();
+  expect((await fs.stat(path)).ino).toBe(before.ino);
+  await start();
+  const restored = await create();
+  expect(await commandCatalog(restored.peer, restored.ready.watchId, "ready"))
+    .toMatchObject({ source: "saved", rows });
+});
+
+test("saved commands sanitize rows from disk", async () => {
+  await launch.stop();
+  await writeFile(join(dir, "claude-commands.json"), JSON.stringify([[root, [
+    { name: "bad/command", description: "discarded" }, { name: "resume" },
+    { name: "plugin:good", description: "safe\u202e text\nsecond line", argumentHint: "one\u200b hint", extra: "discarded" },
+  ], false]]), { mode: 0o600 });
+  shortCatalog();
+  await start();
+  const room = await create();
+  expect(await commandCatalog(room.peer, room.ready.watchId, "ready")).toMatchObject({
+    source: "saved", rows: [{ name: "plugin:good", description: "safe text", argumentHint: "one hint" }],
+  });
+});
+
+test.each(["damaged", "oversized", "invalid"])("saved commands recover from a file that is %s", async (kind) => {
+  await launch.stop();
+  const path = join(dir, "claude-commands.json");
+  const oversized = " ".repeat(8 * 1024 * 1024) + JSON.stringify([[root, [{ name: "too-large" }], false]]);
+  const invalid = JSON.stringify([[root, [{ name: "not/a/command" }], false]]);
+  await writeFile(path, kind === "damaged" ? "[" : kind === "invalid" ? invalid : oversized, { mode: 0o600 });
+  shortCatalog();
+  await start();
+  const room = await create();
+  expect((await commandCatalog(room.peer, room.ready.watchId, "ready")).rows).toEqual([{ name: "builtin" }]);
+  await reportCommands(room, ["recovered"]);
+  await launch.stop();
+  expect(JSON.parse(await fs.readFile(path, "utf8"))).toEqual([[root, [{ name: "recovered" }], false]]);
+});
+
+test("saved commands evict the oldest folder at the 16-folder limit", async () => {
+  await launch.stop();
+  const path = join(dir, "claude-commands.json");
+  const previous = Array.from({ length: 16 }, (_, index) => [join(dir, "folder-" + index), [{ name: "previous" }], false]);
+  await writeFile(path, JSON.stringify(previous), { mode: 0o600 });
+  shortCatalog();
+  await start();
+  await reportCommands(await create(), ["newest"]);
+  await launch.stop();
+  expect(JSON.parse(await fs.readFile(path, "utf8")))
+    .toEqual([...previous.slice(1), [root, [{ name: "newest" }], false]]);
 });
 
 test("a workspace that changes during a probe fails once and can retry after backoff", async () => {

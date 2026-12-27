@@ -3186,6 +3186,66 @@ test("Claude command completion selects with keyboard and tap and preserves manu
   }
 }, 60_000);
 
+test("a quiet Claude menu keeps plugin matches after Refresh commands", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-quiet-menu-")));
+  const project = await mkdtemp(join(dir, "project-"));
+  const webRoot = join(dir, "web");
+  const ports = await reserveTestPorts();
+  const fake = new FakeClaude();
+  const clock = new FakeClock();
+  fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: ["builtin"] });
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  try {
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: { claude: fake, chatClock: clock } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
+    page.setDefaultTimeout(8_000);
+    await page.goto(await pairingLink(dir));
+    await waitForLive(page);
+    await createConversation(page, project, "Quiet command list");
+    const composer = page.getByRole("textbox", { name: "Message" });
+    const menu = page.getByRole("listbox", { name: "Claude commands" });
+    await composer.pressSequentially("/bu");
+    await menu.getByRole("option", { name: "/builtin", exact: true }).waitFor();
+    const coldHint = await page.getByText("Commands from plugins and this project show after the first message.", { exact: true }).isVisible();
+
+    await composer.fill("Load project commands.");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const query = await fake.liveQuery(0);
+    query.emit({ type: "system", subtype: "init", cwd: project, slash_commands: ["builtin", "plugin:review"] });
+    query.echo((await query.nextPrompt())!);
+    query.result();
+    await visible(page, "Message sent.");
+    await composer.pressSequentially("/plugin:re");
+    const match = menu.getByRole("option", { name: "/plugin:review", exact: true });
+    await match.waitFor();
+
+    clock.advance(600_001);
+    const refresh = page.getByRole("button", { name: "Refresh commands", exact: true });
+    await refresh.click();
+    await (await fake.probe(1)).nextPrompt();
+    await visible(page, "Commands from plugins and this project update when the chat next runs.");
+    await match.waitFor();
+    await composer.fill("Use ");
+    await composer.press("End");
+    await composer.pressSequentially("/plugin:re");
+    await match.waitFor();
+    await composer.fill("Use ");
+    await composer.press("End");
+    await composer.pressSequentially("/no-match");
+    await menu.waitFor({ state: "hidden" });
+    expect(coldHint).toBe(true);
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45_000);
+
 async function withSlashComposer(run: (
   page: Page, box: Locator, menu: Locator, fake: FakeClaude, sends: string[], releaseCatalog: () => Promise<void>,
 ) => Promise<void>, holdCatalog = false) {
