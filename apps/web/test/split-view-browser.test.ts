@@ -107,6 +107,43 @@ async function closeFromRow(page: Page, title: string) {
   await chooseRowAction(page, title, "Close…");
 }
 
+test("switching a chat or split pane saves speech to its original draft", async () => {
+  await withSplitBrowser(async (page, _, dir) => {
+    await createChat(page, dir, "Other draft");
+    await createChat(page, dir, "Spoken draft");
+    await page.evaluate(() => {
+      class Recognition {
+        static available = async () => "available";
+        processLocally = false;
+        onresult?: (result: { results: { 0: { transcript: string } }[] }) => void;
+        start() { this.onresult?.({ results: [{ 0: { transcript: "kept speech" } }] }); }
+        stop() {}
+        abort() {}
+      }
+      Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+    });
+    const message = page.getByRole("textbox", { name: "Message", exact: true });
+    await page.getByRole("button", { name: "Dictate", exact: true }).click();
+    await page.getByText("kept speech", { exact: true }).waitFor();
+    await sidebar(page).getByText("Other draft", { exact: true }).click();
+    expect(await message.inputValue()).toBe("");
+    await sidebar(page).getByText("Spoken draft", { exact: true }).click();
+    expect(await message.inputValue()).toBe("kept speech");
+
+    const split = await openBeside(page, "Other draft");
+    const left = split.locator('.room-content[data-chat-pane="0"] .conversation');
+    const right = split.locator('.room-content[data-chat-pane="1"] .conversation');
+    const leftEditor = left.getByRole("textbox", { name: "Message", exact: true });
+    const rightEditor = right.getByRole("textbox", { name: "Message", exact: true });
+    await leftEditor.click();
+    await leftEditor.press("Control+Meta+m");
+    await left.getByText("kept speech", { exact: true }).waitFor();
+    await rightEditor.click();
+    expect(await rightEditor.inputValue()).toBe("");
+    expect(await leftEditor.inputValue()).toBe("kept speech kept speech");
+  });
+}, 60_000);
+
 test("real first presses activate controls in the unfocused header", async () => {
   await withSplitBrowser(async (page, _, dir) => {
     await createChat(page, dir, "Beside chat");

@@ -26,7 +26,7 @@ type RecognitionConstructor = {
   install?(options: LocalRecognitionOptions): Promise<boolean>;
 };
 const english: LocalRecognitionOptions = { langs: ["en-US"], processLocally: true };
-const recordingStates: readonly VoiceState[] = ["starting", "listening", "stopping"];
+const recordingStates: readonly VoiceState[] = ["checking", "starting", "listening", "stopping"];
 
 function browserRecognition() {
   const browser = globalThis as typeof globalThis & {
@@ -44,12 +44,14 @@ export function useDictation(append: (text: string) => void, recognition = brows
   let operation = 0;
   let current: LocalRecognition | undefined;
   let interval: ReturnType<typeof setInterval> | undefined;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function finish(state: VoiceState, keep = false) {
+  function finish(state: VoiceState, keep = true) {
     ++operation;
     current = undefined;
     clearInterval(interval);
     interval = undefined;
+    clearTimeout(stopTimer);
     if (keep && preview.value.trim()) append(preview.value.trim());
     preview.value = "";
     sound.value = false;
@@ -57,9 +59,9 @@ export function useDictation(append: (text: string) => void, recognition = brows
     status.value = state;
   }
 
-  function discard() {
+  function close(keep = true) {
     const recognizer = current;
-    finish("idle");
+    finish("idle", keep);
     try { recognizer?.abort(); } catch {}
   }
 
@@ -87,7 +89,8 @@ export function useDictation(append: (text: string) => void, recognition = brows
     recognizer.onsoundend = () => { if (current === recognizer) sound.value = false; };
     recognizer.onresult = ({ results }) => {
       if (current !== recognizer) return;
-      preview.value = Array.from(results).map((result) => result[0]?.transcript?.trim()).filter(Boolean).join(" ");
+      const words = Array.from(results).map((result) => result[0]?.transcript?.trim()).filter(Boolean).join(" ");
+      if (words) preview.value = words;
     };
     recognizer.onerror = ({ error }) => {
       if (current !== recognizer) return;
@@ -102,8 +105,10 @@ export function useDictation(append: (text: string) => void, recognition = brows
   async function activate() {
     if (status.value === "checking" || status.value === "installing" || status.value === "stopping") return;
     if (current) {
+      const recognizer = current;
       status.value = "stopping";
-      try { current.stop(); } catch { discard(); }
+      stopTimer = setTimeout(() => { if (current === recognizer) close(); }, 3_000);
+      try { recognizer.stop(); } catch { close(); }
       return;
     }
     const source = recognition();
@@ -127,6 +132,6 @@ export function useDictation(append: (text: string) => void, recognition = brows
     }
   }
 
-  onScopeDispose(discard);
-  return { active, status, preview, sound, elapsed, activate, discard };
+  onScopeDispose(close);
+  return { active, status, preview, sound, elapsed, activate, close, discard: () => close(false) };
 }

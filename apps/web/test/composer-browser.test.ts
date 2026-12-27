@@ -105,6 +105,104 @@ async function longTurn(page: Page, fake: FakeClaude) {
   return query;
 }
 
+async function installRecognition(page: Page) {
+  await page.evaluate(() => {
+    class Recognition {
+      static available = async () => "available";
+      processLocally = false;
+      onstart?: () => void;
+      onend?: () => void;
+      onresult?: (result: { results: { 0: { transcript: string } }[] }) => void;
+      start() {
+        document.addEventListener("test-words", (event) => {
+          this.onresult?.({ results: [{ 0: { transcript: (event as CustomEvent<string>).detail } }] });
+        });
+        document.addEventListener("test-end", () => this.onend?.(), { once: true });
+        this.onstart?.();
+      }
+      stop() {}
+      abort() {}
+    }
+    Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+  });
+}
+
+const voiceEvent = (page: Page, type: "test-words" | "test-end", detail?: string) =>
+  page.evaluate(([name, words]) => document.dispatchEvent(new CustomEvent(name!, { detail: words })), [type, detail]);
+
+test("dictation Enter twice sends the latest typed and spoken text once after a reply ends", async () => {
+  await withChat(async (page, fake) => {
+    const query = await longTurn(page, fake);
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.press("Control+Meta+m");
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await editor.pressSequentially("Typed while speaking");
+    await voiceEvent(page, "test-words", "spoken afterward");
+    await editor.press("Enter");
+    await editor.press("Enter");
+    await page.getByText("Finishing dictation…", { exact: true }).waitFor();
+    expect(await page.locator(".queue-item").count()).toBe(0);
+    query.result();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ state: "hidden" });
+    await voiceEvent(page, "test-end");
+    const prompt = (await query.nextPrompt())!;
+    expect(JSON.stringify(prompt)).toContain("Typed while speaking spoken afterward");
+    query.echo(prompt);
+    const row = page.locator(".conversation-entry[data-role=user]", { hasText: "Typed while speaking spoken afterward" });
+    await row.waitFor();
+    expect(await row.count()).toBe(1);
+    expect(await page.locator(".queue-item").count()).toBe(0);
+  });
+}, 60_000);
+
+test("the round button finishes empty dictation safely and queues heard words once while a reply runs", async () => {
+  await withChat(async (page, fake) => {
+    const query = await longTurn(page, fake);
+    await installRecognition(page);
+    const mic = page.getByRole("button", { name: "Dictate", exact: true });
+    const round = page.getByRole("button", { name: "Finish dictation and queue", exact: true });
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    const stop = page.getByRole("button", { name: "Stop", exact: true }).and(page.locator(":enabled:not([aria-disabled])"));
+    await mic.click();
+    await page.locator(".turn-stop").getByText("Stop", { exact: true }).waitFor();
+    await round.and(page.locator(":enabled:not([aria-disabled])")).focus();
+    await page.keyboard.down("Enter");
+    await page.getByText("Finishing dictation…", { exact: true }).waitFor();
+    await voiceEvent(page, "test-end");
+    await mic.waitFor();
+    await stop.waitFor();
+    await stop.focus();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    expect(await stop.count()).toBe(1);
+    expect(await editor.inputValue()).toBe("");
+    expect(await page.locator(".queue-item").count()).toBe(0);
+    expect(query.interrupts).toBe(0);
+    await mic.click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "discard these words");
+    await editor.press("Escape");
+    expect(await editor.inputValue()).toBe("");
+    await mic.click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "queue these words");
+    await round.click();
+    await voiceEvent(page, "test-end");
+    const queued = page.locator(".queue-item", { hasText: "queue these words" });
+    await queued.waitFor();
+    expect(await queued.count()).toBe(1);
+    await mic.click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "words during Stop");
+    await page.locator(".turn-stop").and(stop).click();
+    await page.getByText("Stopping…", { exact: true }).first().waitFor();
+    expect(query.interrupts).toBe(1);
+    await voiceEvent(page, "test-end");
+    expect(await editor.inputValue()).toBe("words during Stop");
+  });
+}, 60_000);
+
 test("a sent message travels from the box once, also when Claude confirms it on the way", async () => {
   await withChat(async (page, fake) => {
     const query = await longTurn(page, fake);

@@ -302,6 +302,7 @@ the message or lane form keeps what you typed and asks you to try again after a 
 it would open the keyboard. Type **/** at the start of the message or after a space or line break for commands.
 A command in the middle goes to Claude as text, and Claude decides whether to use it. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
+You can dictate while a reply runs. Press Enter or the round button to finish and send or queue your draft, Escape to discard the speech, or **Stop** above the box to stop the reply.
 After its meaning changes it ignores clicks for half a second, and Enter is ignored for as long after a Stop, so a late
 click or key never does the wrong thing; your text stays in the box. While you type during a reply, **Stop** is in the
 line above the box. Queued messages wait above the box in dashed bubbles. **Edit** takes one back into the box, with its

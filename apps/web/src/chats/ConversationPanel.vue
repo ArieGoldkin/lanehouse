@@ -121,6 +121,7 @@ for (const delivery of [toRef(props, "draft"), answerDelivery]) {
 onUnmounted(() => {
   if (props.draft.feedback === "sent") props.draft.feedback = undefined;
   finishComposition(props.draft);
+  appendComposedSpeech?.();
 });
 
 const freshPending = ref(false);
@@ -302,16 +303,19 @@ const recoveredQuestion = computed(() => !!pendingQuestion.value && !!view.value
   pendingQuestion.value.request.turnId !== runningTurn.value);
 const answeringRecoveredQuestion = computed(() => recoveredQuestion.value && running.value);
 const workingWithDraft = computed(() => running.value && !!props.draft.text);
+const voiceDraft = props.draft;
+let sendAfterDictation = false;
+let appendComposedSpeech: (() => void) | undefined;
 const voice = useDictation((words) => {
-  const draft = props.draft.text;
-  const space = draft && !/\s$/u.test(draft) ? " " : "";
-  const added = (space + words).slice(0, Math.max(0, MAX_DRAFT - draft.length));
-  if (added) {
-    clearComposerNotices();
-    rememberComposerEdit(draft, { start: draft.length, end: draft.length });
-    props.draft.text = draft + added;
+  const owner = voiceDraft;
+  function append() {
+    appendComposedSpeech = undefined;
+    const text = owner.text;
+    if (owner === props.draft) rememberComposerEdit(text, { start: text.length, end: text.length });
+    owner.text = text + (text && !/\s$/u.test(text) ? " " : "") + words;
   }
-  if (props.paneFocused !== false) editor.value?.focus();
+  if (owner.composing) appendComposedSpeech = append;
+  else append();
 });
 const canSubmit = computed(() => canWrite.value && !voice.active.value &&
   !props.draft.composing && !settingsPending.value);
@@ -340,6 +344,7 @@ const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value 
 const canQueue = computed(() => running.value && viewMatchesTurn.value && !!view.value?.turn?.delivered &&
   !interruptPending.value && turnInterrupt.value === "available" && canQueueDraft.value);
 const composerMode = computed((): ComposerMode => {
+  if (voice.active.value) return running.value ? "queue" : "send";
   const written = !!props.draft.text.trim();
   const interrupt = running.value ? turnInterrupt.value : undefined;
   if (!interrupt) return written ? "send" : "empty";
@@ -349,6 +354,7 @@ const composerMode = computed((): ComposerMode => {
 });
 const canStop = computed(() => props.live && !props.readOnly);
 const canPress = computed(() => {
+  if (voice.active.value) return voice.status.value !== "stopping" && !props.draft.composing;
   switch (composerMode.value) {
     case "send": return canSend.value;
     case "queue": return canQueue.value;
@@ -369,9 +375,22 @@ watch(runningTurn, (turn, before) => {
   if (turn) holdStop();
   if (before && before === stoppedTurn) holdEnter();
 }, { flush: "sync" });
-function enter() {
+function enter(dictated = false) {
+  if (voice.active.value) {
+    if (voice.status.value === "stopping" || props.draft.composing || enterHeld.value) return;
+    sendAfterDictation = true;
+    if (voice.status.value === "checking") voice.close();
+    else void voice.activate();
+    return;
+  }
   if (!enterHeld.value) {
     if (chatStarting.value && props.draft.text.trim()) earlyEnter.value = true;
+    else if (dictated && props.draft.text.trim() && !(running.value ? canQueue.value : canSend.value)) {
+      if (props.live && running.value && queueFull.value) queueError.value = queueRefusal.value.CAPACITY!;
+      else composerFeedback.value = !props.live ? "Waiting for the server…"
+        : props.draft.text.length > MAX_DRAFT ? "Shorten your draft to 16,000 characters before sending."
+        : "Your draft was kept. Try again when this chat can take a message.";
+    }
     else submit();
   } else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
 }
@@ -390,6 +409,8 @@ const queueRefusal = computed((): Partial<Record<string, string>> => ({
   STALE_REQUEST: `${agentName.value} has finished this reply. Your draft was kept; press Enter to send it.`,
 }));
 const voiceLabel = computed(() => {
+  if (!canDictate.value) return dictationBlock.value || "Finish typing this word before dictating.";
+  if (["unsupported", "checking", "installing", "stopping"].includes(voice.status.value)) return voiceMessage.value;
   if (voice.status.value === "pack") return "Download English speech pack";
   if (voice.active.value) return "Stop dictation";
   if (voice.status.value === "denied" || voice.status.value === "retry") return "Retry dictation";
@@ -409,15 +430,17 @@ const voiceMessage = computed(() => {
     case "idle": return "";
   }
 });
-// Words added while a message is on its way to the queue would keep that message in the box.
-const canDictate = computed(() => canWrite.value && !queueSending.value);
-watch(canDictate, (allowed) => {
-  if (!allowed && (voice.active.value || voice.status.value === "checking")) voice.discard();
-});
-watch(() => props.paneFocused, (focused) => {
-  if (focused !== false) return;
-  if (voice.status.value === "checking") voice.discard();
-  else if (voice.active.value) void voice.activate();
+const dictationBlock = computed(() => props.readOnly || stopped.value ? "This message box is unavailable." :
+  pendingQuestion.value ? "Answer the question before dictating." :
+  queueSending.value || props.draft.feedback === "sending" ? "Wait for the message to finish sending before dictating." : "");
+const canDictate = computed(() => !dictationBlock.value && (voice.active.value || !props.draft.composing));
+watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft], ([active, blocked, focused, draft]) => {
+  const sameComposer = !blocked && focused !== false && draft === voiceDraft;
+  if (active && sameComposer) return;
+  const shouldSend = sendAfterDictation && sameComposer && voice.status.value === "idle";
+  sendAfterDictation = false;
+  if (active) voice.close();
+  else if (shouldSend) enter(true);
 });
 onMounted(() => window.addEventListener("keydown", voiceKey));
 onUnmounted(() => window.removeEventListener("keydown", voiceKey));
@@ -994,9 +1017,11 @@ function voiceKey(event: KeyboardEvent) {
   if (props.paneFocused === false || event.defaultPrevented || event.repeat || event.isComposing || !editor.value?.getClientRects().length) return;
   if (event.key === "Escape" && voice.active.value) {
     event.preventDefault();
+    sendAfterDictation = false;
     voice.discard();
   } else if (event.key.toLowerCase() === "m" && event.ctrlKey && event.metaKey && !event.shiftKey && !event.altKey && canDictate.value) {
     event.preventDefault();
+    focusComposer();
     void voice.activate();
   }
 }
@@ -1005,6 +1030,7 @@ async function interrupt(force: boolean) {
   const current = view.value;
   const turnId = runningTurn.value;
   if (!props.live || interruptPending.value || !current || !turnId) return;
+  sendAfterDictation = false;
   focusComposer();
   stoppedTurn = turnId;
   holdEnter();
@@ -1109,6 +1135,7 @@ function endComposition() {
   // Let v-model commit the composition before merging any text returned by a failed send.
   queueMicrotask(() => {
     finishComposition(draft, text, takeComposerEdit(draft, draft.text));
+    appendComposedSpeech?.();
     const current = editor.value;
     if (current) commands.inspectTextarea(current, true);
   });
@@ -1269,8 +1296,8 @@ const commandStatus = computed(() => {
       <ChatTurnActivity :phase="activityPhase" :started-at="turnStart?.startedAt" :tool="turnActivity?.tool"
         :local-sending="activityShowsAnswerSend || (activityPhase === 'sending' && draft.feedback === 'sending')">
         <!-- While text waits in the box the round button queues it, so Stop stays here. -->
-        <button v-if="composerMode === 'queue'" class="chats-ghost turn-stop" type="button" :disabled="!canStop"
-          :aria-disabled="stopHeld || undefined" @click="stopHeld || interrupt(false)">Stop</button>
+        <button v-if="composerMode === 'queue' && running && turnInterrupt !== 'stopping' && !interruptPending" class="chats-ghost turn-stop" type="button" :disabled="!canStop"
+          :aria-disabled="stopHeld || undefined" @click="stopHeld || interrupt(turnInterrupt === 'unconfirmed')">{{ turnInterrupt === 'unconfirmed' ? 'Stop chat' : 'Stop' }}</button>
       </ChatTurnActivity>
       <Transition name="chats-jump">
         <button v-if="!following" class="chats-ghost conversation-jump" type="button" @click="jump(true)">
@@ -1363,10 +1390,10 @@ const commandStatus = computed(() => {
             :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
             @effort="configureChat({ effort: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
-            :disabled="!canDictate || ['checking', 'installing', 'stopping'].includes(voice.status.value)" @click="voice.activate">
+            :disabled="!canDictate || ['unsupported', 'checking', 'installing', 'stopping'].includes(voice.status.value)" @click="focusComposer(); voice.activate()">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>
-          <ComposerButton :mode="composerMode" :turn="runningTurn" :disabled="!canPress" @press="pressComposer"
+          <ComposerButton :mode="composerMode" :dictating="voice.active.value" :turn="voice.active.value ? 'dictation' : runningTurn" :disabled="!canPress" @press="voice.active.value ? enter() : pressComposer()"
             @held-send="composerFeedback = 'The reply just ended. Your draft was kept. Press Send again.'" />
         </div>
       </div>

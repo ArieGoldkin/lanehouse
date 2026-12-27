@@ -139,6 +139,9 @@ function mount(view: () => ReturnType<typeof h>) {
 afterEach(() => {
   setSystemTime();
   unmount?.();
+  const recognition = originalGlobals.SpeechRecognition;
+  if (recognition) Object.defineProperty(globalThis, "SpeechRecognition", recognition);
+  else Reflect.deleteProperty(globalThis, "SpeechRecognition");
   browser.history.replaceState(null, "", "/pair/");
   browser.localStorage.clear();
   browser.sessionStorage.clear();
@@ -2660,7 +2663,7 @@ test("the composer clears on Send, keeps focus and typed-ahead text, and sends a
   expect(host.querySelector(".conversation-prompt")?.textContent).toBe("Send this");
   expect(host.querySelector(".message-pending")?.textContent).toBe("Pending");
   expect(send.disabled).toBe(true);
-  expect((named(host, "Dictate") as HTMLButtonElement).disabled).toBe(true);
+  expect((named(host, "Wait for the message to finish sending before dictating.") as HTMLButtonElement).disabled).toBe(true);
 
   const prompt = { id, text: "Send this", role: "user" as const, streaming: true, turnId: id };
   await update({ entries: [prompt], turn: { id, outcome: "running" }, interrupt: "available" });
@@ -3702,8 +3705,8 @@ test("dictation preserves all of an over-limit restored draft", async () => {
     expect(host.querySelector(".conversation-voice-preview")?.textContent).toBe("Dictated words");
     named(host, "Stop dictation").click();
     await nextTick();
-    expect(input.value.length).toBe(restored.length);
-    expect(input.value).toBe(restored);
+    expect(input.value).toBe(restored + " Dictated words");
+    expect((named(host, "Send") as HTMLButtonElement).disabled).toBe(true);
   } finally {
     const original = originalGlobals.SpeechRecognition;
     if (original) Object.defineProperty(globalThis, "SpeechRecognition", original);
@@ -7698,11 +7701,85 @@ test("dictation waits for a queue receipt when the reply ends first", async () =
   fill(composer(host), "B");
   key(composer(host), "Enter");
   await update({ turn: { id, outcome: "completed" } });
-  expect((named(host, "Dictate") as HTMLButtonElement).disabled).toBe(true);
+  const blocked = named(host, "Wait for the message to finish sending before dictating.") as HTMLButtonElement;
+  expect(blocked.disabled).toBe(true);
+  expect(blocked.title).toBe(blocked.getAttribute("aria-label")!);
   replies[0]!.resolve(applied());
   await Bun.sleep(0);
   await nextTick();
   expect((named(host, "Dictate") as HTMLButtonElement).disabled).toBe(false);
+});
+
+class DraftRecognition {
+  static last: DraftRecognition;
+  static available = async () => "available";
+  processLocally = false;
+  onend?: () => void;
+  onresult?: (event: { results: RecognitionResult[] }) => void;
+  start() { DraftRecognition.last = this; }
+  stop() {}
+  abort() {}
+  hear(transcript: string) { this.onresult?.({ results: [{ isFinal: false, 0: { transcript } }] }); }
+}
+
+test("dictation keeps speaking through startup, a new reply and a lane report until a question opens", async () => {
+  Object.defineProperty(globalThis, "SpeechRecognition", { configurable: true, value: DraftRecognition });
+  const { host, update, commands } = queuedRoom();
+  await update({ state: "loading" });
+  named(host, "Dictate").click();
+  await settled();
+  DraftRecognition.last.hear("words during startup");
+  await update({ ...running, entries: [{ id: itemA, role: "user", text: "Lane completed", streaming: false,
+    report: { lane: itemB, title: "Check notes", word: "DONE", line: "Lane completed" } }] });
+  expect(host.querySelector(".conversation-voice-preview")?.textContent).toBe("words during startup");
+  DraftRecognition.last.hear("words during startup and reply");
+  await nextTick();
+  const input = composer(host);
+  input.focus();
+  compose(input, "compositionstart");
+  key(input, "Enter");
+  expect(host.querySelector(".conversation-voice-preview")?.textContent).toBe("words during startup and reply");
+  await update({ ...running, requests: [questionRequest()] });
+  expect(host.querySelector(".question-deck")).not.toBeNull();
+  input.value = "入力";
+  compose(input, "compositionend");
+  input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await settled();
+  expect(input.value).toBe("入力 words during startup and reply");
+  expect(host.querySelector(".conversation-voice-preview")).toBeNull();
+  expect(commands).toEqual([]);
+});
+
+test("finishing dictation with a full queue leaves all words and explains why", async () => {
+  Object.defineProperty(globalThis, "SpeechRecognition", { configurable: true, value: DraftRecognition });
+  const room = queuedRoom();
+  const { host, update, commands } = room;
+  await update(running);
+  named(host, "Dictate").click();
+  await settled();
+  DraftRecognition.last.hear("keep the whole draft");
+  key(composer(host), "Enter");
+  const { CHAT_QUEUE_LIMIT } = await import("../../../packages/contracts/src/index.ts");
+  await update({ ...running, queue: { items: Array.from({ length: CHAT_QUEUE_LIMIT }, () => ({
+    id: crypto.randomUUID(), preview: "Queued",
+  })) } });
+  DraftRecognition.last.onend?.();
+  await settled();
+  expect(composer(host).value).toBe("keep the whole draft");
+  expect(host.querySelector(".queue-error")?.textContent).toContain("The queue is full");
+  expect(commands).toEqual([]);
+
+  await update(running);
+  named(host, "Dictate").click();
+  await settled();
+  DraftRecognition.last.hear("and keep the offline words");
+  await droppedConnection(room).drop();
+  key(composer(host), "Enter");
+  DraftRecognition.last.onend?.();
+  await settled();
+  expect(composer(host).value).toBe("keep the whole draft and keep the offline words");
+  expect(host.textContent).toContain("Waiting for the server");
+  expect(commands).toEqual([]);
 });
 
 // An unconfirmed send whose text is back in the box, beside a queued message this page can edit.
