@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, type ComputedRef } from "vue";
 import type { RequestState } from "@lanehouse/contracts";
+import RequestChecks from "./RequestChecks.vue";
 
 const props = defineProps<{ laneId?: string; sidebar?: boolean; panel?: boolean }>();
 const answers = inject<ComputedRef<ReadonlyMap<string, RequestState> | undefined>>("laneRequests");
@@ -31,7 +32,7 @@ const detail = computed(() => {
 </script>
 
 <template>
-  <span v-if="request || failed" class="request-state" :class="{ compact: sidebar }" data-lane-request>
+  <component :is="panel ? 'div' : 'span'" v-if="request || failed" class="request-state" :class="{ compact: sidebar }" data-lane-request>
     <template v-if="request">
       <span v-if="sidebar" :title="request.different ? different : undefined">#{{ request.number }} {{ request.state }}</span>
       <template v-else>
@@ -39,10 +40,11 @@ const detail = computed(() => {
         <span v-if="request.merge" class="request-word">{{ request.merge }}</span>
         <span v-if="request.different" class="request-word">{{ different }}</span>
       </template>
+      <RequestChecks v-if="request.checks" :checks="request.checks" :panel="panel" />
     </template>
     <span v-if="failed && panel" class="request-error">{{ detail }}</span>
     <span v-else-if="failed" role="img" aria-label="Request status unavailable" title="Request status unavailable"> ·</span>
-  </span>
+  </component>
 </template>
 
 <style scoped>

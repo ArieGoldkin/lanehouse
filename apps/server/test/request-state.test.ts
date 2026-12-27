@@ -365,6 +365,59 @@ test("connected pages share reads, focus skips fresh answers and only open reque
   expect(reader.mock.calls.length).toBe(4);
 });
 
+test("mixed failed and running checks poll at 30 seconds, manual checks wait for the ordinary interval", async () => {
+  let now = Date.now();
+  const counts = { passed: 0, failed: 1, running: 2, waiting: 0, cancelled: 0, failures: [{ name: "test" }] };
+  const lanes = ["active", "manual", "finished"].map((id) => ({ id, resolve: async () => target(id) }));
+  const reads = mock(async (_project, branches: string[]) => new Map(branches.map((branch) => [branch, {
+    request: { ...request, checksSha: sha, state: branch === "finished" ? "Merged" as const : request.state,
+      checks: branch === "manual" ? { ...counts, running: 0, waiting: 1 } : counts },
+  }])));
+  const states = new RequestStates(".", {}, () => lanes, () => now, reads);
+  const shown = new Map<string, RequestState>();
+  const stop = states.attach((id, state) => shown.set(id, state));
+  try {
+    await wait(() => shown.size === 3);
+    expect(shown.get("finished")).toMatchObject({ state: "read", request: { state: "Merged", checks: undefined } });
+    now += 29_999;
+    states.tick();
+    expect(reads.mock.calls).toHaveLength(1);
+    now++;
+    states.tick();
+    await wait(() => reads.mock.calls.length === 2);
+    expect(reads.mock.calls[1]?.[1]).toEqual(["active"]);
+    await Bun.sleep(15);
+    now += 90_000;
+    states.tick();
+    await wait(() => reads.mock.calls.length === 3);
+    expect(reads.mock.calls[2]?.[1]).toEqual(["active", "manual"]);
+    stop();
+    now += 120_000;
+    states.tick();
+    expect(reads.mock.calls).toHaveLength(3);
+  } finally { stop(); }
+});
+
+test("check commit, independent of the request head, determines whether current and retained checks are old", async () => {
+  let commit = sha;
+  let shown: RequestState | undefined;
+  const counts = { passed: 1, failed: 0, running: 0, waiting: 0, cancelled: 0, failures: [] };
+  const checked = { ...request, checksSha: "b".repeat(40), checks: counts };
+  const reads = mock(async () => new Map([["lane", { request: checked } as { request?: typeof checked; problem?: "login" }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", resolve: async () => ({ ...target("lane"), commit }) }], Date.now, reads);
+  const stop = states.attach((_, result) => { shown = result; });
+  try {
+    await wait(() => shown?.state === "read");
+    expect(shown).toMatchObject({ state: "read", request: { different: undefined, checks: { passed: 1, old: true } } });
+    expect(shown && "request" in shown && shown.request).not.toHaveProperty("checksSha");
+    commit = checked.checksSha;
+    reads.mockImplementation(async () => new Map([["lane", { problem: "login" }]]));
+    states.refresh("lane");
+    await wait(() => shown?.state === "unavailable");
+    expect(shown).toMatchObject({ state: "unavailable", last: { request: { checks: { passed: 1, old: undefined } } } });
+  } finally { stop(); }
+});
+
 test("failures retain the previous state, and explicit refresh respects rate limits", async () => {
   let now = Date.now();
   const retryAt = now + 1_200_000;

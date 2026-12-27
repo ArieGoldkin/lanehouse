@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LaneWorld } from "../../server/test/lane-fixture.ts";
 import { runAgentCli, EXIT } from "../../server/src/lanes/cli.ts";
-import { fakeRequestTools, githubReply, githubRow } from "../../server/test/request-cli-fixture.ts";
+import { fakeRequestTools, githubChecks, githubReply, githubRun } from "../../server/test/request-cli-fixture.ts";
 import { buildWeb } from "../build.ts";
 import { pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
@@ -18,7 +18,14 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     world.webRoot = join(dir, "web");
     await buildWeb(false, world.webRoot);
     const tools = await fakeRequestTools(dir);
-    await tools.reply(githubReply({ ...githubRow, mergeStateStatus: "UNSTABLE" }));
+    const reading = githubChecks([
+      githubRun("lint", "FAILURE", { detailsUrl: "https://github.com/example/repository/actions/runs/7" }),
+      githubRun("<mark>bad\u202e\n" + "x".repeat(200), "FAILURE", { detailsUrl: "https://elsewhere.test/" }),
+      ...Array.from({ length: 10 }, (_, i) => githubRun(`failure-${i}`, "FAILURE")),
+      githubRun("unit", "SUCCESS"), githubRun("build", null), githubRun("publish", null),
+      githubRun("docs", "CANCELLED"), githubRun("optional", "SKIPPED"),
+    ]);
+    await tools.reply(githubReply({ ...reading, mergeStateStatus: "UNSTABLE" }));
     world.requestEnvironment = tools.env;
     await world.setUp();
     const git = (cwd: string, ...args: string[]) =>
@@ -47,6 +54,8 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await hostLink(home).waitFor();
     expect(await hostLink(home).getAttribute("href")).toBe("https://github.com/example/repository/pull/42");
     await home.getByText("Checks have not passed", { exact: true }).waitFor();
+    await home.getByText("12 failed", { exact: true }).waitFor();
+    expect(await home.getByText("lint", { exact: true }).count()).toBe(0);
     await home.getByRole("button", { name: "Push branch…" }).click();
     const dialog = page.getByRole("dialog", { name: "Push branch", exact: true });
     await dialog.getByRole("link", { name: "Request #42" }).waitFor();
@@ -54,6 +63,7 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     const side = sidebar(page);
     await side.getByText("#42 Open", { exact: true }).waitFor();
+    await side.getByText("12 failed", { exact: true }).waitFor();
     expect(await side.locator('a[href*="/pull/"]').count()).toBe(0);
 
     await side.getByRole("link", { name: "Lead", exact: true }).click();
@@ -80,6 +90,16 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await changes.getByText(/Sign in to GitHub with gh auth login.*Last checked at/u).waitFor();
     await hostLink(changes).waitFor();
     await changes.getByText("Not the lane's current commit", { exact: true }).waitFor();
+    await changes.getByText("Old checks", { exact: true }).waitFor();
+    await changes.getByText("1 of 16 passed", { exact: true }).waitFor();
+    await changes.getByText("2 running", { exact: true }).waitFor();
+    await changes.getByText("1 cancelled", { exact: true }).waitFor();
+    expect(await changes.getByRole("link", { name: "lint", exact: true }).getAttribute("href")).toBe("https://github.com/example/repository/actions/runs/7");
+    expect(await changes.getByRole("link", { name: /bad/u }).count()).toBe(0);
+    expect(await changes.getByText(/<mark>bad\\u\{202E\}\\u\{A\}/u).count()).toBe(1);
+    expect(await changes.locator("mark").count()).toBe(0);
+    await changes.getByText("and 2 more", { exact: true }).waitFor();
+    expect(await changes.locator("[data-request-checks] li").count()).toBe(10);
     const row = side.getByRole("link", { name: "Fixture lane", exact: true });
     expect(await row.getAttribute("aria-description")).toContain("Request status unavailable");
     const refresh = () => world.wire(async (peer) => {
@@ -94,7 +114,7 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     const description = openForm.getByRole("textbox", { name: "Description" });
     await title.fill("Keep the typed title");
     await description.fill("Keep the typed description");
-    await tools.reply(githubReply(githubRow));
+    await tools.reply(githubReply(reading));
     await refresh();
     await openForm.getByRole("link", { name: "Request #42" }).waitFor();
     expect(await title.count()).toBe(1);
@@ -104,6 +124,11 @@ test("the real page shares a request between Home, Lanes, sidebar and Changes an
     await page.setViewportSize({ width: 390, height: 844 });
     if (!(await changes.isVisible())) await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     await hostLink(changes).waitFor();
+    const checkLayout = await changes.getByText("and 2 more", { exact: true }).evaluate((node) => {
+      const checks = node.closest("[data-request-checks]");
+      return !!checks && checks.scrollWidth <= checks.clientWidth + 1;
+    });
+    expect(checkLayout).toBe(true);
     expect(await page.getByRole("link", { name: /open pull request/iu }).count()).toBe(0);
     await context.close();
   } finally {
