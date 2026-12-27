@@ -1452,7 +1452,7 @@ function dirtyDetail(paths: string[]) {
 // For the wire: cut first, since a character made visible is up to ten long, and the page refuses a longer text.
 const shownText = (text: string) => visibleName([...text].slice(0, DETAIL_MAX).join(""));
 
-function visibleName(place: string) {
+export function visibleName(place: string) {
   return place.replace(/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
     character === "\\" ? "\\\\" : `\\u{${character.codePointAt(0)!.toString(16).toUpperCase()}}`);
 }

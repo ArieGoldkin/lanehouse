@@ -75,7 +75,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>, message: str
   throw new Error(message);
 }
 
-test("dedicated speech socket accepts signed-in pages and requires protocol 46", async () => {
+test("dedicated speech socket accepts signed-in pages and requires protocol 49", async () => {
   const { url, token } = await start("good");
   expect(await (await open(url, token)).opened).toBe(false);
   using audit = new Database(join(root, "lanehouse.sqlite"), { readonly: true });
@@ -83,8 +83,8 @@ test("dedicated speech socket accepts signed-in pages and requires protocol 46",
     .toEqual({ reason: "TOKEN" });
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  expect(PROTOCOL_VERSION).toBe(46);
-  take.socket.send("46");
+  expect(PROTOCOL_VERSION).toBe(49);
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready frame");
   expect(take.events[0]).toEqual({ ready: true });
 });
@@ -94,7 +94,7 @@ test("PCM preserves streaming corrections and two pages can dictate independentl
   const browser = await session(url, token);
   for (const take of await Promise.all([open(url, browser), open(url, browser)])) {
     expect(await take.opened).toBe(true);
-    take.socket.send("46");
+    take.socket.send(String(PROTOCOL_VERSION));
     take.socket.send(new Uint8Array(1280));
     await waitFor(() => take.events.length >= 2, "missing partial transcript");
     expect(take.events[1]).toEqual({ text: "first words" });
@@ -109,7 +109,7 @@ test.each([["missing", undefined], ["crashing", "crash"], ["silent", "silent"], 
   const { url, token } = await start(behavior);
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  take.socket.send("46");
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing failure");
   expect(take.events).toEqual([{ failed: true }]);
 });
@@ -137,7 +137,7 @@ test("oversized PCM frame ends its helper", async () => {
   const { url, token } = await start("good");
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  take.socket.send("46");
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready");
   take.socket.send(new Uint8Array(1282));
   await waitFor(() => take.events.length > 1, "missing failure");
@@ -148,7 +148,7 @@ test("closing a page kills a listening helper", async () => {
   const { url, token } = await start("slow");
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  take.socket.send("46");
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready");
   const pid = Number(await readFile(join(root, "pid"), "utf8"));
   take.socket.close();
@@ -161,7 +161,7 @@ test("a slow helper cannot build up an unbounded audio backlog", async () => {
   const { url, token } = await start("slow");
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  take.socket.send("46");
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready");
   const chunk = new Uint8Array(1280);
   for (let i = 0; i < 512; i++) take.socket.send(chunk);
@@ -175,7 +175,7 @@ test("the ten-minute deadline signals a normal stop and lets the helper finish",
   expect(await take.opened).toBe(true);
   const timer = spyOn(globalThis, "setTimeout");
   try {
-    take.socket.send("46");
+    take.socket.send(String(PROTOCOL_VERSION));
     await waitFor(() => take.events.length > 0, "missing ready");
     const limit = timer.mock.calls.find(([, ms]) => ms === 600_000);
     expect(limit).toBeDefined();
@@ -198,7 +198,7 @@ test("signing out terminates an active helper and closes its speech socket", asy
   const browser = await session(url, token);
   const take = await open(url, browser);
   expect(await take.opened).toBe(true);
-  take.socket.send("46");
+  take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready");
   const pid = Number(await readFile(join(root, "pid"), "utf8"));
   const signout = await fetch(new URL("/api/session/sign-out", url), {

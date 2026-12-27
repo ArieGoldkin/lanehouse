@@ -410,9 +410,13 @@ project’s own checkout, in a missing folder or one outside Git, or when there 
 branch is the default, the origin is missing or unsupported, or the Git setup is unsafe.
 Use **Push branch** from a worktree Lanehouse made to update an open or draft request.
 
+Open and draft requests show check status when the host has checks for the request's commit. **Changes** shows the
+counts and links to failures on the request host. Skipped checks stay out of the count. Cancelled checks have their
+own count, and GitLab jobs waiting for a person show as waiting. **Old checks** are for a different commit than the lane's current one.
+
 Lanehouse reads with the active `gh` account for GitHub or the `glab` account for your GitLab host. If the CLI needs
 sign-in, **Changes** shows the command and keeps the last result and its time. Open and draft requests refresh every
-two minutes while a signed-in page is connected. Opening Changes, returning to the window, finishing a turn or
+two minutes while a signed-in page is connected, or every 30 seconds while checks are running. Opening Changes, returning to the window, finishing a turn or
 pushing also refreshes request state.
 
 ## Replies
