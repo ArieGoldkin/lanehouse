@@ -1,11 +1,11 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Worktree } from "../../../packages/contracts/src/index.ts";
 import { reviewSecretName } from "./agents/secret-paths.ts";
 import { prepareStateDirectory } from "./state.ts";
-import { gitForPush, gitForRequest, WorktreeError } from "./worktrees.ts";
+import { gitForProject, gitForPush, gitForRequest, WorktreeError } from "./worktrees.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 
 const LOCAL_MS = 10_000;
@@ -264,6 +264,55 @@ export async function requestTarget(worktree: Worktree, root: string, environmen
   const commit = one(tip.stdout);
   if (tip.code !== 0 || !SHA.test(commit)) refuse("Could not read the lane's recorded commit.");
   return { host, web, branch, commit };
+}
+
+export async function mergeCheckout(worktree: Worktree, root: string, directory: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const writable = [root, worktree.root, worktree.checkout ?? worktree.root, join(directory, "worktrees"), tmpdir(), "/tmp"];
+  const safe = (path: string) => {
+    const real = realpathSync(path);
+    return writable.every((base) => !isWithinWorkspace(base, path) &&
+      !isWithinWorkspace(existsSync(base) ? realpathSync(base) : base, real));
+  };
+  const path = (env.PATH ?? "").split(delimiter).filter((entry) => {
+    if (!isAbsolute(entry) || !existsSync(entry) || !safe(entry)) return false;
+    const git = join(entry, "git");
+    return !existsSync(git) || safe(git);
+  }).join(delimiter);
+  env = { ...env, PATH: path };
+  const owned = worktree.origin === "lanehouse" ? localGit(worktree, root, env, signal) : undefined;
+  const local = owned?.git.local ?? gitForRequest(root, worktree.root, env, signal);
+  const head = owned ? { branch: owned.branch, commit: await current(owned.git, owned.branch) } : local && await requestCheckout(local);
+  if (!local || !head) return;
+  const origin = await addressOf({ local }, true);
+  if (origin.host !== "github" || new URL(origin.web).host !== "github.com") return;
+  const git = owned?.git ?? gitForProject(root, env, signal);
+  if (git) await inspect(git);
+  const login = git ? selectSettings(git, await readGitSettings(git), origin.address, directory).login : [];
+  const own = login.some(({ scope }) => scope === "local");
+  const fill = () => {
+    if (!git || !own || !origin.address.startsWith("https://")) return;
+    for (const { key, value } of login) {
+      if (!key.endsWith(".helper") || !value) continue;
+      const name = value.replace(/^!/u, "").trim().split(/\s/u)[0]!;
+      const executable = Bun.which(value.startsWith("!") || isAbsolute(name) ? name : "git-credential-" + name, { PATH: path });
+      if (executable && !safe(executable)) refuse("The Git credential helper is in a lane-writable folder.");
+    }
+    return fillMergeLogin(git, directory, origin.address, login);
+  };
+  return { ...origin, ...head, own, path, safe, version: loginVersion(login), fill };
+}
+
+async function fillMergeLogin(git: Git, directory: string, address: string, login: Setting[]) {
+  const scratchDir = await scratch(directory, address);
+  try {
+    await installSettings(scratchDir, { login: login.filter(({ key }) => key.startsWith("credential.")), transport: [] });
+    const request = ["url", address].join("=") + "\n\n";
+    const result = await git.remote(scratchDir, ["-c", "credential.interactive=false", "credential", "fill"], LOCAL_MS, false, request);
+    if (result.code || result.tooLarge) return;
+    const field = ["password", ""].join("=");
+    const value = result.stdout.split("\n").find((line) => line.startsWith(field))?.slice(field.length);
+    if (value && /^[\w-]{8,512}$/u.test(value)) return value;
+  } finally { await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined); }
 }
 
 async function requestCheckout(local: Git["local"]) {

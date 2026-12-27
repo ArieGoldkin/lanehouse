@@ -5,7 +5,7 @@ import {
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
   type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
-  type PushRequest, type PushResponse, type RequestState, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
+  type MergeRequest, type MergeResponse, type PushRequest, type PushResponse, type RequestState, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { object, safeParse } from "valibot";
 import { Roster } from "./roster.ts";
@@ -49,6 +49,7 @@ type CommandInput = Command extends infer Frame
   ? Frame extends Command ? Pick<Frame, "op" | "args"> : never
   : never;
 type PushInput = PushRequest extends infer Frame ? Frame extends PushRequest ? Omit<Frame, "type" | "requestId"> : never : never;
+type MergeInput = MergeRequest extends infer Frame ? Frame extends MergeRequest ? Omit<Frame, "type" | "requestId"> : never : never;
 type Request = { commandId: string; finish: (result: CommandAck | Error) => void };
 type TerminalListener = {
   frame: (frame: TerminalFrame | ArrayBuffer, send: (message: ClientMessage) => void) => void | Promise<void>;
@@ -113,6 +114,7 @@ export class ClientRuntime {
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
   private readonly pushReads = new Map<string, (result?: PushResponse) => void>();
+  private readonly mergeReads = new Map<string, (result?: MergeResponse) => void>();
   private laneRequests = new Map<string, RequestState>();
   private peek?: PeekListener;
   private chatProfiles?: ChatProfile[];
@@ -477,6 +479,15 @@ export class ClientRuntime {
     });
   }
 
+  worktreeMerge(input: MergeInput): Promise<MergeResponse | undefined> {
+    if (this.state.connection !== "live") return Promise.resolve(undefined);
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      this.mergeReads.set(requestId, (result) => { this.mergeReads.delete(requestId); resolve(result); });
+      this.send({ ...input, type: "worktree.merge", requestId });
+    });
+  }
+
   cancelWorktreePush(previewId: string) {
     if (this.state.connection === "live") this.send({ type: "worktree.push.cancel", previewId });
   }
@@ -833,6 +844,8 @@ export class ClientRuntime {
       }
       case "worktree.push.result":
         return this.pushReads.get(frame.requestId)?.(frame.result);
+      case "worktree.merge.result":
+        return this.mergeReads.get(frame.requestId)?.(frame.result);
       case "worktree.request.state":
         this.laneRequests = new Map(this.laneRequests);
         if (frame.result.state === "hidden") this.laneRequests.delete(frame.laneId);
@@ -938,6 +951,7 @@ export class ClientRuntime {
     this.terminal?.disconnected();
     for (const request of this.requests.values()) request.finish(uncertain());
     for (const finish of [...this.gitProbes.values(), ...this.changeReads.values(), ...this.reviewReads.values(), ...this.pushReads.values()]) finish();
+    for (const finish of this.mergeReads.values()) finish();
     socket?.close();
   }
 

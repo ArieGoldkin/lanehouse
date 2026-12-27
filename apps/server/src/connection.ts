@@ -53,6 +53,7 @@ export class ConnectionHub {
     this.maintenance = setInterval(() => {
       try {
         store.maintain(Date.now(), browserSessionNow());
+        commands.merges.expire(hasSession);
       } catch {
         for (const peer of this.peers) peer.close(1013, "Metadata unavailable");
       }
@@ -303,6 +304,20 @@ class Peer {
         if (!this.state.ready) return this.error("NOT_READY");
         if (!this.session) return this.error("FORBIDDEN");
         return this.worktreePush(frame, this.session);
+      case "worktree.merge": {
+        if (!this.state.ready) return this.error("NOT_READY");
+        if (!this.session) return this.error("FORBIDDEN");
+        if (this.changesWaiting >= CHANGES_PER_PEER) {
+          this.required({ type: "worktree.merge.result", requestId: frame.requestId,
+            result: { state: "refused", detail: "Wait for the current request to finish." } });
+          return;
+        }
+        this.changesWaiting++;
+        void this.commands.worktreeMerge(frame, this.session, this.gone.signal, () => this.authorized()).then((result) => {
+          if (this.authorized() && this.state.ready) this.required({ type: "worktree.merge.result", requestId: frame.requestId, result });
+        }).finally(() => { this.changesWaiting--; });
+        return;
+      }
       case "worktree.requests.refresh":
         if (!this.state.ready) return this.error("NOT_READY");
         if (!this.session) return this.error("FORBIDDEN");

@@ -20,7 +20,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 49;
+// 52: browser-only confirmation of a GitHub pull request merge.
+export const PROTOCOL_VERSION = 52;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -168,6 +169,13 @@ const pushRequest = v.variant("action", [
   v.strictObject({ ...pushBase, ...pushExpected, action: v.literal("confirm"), form: pushForm }),
   v.strictObject({ ...pushBase, ...pushExpected, action: v.literal("check"), form: v.optional(pushForm) }),
 ]);
+const mergeNumber = v.pipe(CursorNumberSchema, v.minValue(1), v.maxValue(0x7fff_ffff));
+const mergeCommit = v.pipe(v.string(), v.regex(/^[a-f0-9]{40}$/u));
+const mergeBase = { ...pushBase, type: v.literal("worktree.merge"), number: mergeNumber };
+const mergeRequest = v.variant("action", [
+  v.strictObject({ ...mergeBase, action: v.literal("preview") }),
+  v.strictObject({ ...mergeBase, action: v.picklist(["confirm", "check"]), previewId: IdSchema, commit: mergeCommit }),
+]);
 
 export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("dictation.prepare") }),
@@ -194,6 +202,7 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
   v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
   pushRequest,
+  mergeRequest,
   v.strictObject({ type: v.literal("worktree.requests.refresh"), laneId: v.optional(IdSchema) }),
   v.strictObject({ type: v.literal("worktree.push.cancel"), previewId: IdSchema }),
   CommandSchema,
@@ -336,6 +345,22 @@ export type PushRequest = v.InferOutput<typeof pushRequest>;
 export type PushForm = v.InferOutput<typeof pushForm>;
 export type PushOutcome = v.InferOutput<typeof pushOutcome>;
 export type PushResponse = v.InferOutput<typeof pushResponse>;
+const mergeResponse = v.union([
+  v.strictObject({ state: v.literal("preview"), previewId: IdSchema, number: mergeNumber, url: requestLink.url,
+    repository: pushText(1024), title: pushText(256), target: pushText(255), commit: mergeCommit, subject: pushText(256),
+    passed: CursorNumberSchema, method: v.picklist(["merge", "squash", "rebase"]), account: pushText(39),
+    login: v.picklist(["project", "gh"]), otherPushLogin: v.boolean() }),
+  v.strictObject({ state: v.literal("refused"), detail: pushText(512), url: v.optional(requestLink.url) }),
+  v.strictObject({ state: v.literal("merged"), commit: mergeCommit }),
+  v.strictObject({ state: v.literal("unknown") }),
+  v.strictObject({ state: v.literal("open") }),
+]);
+export type MergeRequest = v.InferOutput<typeof mergeRequest>;
+export type MergeResponse = v.InferOutput<typeof mergeResponse>;
+export function greenChecks(checks?: LaneRequest["checks"]) {
+  return !!checks && checks.passed > 0 && !checks.failed && !checks.running && !checks.waiting &&
+    !checks.cancelled && !checks.incomplete && !checks.old;
+}
 
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
@@ -368,6 +393,7 @@ export const ServerMessageSchema = v.variant("type", [
   WorktreeReviewSchema,
   v.strictObject({ type: v.literal("worktree.request.state"), laneId: IdSchema, result: requestState }),
   pushResultFrame,
+  v.strictObject({ type: v.literal("worktree.merge.result"), requestId: IdSchema, result: mergeResponse }),
   ChatViewSchema,
   ChatPageSchema,
   ChatStepOutputPageSchema,

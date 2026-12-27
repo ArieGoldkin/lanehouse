@@ -18,7 +18,7 @@ const gitlabWords = { mergeable: "Can merge", conflict: "Conflicts", ci_still_ru
   security_policy_violations: "Blocked", requested_changes: "Blocked", locked_paths: "Blocked",
   jira_association_missing: "Blocked", locked_lfs_files: "Blocked" } as const;
 
-function request(row: Raw, github: boolean, web: string): Candidate | undefined {
+export function parseRequest(row: Raw, github: boolean, web: string): Candidate | undefined {
   const number = github ? row.number : row.iid;
   const sha = github ? row.headRefOid : row.sha;
   const draft = github ? row.isDraft : row.draft;
@@ -50,7 +50,7 @@ function choose(nodes: unknown[], github: boolean, web: string, branch: string) 
         !Number.isSafeInteger(row.target_project_id) || !Number.isSafeInteger(row.project_id) || typeof row.source_branch !== "string")) return;
     if (github ? row.isCrossRepository : row.source_branch !== branch || row.source_project_id !== row.target_project_id ||
         row.target_project_id !== row.project_id) continue;
-    const item = request(row, github, web);
+    const item = parseRequest(row, github, web);
     if (!item) return;
     candidates.push(item);
   }
@@ -85,7 +85,7 @@ function decode(result: Awaited<ReturnType<typeof spawnGit>>) {
     status === 403 || status === 404 ? "access" :
     noStatus && (/connect|timed out|resolve host|network|no such host/iu.test(message) || result.timedOut) ? "offline" :
     status >= 400 || result.tooLarge || !body || noGraphqlData ? "error" : undefined;
-  return { body, problem, graphqlLimited, retryAt: Number.isFinite(retryAt) && Math.abs(retryAt) <= 8.64e15 ? retryAt : secondary ? Date.now() + 60_000 : undefined,
+  return { body, status, problem, graphqlLimited, retryAt: Number.isFinite(retryAt) && Math.abs(retryAt) <= 8.64e15 ? retryAt : secondary ? Date.now() + 60_000 : undefined,
     next: header("x-next-page"), code: result.code, retryWithoutChecks: result.tooLarge || status === 502 || status === 504 || noGraphqlData };
 }
 
@@ -156,22 +156,42 @@ async function gitlabRequests(call: Call, web: string, path: string, branches: s
   }
 }
 
-export async function readRequests({ host, web }: Destination, branches: string[], directory: string, source: NodeJS.ProcessEnv, signal: AbortSignal,
-  previous?: ReadonlyMap<string, Pipeline>) {
+export function requestCli({ host, web }: Destination, directory: string, source: NodeJS.ProcessEnv, safe?: (command: string) => boolean) {
   const url = new URL(web);
   const env = { HOME: source.HOME ?? "", USER: source.USER ?? "", PATH: (source.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter),
     GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GLAB_NO_PROMPT: "1", GLAB_CHECK_UPDATE: "false" };
   const command = env.PATH && Bun.which(host === "github" ? "gh" : "glab", { PATH: env.PATH });
-  if (!command) return new Map<string, Answer>(branches.map((branch) => [branch, { problem: "missing" }]));
+  if (!command || safe?.(command) === false) return;
   const cwd = join(directory, "request-cli");
+  const invoke = (argv: string[], signal: AbortSignal, credential?: string) => spawnGit(cwd, argv,
+    { ...env, ...(credential && { GH_TOKEN: credential }) }, 15_000, signal, undefined, "SIGKILL", 512 * 1024,
+    { detached: true, keepPrefix: false, command });
+  return {
+    call: async (argv: string[], signal: AbortSignal, credential?: string) =>
+      decode(await invoke(["api", "--hostname", url.host, "--include", ...argv], signal, credential)),
+    async token(signal: AbortSignal) {
+      const result = await invoke(["auth", "token", "--hostname", "github.com"], signal);
+      const value = result.stdout.trim();
+      return result.code === 0 && !result.tooLarge && /^[\w-]{8,512}$/u.test(value) ? value : undefined;
+    },
+    async prepare() {
+      await prepareStateDirectory(cwd);
+      if ((await readdir(cwd)).length) throw new Error("Request CLI directory is not empty");
+    },
+  };
+}
+
+export async function readRequests(destination: Destination, branches: string[], directory: string, source: NodeJS.ProcessEnv, signal: AbortSignal,
+  previous?: ReadonlyMap<string, Pipeline>) {
+  const { host, web } = destination;
+  const cli = requestCli(destination, directory, source);
+  if (!cli) return new Map<string, Answer>(branches.map((branch) => [branch, { problem: "missing" }]));
   const stop = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
-  const call: Call = async (argv) => decode(await spawnGit(cwd, ["api", "--hostname", url.host, "--include", ...argv],
-    env, 15_000, stop, undefined, "SIGKILL", 512 * 1024, { detached: true, keepPrefix: false, command }));
+  const call: Call = (argv) => cli.call(argv, stop);
   const answers = new Map<string, Answer>();
   try {
-    await prepareStateDirectory(cwd);
-    if ((await readdir(cwd)).length) throw new Error("Request CLI directory is not empty");
-    await (host === "github" ? githubRequests : gitlabRequests)(call, web, url.pathname.slice(1), branches, answers, previous);
+    await cli.prepare();
+    await (host === "github" ? githubRequests : gitlabRequests)(call, web, new URL(web).pathname.slice(1), branches, answers, previous);
   } catch {
     for (const branch of branches) if (!answers.has(branch)) answers.set(branch, { problem: "error" });
   }
