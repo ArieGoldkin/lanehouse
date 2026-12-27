@@ -14,6 +14,7 @@ import { launchHeadlessBrowser } from "./headless-browser.ts";
 let world: LaneWorld;
 let web: string;
 let browser: Browser | undefined;
+let milestoneLead: Chat;
 const queries = new Map<string, Awaited<ReturnType<LaneWorld["fake"]["liveQuery"]>>>();
 
 async function startLane(lead: Chat, name: string) {
@@ -40,15 +41,18 @@ beforeAll(async () => {
   world.webRoot = web;
   await world.setUp("lanehouse-sidebar-browser-");
   const lead = await world.openChat("Milestone lead");
+  milestoneLead = lead;
   await world.say(lead, "Plan the batch.", "Four lanes are running.");
   await world.setLead(lead, null);
   await startLane(lead, "Docs for the holder");
   await startLane(lead, "Codex lanes commit");
   ask("Codex lanes commit", "Which branch should the fix start from?");
+  await world.finishLaneWake(lead, "Which branch should the fix start from?");
   for (const [name, reply] of [["Fix the lane label", "STATUS: DONE tests pass"], ["Default context window", "STATUS: BLOCKED the test key is missing"]] as const) {
     const query = await startLane(lead, name);
     query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: reply });
     query.result();
+    await world.finishLaneWake(lead, reply);
   }
   await world.say(await world.openChat("Release notes"), "Draft the notes.", "The draft is ready.");
   browser = await launchHeadlessBrowser();
@@ -203,6 +207,7 @@ test("a row that moves keeps the keyboard's focus, and a click on it at once doe
       }).observe(list, { childList: true, subtree: true });
     });
     ask("Docs for the holder", "Which page comes first?");
+    await world.finishLaneWake(milestoneLead, "Which page comes first?");
     await waitForTitles(page, ["Milestone lead", "Default context window", "Docs for the holder", "Codex lanes commit", "Fix the lane label", "Release notes"]);
     await page.waitForFunction(() => "clickedAt" in window);
     expect(await page.evaluate(() => (window as unknown as { clickedAt: string }).clickedAt)).not.toContain("#/chat/");

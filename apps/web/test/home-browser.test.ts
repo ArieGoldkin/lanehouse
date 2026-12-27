@@ -46,14 +46,15 @@ beforeAll(async () => {
   await world.setLead(lead, null);
   void (await startLane(lead, "Codex lanes commit")).ask([{ question, header: "Branch", multiSelect: false,
     options: [{ label: "main", description: "The default branch" }, { label: "release", description: "The release branch" }] }]);
+  await world.finishLaneWake(lead, question);
   for (const [name, reply] of [["Default context window", "STATUS: BLOCKED the test key is missing"], ["Fix the lane label", "STATUS: DONE tests pass"]] as const) {
     const query = await startLane(lead, name);
     query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: reply });
     query.result();
+    await world.finishLaneWake(lead, reply);
   }
   docsQuery = await startLane(lead, "Docs for the holder");
   await world.say(await world.openChat("Release notes"), "Draft the notes.", "The draft is ready.");
-  world.clock.advance(180_000);
   browser = await launchHeadlessBrowser();
   if (!browser) throw new Error("An installed headless browser is required.");
 }, 120_000);
