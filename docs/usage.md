@@ -69,7 +69,7 @@ Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothi
 ```sh
 lanehouse role                     # lead <project>, lane <role> <project> parent "<lead>", chat, or none
 lanehouse lane start --role research --name "Say hello" --here --message "hey"
-lanehouse lane wait <lane>         # returns for a question or when the turn ends; at most 540 seconds
+lanehouse lane wait <lane>         # returns for a question or a report the lane can pass on; at most 540 seconds
 lanehouse lane read <lane>         # its state, git evidence, STATUS line, result path and last reply
 lanehouse lane list                # id, role, state, STATUS line and worktree folder (or `here`), tab-separated
 lanehouse lane send <lane> <text> | close <lane> [--remove-worktree]
@@ -104,8 +104,11 @@ expires, or after the user writes in the lead's chat following a pass. Reports c
 A message to a Full access lane runs with that lane's access.
 
 Any word after `STATUS:` is accepted and shown as written. A word that starts with `DONE` counts as done, `BLOCKED`
-as blocked, and every other word (for example `NEEDS_CONTEXT`) as a checkpoint: the lane waits for someone. Lanehouse
-saves a lane's report as soon as its turn ends.
+as blocked, and every other word (for example `NEEDS_CONTEXT`) as a checkpoint. A Claude lane passes DONE and
+BLOCKED on at once. A checkpoint waits for its helpers, including a short grace period for Claude to follow up.
+`WORKING` and `IN_PROGRESS` also wait for background commands and give Claude 30 seconds after its reply or the last
+task ends, whichever comes later. A follow-up turn can replace a held report. `lane read` shows which tasks are still
+running. Pending approvals and questions take priority.
 
 `lane read` also shows what a lane left in its worktree, read with Lanehouse's own git (see [Lanehouse's own
 git](isolation.md#lanehouses-own-git)) and the same for Claude and Codex lanes: `head:` the lane's head commit and its
@@ -198,6 +201,11 @@ box. When the agent supplies a reset time, the notice shows it in your local tim
 agent decides whether it can run. If a limit and a retry overlap, the limit notice takes precedence for the time shown.
 Neither notice by itself puts a chat in **Needs you**.
 
+In Claude chats, the line above the message box counts and names running helpers and background commands.
+Helpers keep the chat in **Working**. Commands are listed beside the chat's current state. When a helper finishes,
+fails or stops, its result appears in the conversation. After a restart, saved helper results are shown where Claude
+recorded them.
+
 **Conversation compacted** marks where the agent shortened the context it sends to the model. Token counts appear
 when the agent supplies them.
 
@@ -247,8 +255,9 @@ quote. **Send to lane** adds the comments below any unsent message text within t
 Read the result in the message box and send it with the chat's normal Send action. Review marks binary and oversized
 files and hides previews for names that look like credentials.
 
-A lane needs you when it waits for an answer, reported anything but DONE, ended without a STATUS line, or stopped. So
-does any chat with a paused queue, which says **Queue paused**. A new lane is named by `--name "<name>"`; without it, by
+A lane with helpers appears in **Working**. Pending approvals, questions and BLOCKED reports can still need you.
+When the lane is quiet, checkpoints, stopped lanes and lanes that ended without a STATUS line need you too.
+A chat with a paused queue says **Queue paused**. A new lane is named by `--name "<name>"`; without it, by
 the first six words of its
 message, or the task file's name.
 

@@ -1,5 +1,5 @@
 import { canRemoveWorktree, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, SETUP_ROLE, statusDescription,
-  type Agent, type ChatActivityFrame, type ChatProfile, type Entity, type Lane, type Project, type Session, type Status, type Terminal, type Worktree } from "@lanehouse/contracts";
+  type Agent, type ChatActivityFrame, type ChatTasks, type ChatProfile, type Entity, type Lane, type Project, type Session, type Status, type Terminal, type Worktree } from "@lanehouse/contracts";
 import type { ChatMarks } from "../runtime.ts";
 import { lanesRoute, projectRoute } from "../routes.ts";
 
@@ -40,6 +40,7 @@ export type Chat = Session & {
   // Messages wait in its paused queue.
   queuePaused?: true;
   programInput?: true;
+  tasks?: ChatTasks;
 };
 // A closed lane the server still sends (its worktree can be removed). It has no session in the roster, so it
 // is kept apart from the chats: its row, its worktree, and whether an open chat still uses that folder.
@@ -65,7 +66,8 @@ export function stoppedConversation(agent?: Agent) {
   return agent?.mode === "protocol" && agent.status.value === "unknown" && agent.status.reason === "failed";
 }
 
-export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [] }: ChatMarks = {}) {
+export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [], tasks = [] }: ChatMarks = {}) {
+  const tasksOf = new Map(tasks.map((task) => [task.agentId, task]));
   const commitOf = new Map(commits.map(({ agentId, commit }) => [agentId, commit]));
   const projects = new Map<string, ChatProject>();
   const worktrees = new Map<string, Worktree>();
@@ -117,6 +119,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
     const shell = preferredTerminal(chatTerminals.filter(({ agentId }) => !agentId));
     const status = owner?.status.value ?? (shell ? terminalStatus(shell) : "unknown");
     const lane = lanes.get(session.id);
+    const liveTasks = protocol?.profile === "conversation" ? tasksOf.get(protocol.id) : undefined;
     const asks = lane ? leadAsks.filter(({ agentId }) => agentId === lane.id) : [];
     const leadPasses = asks.filter(({ pass }) => pass);
     const questions = lane && questionsWaiting.get(lane.id);
@@ -129,6 +132,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       title: protocol ? cleanChatTitle(session.title) || CONVERSATION_PLACEHOLDER_TITLE : session.title,
       agents: chatAgents, terminals: chatTerminals,
       status,
+      ...(liveTasks && { tasks: liveTasks }),
       ...(protocol && programsWaiting.has(protocol.id) && { programInput: true as const }),
       stopped: stoppedConversation(protocol),
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
@@ -300,13 +304,16 @@ export function laneDone(lane: Lane) {
 export function chatStatus(chat: Chat): { group: ChatGroup; status: Chat["status"] } {
   // A lane chat's group comes from its lane, not from its chat status alone.
   if (chat.lane) {
+    const { lane } = chat;
     const { status } = activityStatus(chat);
-    if (laneNeedsYou(chat.lane)) return { group: "needs", status };
-    if (chat.lane.state === "working" || chat.lane.state === "starting") return { group: "working", status: "working" };
+    const helping = chat.tasks?.helpers && lane.state !== "waiting_on_you" && lane.report?.kind !== "BLOCKED";
+    if (laneNeedsYou(lane) && !helping) return { group: "needs", status };
+    if (helping || lane.state === "working" || lane.state === "starting") return { group: "working", status: "working" };
     if (chat.queuePaused) return { group: "needs", status };
     return { group: "idle", status: chat.status };
   }
   const activity = activityStatus(chat);
+  if (chat.tasks?.helpers && activity.group !== "needs") return { group: "working", status: "working" };
   // A conversation that failed, or a paused queue, waits for you: nothing goes on there by itself.
   return activity.group === "idle" && (chat.stopped || chat.queuePaused) ? { ...activity, group: "needs" } : activity;
 }
@@ -386,6 +393,13 @@ export function laneRowAction(chat: Chat, canClose: boolean): "answer" | "close"
 
 // One phrase for why a chat, lane or not, is where it is. `working`: the live text of a running turn.
 export function lanePhrase(chat: Chat, working = "Working"): string {
+  const { helpers = 0, commands = 0 } = chat.tasks ?? {};
+  if (helpers && chatStatus(chat).group === "working") return `${working.split(" · ", 1)[0]} · ${helpers} helper${helpers === 1 ? "" : "s"}`;
+  const phrase = chatPhrase(chat, working);
+  return commands ? `${phrase} · ${commands} command${commands === 1 ? "" : "s"} running` : phrase;
+}
+
+function chatPhrase(chat: Chat, working: string): string {
   const { lane } = chat;
   if (codexAsks(lane)) return CODEX_ASKS_LABEL;
   if (lane?.askedLead) return "Asked the lead";

@@ -55,6 +55,9 @@ export type CommandContext = {
   // Set by the lane service when it delivers a report.
   laneReport?: true;
   deliver?(): boolean;
+  laneCloser?: string;
+  // Lets a lane send consume its held ask in the same transaction as the send reservation.
+  chatSent?(): void;
   // For a lane start (lanes/service.ts): `admit` is checked in the transaction that admits the command, after any
   // await, and `opened` writes the lane's link in the transaction that opens its chat, so no stop leaves one
   // without the other.
@@ -268,7 +271,7 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat">;
 
   chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
     return this.chats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
@@ -364,14 +367,19 @@ export class CommandService {
     return this.chats(target.agentId)?.peek(target);
   }
 
+  chatTasks(agentId: string) {
+    return this.conversations?.liveTasks(agentId);
+  }
+
   chatActivity(): ChatActivityFrame {
+    const tasks = this.conversations?.taskActivity() ?? [];
     const commits = this.laneCards?.lastCommits() ?? [];
     const dirty = [...this.laneCards?.dirtyAtDone ?? []];
     const leadAsks = this.laneCards?.leadActivity() ?? [];
     const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
     return {
       type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
-      ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
+      ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
     };
   }
@@ -456,7 +464,7 @@ export class CommandService {
         "sessionId" in command.args && this.store.conversations.handoff(command.args.agentId)) return reject("SESSION_BUSY");
     if (this.pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
     try {
-      if (command.op === "worktree.remove") return await this.tracked(command, id, () => this.removeWorktree(command, id, issued));
+      if (command.op === "worktree.remove") return await this.tracked(command, id, () => this.removeWorktree(command, id, issued, context.laneCloser));
       if (command.op === "question.answer" && (this.store.receipt(id) || this.chats(command.args.agentId)?.hasRecoveredQuestion(command.args))) {
         if (command.serverLaunchId !== this.launchId) return reject("WRONG_LAUNCH");
         return await this.runDurable(command, id, issued, context);
@@ -553,6 +561,7 @@ export class CommandService {
       if (command.op === "session.open" && opened && attempt.receipt.result) {
         context.opened?.(attempt.receipt.result);
       }
+      if (command.op === "chat.send" && attempt.receipt.status === "accepted") context.chatSent?.();
       this.store.saveReceipt({
         id, fingerprint: signature, expiresAt: issued + DAY_MS,
         terminalId: attempt.target?.id, intent: attempt.intent, receipt: attempt.receipt, chatTitle: attempt.chatTitle,
@@ -655,7 +664,7 @@ export class CommandService {
    * written; only after it succeeds does one write close the chat, mark the row `removed` and save the
    * receipt. The branch is never touched. Refusals are not saved, so a retry runs the checks again.
    */
-  private async removeWorktree(command: Removal, id: string, issued: number): Promise<Receipt> {
+  private async removeWorktree(command: Removal, id: string, issued: number, laneCloser?: string): Promise<Receipt> {
     const signature = fingerprint(command);
     const saved = this.store.receipt(id);
     if (saved) return saved.fingerprint === signature ? saved.receipt : reject("COMMAND_ID_CONFLICT");
@@ -706,7 +715,10 @@ export class CommandService {
       if (prior) return prior.fingerprint === signature ? prior.receipt : reject("COMMAND_ID_CONFLICT");
       const now = new Date().toISOString();
       for (const session of this.store.worktreeSessions(worktree.id)) {
-        if (!session.closedAt) this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
+        if (!session.closedAt) {
+          this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id, laneCloser);
+          this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
+        }
       }
       const current = this.store.get("worktree", worktree.id) ?? worktree;
       this.store.put({ entity: "worktree", value: { ...current, state: "removed" } });
@@ -889,12 +901,12 @@ export class CommandService {
 
   private reserve(command: Durable, workspace: Workspace | ErrorCode | undefined, terminal?: ClaudeTerminal,
     fresh?: Awaited<ReturnType<ClaudeChats["checkFreshContext"]>>,
-    { signedInPage, laneReport, deliver }: Pick<CommandContext, "signedInPage" | "laneReport" | "deliver"> = {}): Attempt {
+    { signedInPage, laneReport, deliver, laneCloser }: Pick<CommandContext, "signedInPage" | "laneReport" | "deliver" | "laneCloser"> = {}): Attempt {
     switch (command.op) {
       case "session.open":
         if (command.args.profile === CLAUDE_TERMINAL_PROFILE.id) return this.openClaudeTerminal(workspace, terminal);
         return this.openSession(command.args, workspace, signedInPage);
-      case "session.close": return this.closeSession(command.args.sessionId, signedInPage);
+      case "session.close": return this.closeSession(command.args.sessionId, signedInPage, laneCloser);
       case "project.set_lead": return this.setProjectLead(command.args);
       case "terminal.open":
       case "agent.start": return this.reserveSpawn(command, signedInPage);
@@ -1009,7 +1021,7 @@ export class CommandService {
     return { receipt: applied({ sessionId: session.id, agentId: agent.id, projectRoot: workspace.projectRoot }) };
   }
 
-  private closeSession(sessionId: string, signedInPage?: boolean): Attempt {
+  private closeSession(sessionId: string, signedInPage?: boolean, laneCloser?: string): Attempt {
     const session = this.store.get("session", sessionId);
     if (!session) return { receipt: reject("NOT_FOUND") };
     const workspace = this.workspaceFor(session.projectId, session.worktreeId);
@@ -1023,6 +1035,7 @@ export class CommandService {
     }
     if (!session.closedAt) {
       const now = new Date().toISOString();
+      this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id, laneCloser);
       this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
     }
     return { receipt: applied({ sessionId }) };

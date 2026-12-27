@@ -123,7 +123,9 @@ export class LaneState {
     // From the lanes, with key lookups, kept to open sessions.
     return this.db.query<{ agentId: string }, []>(`SELECT links.agent_id AS agentId FROM agent_links links
       CROSS JOIN agents CROSS JOIN sessions CROSS JOIN protocol_chats chats
-      WHERE agents.id = links.agent_id AND sessions.id = agents.session_id AND sessions.closed_at IS NULL
+      WHERE agents.id = links.agent_id AND sessions.id = agents.session_id
+        AND (sessions.closed_at IS NULL OR CASE WHEN json_valid(links.report_line)
+          THEN json_extract(links.report_line, '$.finished.held') = 1 END)
         AND chats.agent_id = links.agent_id AND (
           (chats.turn_id IS NOT NULL AND chats.outcome IN ('completed', 'failed', 'cancelled') AND links.report_turn_id IS NOT chats.turn_id)
           OR CASE WHEN json_valid(links.report_line) THEN json_extract(links.report_line, '$.finished.overlap') = 1
@@ -135,7 +137,9 @@ export class LaneState {
   unheard(): string[] {
     return this.db.query<{ agentId: string }, []>(`SELECT links.agent_id AS agentId FROM agent_links links
       CROSS JOIN agents CROSS JOIN sessions
-      WHERE agents.id = links.agent_id AND sessions.id = agents.session_id AND sessions.closed_at IS NULL
+      WHERE agents.id = links.agent_id AND sessions.id = agents.session_id
+        AND (sessions.closed_at IS NULL OR CASE WHEN json_valid(links.report_line)
+          THEN json_type(links.report_line, '$.deliverAfterClose') = 'text' END)
         AND (${REPORT_LINE_SQL}) IS NOT NULL AND links.report_turn_id IS NOT links.heard_turn_id`).all().map((row) => row.agentId);
   }
 
@@ -169,17 +173,36 @@ export class LaneState {
     { overlap, userStop }: { overlap?: boolean; userStop?: boolean } = {}) {
     const prior = this.link(agentId);
     if (!prior) return;
+    const held = !report?.line && prior.finished?.held && prior.finished;
     const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, ...(userStop && { userStop: turnId }),
-      finished: { turnId, access, report, ...(overlap && report && { overlap: true }) } });
+      finished: held || { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
+  }
+
+  markHeld(agentId: string) {
+    this.db.run("UPDATE agent_links SET report_line = json_set(report_line, '$.finished.held', 1) WHERE agent_id = ?", [agentId]);
+  }
+
+  forgetHeldReport(agentId: string) {
+    this.db.run("UPDATE agent_links SET report_line = json_remove(report_line, '$.finished') WHERE agent_id = ?", [agentId]);
+  }
+
+  closeReport(link: LaneLink, recipient?: string) {
+    this.db.run("UPDATE agent_links SET report_line = json_set(report_line, '$.deliverAfterClose', ?) WHERE agent_id = ?", [recipient ?? null, link.agentId]);
+    if (!recipient && link.reportTurnId) this.saveHeard(link.agentId, link.reportTurnId);
   }
 
   // Runs inside store.write, so the browser feed carries the change.
   saveReport(agentId: string, report: LaneReport, access?: LaneAccess) {
-    const userStop = report.report === "STOPPED" && this.link(agentId)?.userStop === report.turnId ? report.turnId : undefined;
-    const line = access || userStop || report.reply ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply }) : report.line;
+    const link = this.link(agentId);
+    const userStop = report.report === "STOPPED" && link?.userStop === report.turnId ? report.turnId : undefined;
+    const deliverAfterClose = report.report === "CHECKPOINT" && link
+      ? link.deliverAfterClose === undefined ? link.finished?.held : link.deliverAfterClose : undefined;
+    const line = access || userStop || report.reply || deliverAfterClose
+      ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
       WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
+    if (deliverAfterClose === null) this.saveHeard(agentId, report.turnId);
   }
 }
 
@@ -187,7 +210,7 @@ export type LaneReportKind = "DONE" | "CHECKPOINT" | "BLOCKED" | "NONE" | "STOPP
 type ReportReply = { messageId?: string; text: string };
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null; reply?: ReportReply };
 type LaneAccess = "full" | "sandboxed";
-type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true };
+type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true; held?: 1 };
 export type LaneLink = {
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
   taskFile: string | null; startedAt: string;
@@ -197,13 +220,14 @@ export type LaneLink = {
   reply?: ReportReply;
   reportAccess?: LaneAccess;
   finished?: FinishedTurn;
+  deliverAfterClose?: string | 1 | null;
 };
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
-    const { line, access, finished, userStop, reply } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply };
-    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply };
+    const { line, access, finished, userStop, reply, deliverAfterClose } = JSON.parse(row.reportLine) as
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null };
+    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose };
   } catch {
     return { ...row, reportLine: null };
   }

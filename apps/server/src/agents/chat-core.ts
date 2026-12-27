@@ -1333,8 +1333,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const refusedBeforeSend = fallback.code === "CAPACITY" || staleWake;
     const unsent = refusedBeforeSend && !turn.submitted && !turn.interrupt && !pending && !room.binding.stopped &&
       (turn.laneReport || !this.store.lanes.link(room.binding.agentId)) ? turn.beforeSend : undefined;
-    const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped
-      ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
+    const prior = unsent ?? (turn.own && !pending && !report?.line && !room.binding.stopped &&
+      !this.store.lanes.link(room.binding.agentId)?.finished?.held ? this.beforeWakeReport(room.binding, turn.beforeWake) : undefined);
     const userStop = turn.userStop && outcome !== "completed" && !pending && !turn.preparingFresh;
     if (outcome === "failed" && !turn.interrupt && !turn.preparingFresh && !keepWake && !prior) {
       this.unexpectedEnds.set(room.binding.agentId, { turnId: turn.id,

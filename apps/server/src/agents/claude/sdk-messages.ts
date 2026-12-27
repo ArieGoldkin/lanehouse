@@ -1,7 +1,6 @@
 // Runtime-only control frames are handled below the installed SDK message inventory.
 const shown = (reason: string) => ({ shown: true, reason });
 const omitted = (reason: string) => ({ shown: false, reason });
-const deferred = omitted("Reserved for subagent, workflow and background task presentation.");
 
 export const claudeMessageInventory = {
   assistant: shown("Replies and tool steps from the main conversation."),
@@ -12,7 +11,7 @@ export const claudeMessageInventory = {
   result: shown("Turn completion, failure or interruption."),
   stream_event: shown("Incremental main-conversation replies and tool activity."),
   "system/api_retry": shown("A retry in the active turn."),
-  "system/background_tasks_changed": deferred,
+  "system/background_tasks_changed": shown("Running background helpers and commands."),
   "system/commands_changed": shown("Updates the command menu."),
   "system/compact_boundary": shown("A conversation history boundary."),
   "system/control_request_progress": omitted("Side requests are outside the main conversation."),
@@ -34,10 +33,10 @@ export const claudeMessageInventory = {
   "system/session_state_changed": shown("Updates working and waiting activity."),
   "system/session_writes_lost": omitted("Internal transcript persistence diagnostics."),
   "system/status": shown("Updates the chat permission mode."),
-  "system/task_notification": deferred,
-  "system/task_progress": deferred,
-  "system/task_started": deferred,
-  "system/task_updated": deferred,
+  "system/task_notification": shown("A helper result in the conversation."),
+  "system/task_progress": shown("The current helper label."),
+  "system/task_started": shown("Running helpers and commands."),
+  "system/task_updated": shown("Helper and command activity, moves and terminal outcomes."),
   "system/thinking_tokens": omitted("Internal token activity is outside the timeline."),
   "system/worker_shutting_down": omitted("The existing process lifecycle handles exit."),
   tool_progress: omitted("The existing tool rows describe progress."),

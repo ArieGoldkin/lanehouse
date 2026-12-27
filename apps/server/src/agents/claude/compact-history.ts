@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { is } from "valibot";
 import { IdSchema, type ChatCompaction } from "../../../../../packages/contracts/src/index.ts";
 import { openChild, transcriptFolder } from "./step-output.ts";
-import { internalSavedUser, record, textContent } from "./timeline.ts";
+import { helperText, internalSavedUser, record, textContent } from "./timeline.ts";
 import { compactionCounts } from "./waiting.ts";
 
 export type DisplayMessage = SessionMessage & { compaction?: ChatCompaction; olderReadable?: true; timestamp?: unknown; toolUseResult?: unknown };
@@ -38,7 +38,7 @@ export class CompactHistory {
       const grew = after.ino === before.ino && after.dev === before.dev && after.size > before.size;
       if (after.nlink !== 1 || !grew && fingerprint(after) !== stamp) return;
       const { boundaries, main } = joinBoundaries(entries, id);
-      const rows = boundaries.size || entries.some((entry) => record(entry.toolUseResult).answers) ? await messages(id, { dir: cwd, includeSystemMessages: true,
+      const rows = boundaries.size || entries.some(({ toolUseResult }) => historyToolResult(toolUseResult)) ? await messages(id, { dir: cwd, includeSystemMessages: true,
         sessionStore: { load: async () => entries, append: async () => { throw new Error("Read-only history"); } } }) : undefined;
       const result = rows && placeBoundaries(rows, boundaries, id, entries, main);
       this.cache.delete(path);
@@ -129,6 +129,14 @@ function linkHistory(entries: SessionStoreEntry[], main: Map<string, number>, ti
   return parent ?? undefined;
 }
 
+function historyToolResult(value: unknown) {
+  const detail = record(value);
+  if (detail.answers) return detail;
+  if (detail.status === "completed" && Array.isArray(detail.content)) {
+    return { status: detail.status, content: helperText(textContent(detail.content)) };
+  }
+}
+
 function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundary>, id: string,
   entries: SessionStoreEntry[], main: Map<string, number>) {
   const marked = new Set<string>();
@@ -142,8 +150,8 @@ function placeBoundaries(rows: SessionMessage[], boundaries: Map<string, Boundar
       marked.add(row.uuid);
     } else if (row.type !== "system") {
       const raw = entries[main.get(row.uuid) ?? -1];
-      const toolUseResult = record(raw?.toolUseResult);
-      shown.push(row.type === "user" && toolUseResult.answers ? { ...row, toolUseResult } : row);
+      const toolUseResult = historyToolResult(raw?.toolUseResult);
+      shown.push(row.type === "user" && toolUseResult ? { ...row, toolUseResult } : row);
       older ||= !internalSavedUser(row) && !!textContent(record(row.message).content).trim() && record(row).isSynthetic !== true;
     }
   }

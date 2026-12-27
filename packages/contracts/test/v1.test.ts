@@ -89,16 +89,16 @@ test("CLI compatibility notices carry bounded plain text and can be cleared", ()
     .toBe(false);
 });
 
-test("protocol 47 carries the optional user Stop marker on lane rows", () => {
+test("protocol 48 carries the optional user Stop marker on lane rows", () => {
   const lane = { id, sessionId: id, projectId: id, worktreeId: id, title: "Build", role: "build", provider: "claude",
     state: "stopped", startedAt: "2026-05-10T12:00:00Z" };
-  expect(PROTOCOL_VERSION).toBe(47);
+  expect(PROTOCOL_VERSION).toBe(48);
   expect(safeParse(LaneSchema, lane).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: true }).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: false }).success).toBe(false);
 });
 
-test("protocol 47 bounds retry, limit and compaction in chat views and history pages", () => {
+test("protocol 48 bounds retry, limit and compaction in chat views and history pages", () => {
   const target = { watchId: id, agentId: id, sessionId: id };
   const compaction = { id: "compact:1", role: "notice", text: "Conversation compacted", streaming: false,
     compaction: { beforeTokens: 768002, afterTokens: 0 } };
@@ -106,7 +106,7 @@ test("protocol 47 bounds retry, limit and compaction in chat views and history p
   const usageLimit = { kind: "five_hour", resetsAtMs: 1798212000000 };
   const view = { type: "chat.view", ...target, generation: id, revision: 1, status: agent.status,
     state: "ready", entries: [compaction], truncated: false, turn: { id, outcome: "running" }, retry, usageLimit };
-  expect(PROTOCOL_VERSION).toBe(47);
+  expect(PROTOCOL_VERSION).toBe(48);
   expect(safeParse(ServerMessageSchema, view).success).toBe(true);
   for (const change of [{ attempt: 0 }, { attempt: 11 }, { maxAttempts: 10001 }, { maxAttempts: undefined },
     { retryAtMs: 253402300800000 }, { reason: "raw provider prose" }, { payload: "unknown" }]) {
@@ -119,4 +119,13 @@ test("protocol 47 bounds retry, limit and compaction in chat views and history p
     { ...compaction, compaction: { beforeTokens: Number.MAX_SAFE_INTEGER + 1 } }]) {
     expect(safeParse(ServerMessageSchema, { ...page, entries: [entry] }).success).toBe(false);
   }
+});
+
+test("protocol 48 accepts bounded helper activity and rejects direction controls", () => {
+  const task = { agentId: id, helpers: 2, commands: 1, names: ["Review", "Check", "Build"] };
+  const frame = (value: typeof task) => ({ type: "chat.activity", active: [], tasks: [value] });
+  expect(safeParse(ServerMessageSchema, frame(task)).success).toBe(true);
+  expect(PROTOCOL_VERSION).toBe(48);
+  expect(safeParse(ServerMessageSchema, frame({ ...task, names: ["left\u202eright"] })).success).toBe(false);
+  expect(safeParse(ServerMessageSchema, frame({ ...task, names: ["x".repeat(129)] })).success).toBe(false);
 });
