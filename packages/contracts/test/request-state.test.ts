@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { safeParse } from "valibot";
 import { ClientMessageSchema, PROTOCOL_VERSION, ServerMessageSchema } from "../src/index.ts";
 
-test("request reads use protocol 44, with no client control over the destination", () => {
+test("request reads use protocol 47, with no client control over the destination", () => {
   const laneId = crypto.randomUUID();
-  expect(PROTOCOL_VERSION).toBe(44);
+  expect(PROTOCOL_VERSION).toBe(47);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh" }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId, host: "example.invalid" }).success).toBe(false);
@@ -15,7 +15,7 @@ test("request reads use protocol 44, with no client control over the destination
     request: { ...result.request, url: "javascript:alert(1)" } } }).success).toBe(false);
 });
 
-test("protocol 44 accepts bounded check summaries and rejects unsafe failure entries", () => {
+test("the request wire accepts bounded check summaries and rejects unsafe failure entries", () => {
   const checks = { passed: 3, failed: 1, running: 0, waiting: 0, cancelled: 0, old: true,
     failures: [{ name: "build\\u{202E}", url: "https://github.com/example/repository/actions/runs/7?check=on" }] };
   const parse = (value: unknown) => safeParse(ServerMessageSchema, { type: "worktree.request.state", laneId: crypto.randomUUID(), result: {

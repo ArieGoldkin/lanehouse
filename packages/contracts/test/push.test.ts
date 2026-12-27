@@ -8,7 +8,7 @@ const confirm = { ...request, action: "confirm", previewId: id, commit: "a".repe
   form: { title: "A change", description: "One\n\nTwo", draft: true } };
 
 test("the page protocol bounds and validates the browser push actions outside the command catalog", () => {
-  expect(PROTOCOL_VERSION).toBe(44);
+  expect(PROTOCOL_VERSION).toBe(47);
   expect(is(ClientMessageSchema, { ...request, action: "preview" })).toBe(true);
   expect(is(ClientMessageSchema, confirm)).toBe(true);
   expect(is(ClientMessageSchema, { ...confirm, address: "https://elsewhere.invalid" })).toBe(false);

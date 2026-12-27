@@ -152,11 +152,11 @@ test("real sockets deliver snapshot, ordered changes and duplicate-free cursor r
   expect((await resumed.take("state.change")).seq).toBe(third.seq + 1);
 });
 
-test("a version-16 peer receives a version refusal before roster sync", async () => {
+test.each([16, 44])("a version-%d peer receives a version refusal before roster sync", async (version) => {
   const peer = new WireClient(launch);
   sockets.add(peer);
   await peer.upgraded();
-  peer.send({ type: "hello", version: 16 });
+  peer.send({ type: "hello", version });
   const response = await peer.find((frame): frame is Message<"error" | "welcome"> =>
     !(frame instanceof Uint8Array) && (frame.type === "error" || frame.type === "welcome"));
   expect(response).toMatchObject({ type: "error", code: "UNSUPPORTED_VERSION" });
