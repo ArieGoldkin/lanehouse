@@ -160,3 +160,9 @@ test("the lead text names the server's own lanehouse by path in every lane comma
   expect(text).toContain("`/state/bin/lanehouse lane close <lane> --remove-worktree`");
   expect(text).not.toContain("{lanehouse}");
 });
+
+test("the lead text points to waiting cards and leaves the decision to the user in the app", () => {
+  const text = renderLead({ root: "/example/project", revision: 1 }, "/state/bin/lanehouse");
+  expect(text).toContain("waiting permission cards");
+  expect(text).toContain("Only the user answers them in the app");
+});

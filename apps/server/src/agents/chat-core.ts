@@ -100,8 +100,13 @@ export type Ask<R, Res> = Pending<R, Res> & ({
   fromSubagent: boolean;
   row: ChatEntryApproval;
   toolUseID: string;
+  laneReasonType?: "hook" | "rule";
+  hideLaneCommand?: boolean;
   programInput?: { itemId: string; command?: string | null; sessionId?: string };
 });
+export type LaneApproval = {
+  body: ApprovalBody; reasonType?: "hook" | "rule"; command?: string; programInput: boolean; fromSubagent: boolean; hideCommand?: boolean;
+};
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
 
@@ -716,6 +721,19 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (ask?.kind === "approval" && room.generation === target.generation && ask.revision === target.revision &&
         room.turn?.id === ask.turnId && !room.turn.interrupt && room.runtime === ask.runtime && !ask.runtime.closing &&
         !room.binding.stopped && !this.store.conversations.handoff(room.binding.agentId)) return ask;
+  }
+
+  laneApprovals(target: Target): LaneApproval[] {
+    const room = this.rooms.get(target.agentId);
+    if (!room || this.closed || this.stopping || room.stopsPending || !this.workspace(target) || this.recoveryBlocked?.()) return [];
+    const cards: LaneApproval[] = [];
+    for (const { id, revision } of room.asks.values()) {
+      const ask = this.liveApproval(room, { requestId: id, generation: room.generation, revision });
+      if (!ask || !this.store.get("request", id)) continue;
+      cards.push({ body: ask.body, reasonType: ask.laneReasonType, programInput: !!ask.programInput, fromSubagent: ask.fromSubagent,
+        hideCommand: ask.hideLaneCommand, command: ask.programInput || ask.hideLaneCommand ? undefined : ask.file?.command?.toString("utf8", 0, 4_000) });
+    }
+    return cards;
   }
 
   async interrupt(target: Extract<Command, { op: "chat.interrupt" }>["args"], signedInPage?: boolean): Promise<Receipt> {
