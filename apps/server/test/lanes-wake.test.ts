@@ -1764,3 +1764,40 @@ test("N3 the project lead closes a nested lane and its parent hears the held rep
   expect((await prompts(parent.lane)).filter((text) => text.includes("Review the receipt"))).toHaveLength(1);
   expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
 }, 15_000);
+
+test("S1 a project lead's message leaves a nested lane's held ask for its parent", async () => {
+  const lead = await leadChat();
+  const parent = await startLane(lead, "Ready to start another lane");
+  const { id, lane, query } = await deferredLane(parent.lane, "NEEDS_CONTEXT");
+  expect((await lanehouse(lead, "lane", "send", id, "Keep looking at the receipts")).code).toBe(EXIT.ok);
+  query.echo((await query.nextPrompt())!);
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "running" && !!turn.delivered);
+  query.final("msg_nested_silent", { type: "text", text: "Still looking." });
+  query.result();
+  await completed(lane);
+  frame(query, "task_notification", { ...helper, status: "completed" });
+  await until(() => world.wire((peer) => peer.take("chat.activity")), (activity) =>
+    !activity.tasks?.some(({ agentId }) => agentId === lane.agentId));
+  world.clock.advance(1_000);
+  const ask = "STATUS: NEEDS_CONTEXT Review the receipt";
+  await until(() => wakesAbout(parent.lane, id), (wakes) => wakes.some((text) => text.includes(ask)));
+  await world.finishLaneWake(parent.lane, ask);
+  expect(await wakesAbout(parent.lane, id)).toEqual([expect.stringContaining(ask)]);
+  expect(await wakesAbout(lead, id)).toEqual([]);
+});
+
+test.each(["WORKING", "IN_PROGRESS"])("S2 failure goes out while a helper still runs after %s", async (word) => {
+  const lead = await leadChat();
+  const { id, lane, query } = await deferredLane(lead, word);
+  await working(lane, "Check the next receipt");
+  query.result(true);
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "failed");
+  const [wake] = await until(() => wakesAbout(lead, id), (wakes) => wakes.length > 0);
+  expect(wake).toContain("did not finish its turn: the turn failed.");
+  expect(wake).toContain(NOT_WITHOUT_USER);
+  expect(wake).not.toContain(`STATUS: ${word}`);
+  const activity = await world.wire((peer) => peer.take("chat.activity"));
+  expect(activity.tasks?.find(({ agentId }) => agentId === lane.agentId)?.helpers).toBe(1);
+  await world.finishLaneWake(lead, "did not finish its turn: the turn failed.");
+  expect(await wakesAbout(lead, id)).toHaveLength(1);
+});

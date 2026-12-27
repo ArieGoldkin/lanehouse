@@ -426,8 +426,10 @@ export class LaneService implements AgentVerbs {
     if (passed()) return fail("FAILED", "This report was already passed to the user.");
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
     const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.recheck(agentId, lane) && !passed(), () => {
-      const staged = this.store.lanes.link(lane.link.agentId)?.finished;
-      if (staged?.held && !workingReport(staged.report?.line)) this.store.lanes.forgetHeldReport(lane.link.agentId);
+      const link = this.store.lanes.link(lane.link.agentId);
+      if (link?.finished?.held && this.hears(link) === agentId && !workingReport(link.finished.report?.line)) {
+        this.store.lanes.forgetHeldReport(link.agentId);
+      }
     });
     if (sent.code === "FORBIDDEN" && passed()) return fail("FAILED", "This report was already passed to the user.");
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
@@ -801,17 +803,19 @@ export class LaneService implements AgentVerbs {
   }
 
   // Held reports:
-  // - Hold only checkpoints during helper work or wake grace. WORKING and IN_PROGRESS also wait for commands and quiet time.
-  // - A newer STATUS replaces the held report and follows the same rules. A silent turn keeps it while helpers run.
-  // - After a turn ends without STATUS and the hold ends, send the old ask and drop WORKING or IN_PROGRESS.
+  // - Hold checkpoints during helper work or wake grace. A current WORKING or IN_PROGRESS also waits for commands and quiet time.
+  // - A newer STATUS replaces the held report. After a silent turn, only helpers and wake grace extend the hold.
+  // - When the inherited hold ends, send the old ask and drop WORKING or IN_PROGRESS.
+  // - A failed turn that inherits WORKING or IN_PROGRESS skips the hold and reports the failure.
   // - Release on a recipient change, close or restart. A closed report goes only to the recipient at closure.
-  // - The recipient hears a saved report by reading or waiting, and a held report by closing. An accepted lane send answers a held ask.
-  private holdReport(lane: Lane, report: LaneReport) {
+  // - Only the recipient's lane send answers a held ask. The recipient hears a held report by closing and a saved report by reading or waiting.
+  private holdReport(lane: Lane, report: LaneReport, failed = false) {
     const laneId = lane.link.agentId;
     const held = this.clearHeldReport(laneId);
     const staged = lane.link.finished;
     const inherited = !report.line && staged?.held ? staged.report : undefined;
     if ((report.report !== "CHECKPOINT" && !inherited) || this.recovering) return false;
+    if (failed && workingReport(inherited?.line)) return false;
     const session = this.store.get("session", lane.sessionId);
     if (!session || session.closedAt) return false;
     const lead = this.hears(lane.link);
@@ -872,7 +876,7 @@ export class LaneService implements AgentVerbs {
           if (binding.outcome !== "completed") {
             const cause = this.commands.chatUnexpectedEnd(laneId, binding.turnId);
             const report: LaneReport = { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null };
-            if (this.holdReport(lane, report)) return this.succeeded(laneId);
+            if (this.holdReport(lane, report, binding.outcome === "failed")) return this.succeeded(laneId);
             this.saveReport(laneId, binding.turnId, "failed", report, cause);
             continue;
           }
