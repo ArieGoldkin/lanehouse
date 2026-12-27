@@ -3,6 +3,11 @@ import { writeFileSync } from "node:fs";
 const [behavior, pidFile] = Bun.argv.slice(2);
 if (pidFile) writeFileSync(pidFile, String(process.pid));
 if (behavior === "crash") process.exit(1);
+if (behavior === "before-words" || behavior === "late-failure") {
+  await Bun.stdin.stream().getReader().read();
+  if (behavior === "late-failure") await Bun.sleep(650);
+  process.exit(1);
+}
 if (behavior === "silent") await Bun.sleep(60_000);
 if (behavior === "bad") process.stdout.write("not-json\n");
 else process.stdout.write('{"ready":true}\n');

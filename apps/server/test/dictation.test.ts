@@ -1,9 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, PROTOCOL_VERSION, SUBPROTOCOL } from "@lanehouse/contracts";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "../src/server.ts";
+import { buildDictation, Dictation } from "../src/dictation.ts";
 import { reserveTestPorts, type PortLease } from "./ports.ts";
 
 let root = "";
@@ -76,6 +78,9 @@ async function waitFor(condition: () => boolean | Promise<boolean>, message: str
 test("dedicated speech socket accepts signed-in pages and requires protocol 46", async () => {
   const { url, token } = await start("good");
   expect(await (await open(url, token)).opened).toBe(false);
+  using audit = new Database(join(root, "lanehouse.sqlite"), { readonly: true });
+  expect(audit.query("SELECT reason FROM auth_audit WHERE surface = 'websocket' AND outcome = 'deny'").get())
+    .toEqual({ reason: "TOKEN" });
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
   expect(PROTOCOL_VERSION).toBe(46);
@@ -185,4 +190,62 @@ test("signing out terminates an active helper and closes its speech socket", asy
   await waitFor(() => {
     try { process.kill(pid, 0); return false; } catch { return true; }
   }, "helper still running");
+});
+
+test("a failed asset probe retries on another preparation gesture after one minute", async () => {
+  root = await mkdtemp(join(tmpdir(), "speech-reprobe-"));
+  const helper = join(root, "helper");
+  await writeFile(helper, '#!/bin/sh\necho probe >> "$0.calls"\ntest -f "$0.model"\n', { mode: 0o700 });
+  const dictation = new Dictation(Promise.resolve([helper]), new AbortController().signal);
+  await Promise.resolve();
+  const clock = spyOn(performance, "now").mockReturnValue(1);
+  try {
+    await dictation.prepare();
+    await writeFile(helper + ".model", "");
+    clock.mockReturnValue(60_000);
+    await dictation.prepare();
+    expect(await readFile(helper + ".calls", "utf8")).toBe("probe\n");
+    clock.mockReturnValue(60_001);
+    await dictation.prepare();
+    expect(await readFile(helper + ".calls", "utf8")).toBe("probe\nprobe\n");
+  } finally { clock.mockRestore(); }
+});
+
+test.skipIf(process.platform !== "darwin" || Number(release().split(".")[0]) < 25)(
+  "a compiler deadline leaves no failed marker, but a compiler error is cached", async () => {
+    root = await mkdtemp(join(tmpdir(), "speech-build-"));
+    const developer = join(root, "developer");
+    const compiler = join(developer, "usr", "bin", "swiftc");
+    await mkdir(join(developer, "usr", "bin"), { recursive: true });
+    await mkdir(join(developer, "SDKs", "MacOSX.sdk"), { recursive: true });
+    await writeFile(compiler, "");
+    const elapsed = new AbortController();
+    const clock = spyOn(AbortSignal, "timeout").mockReturnValueOnce(elapsed.signal);
+    let timesOut = true;
+    const spawn = spyOn(Bun, "spawn").mockImplementation((args) => {
+      if (Array.isArray(args) && args[0]?.endsWith("xcode-select")) {
+        return { stdout: new Response(developer).body, exited: Promise.resolve(0) } as unknown as ReturnType<typeof Bun.spawn>;
+      }
+      const exited = Promise.resolve().then(() => { if (timesOut) elapsed.abort(); return 1; });
+      return { exited, signalCode: null } as unknown as ReturnType<typeof Bun.spawn>;
+    });
+    try {
+      const launch = new AbortController();
+      expect(await buildDictation(root, launch.signal)).toBeUndefined();
+      expect((await readdir(root)).filter(name => name.endsWith(".failed"))).toEqual([]);
+      timesOut = false;
+      expect(await buildDictation(root, launch.signal)).toBeUndefined();
+      expect((await readdir(root)).filter(name => name.endsWith(".failed"))).toHaveLength(1);
+    } finally { clock.mockRestore(); spawn.mockRestore(); }
+  },
+);
+
+test("the timing runner refuses a malformed pairing link without writing it to output", () => {
+  const runner = new URL("../../../scripts/measure-dictation.ts", import.meta.url);
+  const invalid = "invalid-pairing-token-for-test";
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", runner.pathname, "--live", invalid, "http://127.0.0.1"]);
+  expect(result.exitCode).toBe(1);
+  const output = result.stdout.toString() + result.stderr.toString();
+  expect(output).toContain("Use local Lanehouse pairing URLs.");
+  expect(output).not.toContain(invalid);
 });

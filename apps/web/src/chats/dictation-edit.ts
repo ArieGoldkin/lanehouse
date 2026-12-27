@@ -2,17 +2,30 @@ import type { DraftEdit } from "./conversation.ts";
 
 export class DictatedRange {
   length = 0;
-  private frozenWords = 0;
+  private frozen = "";
   private words = "";
   constructor(public start: number) {}
 
+  private newWords(words: string) {
+    // Revisions can join or split the frozen text. Keep unmatched words whole.
+    let seen = 0, next = 0;
+    while (seen < this.frozen.length && next < words.length) {
+      if (/\s/u.test(this.frozen[seen]!)) seen++;
+      else if (/\s/u.test(words[next]!)) next++;
+      else if (this.frozen[seen] === words[next]) { seen++; next++; }
+      else break;
+    }
+    if (next < words.length && /\S/u.test(words[next]!)) next -= words.slice(0, next).match(/\S*$/u)![0].length;
+    return words.slice(next).trimStart();
+  }
+
   replace(text: string, words: string) {
     this.words = words;
-    const tail = this.frozenWords ? words.split(/\s+/u).slice(this.frozenWords).join(" ") : words;
+    const tail = this.newWords(words);
     const before = text.slice(0, this.start);
     const after = text.slice(this.start + this.length);
-    const insert = !tail ? "" : (before && /\S$/u.test(before) ? " " : "") + tail +
-      (after && /^\S/u.test(after) ? " " : "");
+    const needsSpace = (left: string, right: string) => /[^\s\p{Ps}]$/u.test(left) && /^[^\s\p{Pe}.,!?;:%…]/u.test(right);
+    const insert = tail ? (needsSpace(before, tail) ? " " : "") + tail + (needsSpace(tail, after) ? " " : "") : "";
     this.length = insert.length;
     return before + insert + after;
   }
@@ -27,7 +40,7 @@ export class DictatedRange {
     if (to <= this.start) this.start += delta;
     else if (from < this.start + this.length) {
       this.start = Math.min(after.length, Math.max(from, this.start + this.length + delta));
-      this.frozenWords = this.words.split(/\s+/u).filter(Boolean).length;
+      this.frozen = this.words;
       this.length = 0;
     }
   }

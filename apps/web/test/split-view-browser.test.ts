@@ -141,7 +141,6 @@ test.each(["while speaking", "after Enter"])("switching a pane %s saves the last
     const leftEditor = left.getByRole("textbox", { name: "Message", exact: true });
     const rightEditor = right.getByRole("textbox", { name: "Message", exact: true });
     await leftEditor.click();
-    await leftEditor.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(input.value.length, input.value.length));
     await leftEditor.press("Control+Meta+m");
     await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-chat-pane="0"] textarea')?.value === "kept speech kept speech");
     if (when === "after Enter") {

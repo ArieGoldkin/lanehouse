@@ -261,7 +261,9 @@ class Peer {
   private dispatch(frame: ClientMessage) {
     switch (frame.type) {
       case "dictation.prepare":
-        if (this.welcomed && this.session) void this.speech?.prepare().catch(() => {});
+        if (this.welcomed && this.session) void this.speech?.prepare().then(() => {
+          if (this.speech?.available && this.dictationAdvertised) this.send({ type: "dictation.available" });
+        }).catch(() => {});
         return;
       case "hello": return this.hello(frame);
       case "ping": return this.required({ type: "pong" });

@@ -168,7 +168,7 @@ function decide(...decision: Parameters<typeof decideApproval>) {
 watch(() => pendingApproval.value?.key, (key) => {
   const hadFocus = approvalCard.value?.containsFocus() || decidedHere;
   decidedHere = false;
-  if (key && voice.active.value) {
+  if (voice.active.value) {
     if (hadFocus) void nextTick(focusComposer);
     return;
   }
@@ -330,7 +330,16 @@ function showSpeech(words: string) {
   const text = spoken.replace(before, words);
   if (text === before) return;
   const input = editor.value;
-  if (voiceDraft === props.draft && input?.value === before) input.setRangeText(text.slice(start, start + spoken.length), start, start + length, "preserve");
+  if (voiceDraft === props.draft && input?.value === before) {
+    const { selectionStart, selectionEnd, selectionDirection, scrollTop } = input;
+    const end = start + length;
+    const newEnd = start + spoken.length;
+    const follow = scrollTop + input.clientHeight >= input.scrollHeight - 2;
+    input.setRangeText(text.slice(start, newEnd), start, end, "preserve");
+    // Native "preserve" can extend a selection at the old end into the replaced text.
+    if (selectionStart === end) input.setSelectionRange(newEnd, newEnd + selectionEnd - selectionStart, selectionDirection);
+    input.scrollTop = follow ? input.scrollHeight : scrollTop;
+  }
   rememberComposerEdit(before, { start, end: start + length });
   replacingSpeech = true;
   voiceDraft.text = text;
@@ -463,7 +472,7 @@ const voiceLabel = computed(() => {
   if (["unsupported", "checking", "installing", "stopping"].includes(voice.status.value)) return voiceMessage.value;
   if (voice.status.value === "pack") return "Download English speech pack";
   if (voice.active.value) return "Stop dictation";
-  if (voice.status.value === "denied" || voice.status.value === "retry") return "Retry dictation";
+  if (["denied", "retry", "start-failed"].includes(voice.status.value)) return "Retry dictation";
   return "Dictate";
 });
 const voiceMessage = computed(() => {
@@ -471,6 +480,9 @@ const voiceMessage = computed(() => {
     case "unsupported": return "On-device dictation is unavailable in this browser.";
     case "denied": return "Microphone access was denied. Allow microphone access in your browser and retry.";
     case "retry": return "Dictation was unavailable. Check your microphone and try again.";
+    case "start-failed": return "Dictation couldn’t start. Nothing was heard.";
+    case "microphone-lost": return "The microphone went away. Your draft was kept.";
+    case "sleep": return "Dictation ended after a long pause. Your draft was kept.";
     case "limit": return "Dictation stopped after ten minutes. Your draft was kept.";
     case "lost": return "Dictation lost its connection. Your draft was kept.";
     case "pack": return "On-device dictation needs the English speech pack.";
@@ -1464,7 +1476,7 @@ const commandStatus = computed(() => {
             @effort="configureChat({ effort: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
             @pointerenter="prepareDictation(runtime)" @focus="prepareDictation(runtime)"
-            :disabled="!canDictate || ['unsupported', 'checking', 'installing', 'stopping'].includes(voice.status.value)" @click="focusComposer(); voice.activate()">
+            :disabled="!canDictate || ['unsupported', 'checking', 'installing', 'stopping'].includes(voice.status.value)" @click="focusComposer(); voice.activate(voice.status.value === 'pack')">
             <component :is="voice.active.value ? MicOff : Mic" :size="16" :stroke-width="1.75" aria-hidden="true" />
           </button>
           <ComposerButton :mode="composerMode" :dictating="voice.active.value" :turn="voice.active.value ? 'dictation' : runningTurn" :disabled="!canPress" @press="voice.active.value ? enter() : pressComposer()"

@@ -651,7 +651,7 @@ export class ClientRuntime {
   }
 
   prepareDictation() {
-    if (this.dictationAvailable) this.send({ type: "dictation.prepare" });
+    this.send({ type: "dictation.prepare" });
   }
 
   async dictationAddress() {

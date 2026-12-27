@@ -22,6 +22,7 @@ test("typing into dictated text freezes it and appends later words", () => {
   const before = take.replace("left right", "one two");
   const edited = "left one, typed, two right";
   take.edit(before, edited, { start: 8, end: 8 });
-  expect(take.replace(edited, "corrected two three")).toBe("left one, typed, two three right");
+  expect(take.replace(edited, "onetwo three")).toBe("left one, typed, two three right");
   expect(take.replace("left one, typed, two three right", "")).toBe(edited);
+  expect(take.replace(edited, "corrected two three")).toBe("left one, typed, two corrected two three right");
 });

@@ -7,8 +7,11 @@ if (!input || input === "--help" || links.length !== 2) {
   process.exit(input === "--help" ? 0 : 1);
 }
 for (const link of links) {
-  const url = new URL(link);
-  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") throw new Error("Use local Lanehouse pairing URLs");
+  const url = URL.parse(link);
+  if (url?.protocol !== "http:" || url.hostname !== "127.0.0.1") {
+    console.error("Use local Lanehouse pairing URLs.");
+    process.exit(1);
+  }
 }
 const args = input === "--live" ? [] : [
   "--use-fake-device-for-media-stream",
@@ -16,7 +19,9 @@ const args = input === "--live" ? [] : [
   "--use-file-for-fake-audio-capture=" + resolve(input) + "%noloop",
 ];
 if (input !== "--live" && !await Bun.file(input).exists()) throw new Error("WAV fixture is missing");
-const browser = await chromium.launch({ channel: "chrome", headless: false, args });
+const browser = await chromium.launch({ channel: "chrome", headless: false, args }).catch(() => {
+  throw new Error("Could not start the timing browser.");
+});
 try {
   const rounds = [];
   for (const [i, url] of links.entries()) {
@@ -59,6 +64,9 @@ try {
     await page.close();
   }
   console.table(rounds);
+} catch {
+  console.error("The timing run could not finish. Check both launches and their pairing links.");
+  process.exitCode = 1;
 } finally {
-  await browser.close();
+  await browser.close().catch(() => { process.exitCode = 1; });
 }

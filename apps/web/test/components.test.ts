@@ -7776,8 +7776,6 @@ test("finishing dictation with a full queue leaves all words and explains why", 
   expect(commands).toEqual([]);
 
   await update(running);
-  const editor = composer(host);
-  editor.setSelectionRange(editor.value.length, editor.value.length);
   named(host, "Dictate").click();
   await settled();
   DraftRecognition.last.hear("and keep the offline words");

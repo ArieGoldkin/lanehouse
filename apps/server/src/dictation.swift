@@ -9,10 +9,13 @@ import Speech
 
     @available(macOS 26, *)
     static func run() async throws {
-        let transcriber = SpeechTranscriber(locale: Locale(identifier: "en-US"), preset: .progressiveTranscription)
+        let locale = Locale(identifier: "en-US")
+        let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
         guard SpeechTranscriber.isAvailable else { exit(1) }
         let mode = CommandLine.arguments.dropFirst().first
         if mode != "--prepared" {
+            guard await SpeechTranscriber.installedLocales.contains(where: { $0.identifier(.bcp47) == "en-US" }) else { exit(1) }
+            try await AssetInventory.reserve(locale: locale)
             let installed = await AssetInventory.status(forModules: [transcriber]) == .installed
             if mode == "--probe" || !installed { exit(installed ? 0 : 1) }
         }

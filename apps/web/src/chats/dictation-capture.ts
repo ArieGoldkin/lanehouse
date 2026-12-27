@@ -12,8 +12,9 @@ function prepareAudio() {
   return { engine, module };
 }
 export function prepareDictation(runtime: ClientRuntime) {
-  if (!runtime.dictationAvailable || !globalThis.AudioWorkletNode || warm) return;
+  if (!globalThis.AudioWorkletNode) return;
   runtime.prepareDictation();
+  if (!runtime.dictationAvailable || warm) return;
   try { warm = prepareAudio(); } catch {}
 }
 export function captureDictation(runtime: ClientRuntime): LocalRecognition | undefined {
@@ -62,6 +63,8 @@ export function captureDictation(runtime: ClientRuntime): LocalRecognition | und
       const prepared = Promise.all([module, engine.resume()]).then(([loaded]) => loaded, () => false);
       stream = await audio;
       if (closed || stopping) return stopTracks();
+      for (const track of stream.getTracks()) track.addEventListener("ended", () => voice.ontrackend?.(), { once: true });
+      if (!stream.getAudioTracks().some(track => track.readyState === "live")) return voice.ontrackend?.();
       if (!await prepared) return fail();
       if (closed || stopping) return;
       node = new AudioWorkletNode(engine, "dictation");
@@ -87,7 +90,7 @@ export function captureDictation(runtime: ClientRuntime): LocalRecognition | und
     if (!address) { await audio; return fail(); }
     socket = new WebSocket(address, SUBPROTOCOL);
     socket.onopen = () => { socket!.send(String(PROTOCOL_VERSION)); flush(); };
-    socket.onclose = () => { void audio.then(() => fail(ready ? "local-lost" : undefined), () => {}); };
+    socket.onclose = () => { void audio.then(() => fail(), () => {}); };
     socket.onmessage = ({ data }) => {
       try {
         const frame = parse(DictationFrameSchema, JSON.parse(data));

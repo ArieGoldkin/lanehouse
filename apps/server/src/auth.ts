@@ -354,7 +354,10 @@ export class LaunchAuth {
       return message(503, "Try again later", { "retry-after": "1" });
     }
     const session = credential === "bearer" ? undefined : this.tickets.get(credential)?.session;
-    if (browserOnly && !session) return message(401, "Unauthorized", UNAUTHORIZED);
+    if (browserOnly && !session) {
+      this.store.audit("websocket", "deny", "TOKEN");
+      return message(401, "Unauthorized", UNAUTHORIZED);
+    }
     if (credential !== "bearer") this.tickets.delete(credential);
     const accepted = upgrade(session);
     this.store.audit("websocket", accepted ? "allow" : "deny", accepted ? "UPGRADED" : "UPGRADE");

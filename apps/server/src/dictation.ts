@@ -35,10 +35,11 @@ export async function buildDictation(dir: string, signal: AbortSignal) {
     if (await exists(failed)) return;
     const output = binary + "." + crypto.randomUUID();
     try {
+      const deadline = AbortSignal.timeout(60_000);
       const compile = Bun.spawn([compiler, "-sdk", sdk, "-parse-as-library", source, "-o", output],
-        { env, stdout: "ignore", stderr: "ignore", signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]) });
+        { env, stdout: "ignore", stderr: "ignore", signal: AbortSignal.any([signal, deadline]) });
       const code = await compile.exited;
-      if (signal.aborted) return;
+      if (signal.aborted || deadline.aborted || compile.signalCode !== null) return;
       if (code !== 0) {
         await writeFile(failed, "", { mode: 0o600 });
         return;
@@ -54,33 +55,36 @@ export async function buildDictation(dir: string, signal: AbortSignal) {
 }
 
 export class Dictation {
-  available = false;
   readonly peers = new Map<SpeechSocket, ReturnType<typeof take>>();
   private command?: readonly string[];
   private probing = false;
   private installed?: boolean;
+  private nextProbeAt = 0;
 
   constructor(helper?: Promise<readonly string[] | undefined>, private readonly buildSignal?: AbortSignal) {
     void helper?.then(command => {
       this.command = command;
-      this.available = !!command;
     }).catch(() => {});
   }
+
+  get available() { return !!this.command && this.installed !== false; }
 
   hasCapacity() {
     return this.peers.size + Number(this.probing) < 3;
   }
 
   async prepare() {
-    if (!this.buildSignal || this.buildSignal.aborted || this.installed !== undefined || this.probing || !this.hasCapacity()) return;
+    if (!this.buildSignal || this.buildSignal.aborted || this.installed || this.probing || !this.hasCapacity() ||
+        performance.now() < this.nextProbeAt) return;
     const binary = this.command?.[0];
     if (!binary || !privateProgram(binary)) return;
     this.probing = true;
+    this.nextProbeAt = performance.now() + 60_000;
     try {
       const probe = Bun.spawn([binary, "--probe"], { env, stdout: "ignore", stderr: "ignore",
         signal: AbortSignal.any([this.buildSignal, AbortSignal.timeout(5000)]) });
       this.installed = await probe.exited === 0;
-    } catch {} finally { this.probing = false; }
+    } catch { this.installed = false; } finally { this.probing = false; }
   }
 
   open(socket: SpeechSocket, authorized: () => boolean) {
@@ -95,7 +99,7 @@ export class Dictation {
 
 function take(socket: SpeechSocket, authorized: () => boolean, command: () => readonly string[] | undefined, release: () => void) {
   let input: ReturnType<typeof spawn>["stdin"];
-  let stopGroup: (() => void) | undefined;
+  let stopGroup: ReturnType<typeof detachedGroupStopper> | undefined;
   let timer: ReturnType<typeof setTimeout>;
   let bytes = 0;
   let audioBudget = 96_000;
@@ -129,6 +133,7 @@ function take(socket: SpeechSocket, authorized: () => boolean, command: () => re
     input = child.stdin;
     child.stdin!.on("error", fail);
     child.on("error", fail);
+    child.on("exit", () => stopGroup?.disarm());
     child.on("close", fail);
     let output = "";
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
