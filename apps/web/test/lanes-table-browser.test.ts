@@ -302,6 +302,52 @@ test.each(["question", "BLOCKED", "CHECKPOINT"] as const)("a held %s alerts afte
   expect(await row.getByText("Asked the lead", { exact: true }).count()).toBe(0);
 }, 60_000);
 
+test("an answered checkpoint stays quiet when the lane needs a new answer or approval", async () => {
+  const lead = await world.openChat("Lead");
+  const leadQuery = await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  const child = await lane(lead, "Menu question");
+  const query = world.fake.queries.at(-1)!;
+  const page = await open(1440, true);
+  const row = workerLink(page, "Menu question");
+  const report = "STATUS: CHECKPOINT Did the menu change?";
+  query.final("msg_checkpoint", { type: "text", text: report });
+  query.result();
+  const wake = (await leadQuery.nextPrompt())!;
+  expect(wake.message.content).toContain(report);
+  leadQuery.echo(wake);
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+
+  await lanehouse(lead, "send", child.id, "The menu did change.");
+  query.echo((await query.nextPrompt())!);
+  await row.locator(".row-phrase").getByText(/^Working/u).waitFor();
+  void query.ask([{ question: "Which menu?", options: [{ label: "Main" }] }]);
+  await row.getByText("Asked the lead", { exact: true }).waitFor();
+  void query.options.canUseTool!("Bash", { command: "printf sample" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_after_checkpoint", requestId: crypto.randomUUID(),
+  });
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Approval needed"));
+  expect(await alertsOn(page)).toEqual(["Approval needed"]);
+}, 60_000);
+
+test("a report already waiting when the page opens stays quiet", async () => {
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "Watch this lane.");
+  await world.setLead(lead, null);
+  await lane(lead, "Other menu");
+  const query = world.fake.queries.at(-1)!;
+  const report = "STATUS: BLOCKED Need the owner";
+  await lane(lead, "Menu report", { reply: report });
+  await world.finishLaneWake(lead, report);
+  const page = await open(1440, true);
+  await workerLink(page, "Menu report").getByText("BLOCKED Need the owner", { exact: true }).waitFor();
+  void query.options.canUseTool!("Bash", { command: "printf sample" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_after_loading", requestId: crypto.randomUUID(),
+  });
+  await page.waitForFunction(() => (window as unknown as { alerts: string[] }).alerts.includes("Approval needed"));
+  expect(await alertsOn(page)).toEqual(["Approval needed"]);
+}, 60_000);
+
 test("a working lane's prior reply stays quiet when it asks, and a new DONE report alerts", async () => {
   const lead = await world.openChat("Lead");
   await world.say(lead, "Watch this lane.");
