@@ -218,6 +218,60 @@ async function watch(peer: WireClient, target: { sessionId: string; agentId: str
 
 const pickerModels = [{ value: "opus", displayName: "Opus", description: "" }];
 
+test("polling an unchanged advertised model list keeps the chat view revision", async () => {
+  const { target } = await create();
+  const store = new StateStore(dir);
+  const agent = store.get("agent", target.agentId)!;
+  const chats = new ClaudeChats(store, fake, clock, () => ({ agent, cwd: root }), async () => true);
+  const watchId = crypto.randomUUID();
+  const read = () => chats.view({ ...target, watchId });
+  try {
+    chats.laneOpened(target.agentId, providerModels(pickerModels)!);
+    const first = read();
+    expect(first.availableModels?.map(({ label }) => label)).toEqual(["Opus"]);
+    expect(read().revision).toBe(first.revision);
+    chats.laneOpened(target.agentId, providerModels([{ ...pickerModels[0]!, displayName: "Fixture model" }])!);
+    const updated = read();
+    expect(updated.availableModels?.map(({ label }) => label)).toEqual(["Fixture model"]);
+    expect(updated.revision).toBeGreaterThan(first.revision);
+    expect(read().revision).toBe(updated.revision);
+
+    const session = store.get("session", target.sessionId)!;
+    const model = "opus-4-5";
+    store.write(() => store.put({ entity: "session", value: { ...session, chatSettings: { model } } }));
+    const latest = { value: "opus-4-6", displayName: "Opus 4.6" };
+    const selected = { value: model, displayName: "Opus 4.5", supportsAutoMode: false };
+    chats.laneOpened(target.agentId, providerModels([latest, selected])!);
+    const olderModel = read();
+    expect(olderModel.availableModels?.map(({ id }) => id)).toEqual([latest.value]);
+    expect(olderModel.selectedModel).toMatchObject({ id: model, supportsAutoMode: false });
+    chats.laneOpened(target.agentId, providerModels([latest, { ...selected, supportsAutoMode: true }])!);
+    const changedSelection = read();
+    expect(changedSelection.selectedModel?.supportsAutoMode).toBe(true);
+    expect(changedSelection.availableModels).toEqual(olderModel.availableModels);
+    expect(changedSelection.revision).toBeGreaterThan(olderModel.revision);
+  } finally {
+    await chats.close();
+    store.close();
+  }
+});
+
+test("an expiring usage limit publishes a view when the model list is unchanged", async () => {
+  fake.onQuery = (query) => Object.assign(query, { supportedModels: async () => pickerModels });
+  const { peer, send } = await create();
+  await peer.command(send());
+  const query = await nextQuery();
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  await view(peer, (frame) => !!frame.availableModels?.length && frame.turn?.delivered === true);
+  const resetsAt = Math.ceil(clock.now() / 1000) + 1;
+  query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt } });
+  const limited = await view(peer, (frame) => !!frame.usageLimit);
+  clock.advanceWithoutTimers(2000);
+  const cleared = await view(peer, (frame) => frame.revision > limited.revision && !frame.usageLimit);
+  expect(cleared.availableModels).toEqual(limited.availableModels);
+});
+
 test.each(["pending", "settled empty"] as const)("stopping Claude preserves %s model discovery and allows another attempt", async (state) => {
   const store = new StateStore(await mkdtemp(join(dir, "catalog-stop-")));
   const service = new CommandService(store, new HolderProjection(store), crypto.randomUUID(), { claude: fake, claudeChatDefaults: {} });
@@ -1314,8 +1368,9 @@ test("Full access with managed no-bypass sends no prompt when Auto is refused", 
 
 test("when policy requires Auto, a model without Auto cannot get a Full access prompt", async () => {
   offerAutoPickerModels();
-  const { peer, send, target } = await create();
-  await view(peer, (frame) => !!frame.availableModels?.some(({ id }) => id === "claude-haiku-5-5"));
+  const { peer, send, target, ready } = await create();
+  const hasModel = (frame: View) => !!frame.availableModels?.some(({ id }) => id === "claude-haiku-5-5");
+  if (!hasModel(ready)) await view(peer, hasModel);
   writeStoredChatSettings(target.sessionId, { mode: "bypass", model: "claude-haiku-5-5" });
   fake.onQuery = (query) => { query.getSettings = async () => reportedFullAccess("policySettings"); };
   const request = send("Keep this draft");
@@ -1331,8 +1386,9 @@ test.each([["auto", "bypass"], ["bypass", "auto"]] as const)(
   "Claude changes from %s to %s, restarting only to enable bypass",
   async (from, to) => {
     offerAutoPickerModels();
-    const { peer, send, target } = await create();
-    await view(peer, (frame) => !!frame.availableModels?.some(({ id, supportsAutoMode }) => id === "opus" && supportsAutoMode));
+    const { peer, send, target, ready } = await create();
+    const hasModel = (frame: View) => !!frame.availableModels?.some(({ id, supportsAutoMode }) => id === "opus" && supportsAutoMode);
+    if (!hasModel(ready)) await view(peer, hasModel);
     fake.onQuery = (query) => { query.getSettings = async () => reportedFullAccess("policySettings"); };
     writeStoredChatSettings(target.sessionId, { mode: from, model: "opus" });
     await peer.command(send("First"));

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readlink, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
@@ -69,7 +69,7 @@ async function send(page: Page, text: string) {
   await composer.press("Enter");
 }
 
-async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, reducedMotion = false) {
+async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, reducedMotion = false, showScrollbars = false) {
   if (!webRoot) throw new Error("Browser test build is unavailable");
   const fake = new FakeClaude();
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-motion-")));
@@ -84,6 +84,17 @@ async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, re
       commands: { claude: fake, chatClock: new FakeClock() } });
     browser = await launchHeadlessBrowser();
     if (!browser) throw new Error("An installed headless browser is required");
+    if (showScrollbars) {
+      const chromium = browser.browserType();
+      const session = await browser.newBrowserCDPSession();
+      const { processInfo } = await session.send("SystemInfo.getProcessInfo");
+      const pid = processInfo.find(({ type }) => type === "browser")?.id;
+      if (!pid) throw new Error("The running browser did not report its process");
+      const executablePath = process.platform === "linux" ? await readlink(`/proc/${pid}/exe`)
+        : (await Bun.$`ps -p ${pid} -o comm=`.quiet().text()).trim();
+      await browser.close();
+      browser = await chromium.launch({ executablePath, headless: true, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    }
     const page = await browser.newPage({ viewport: { width: 1280, height: 560 }, reducedMotion: reducedMotion ? "reduce" : "no-preference" });
     page.setDefaultTimeout(4_000);
     await page.addInitScript(recordEnters);
@@ -129,6 +140,159 @@ async function scrollToTop(page: Page) {
     thread.dispatchEvent(new Event("scroll"));
   });
 }
+
+test("small upward trackpad steps keep their position through quiet view updates", async () => {
+  await withChat(async (page, fake) => {
+    const query = await firstTurn(page, fake);
+    query.result();
+    await visible(page, "Message sent.");
+    let views = 0;
+    page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
+      if (JSON.parse(String(payload)).type === "chat.view") views++;
+    }));
+    await page.reload();
+    await visible(page, "Reply line 60");
+    await send(page, "Pending prompt");
+    const pending = (await query.nextPrompt())!;
+    await visible(page, "Sending…");
+    const thread = page.locator(".conversation-thread");
+    await page.waitForFunction(() => !document.querySelector(".chats-enter"));
+    const box = (await thread.boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const wheel = (deltaY: number) => cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel", x: box.x + box.width / 2, y: box.y + box.height / 2, deltaX: 0, deltaY,
+    });
+    const position = () => thread.evaluate((node) => node.scrollTop);
+    const end = await position();
+    await thread.evaluate((node) => {
+      const trace: number[] = [];
+      node.addEventListener("scroll", () => {
+        trace.push(node.scrollTop);
+        node.setAttribute("data-scroll-trace", JSON.stringify(trace));
+      });
+    });
+    const startViews = views;
+    const samples: { moved: number; afterUpdate: number }[] = [];
+    const updates = setInterval(() => query.emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), 75);
+    try {
+      for (const step of [-7, -5, -3, 0, -2, -1]) {
+        const before = await position();
+        const beforeViews = views;
+        if (step) {
+          await wheel(step);
+          await page.waitForFunction((top) => document.querySelector(".conversation-thread")!.scrollTop < top, before);
+        }
+        const moved = await position();
+        await Bun.sleep(105);
+        if (!step) expect(views).toBeGreaterThan(beforeViews);
+        samples.push({ moved, afterUpdate: await position() });
+      }
+    } finally {
+      clearInterval(updates);
+    }
+    expect(views - startViews).toBeGreaterThanOrEqual(4);
+    expect(samples.map(({ afterUpdate }) => afterUpdate)).toEqual(samples.map(({ moved }) => moved));
+    const trace: number[] = JSON.parse((await thread.getAttribute("data-scroll-trace"))!);
+    expect(trace).toEqual([...trace].sort((a, b) => b - a));
+    expect(end - await position()).toBe(18);
+
+    await wheel(16);
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+    await jump.waitFor({ state: "hidden" });
+    query.echo(pending);
+    query.result();
+    await visible(page, "Message sent.");
+    await wheel(-8);
+    await jump.waitFor();
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("Follow this message");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await jump.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => {
+      const node = document.querySelector(".conversation-thread")!;
+      return node.scrollHeight - node.clientHeight - node.scrollTop <= 3;
+    });
+  }, true);
+}, 60_000);
+
+test("an upward wheel move interrupts a short Jump to latest glide", async () => {
+  await withChat(async (page, fake) => {
+    await firstTurn(page, fake);
+    await page.waitForFunction(() => !document.querySelector(".chats-enter"));
+    const thread = page.locator(".conversation-thread");
+    const end = await thread.evaluate((node) => node.scrollTop);
+    const box = (await thread.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -40);
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+    await jump.waitFor();
+    await jump.dispatchEvent("click");
+    expect(await thread.evaluate((node) => node.scrollTop)).toBeLessThan(end);
+    await page.mouse.wheel(0, -12);
+    await jump.waitFor();
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const stopped = await thread.evaluate((node) => node.scrollTop);
+    expect(stopped).toBeLessThan(end);
+    await page.waitForTimeout(250);
+    expect(await thread.evaluate((node) => node.scrollTop)).toBe(stopped);
+  });
+}, 60_000);
+
+test("keyboard, touch and the scrollbar can leave follow", async () => {
+  await withChat(async (page, fake) => {
+    await firstTurn(page, fake);
+    await page.waitForFunction(() => !document.querySelector(".chats-enter"));
+    const thread = page.locator(".conversation-thread");
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+    const box = (await thread.boundingBox())!;
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    const watchScrollEnd = () => thread.evaluate((node) => {
+      node.removeAttribute("data-scroll-settled");
+      node.addEventListener("scrollend", () => node.setAttribute("data-scroll-settled", ""), { once: true });
+    });
+    const settled = page.locator(".conversation-thread[data-scroll-settled]");
+    await page.mouse.click(x, y);
+    for (const key of ["ArrowUp", "PageUp", "Home"]) {
+      await watchScrollEnd();
+      await page.keyboard.press(key);
+      await jump.waitFor();
+      await settled.waitFor();
+      await jump.click();
+      await jump.waitFor({ state: "hidden" });
+      await page.mouse.click(x, y);
+    }
+
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    await watchScrollEnd();
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + 20 }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await jump.waitFor();
+    await settled.waitFor();
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await jump.click();
+    await jump.waitFor({ state: "hidden" });
+
+    // Give the native scrollbar a track even on systems with overlay scrollbars.
+    await page.route("**/scrollbar-fixture.css", (route) => route.fulfill({ contentType: "text/css",
+      body: ".conversation-thread::-webkit-scrollbar { width: 16px } .conversation-thread::-webkit-scrollbar-thumb { background: gray }" }));
+    await page.addStyleTag({ url: "/lanehouse/scrollbar-fixture.css" });
+    const { end, trackWidth, thumbX, thumbY } = await thread.evaluate((node) => {
+      const { right, bottom, width } = node.getBoundingClientRect();
+      const trackWidth = width - node.clientWidth;
+      return { end: node.scrollHeight - node.clientHeight, trackWidth, thumbX: right - trackWidth / 2,
+        thumbY: bottom - node.clientHeight ** 2 / node.scrollHeight / 2 };
+    });
+    expect(trackWidth).toBeGreaterThan(0);
+    await page.waitForFunction((top) => document.querySelector(".conversation-thread")!.scrollTop === top, end);
+    await page.mouse.move(thumbX, thumbY);
+    await page.mouse.down();
+    await page.mouse.move(thumbX, thumbY - 4, { steps: 2 });
+    await page.mouse.up();
+    await jump.waitFor();
+    expect(await thread.evaluate((node) => node.scrollTop)).toBeLessThan(end);
+  }, true, true);
+}, 60_000);
 
 // Samples the thread's scrollTop every frame from the click until it reaches the end.
 async function jumpPath(page: Page) {
