@@ -487,6 +487,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const answer = Promise.withResolvers<CodexAnswer>();
     const ask: Ask = { ...identity, kind: "approval", runtime, toolUseID, body, resolve: answer.resolve,
       ...(stdin && { programInput: { itemId, ...program } }),
+      hideLaneCommand: method === COMMAND_APPROVAL && !stdin && event.kind !== "command",
       unbind: () => {}, fromSubagent: false, row: { ...approvalRow(body.tool, input, "pending"), requestId: identity.id },
       file: body.reviewable ? file : undefined };
     if (this.hold(room, ask, turn, new AbortController().signal) !== "held") {

@@ -615,6 +615,43 @@ async function claudeLane(lead: Chat, message = "Work") {
 }
 const readEvidence = async (lead: Chat, id: string) => evidence((await lanehouse(lead, "lane", "read", id)).out);
 
+test("lane read omits a permission decided while git evidence is being read", async () => {
+  const lead = await leadInGitProject();
+  const lane = await claudeLane(lead);
+  const query = await world.fake.liveQuery(lane.before);
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  await world.wire((peer) => world.view(peer, lane.chat));
+  const answer = query.options.canUseTool!("Bash", { command: "permission settled mid-read" }, {
+    signal: new AbortController().signal, toolUseID: "toolu_midread", requestId: crypto.randomUUID(),
+  });
+  expect((await lanehouse(lead, "lane", "read", lane.id)).out).toContain("permission settled mid-read");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  gitHooksForTests.around = async (args, when) => {
+    if (when === "before" && args.includes("--shortstat")) { entered.resolve(); await release.promise; }
+  };
+  const reading = lanehouse(lead, "lane", "read", lane.id);
+  try {
+    await entered.promise;
+    await world.wire(async (peer, serverLaunchId) => {
+      const frame = await world.view(peer, lane.chat);
+      const card = frame.approvals![0]!;
+      const receipt = await peer.command({ ...command("approval.decide", { ...lane.chat, generation: frame.generation,
+        requestId: card.id, revision: card.revision, decision: "deny" }), serverLaunchId });
+      expect(receipt.status).toBe("applied");
+    });
+    await answer;
+  } finally {
+    release.resolve();
+    delete gitHooksForTests.around;
+  }
+  const read = await reading;
+  expect(read.code).toBe(EXIT.ok);
+  expect(read.out).not.toContain("permission settled mid-read");
+  expect(read.out).not.toContain("Lane permission request begins");
+}, 20_000);
+
 test("a report saved while lane read runs its git still reaches the lead", async () => {
   const lead = await leadInGitProject();
   const lane = await claudeLane(lead);
