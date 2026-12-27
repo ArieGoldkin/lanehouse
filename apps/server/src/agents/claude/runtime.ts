@@ -2,7 +2,7 @@ import type { CanUseTool, HookCallback, PermissionResult, SDKUserMessage } from 
 import { is } from "valibot";
 import type {
   ChatAuth, ChatModel, ChatPeekSummary, ChatTurnOutcome, ChatUsage, ChatView,
-  ChatCommandCatalog, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
+  ChatCommandCatalog, ChatHelpers, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
 } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
@@ -28,8 +28,10 @@ import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName 
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
-import { BACKGROUND_WAKE_GRACE_MS, HelperActivity } from "./helper-activity.ts";
+import { BACKGROUND_WAKE_GRACE_MS, HelperActivity, helperRow, type Task } from "./helper-activity.ts";
+import { helperExcerpt, helperSteps } from "./helper-details.ts";
 import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHelperReport, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
+import { readSavedHelper, stepText } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
 // admitted turns leave room for tools. Held requests use the place they already have.
@@ -101,7 +103,8 @@ type CommandWatch = Target & { watchId: string };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
 type Callback = Parameters<CanUseTool>[2];
-type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"]; planPreview?: ChatSettings["mode"] };
+type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"];
+  planPreview?: ChatSettings["mode"]; helperRows?: Map<string, Task> };
 type Ask = CoreAsk<Runtime, PermissionResult>;
 type Wake = { previous: CurrentBinding; notice?: string; result?: Record<string, unknown>; key?: string; text: string;
   ended?: PromiseWithResolvers<void> };
@@ -1375,7 +1378,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const effort = sent === "default" ? undefined : sent;
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
-      helpers: new HelperActivity(this.clock, this.capacityFreed), backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
+      helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),
+      backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
       model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
@@ -1457,6 +1461,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           if (frame.type === "system" && typeof frame.subtype === "string" &&
               (frame.subtype.startsWith("task_") || frame.subtype === "background_tasks_changed")) {
             const prior = runtime.helpers.summary;
+            const hadDetails = !!room.helperRows?.size;
             const lastHelperEnd = runtime.helpers.lastHelperEnd;
             for (const result of runtime.helpers.update(frame, this.clock.now()) ?? []) {
               if (!result) continue;
@@ -1472,6 +1477,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
               }
             }
             const active = runtime.helpers.summary;
+            if (!hadDetails && room.helperRows?.size) room.revision++;
             if (active?.helpers !== prior?.helpers || active?.commands !== prior?.commands ||
                 runtime.helpers.lastHelperEnd !== lastHelperEnd) this.capacityFreed?.();
           }
@@ -1882,12 +1888,61 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.observe(room, "working");
   }
 
+  override view(target: CommandWatch): ChatView {
+    const view = super.view(target);
+    if (view.state === "ready" && (this.rooms.get(target.agentId) as Room | undefined)?.helperRows?.size) view.helperDetails = true;
+    return view;
+  }
+
   liveTasks(agentId: string) {
     const runtime = this.rooms.get(agentId)?.runtime;
     return runtime && !runtime.closing ? {
       active: runtime.helpers.summary, lastEnd: runtime.helpers.lastEnd,
       graceUntil: runtime.helpers.lastHelperEnd ? runtime.helpers.lastHelperEnd + BACKGROUND_WAKE_GRACE_MS : 0,
     } : undefined;
+  }
+
+  async helperDetails(target: Target & { watchId: string }, id?: string, version?: number, stop?: boolean, saved?: boolean) {
+    const space = this.workspace(target);
+    const room = space && this.rooms.get(target.agentId) as Room | undefined;
+    if (!room?.watchIds?.has(target.watchId) || !space || this.closed) return;
+    const all = [...room.helperRows?.values() ?? []].filter((task) => !task.ambient && (!task.absent || task.ended)).reverse();
+    const scoped = room.binding.ordinal ? `${room.binding.ordinal}:` : "";
+    const task = id ? all.find((task) => task.key === id || saved && task.nativeId === room.binding.nativeId && scoped + task.resultId === id) : all[0];
+    const runtime = room.runtime?.closing ? undefined : room.runtime;
+    const accepted = stop && task && id === task.key && runtime?.helpers.stop(task, runtime.handle);
+    const rows = all.slice(0, 40).map((task) => helperRow(task, this.clock.now()));
+    const response = { rows, more: all.length > rows.length, stopFailed: !!(stop && !accepted || task?.stopFailed) };
+    if (task) {
+      const detail = { ...helperRow(task, this.clock.now()), version: task.version };
+      if (stop || task.kind !== "command" && version === task.version) return { ...response, detail };
+      if (task.kind === "command") {
+        const tool = room.timeline.rows.find(({ id }) => id === `tool:${task.tool}`)?.tool;
+        const live = task.output === undefined && runtime?.helpers.owns(task) ? await runtime.handle?.taskOutput?.(task.id).catch(() => undefined) : undefined;
+        const text = stepText(task.output ?? live?.output ?? tool?.output ?? "").toWellFormed();
+        const cut = "… (earlier output cut)\n";
+        const output = live?.truncated || task.output?.length === 8193 || !task.output && (tool?.omittedLines || tool?.partial) || text.length > 8192
+          ? cut + text.slice(cut.length - 8192).replace(/^[\uDC00-\uDFFF]/u, "") : live?.output === "" || task.output === "" ? "" : text || undefined;
+        return { ...response, detail: { ...detail, prompt: helperExcerpt(tool?.command), output } };
+      }
+      const full = { ...detail, prompt: helperExcerpt(task.prompt), result: helperExcerpt(task.result) };
+      await helperSteps(this.port, task.nativeId, task.id, space.cwd, full);
+      return { ...response, detail: full };
+    }
+    if (stop || !id || !saved || version === 0) return response;
+    const entry = /^(?:(\d+):)?(.+)$/u.exec(id)!;
+    const ordinal = Number(entry[1] ?? 0);
+    const binding = ordinal === room.binding.ordinal ? room.binding : this.store.conversations.segment(target.agentId, ordinal);
+    if (!binding) return response;
+    const helper = room.binding.ordinal === ordinal && room.timeline.savedHelpers.get(entry[2]!) ||
+      await readSavedHelper(this.port, binding, space.cwd, entry[2]!);
+    if (!helper) return response;
+    const detail: NonNullable<ChatHelpers["detail"]> = { id, name: helper.name, kind: "helper", version: 0,
+      state: helper.outcome === "failed" ? "Failed" : helper.outcome === "stopped" ? "Stopped" : "Finished",
+      prompt: helperExcerpt(helper.prompt), result: helperExcerpt(helper.result),
+      elapsed: helper.elapsed !== undefined && Number.isSafeInteger(helper.elapsed) && helper.elapsed >= 0 ? helper.elapsed : undefined };
+    await helperSteps(this.port, binding.nativeId, helper.id, space.cwd, detail);
+    return { ...response, detail };
   }
 
   taskActivity() {

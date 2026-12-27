@@ -4,7 +4,7 @@ import {
   PROTOCOL_VERSION, RootSchema, ServerMessageSchema,
   STARTING_PROJECT_HEADER, SUBPROTOCOL,
   type BrowserSessionResponse, type ChatActivity, type ChatActivityFrame, type ChatApprovalPage, type ChatCommandCatalog, type ChatCommandPage, type ChatPage,
-  type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
+  type ChatHelpers, type ChatPeekView, type ChatProfile, type ChatStepOutputPage, type ChatView, type CliCompatibilityNotice, type ClientMessage, type Command, type CommandAck, type Entity, type ReviewResult,
   type PushRequest, type PushResponse, type RequestState, type ReviewSelection, type ReviewViewMode, type ServerMessage, type WorktreeChanges,
 } from "@lanehouse/contracts";
 import { object, safeParse } from "valibot";
@@ -109,6 +109,7 @@ export class ClientRuntime {
   private chatPreview?: ChatPreview;
   private approvalRead?: ApprovalRead;
   private stepOutputRead?: StepOutputRead;
+  private helperRead?: { requestId: string; finish: (result?: ChatHelpers) => void };
   private readonly gitProbes = new Map<string, (result?: GitProbe) => void>();
   private readonly changeReads = new Map<string, (result?: WorktreeChanges) => void>();
   private readonly reviewReads = new Map<string, (result?: ReviewResult) => void>();
@@ -169,6 +170,7 @@ export class ClientRuntime {
     const listener: ChatListener = { watch, receive, onWatch, commands, rejected };
     this.approvalRead?.finish();
     this.stepOutputRead?.finish();
+    this.helperRead?.finish();
     this.pauseChatPreview();
     this.chat = listener;
     listener.onWatch?.(watch.watchId);
@@ -178,6 +180,7 @@ export class ClientRuntime {
       if (this.chat !== listener) return;
       this.approvalRead?.finish();
       this.stepOutputRead?.finish();
+      this.helperRead?.finish();
       this.chat = undefined;
       if (this.state.connection === "live" && this.chatProfiles && !this.chatPreview?.active) {
         this.send({ type: "chat.unwatch", watchId: listener.watch.watchId });
@@ -223,7 +226,7 @@ export class ClientRuntime {
 
   private resumeChatPreview() {
     const preview = this.chatPreview;
-    if (!preview || preview.active || this.chat?.page || this.approvalRead || this.stepOutputRead || this.state.connection !== "live") return;
+    if (!preview || preview.active || this.chat?.page || this.approvalRead || this.stepOutputRead || this.helperRead || this.state.connection !== "live") return;
     preview.active = true;
     this.send(preview.watch);
   }
@@ -429,6 +432,23 @@ export class ClientRuntime {
       const cancel = this.schedule(finish, 10_000);
       this.stepOutputRead = { request, finish, settled: settled.promise };
       this.send(request);
+    });
+  }
+
+  readHelpers(watchId: string, id?: string, version?: number, stop?: boolean): Promise<ChatHelpers | undefined> {
+    if (this.state.connection !== "live" || this.chat?.watch.watchId !== watchId || this.helperRead) return Promise.resolve(undefined);
+    this.pauseChatPreview();
+    return new Promise((resolve) => {
+      const requestId = crypto.randomUUID();
+      const finish = (result?: ChatHelpers) => {
+        cancel();
+        this.helperRead = undefined;
+        resolve(result);
+        queueMicrotask(() => this.resumeChatPreview());
+      };
+      const cancel = this.schedule(finish, 8000);
+      this.helperRead = { requestId, finish };
+      this.send({ type: "chat.helpers", watchId, requestId, id, version, stop });
     });
   }
 
@@ -814,6 +834,9 @@ export class ClientRuntime {
             frame.watchId === read.request.watchId && frame.offset === read.request.offset) read.finish(frame);
         return;
       }
+      case "chat.helpers.result":
+        if (this.helperRead?.requestId === frame.requestId && this.chat && matchesChatWatch(this.chat.watch, frame)) this.helperRead.finish(frame);
+        return;
       case "chat.peek.view":
         return this.receivePeek(frame);
       case "git.probe.result": {
@@ -945,6 +968,7 @@ export class ClientRuntime {
     this.chatPreview?.finish();
     this.approvalRead?.finish();
     this.stepOutputRead?.finish();
+    this.helperRead?.finish();
     if (this.chat) {
       const watchId = crypto.randomUUID();
       this.chat.watch = { ...this.chat.watch, watchId };

@@ -133,7 +133,8 @@ function historyToolResult(value: unknown) {
   const detail = record(value);
   if (detail.answers) return detail;
   if (detail.status === "completed" && Array.isArray(detail.content)) {
-    return { status: detail.status, content: helperText(textContent(detail.content)) };
+    return { status: detail.status, content: textContent(detail.content).slice(0, 2001), agentId: helperText(detail.agentId),
+      prompt: typeof detail.prompt === "string" ? detail.prompt.slice(0, 2001) : undefined, totalDurationMs: detail.totalDurationMs };
   }
 }
 

@@ -7,7 +7,7 @@ import {
   CHAT_APPROVAL_REASON_UNITS, ChatActivityFrameSchema, ChatApprovalDecisionSchema, ChatApprovalDetailFields,
   ChatGenerationFields, ChatPageSchema, ChatTargetFields, ChatPeekViewSchema, ChatProfileSchema, ChatQuestionReplySchema,
   ChatRequestRevisionSchema, ChatViewSchema, ChatWatchFields, LaneCardFields,
-  ChatStepOutputFields, ChatStepOutputPageSchema,
+  ChatHelperFields, ChatHelpersSchema, ChatStepOutputFields, ChatStepOutputPageSchema,
 } from "./chat.ts";
 
 import { ChatCommandPageSchema } from "./slash-commands.ts";
@@ -20,7 +20,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 34: worktree.review, a paged read of one changed file.
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
-export const PROTOCOL_VERSION = 49;
+export const PROTOCOL_VERSION = 50;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -188,6 +188,7 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("chat.history"), watchId: IdSchema, before: IdSchema }),
   v.strictObject({ type: v.literal("chat.approval.detail"), ...ChatApprovalDetailFields }),
   v.strictObject({ type: v.literal("chat.step.output"), ...ChatStepOutputFields }),
+  v.strictObject({ type: v.literal("chat.helpers"), ...ChatHelperFields }),
   // Read-only: is this folder a git repository, and what would a New worktree start from?
   v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema }),
   // Read-only: what did the chats in this folder change? The page names the row, never a path.
@@ -371,6 +372,7 @@ export const ServerMessageSchema = v.variant("type", [
   ChatViewSchema,
   ChatPageSchema,
   ChatStepOutputPageSchema,
+  ChatHelpersSchema,
   ChatPeekViewSchema,
   ChatActivityFrameSchema,
   ChatCommandPageSchema,

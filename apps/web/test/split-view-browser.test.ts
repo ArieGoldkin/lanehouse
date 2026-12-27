@@ -816,7 +816,7 @@ test("long helper names stay on one line and belong to their own chat after relo
     const activity = page.locator(".helper-activity");
     await page.setViewportSize({ width: 390, height: 780 });
     const fits = await activity.evaluate((row) => {
-      const names = row.lastElementChild!;
+      const names = row.querySelector(".helper-names")!;
       return row.getBoundingClientRect().right <= innerWidth &&
         getComputedStyle(names).whiteSpace === "nowrap" && names.scrollWidth > names.clientWidth &&
         names.textContent?.includes("<Check 0>");

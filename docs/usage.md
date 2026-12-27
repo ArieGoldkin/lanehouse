@@ -202,6 +202,10 @@ agent decides whether it can run. If a limit and a retry overlap, the limit noti
 Neither notice by itself puts a chat in **Needs you**.
 
 In Claude chats, the line above the message box counts and names running helpers and background commands.
+Use **Details** beside that line or open a helper's result in the conversation to see its prompt, steps, duration
+and result where Claude provides them. Command details show the command and any output Claude sent. **Stop** ends
+only the selected running helper or command. After reopening Lanehouse, you can read ended helpers from their
+saved result lines when Claude retained the details.
 Helpers keep the chat in **Working**. Commands are listed beside the chat's current state. When a helper finishes,
 fails or stops, its result appears in the conversation. After a restart, saved helper results are shown where Claude
 recorded them.
