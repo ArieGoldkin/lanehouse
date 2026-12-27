@@ -131,14 +131,21 @@ export class HelperActivity {
       if (!task.notified) task.summary = helperText(frame.summary) ?? task.summary;
     }
     if (task.ended && task.kind === "helper" && !task.ambient) {
-      if (!task.notified && frame.subtype === "task_notification") {
+      const notified = !task.notified && frame.subtype === "task_notification";
+      if (notified) {
         task.notified = true;
-        task.summary = this.handbacks.get(id) ?? task.summary;
+        task.summary = helperText(record(frame.handback_report).text) ?? this.handbacks.get(id) ?? task.summary;
         this.handbacks.delete(id);
         this.lastHelperEnd = now;
       }
-      return { id: `helper:${!task.background && task.tool || task.run || id}`, runId: task.run ?? id,
-        text: helperResult(task.name ?? "Helper", task.ended, task.summary) };
+      const outcome = task.ended;
+      const text = helperResult(task.name ?? "Helper", outcome, task.summary);
+      const restore = notified && task.background && task.run && frame.handback !== "withheld" && text === helperResult(task.name ?? "Helper", outcome)
+        ? (report: string) => {
+          task.summary = report;
+          return helperResult(task.name ?? "Helper", outcome, report);
+        } : undefined;
+      return { id: `helper:${!task.background && task.tool || task.run || id}`, runId: task.run ?? id, text, restore };
     }
   }
 }

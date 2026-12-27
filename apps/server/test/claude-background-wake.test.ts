@@ -665,6 +665,45 @@ test("H2 saved SDK history joins reports by task and keeps notification-only res
   ]);
 });
 
+test.each(["notification", "history", "missing"])("H4 keeps one live result line with the report in %s", async (source) => {
+  const { query, view, nativeId } = await open("approval", 7);
+  const gate = Promise.withResolvers<void>();
+  const read = fake.history.messages;
+  fake.history.messages = async (...args) => {
+    await gate.promise;
+    return read(...args);
+  };
+  const messages = handbacks.map((row) => ({
+    ...row, type: "user" as const, uuid: crypto.randomUUID(), session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null,
+  }));
+  fake.save(nativeId, root, [...saved("approval", nativeId).slice(0, 1), ...messages]);
+  const task = { task_id: "fixture-agent-1", run_id: source === "missing" ? "fixture-run-11" : "fixture-run-01",
+    task_type: "local_agent", is_backgrounded: true };
+  const ended = { ...task, type: "system", subtype: "task_notification", status: "completed",
+    summary: "This agent's report was delivered to you as a message from a helper.",
+    ...(source === "notification" && { handback: "send", handback_report: { text: "Cards sorted by color." } }) };
+  const notices = () => view().entries.filter(({ role }) => role === "notice");
+  const liveText = "Sort the color cards · Finished";
+  const result = liveText + " · Cards sorted by color.";
+  try {
+    query.emit({ ...task, type: "system", subtype: "task_started", description: "Sort the color cards" });
+    query.emit(ended);
+    await drain();
+    expect(notices().map(({ text }) => text)).toEqual([source === "notification" ? result : liveText]);
+    const first = notices()[0]!;
+    gate.resolve();
+    if (source !== "notification") await ready(() => fake.reads.length === 1);
+    if (source === "history") await ready(() => notices()[0]?.text === result);
+    query.emit(ended);
+    clock.advance(5_000);
+    await drain();
+    expect(notices()).toEqual([{ ...first, text: source === "missing" ? liveText : result }]);
+    expect(fake.reads).toHaveLength(source === "notification" ? 0 : 1);
+  } finally {
+    gate.resolve();
+  }
+});
+
 test("H3 a helper result that only repeats its name is omitted", async () => {
   const { query, view } = await open("approval", 7);
   const task = { task_id: "paint", run_id: "paint-1", task_type: "local_agent" };

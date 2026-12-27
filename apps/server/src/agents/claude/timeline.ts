@@ -288,6 +288,7 @@ export class Timeline {
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
+  readonly savedHelperReports = new Map<string, string>();
   peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
   truncated = false;
   hasEarlierRows = false;
@@ -776,6 +777,11 @@ async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string
   return port.history.messages(binding.nativeId, cwd);
 }
 
+export async function readHelperReport(port: ClaudePort, binding: Binding, cwd: string, id: string) {
+  const messages = await readSavedMessages(port, binding, cwd);
+  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelperReports.get(id);
+}
+
 export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: string): Promise<ChatPeekSummary> {
   const messages = await readSavedMessages(port, binding, cwd, PEEK_HISTORY_FILE_BYTES);
   if (messages === "limit") return { state: "unavailable", reason: "HISTORY_LIMIT" };
@@ -894,7 +900,7 @@ export function projectHistory(
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
   const handbacks = new Map<string, string>();
-  const helperResults = new Map<string, string>();
+  const helperResults = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
   for (const [index, item] of messages.entries()) {
     if (!belongsToHistory(item, binding.nativeId)) continue;
     const handback = item.type === "user" ? helperHandback(record(item).origin) : undefined;
@@ -918,7 +924,8 @@ export function projectHistory(
         const helperId = helper && (key ? `helper:${key}` : item.uuid);
         if (helper && helperId) {
           timeline.historySource = source;
-          timeline.helperNotice(helperId, helper, historyTurn, at);
+          timeline.helperNotice(helperId, helper.text, historyTurn, at);
+          if (helper.report) timeline.savedHelperReports.set(helperId, helper.report);
         }
         if (record(item).isQueuedCommand) continue;
         if (wake && !wake.id && !helperId) {
@@ -998,7 +1005,9 @@ function savedHelper(text: string, handbacks: Map<string, string>) {
   const report = id && handbacks.get(id);
   if (id) handbacks.delete(id);
   const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
-  return helperResult(name, summary[2]!.toLowerCase(), report || helperText(result));
+  const outcome = summary[2]!.toLowerCase();
+  const shown = helperResult(name, outcome, report || helperText(result));
+  return { text: shown, report: shown.slice(helperResult(name, outcome).length + " · ".length) };
 }
 
 function wakeOrigin(item: SessionMessage) {

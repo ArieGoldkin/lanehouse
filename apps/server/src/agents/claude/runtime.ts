@@ -29,7 +29,7 @@ import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
 import { BACKGROUND_WAKE_GRACE_MS, HelperActivity } from "./helper-activity.ts";
-import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
+import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHelperReport, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
 // admitted turns leave room for tools. Held requests use the place they already have.
@@ -1462,6 +1462,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
               if (!result) continue;
               if (room.timeline.helperNotice(result.id, result.text, room.turn?.id)) room.revision++;
               room.timeline.wakeAlias(result.runId, result.id);
+              if (result.restore) {
+                const { restore } = result;
+                const timeline = room.timeline;
+                void readHelperReport(this.port, room.binding, cwd, result.id).then((report) => {
+                  if (report && !this.closed && room.timeline === timeline && timeline.rows.some(({ id }) => id === result.id) &&
+                      timeline.helperNotice(result.id, restore(report))) room.revision++;
+                }).catch(() => {});
+              }
             }
             const active = runtime.helpers.summary;
             if (active?.helpers !== prior?.helpers || active?.commands !== prior?.commands ||
