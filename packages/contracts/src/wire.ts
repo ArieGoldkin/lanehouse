@@ -170,6 +170,7 @@ const pushRequest = v.variant("action", [
 ]);
 
 export const ClientMessageSchema = v.variant("type", [
+  v.strictObject({ type: v.literal("dictation.prepare") }),
   v.strictObject({ type: v.literal("hello"), version: revision, cursor: v.optional(CursorSchema) }),
   v.strictObject({ type: v.literal("ping") }),
   v.strictObject({ type: v.literal("state.ack"), streamId: IdSchema, seq: CursorNumberSchema }),

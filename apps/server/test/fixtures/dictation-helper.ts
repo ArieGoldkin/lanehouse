@@ -7,7 +7,10 @@ if (behavior === "silent") await Bun.sleep(60_000);
 if (behavior === "bad") process.stdout.write("not-json\n");
 else process.stdout.write('{"ready":true}\n');
 if (behavior === "slow") await Bun.sleep(60_000);
-for await (const chunk of Bun.stdin.stream()) {
-  if (chunk.length) process.stdout.write('{"text":"first words"}\n');
+const input = Bun.stdin.stream().getReader();
+for (;;) {
+  const { done, value } = await input.read();
+  if (done) break;
+  if (value.length) process.stdout.write('{"text":"first words"}\n');
 }
 process.stdout.write('{"text":"finished words"}\n{"done":true}\n');

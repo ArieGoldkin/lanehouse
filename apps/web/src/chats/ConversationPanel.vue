@@ -123,7 +123,7 @@ for (const delivery of [toRef(props, "draft"), answerDelivery]) {
 onUnmounted(() => {
   if (props.draft.feedback === "sent") props.draft.feedback = undefined;
   finishComposition(props.draft);
-  appendComposedSpeech?.();
+  afterComposition?.();
 });
 
 const freshPending = ref(false);
@@ -315,6 +315,13 @@ let sendAfterDictation = false;
 let spoken: DictatedRange | undefined;
 let afterComposition: (() => void) | undefined;
 let replacingSpeech = false;
+let pendingSpeechUndo: { range: DictatedRange; text: string } | undefined;
+function focusTextarea(event: FocusEvent) {
+  const undo = pendingSpeechUndo;
+  pendingSpeechUndo = undefined;
+  if (undo && undo.text === editor.value?.value) undo.range.commit(editor.value);
+  commands.fromTextarea(event);
+}
 function showSpeech(words: string) {
   if (!spoken) return;
   if (voiceDraft.composing) { afterComposition = () => showSpeech(words); return; }
@@ -337,7 +344,11 @@ const voice = useDictation(undefined, undefined, {
     const update = afterComposition;
     function finishSpeech() {
       if (!keep) showSpeech("");
-      else if (spoken?.length) spoken.commit(editor.value);
+      else if (spoken?.length) {
+        const input = editor.value;
+        if (input?.ownerDocument.activeElement === input) spoken.commit(input);
+        else pendingSpeechUndo = { range: spoken, text: voiceDraft.text };
+      }
       spoken = undefined;
     }
     afterComposition = undefined;
@@ -476,13 +487,22 @@ const dictationBlock = computed(() => props.readOnly || stopped.value ? "This me
   queueSending.value || props.draft.feedback === "sending" ? "Wait for the message to finish sending before dictating." : "");
 const canDictate = computed(() => !dictationBlock.value && (voice.active.value || !props.draft.composing));
 const questionDraftKept = "A question is waiting. Your draft was kept.";
+let questionInterruptedSend = false;
 watch(pendingQuestion, (question) => { if (!question && composerFeedback.value === questionDraftKept) composerFeedback.value = ""; });
-watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft, () => props.live], ([active, blocked, focused, draft, live]) => {
+watch([voice.active, dictationBlock, () => props.paneFocused, () => props.draft, () => props.live], ([active, blocked, focused, draft, live], previous) => {
+  if (active && !live && previous[4]) {
+    sendAfterDictation = false;
+    composerFeedback.value = OFFLINE_MESSAGE;
+    voice.lost();
+    return;
+  }
   const sameComposer = !blocked && focused !== false && draft === voiceDraft;
   if (active && sameComposer) return;
   const shouldSend = sendAfterDictation && sameComposer && voice.status.value === "idle";
-  if (sendAfterDictation && pendingQuestion.value && focused !== false && draft === voiceDraft && (draft.text.trim() || active)) {
-    composerFeedback.value = questionDraftKept;
+  if (sendAfterDictation && pendingQuestion.value && focused !== false && draft === voiceDraft) questionInterruptedSend = true;
+  if (!active && questionInterruptedSend) {
+    questionInterruptedSend = false;
+    if (pendingQuestion.value && draft.text.trim()) composerFeedback.value = questionDraftKept;
   }
   sendAfterDictation = false;
   if (active && (voice.status.value === "checking" || draft !== voiceDraft)) voice.close();
@@ -1124,13 +1144,13 @@ function idleRoomFocus() {
   const { activeElement, body } = panel.ownerDocument;
   return activeElement === body || activeElement === panel || activeElement === props.roomHeading;
 }
-function focusApproval() {
+function focusApproval(requested = false) {
   if (!approvalCard.value) return false;
   if (voice.active.value) return false;
   const focusDenyAfterSend = pendingApproval.value?.request.defaultToNo && props.paneFocused !== false &&
     !props.draft.composing && !trigger.value && editor.value?.ownerDocument.activeElement === editor.value;
-  if (!props.readOnly && (idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
-  return true;
+  if (!props.readOnly && (requested || idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
+  return !requested || approvalCard.value.containsFocus();
 }
 defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active });
 
@@ -1186,7 +1206,7 @@ function endComposition() {
   const text = editor.value?.value;
   // Let v-model commit the composition before merging any text returned by a failed send.
   queueMicrotask(() => {
-    finishComposition(draft, text);
+    finishComposition(draft, text, takeComposerEdit(draft, draft.text));
     const speech = afterComposition;
     afterComposition = undefined;
     speech?.();
@@ -1404,7 +1424,7 @@ const commandStatus = computed(() => {
         :aria-controls="trigger && !codex ? listId : undefined" :aria-autocomplete="trigger && !codex ? 'list' : undefined"
         :aria-activedescendant="trigger && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
         placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
-        @focus="commands.fromTextarea" @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
+        @focus="focusTextarea" @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">

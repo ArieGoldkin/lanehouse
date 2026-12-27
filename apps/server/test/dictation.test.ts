@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH, PROTOCOL_VERSION, SUBPROTOCOL } from "@lanehouse/contracts";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -51,7 +51,10 @@ async function open(url: string, token: string) {
   const address = new URL("/api/dictation", url);
   address.protocol = "ws:";
   address.searchParams.set("ticket", (await response.json()).ticket);
-  const socket = new WebSocket(address, { protocols: [SUBPROTOCOL], headers: { origin } });
+  // Bun permits handshake headers in its WebSocket constructor in addition to the browser overload.
+  const protocols = { protocols: [SUBPROTOCOL], headers: { origin } };
+  const connect = WebSocket as unknown as new (url: URL, options: typeof protocols) => WebSocket;
+  const socket = new connect(address, protocols);
   sockets.push(socket);
   const events: unknown[] = [];
   socket.onmessage = event => events.push(JSON.parse(event.data));
@@ -96,7 +99,8 @@ test("PCM preserves streaming corrections and two pages can dictate independentl
   }
 });
 
-test.each([undefined, "crash", "silent", "bad"])("unusable helper %s reports only a fixed fallback signal", async behavior => {
+test.each([["missing", undefined], ["crashing", "crash"], ["silent", "silent"], ["malformed", "bad"]])(
+  "unusable %s helper reports only a fixed fallback signal", async (_description, behavior) => {
   const { url, token } = await start(behavior);
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
@@ -124,6 +128,60 @@ test("closing a page kills a listening helper", async () => {
   await waitFor(() => take.events.length > 0, "missing ready");
   const pid = Number(await readFile(join(root, "pid"), "utf8"));
   take.socket.close();
+  await waitFor(() => {
+    try { process.kill(pid, 0); return false; } catch { return true; }
+  }, "helper still running");
+});
+
+test("a slow helper cannot build up an unbounded audio backlog", async () => {
+  const { url, token } = await start("slow");
+  const take = await open(url, await session(url, token));
+  expect(await take.opened).toBe(true);
+  take.socket.send("46");
+  await waitFor(() => take.events.length > 0, "missing ready");
+  const chunk = new Uint8Array(1280);
+  for (let i = 0; i < 512; i++) take.socket.send(chunk);
+  await waitFor(() => take.events.length > 1, "missing backpressure failure");
+  expect(take.events).toEqual([{ ready: true }, { failed: true }]);
+}, 15_000);
+
+test("the ten-minute deadline signals a normal stop and lets the helper finish", async () => {
+  const { url, token } = await start("good");
+  const take = await open(url, await session(url, token));
+  expect(await take.opened).toBe(true);
+  const timer = spyOn(globalThis, "setTimeout");
+  try {
+    take.socket.send("46");
+    await waitFor(() => take.events.length > 0, "missing ready");
+    const limit = timer.mock.calls.find(([, ms]) => ms === 600_000);
+    expect(limit).toBeDefined();
+    limit![0]();
+    await waitFor(() => take.events.length >= 4, "missing limit completion");
+    expect(take.events).toEqual([{ ready: true }, { limit: true }, { text: "finished words" }, { done: true }]);
+  } finally { timer.mockRestore(); }
+});
+
+test("the fourth speech socket is refused even when its browser is signed in", async () => {
+  const { url, token } = await start("good");
+  const browser = await session(url, token);
+  const firstThree = await Promise.all(Array.from({ length: 3 }, () => open(url, browser)));
+  expect(await Promise.all(firstThree.map(take => take.opened))).toEqual([true, true, true]);
+  expect(await (await open(url, browser)).opened).toBe(false);
+});
+
+test("signing out terminates an active helper and closes its speech socket", async () => {
+  const { url, token } = await start("slow");
+  const browser = await session(url, token);
+  const take = await open(url, browser);
+  expect(await take.opened).toBe(true);
+  take.socket.send("46");
+  await waitFor(() => take.events.length > 0, "missing ready");
+  const pid = Number(await readFile(join(root, "pid"), "utf8"));
+  const signout = await fetch(new URL("/api/session/sign-out", url), {
+    method: "POST", headers: { origin: new URL(url).origin, authorization: "Bearer " + browser },
+  });
+  expect(signout.ok).toBe(true);
+  await waitFor(() => take.socket.readyState === WebSocket.CLOSED, "speech socket still connected");
   await waitFor(() => {
     try { process.kill(pid, 0); return false; } catch { return true; }
   }, "helper still running");

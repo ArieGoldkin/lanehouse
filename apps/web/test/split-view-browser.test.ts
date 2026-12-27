@@ -129,7 +129,7 @@ test.each(["while speaking", "after Enter"])("switching a pane %s saves the last
     });
     const message = page.getByRole("textbox", { name: "Message", exact: true });
     await page.getByRole("button", { name: "Dictate", exact: true }).click();
-    await page.getByText("kept speech", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "kept speech");
     await sidebar(page).getByText("Other draft", { exact: true }).click();
     expect(await message.inputValue()).toBe("");
     await sidebar(page).getByText("Spoken draft", { exact: true }).click();
@@ -141,8 +141,9 @@ test.each(["while speaking", "after Enter"])("switching a pane %s saves the last
     const leftEditor = left.getByRole("textbox", { name: "Message", exact: true });
     const rightEditor = right.getByRole("textbox", { name: "Message", exact: true });
     await leftEditor.click();
+    await leftEditor.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(input.value.length, input.value.length));
     await leftEditor.press("Control+Meta+m");
-    await left.getByText("kept speech", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-chat-pane="0"] textarea')?.value === "kept speech kept speech");
     if (when === "after Enter") {
       await leftEditor.press("Enter");
       await left.getByText("Finishing dictation…", { exact: true }).waitFor();
@@ -152,6 +153,9 @@ test.each(["while speaking", "after Enter"])("switching a pane %s saves the last
     expect(await rightEditor.inputValue()).toBe("");
     expect(await leftEditor.inputValue()).toBe("kept speech kept speech and the end");
     expect(await left.locator(".queue-item, .conversation-entry[data-role=user]").count()).toBe(0);
+    await leftEditor.focus();
+    await leftEditor.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
+    expect(await leftEditor.inputValue()).toBe("kept speech");
   });
 }, 60_000);
 

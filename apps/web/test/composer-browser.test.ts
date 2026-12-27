@@ -33,7 +33,7 @@ async function send(page: Page, text: string) {
   await composer.press("Enter");
 }
 
-async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, reducedMotion = false) {
+async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, reducedMotion = false, localSpeech = false) {
   if (!webRoot) throw new Error("Browser test build is unavailable");
   const fake = new FakeClaude();
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-composer-")));
@@ -45,6 +45,8 @@ async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, re
     await mkdir(folder);
     ports = await reserveTestPorts();
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      dictation: localSpeech ? async () => [process.execPath, "--no-env-file",
+        new URL("../../server/test/fixtures/dictation-helper.ts", import.meta.url).pathname, "good"] : undefined,
       commands: { claude: fake, chatClock: new FakeClock() } });
     browser = await launchHeadlessBrowser();
     if (!browser) throw new Error("An installed headless browser is required");
@@ -199,6 +201,7 @@ test("the round button finishes empty dictation safely and queues heard words on
     await voiceEvent(page, "test-words", "words during Stop");
     await page.locator(".turn-stop").and(stop).click();
     await page.getByText("Stopping…", { exact: true }).first().waitFor();
+    for (let i = 0; i < 60 && !query.interrupts; i++) await frames(page);
     expect(query.interrupts).toBe(1);
     await voiceEvent(page, "test-end");
     expect(await editor.inputValue()).toBe("words during Stop");
@@ -682,7 +685,7 @@ test("dictation revisions appear at a real caret, and one undo keeps the origina
     await editor.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
     expect(await editor.inputValue()).toBe("left right");
   });
-});
+}, 60_000);
 
 test("dictation waits for IME and preserves characters typed inside the transcript", async () => {
   await withChat(async page => {
@@ -705,4 +708,63 @@ test("dictation waits for IME and preserves characters typed inside the transcri
     await editor.press("Escape");
     expect(await editor.inputValue()).toBe("left one字 right");
   });
-});
+}, 60_000);
+
+test("one undo removes dictation without losing text typed after it", async () => {
+  await withChat(async page => {
+    await installRecognition(page);
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    await editor.fill("left right");
+    await editor.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(5, 5));
+    await page.getByRole("button", { name: "Dictate", exact: true }).click();
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).waitFor();
+    await voiceEvent(page, "test-words", "one");
+    await editor.press("End");
+    await editor.pressSequentially(" and typed");
+    await voiceEvent(page, "test-words", "two words");
+    expect(await editor.inputValue()).toBe("left two words right and typed");
+    await page.getByRole("button", { name: "Stop dictation", exact: true }).click();
+    await voiceEvent(page, "test-end");
+    await editor.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
+    expect(await editor.inputValue()).toBe("left right and typed");
+  });
+}, 60_000);
+
+test.each([false, true])("local capture waits for the click and handles microphone denial: %s", async denied => {
+  await withChat(async page => {
+    await installRecognition(page);
+    await page.evaluate(refuse => {
+      navigator.mediaDevices.getUserMedia = async () => {
+        document.documentElement.dataset.mic = "requested";
+        if (refuse) throw new DOMException("Fixture refused the microphone", "NotAllowedError");
+        const context = new AudioContext();
+        const destination = context.createMediaStreamDestination();
+        const signal = context.createConstantSource();
+        signal.connect(destination);
+        signal.start();
+        const track = destination.stream.getAudioTracks()[0]!;
+        const stop = track.stop.bind(track);
+        track.stop = () => {
+          document.documentElement.dataset.mic = "stopped";
+          stop();
+          void context.close();
+        };
+        return destination.stream;
+      };
+    }, denied);
+    const mic = page.getByRole("button", { name: "Dictate", exact: true });
+    await mic.hover();
+    expect(await page.locator("html").getAttribute("data-mic")).toBeNull();
+    await mic.click();
+    const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    if (denied) {
+      await visible(page, "Microphone access was denied. Allow microphone access in your browser and retry.");
+      expect(await editor.inputValue()).toBe("");
+    } else {
+      await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "first words");
+      await page.getByRole("button", { name: "Stop dictation", exact: true }).click();
+      expect(await page.locator("html").getAttribute("data-mic")).toBe("stopped");
+      await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("textarea")?.value === "finished words");
+    }
+  }, false, true);
+}, 60_000);

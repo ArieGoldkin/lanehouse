@@ -11,8 +11,10 @@ import Speech
     static func run() async throws {
         let transcriber = SpeechTranscriber(locale: Locale(identifier: "en-US"), preset: .progressiveTranscription)
         guard SpeechTranscriber.isAvailable else { exit(1) }
-        if CommandLine.arguments.dropFirst().first == "--probe" {
-            exit(await AssetInventory.status(forModules: [transcriber]) == .installed ? 0 : 1)
+        let mode = CommandLine.arguments.dropFirst().first
+        if mode != "--prepared" {
+            let installed = await AssetInventory.status(forModules: [transcriber]) == .installed
+            if mode == "--probe" || !installed { exit(installed ? 0 : 1) }
         }
         let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
         let analyzer = SpeechAnalyzer(modules: [transcriber])

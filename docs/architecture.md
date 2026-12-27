@@ -42,7 +42,9 @@ and those two for a bearer token that lives only as long as this server run. The
 server speak `lanehouse.v1`. Both must have the same protocol version, or the page
 reloads. The page first gets a snapshot of the projects, chats and lanes, then numbered changes. After a short
 disconnect it asks for the changes since the last number it applied, and gets a new snapshot when they are gone.
-Terminal output travels on the same socket as binary messages. Everything else is JSON.
+Terminal output travels on the same socket as binary messages. Other application messages are JSON.
+
+**Dictation.** A signed-in page can open a separate loopback WebSocket at `/api/dictation` with a one-use ticket. It streams mono PCM to a local Swift speech helper and receives revisions as JSON. Audio stays in memory, with limits on queued data, recording time and concurrent helpers. The server builds the helper in the private state directory when the developer tools are present, and the browser uses its own on-device recognizer when the helper or English model is unavailable.
 
 **Commands.** A change, such as opening a chat or sending a message, is a command with its own id, and the server keeps
 a receipt for one it carried out. A retry with the same id gets the receipt instead of a second run. Receipts for opening,

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { safeParse } from "valibot";
 import {
-  AgentSchema, ChatEntrySchema, ClientMessageSchema, LaneSchema, PROTOCOL_VERSION, ProjectSchema, ServerMessageSchema,
+  AgentSchema, ChatEntrySchema, ClientMessageSchema, DictationFrameSchema, LaneSchema, PROTOCOL_VERSION, ProjectSchema, ServerMessageSchema,
   decodeTerminalOutput, encodeTerminalOutput,
 } from "../src/index.ts";
 
@@ -89,16 +89,16 @@ test("CLI compatibility notices carry bounded plain text and can be cleared", ()
     .toBe(false);
 });
 
-test("protocol 44 carries the optional user Stop marker on lane rows", () => {
+test("protocol 46 carries the optional user Stop marker on lane rows", () => {
   const lane = { id, sessionId: id, projectId: id, worktreeId: id, title: "Build", role: "build", provider: "claude",
     state: "stopped", startedAt: "2026-05-10T12:00:00Z" };
-  expect(PROTOCOL_VERSION).toBe(44);
+  expect(PROTOCOL_VERSION).toBe(46);
   expect(safeParse(LaneSchema, lane).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: true }).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: false }).success).toBe(false);
 });
 
-test("protocol 44 bounds retry, limit and compaction in chat views and history pages", () => {
+test("protocol 46 bounds retry, limit and compaction in chat views and history pages", () => {
   const target = { watchId: id, agentId: id, sessionId: id };
   const compaction = { id: "compact:1", role: "notice", text: "Conversation compacted", streaming: false,
     compaction: { beforeTokens: 768002, afterTokens: 0 } };
@@ -106,7 +106,7 @@ test("protocol 44 bounds retry, limit and compaction in chat views and history p
   const usageLimit = { kind: "five_hour", resetsAtMs: 1798212000000 };
   const view = { type: "chat.view", ...target, generation: id, revision: 1, status: agent.status,
     state: "ready", entries: [compaction], truncated: false, turn: { id, outcome: "running" }, retry, usageLimit };
-  expect(PROTOCOL_VERSION).toBe(44);
+  expect(PROTOCOL_VERSION).toBe(46);
   expect(safeParse(ServerMessageSchema, view).success).toBe(true);
   for (const change of [{ attempt: 0 }, { attempt: 11 }, { maxAttempts: 10001 }, { maxAttempts: undefined },
     { retryAtMs: 253402300800000 }, { reason: "raw provider prose" }, { payload: "unknown" }]) {
@@ -119,4 +119,12 @@ test("protocol 44 bounds retry, limit and compaction in chat views and history p
     { ...compaction, compaction: { beforeTokens: Number.MAX_SAFE_INTEGER + 1 } }]) {
     expect(safeParse(ServerMessageSchema, { ...page, entries: [entry] }).success).toBe(false);
   }
+});
+
+test("protocol 46 advertises on-device dictation and bounds speech socket frames", () => {
+  expect(safeParse(ClientMessageSchema, { type: "dictation.prepare" }).success).toBe(true);
+  expect(safeParse(ServerMessageSchema, { type: "dictation.available" }).success).toBe(true);
+  expect(safeParse(DictationFrameSchema, { text: "a revised phrase" }).success).toBe(true);
+  expect(safeParse(DictationFrameSchema, { text: "a".repeat(16001) }).success).toBe(false);
+  expect(safeParse(DictationFrameSchema, { text: "a phrase", audio: "more" }).success).toBe(false);
 });

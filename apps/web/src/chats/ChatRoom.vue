@@ -219,7 +219,7 @@ watch([() => props.questionTarget, chatView, showBody, leadPanel, () => conversa
   if (showConversation.value) {
     if (dictating) return;
     const panel = conversationPanel.value;
-    const focused = target.kind === "approval" ? panel?.focusApproval() : panel?.focusQuestion();
+    const focused = target.kind === "approval" ? panel?.focusApproval(true) : panel?.focusQuestion();
     if (!focused) focusHeading();
   } else {
     focusHeading();

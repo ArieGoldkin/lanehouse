@@ -650,6 +650,10 @@ export class ClientRuntime {
     }
   }
 
+  prepareDictation() {
+    if (this.dictationAvailable) this.send({ type: "dictation.prepare" });
+  }
+
   async dictationAddress() {
     const connection = this.socket;
     const reply = await this.post("/api/ws-ticket", this.session ?? this.primary?.session);

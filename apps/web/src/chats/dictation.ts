@@ -1,4 +1,5 @@
 import { computed, onScopeDispose, ref } from "vue";
+import { DICTATION_SECONDS } from "@lanehouse/contracts";
 
 export type LocalRecognitionOptions = { langs: string[]; processLocally: true };
 export type RecognitionResult = { readonly isFinal: boolean; readonly 0?: { readonly transcript: string } };
@@ -49,6 +50,8 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
   let current: LocalRecognition | undefined;
   let interval: ReturnType<typeof setInterval> | undefined;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  let limitTimer: ReturnType<typeof setTimeout> | undefined;
+  let atLimit = false;
 
   function finish(state: VoiceState, keep = true) {
     ++operation;
@@ -56,6 +59,7 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
     clearInterval(interval);
     interval = undefined;
     clearTimeout(stopTimer);
+    clearTimeout(limitTimer);
     if (owner === id) owner = undefined;
     if (keep && preview.value.trim()) append?.(preview.value.trim());
     events?.finish?.(keep);
@@ -63,11 +67,12 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
     sound.value = false;
     elapsed.value = 0;
     status.value = state;
+    atLimit = false;
   }
 
-  function close(keep = true) {
+  function close(keep = true, state: VoiceState = "idle") {
     const recognizer = current;
-    finish("idle", keep);
+    finish(state, keep);
     try { recognizer?.abort(); } catch {}
   }
 
@@ -89,6 +94,7 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
       const started = performance.now();
       status.value = "listening";
       interval = setInterval(() => { elapsed.value = Math.floor((performance.now() - started) / 1000); }, 250);
+      limitTimer = setTimeout(() => { atLimit = true; void activate(); }, DICTATION_SECONDS * 1000);
     };
     recognizer.onsoundstart = () => { if (current === recognizer) sound.value = true; };
     recognizer.onsoundend = () => { if (current === recognizer) sound.value = false; };
@@ -99,17 +105,18 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
     };
     recognizer.onerror = ({ error }) => {
       if (current !== recognizer) return;
-      if (native && error === "local-unavailable" && status.value !== "stopping") {
+      if (atLimit || error === "local-limit") finish("limit");
+      else if (native && error === "local-unavailable" && status.value !== "stopping") {
         current = undefined;
-        status.value = "idle";
+        clearInterval(interval);
+        clearTimeout(limitTimer);
         void activate(true);
-      } else if (error === "local-limit") finish("limit");
-      else if (error === "local-lost") finish("lost");
+      } else if (error === "local-lost") finish("lost");
       else if (error === "not-allowed") finish("denied");
       else if (error === "language-not-supported" || error === "service-not-allowed") finish("pack");
       else finish("retry");
     };
-    recognizer.onend = () => { if (current === recognizer) finish("idle", true); };
+    recognizer.onend = () => { if (current === recognizer) finish(atLimit ? "limit" : "idle"); };
     recognizer.start();
   }
 
@@ -118,8 +125,8 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
     if (current) {
       const recognizer = current;
       status.value = "stopping";
-      stopTimer = setTimeout(() => { if (current === recognizer) close(); }, 3_000);
-      try { recognizer.stop(); } catch { close(); }
+      stopTimer = setTimeout(() => { if (current === recognizer) close(true, atLimit ? "limit" : "idle"); }, 3_000);
+      try { recognizer.stop(); } catch { close(true, atLimit ? "limit" : "idle"); }
       return;
     }
     if (owner && owner !== id) return;
@@ -153,5 +160,5 @@ export function useDictation(append: ((text: string) => void) | undefined, recog
   }
 
   onScopeDispose(close);
-  return { active, status, preview, sound, elapsed, activate, close, discard: () => close(false) };
+  return { active, status, preview, sound, elapsed, activate, close, lost: () => close(true, "lost"), discard: () => close(false) };
 }

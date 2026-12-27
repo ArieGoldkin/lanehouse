@@ -31,4 +31,24 @@ export class DictatedRange {
       this.length = 0;
     }
   }
+
+  commit(input?: HTMLTextAreaElement) {
+    const document = input?.ownerDocument;
+    if (!input || document?.activeElement !== input || !document.execCommand) return;
+    const { value, selectionStart, selectionEnd } = input;
+    const end = this.start + this.length;
+    const limit = input.getAttribute("maxlength");
+    if (limit !== null) input.removeAttribute("maxlength");
+    try {
+      input.setRangeText("", this.start, end, "end");
+      document.execCommand("insertText", false, value.slice(this.start, end));
+    } finally {
+      if (input.value !== value) {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      if (limit !== null) input.setAttribute("maxlength", limit);
+      input.setSelectionRange(selectionStart, selectionEnd);
+    }
+  }
 }

@@ -116,9 +116,11 @@ export async function startServer({
       worktreesRoot: commands?.worktreesRoot ?? join(stateDir, "worktrees"),
       pushEnvironment: commands?.pushEnvironment ?? terminalEnvironment,
     });
+    const speechBuild = new AbortController();
     const hub = new ConnectionHub(store, projection, service, auth.launchId,
       (session) => auth.hasSession(session), browserSessionNow,
-      new Dictation(dictation === true ? buildDictation(stateDir) : dictation?.(), dictation === true));
+      new Dictation(dictation === true ? buildDictation(stateDir, speechBuild.signal) : dictation?.(),
+        dictation === true ? speechBuild.signal : undefined));
     // A closed chat loses its identity: its token file is removed and its calls get 401.
     let sweeping = false;
     let sweepStopped = false;
@@ -130,6 +132,7 @@ export async function startServer({
     identities.sweep();
     identities.rotate();
     const close = closeRuntime = async () => {
+      speechBuild.abort();
       auth.close();
       sweepStopped = true;
       lanes.stop();
@@ -244,7 +247,7 @@ function createHttp(webRoot: string, auth: LaunchAuth, hub: ConnectionHub, comma
     const denied = auth.checkBoundary(request, host, surface);
     if (denied) return denied;
     if (surface === "websocket") {
-      return auth.upgrade(request, url, speech ? (hub.speech?.peers.size ?? 3) < 3 : hub.hasCapacity(), (session) => server.upgrade(request, {
+      return auth.upgrade(request, url, speech ? hub.speech?.hasCapacity() === true : hub.hasCapacity(), (session) => server.upgrade(request, {
         headers: { "sec-websocket-protocol": SUBPROTOCOL },
         data: { launchId: auth.launchId, session, ...(speech && { speech: true }) },
       }), speech);
