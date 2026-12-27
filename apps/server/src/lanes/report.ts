@@ -53,6 +53,8 @@ export function statusWord(line: string | null | undefined): string | undefined 
   return statusToken(line)?.word;
 }
 
+export const workingReport = (line: string | null | undefined) => /^(WORKING|IN_PROGRESS)$/iu.test(statusWord(line) ?? "");
+
 export type LaneState = "closed" | "waiting_on_you" | "working" | "starting" | "reported" | "ended_without_status" | "stopped";
 export type LaneFacts = {
   closed: boolean;

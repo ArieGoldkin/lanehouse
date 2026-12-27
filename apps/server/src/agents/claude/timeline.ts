@@ -912,7 +912,6 @@ export function projectHistory(
       const text = textContent(message.content);
       const origin = wakeOrigin(item);
       if (origin) {
-        if (record(item).isQueuedCommand) continue;
         const key = label(origin.runId);
         const helper = helperResults.get(key ?? item.uuid) ?? savedHelper(text, handbacks);
         if (helper) helperResults.set(key ?? item.uuid, helper);
@@ -921,6 +920,7 @@ export function projectHistory(
           timeline.historySource = source;
           timeline.helperNotice(helperId, helper, historyTurn, at);
         }
+        if (record(item).isQueuedCommand) continue;
         if (wake && !wake.id && !helperId) {
           wake.text = BACKGROUND_WAKE;
           if (lastWake === index) historyTurn = binding.turnId ?? historyTurn;
@@ -991,7 +991,7 @@ export function projectHistory(
 }
 
 function savedHelper(text: string, handbacks: Map<string, string>) {
-  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (completed|finished|failed|stopped)\b([^<]*)/imu.exec(text);
+  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (?:was )?(completed|finished|failed|stopped)(?: by user)?\b([^<]*)/imu.exec(text);
   const name = helperText(summary?.[1]);
   if (!name || !summary) return;
   const id = label(/<task-id>([^<]+)<\/task-id>/u.exec(text)?.[1]);

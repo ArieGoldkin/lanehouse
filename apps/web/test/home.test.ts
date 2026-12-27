@@ -521,6 +521,7 @@ test("helpers move a finished lane to Working while commands preserve unread sta
   const groups = model.arrangeChats([active, idle]).groups;
   expect(groups.working).toContain(active);
   expect(model.lanePhrase(active)).toBe("Working · 2 helpers");
+  expect(model.lanePhrase(active, "Working 35s")).toBe("Working 35s · 2 helpers");
   expect(groups.finished).toContain(idle);
   expect(model.lanePhrase(idle)).toBe("New reply · 1 command running");
   expect(model.activityStatus(active).group).toBe("idle");

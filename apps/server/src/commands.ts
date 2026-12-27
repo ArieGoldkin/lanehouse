@@ -268,7 +268,7 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat">;
 
   chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
     return this.chats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
@@ -711,7 +711,10 @@ export class CommandService {
       if (prior) return prior.fingerprint === signature ? prior.receipt : reject("COMMAND_ID_CONFLICT");
       const now = new Date().toISOString();
       for (const session of this.store.worktreeSessions(worktree.id)) {
-        if (!session.closedAt) this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
+        if (!session.closedAt) {
+          this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id);
+          this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
+        }
       }
       const current = this.store.get("worktree", worktree.id) ?? worktree;
       this.store.put({ entity: "worktree", value: { ...current, state: "removed" } });
@@ -1028,6 +1031,7 @@ export class CommandService {
     }
     if (!session.closedAt) {
       const now = new Date().toISOString();
+      this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id);
       this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
     }
     return { receipt: applied({ sessionId }) };

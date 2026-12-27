@@ -475,7 +475,7 @@ test("an established wake result settles if the provider never sends idle", asyn
   expect(view().turn?.outcome).toBe("completed");
 });
 
-test("three helpers and a command survive the reply, then helpers settle once per run", async () => {
+test("three background helpers and a command survive the reply, then helpers settle once per run", async () => {
   const { nativeId, target, view, query, frames } = await open("approval", 7);
   emit(query, frames.slice(9, 12));
   const first = { task_id: "first", run_id: "run-1", task_type: "local_agent", description: "Check\u202e receipts\nnext line" };
@@ -489,7 +489,7 @@ test("three helpers and a command survive the reply, then helpers settle once pe
   const activity = () => commands.chatActivity();
   const running = { tasks: [{ agentId: target.agentId, helpers: 3, commands: 1,
     names: ["Check receipts", "<Review margins>", "Count sheets", "Build"] }] };
-  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [first, shell] });
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [first, second, third, shell] });
   await drain();
   expect(activity()).toMatchObject(running);
   emit(query, frames.slice(12, 16));
@@ -672,4 +672,50 @@ test("H3 a helper result that only repeats its name is omitted", async () => {
   query.emit({ ...task, type: "system", subtype: "task_notification", status: "stopped", summary: "Paint the trim" });
   await drain();
   expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual(["Paint the trim · Stopped"]);
+});
+
+test("F3 restart restores queued notifications and the provider’s stopped and failed wording", async () => {
+  const recorded = handbacks.find((row) => row.message.content.includes('<summary>Agent "Check the shelf" finished</summary>'))!;
+  const endings = [
+    { word: "finished", status: "completed", result: "Receipt filed.", expected: "Finished · Receipt filed.", isQueuedCommand: true },
+    { word: "was stopped", status: "stopped", result: "", expected: "Stopped" },
+    { word: "was stopped by user", status: "stopped", result: "", expected: "Stopped" },
+    { word: "failed: Shelf moved", status: "failed", result: "", expected: "Failed · Shelf moved" },
+  ];
+  const { frames, query, nativeId, view } = await open("approval", 7);
+  emit(query, frames.slice(9, 15));
+  const messages = saved("approval", nativeId).filter((row) => !("origin" in row));
+  for (const [index, ending] of endings.entries()) {
+    const content = recorded.message.content.replace(" finished</summary>", ` ${ending.word}</summary>`)
+      .replace(/<status>.*<\/status>/u, `<status>${ending.status}</status>`)
+      .replace(/<result>[\s\S]*?<\/result>/u, ending.result ? `<result>${ending.result}</result>` : "");
+    const message = { ...recorded, type: "user" as const, message: { role: "user", content }, uuid: crypto.randomUUID(),
+      session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null, isQueuedCommand: ending.isQueuedCommand,
+      origin: { ...recorded.origin, runId: `fixture-restart-${index}` } };
+    messages.push(message);
+  }
+  fake.save(nativeId, root, messages);
+  await commands.close();
+  store.close();
+  start();
+  await ready(() => view().state === "ready");
+  expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text))
+    .toEqual(endings.map(({ expected }) => `Check the shelf · ${expected}`));
+});
+
+test("F9 an ended turn clears foreground helpers with missing end frames", async () => {
+  const { query, view, frames } = await open("approval", 7);
+  const names = () => commands.chatActivity().tasks?.[0]?.names;
+  for (const [id, background] of [["foreground", false], ["background", true]] as const) {
+    query.emit({ type: "system", subtype: "task_started", task_id: id, run_id: id,
+      task_type: "local_agent", description: id, is_backgrounded: background });
+  }
+  await drain();
+  expect(names()).toEqual(["foreground", "background"]);
+  emit(query, frames.slice(9, 15));
+  await ready(() => view().turn?.outcome === "completed");
+  expect(names()).toEqual(["background"]);
+  query.emit({ type: "system", subtype: "task_progress", task_id: "foreground", run_id: "foreground", description: "Late step" });
+  await drain();
+  expect(names()).toEqual(["background"]);
 });

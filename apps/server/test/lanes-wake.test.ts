@@ -1610,3 +1610,92 @@ test("a slow read of a held reply cannot strand the next turn's DONE report", as
     CommandService.prototype.chatLastReply = lastReply;
   }
 }, 15_000);
+
+async function deferredLane(lead: Chat, word: string, task = helper) {
+  const lane = await startLane(lead);
+  const query = await world.fake.liveQuery(lane.before);
+  frame(query, "task_started", { ...task, is_backgrounded: true });
+  await world.reply(lane.lane, `STATUS: ${word} Review the receipt`, lane.before);
+  const held = await until(() => lanehouse(lead, "lane", "read", lane.id), ({ out }) => out.includes("Review the receipt"));
+  expect(held.out).toContain("state: working");
+  return { ...lane, query };
+}
+
+test("F1 a deferred checkpoint starts its three-minute lead hold when saved", async () => {
+  const lead = await leadChat();
+  const { lane, query } = await deferredLane(lead, "NEEDS_CONTEXT");
+  world.clock.advance(200_000);
+  frame(query, "task_notification", { ...helper, status: "completed" });
+  await until(() => world.wire((peer) => peer.take("chat.activity")), (activity) => !activity.tasks?.some(({ agentId }) => agentId === lane.agentId));
+  world.clock.advance(1_000);
+  await until(lanes, (rows) => rows.some(({ id, state }) => id === lane.agentId && state === "reported"));
+  const mark = () => world.wire(async (peer) => (await peer.take("chat.activity")).leadAsks?.find(({ agentId }) => agentId === lane.agentId));
+  expect(await mark()).toMatchObject({ held: true });
+  world.clock.advance(179_999);
+  expect(await mark()).toMatchObject({ held: true });
+  world.clock.advance(1);
+  expect(await mark()).not.toHaveProperty("held");
+});
+
+test("F4 a lead can send to an ended lane while a command holds its report", async () => {
+  const lead = await leadChat();
+  const shell = { ...helper, task_type: "local_bash", description: "Serve files" };
+  const { id, query } = await deferredLane(lead, "WORKING", shell);
+  expect((await lanehouse(lead, "lane", "send", id, "Open the next receipt")).code).toBe(EXIT.ok);
+  expect(JSON.stringify((await query.nextPrompt())!.message.content)).toContain("Open the next receipt");
+});
+
+test("F5 a lead closing its lane consumes the held report without a wake", async () => {
+  const lead = await leadChat();
+  const { id, lane } = await deferredLane(lead, "WORKING");
+  expect((await lanehouse(lead, "lane", "close", id)).code).toBe(EXIT.ok);
+  const saved = () => {
+    using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
+    return db.query<{ report: string | null; heard: string | null }, [string]>(
+      "SELECT report_turn_id AS report, heard_turn_id AS heard FROM agent_links WHERE agent_id = ?").get(lane.agentId);
+  };
+  const report = await until(async () => saved(), (row) => !!row?.report);
+  expect(report?.heard).toBe(report?.report!);
+  expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
+});
+
+test.each(["no status", "stopped", "failed"])("F6 a follow-up ending %s releases the earlier ask", async (ending) => {
+  const lead = await leadChat();
+  const { lane, query } = await deferredLane(lead, "NEEDS_CONTEXT");
+  const finish = await working(lane, "Check another receipt first");
+  if (ending === "stopped") await stop(lane);
+  else if (ending === "failed") query.result(true);
+  else finish("The receipt is now in view.");
+  await until(() => prompts(lead), (all) => all.some((text) => text.includes("STATUS: NEEDS_CONTEXT Review the receipt")));
+  await world.finishLaneWake(lead, "STATUS: NEEDS_CONTEXT Review the receipt");
+  expect((await prompts(lead)).filter((text) => text.includes("STATUS: NEEDS_CONTEXT Review the receipt"))).toHaveLength(1);
+});
+
+test.each(["original lead", "no lead"])("F7 a close with %s never sends the report to a later lead", async (recipient) => {
+  const lead = await leadChat();
+  const finishLead = await working(lead, "Wait until the folders are checked");
+  const next = await world.openChat("Next lead");
+  await world.say(next, "Ready");
+  const { lane } = await deferredLane(lead, "WORKING");
+  if (recipient === "no lead") await world.setLead(null, lead);
+  await world.closeChat(lane);
+  await world.setLead(next, recipient === "no lead" ? null : lead);
+  await Bun.sleep(200);
+  expect((await prompts(next)).join("\n")).not.toContain("Review the receipt");
+  finishLead();
+  if (recipient === "original lead") await world.finishLaneWake(lead, "STATUS: WORKING Review the receipt");
+});
+
+test.each(["WORKING", "IN_PROGRESS"])("F6 a helper wake without a status drops the earlier %s report", async (word) => {
+  const lead = await leadChat();
+  const { lane, query } = await deferredLane(lead, word);
+  frame(query, "task_notification", { ...helper, status: "completed" });
+  frame(query, "session_state_changed", { state: "running" });
+  query.init();
+  query.final("msg_no_status", { type: "text", text: "The helper has returned." });
+  query.result();
+  frame(query, "session_state_changed", { state: "idle" });
+  await until(lanes, (rows) => rows.some(({ id, state }) => id === lane.agentId && state === "ended_without_status"));
+  world.clock.advance(31_000);
+  expect((await prompts(lead)).join("\n")).not.toContain("Review the receipt");
+});

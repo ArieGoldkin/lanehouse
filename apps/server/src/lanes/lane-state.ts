@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Lane } from "../../../../packages/contracts/src/index.ts";
-import { LINE_UNITS, laneState, reportKind, statusToken, type LaneFacts } from "./report.ts";
+import { LINE_UNITS, laneState, reportKind, statusToken, workingReport, type LaneFacts } from "./report.ts";
 
 // A closed lane stays in the browser feed only while Lanehouse could remove its worktree, newest first.
 export const CLOSED_LANES_CAP = 16;
@@ -139,7 +139,7 @@ export class LaneState {
       CROSS JOIN agents CROSS JOIN sessions
       WHERE agents.id = links.agent_id AND sessions.id = agents.session_id
         AND (sessions.closed_at IS NULL OR CASE WHEN json_valid(links.report_line)
-          THEN json_extract(links.report_line, '$.deliverAfterClose') = 1 END)
+          THEN json_type(links.report_line, '$.deliverAfterClose') = 'text' END)
         AND (${REPORT_LINE_SQL}) IS NOT NULL AND links.report_turn_id IS NOT links.heard_turn_id`).all().map((row) => row.agentId);
   }
 
@@ -173,8 +173,9 @@ export class LaneState {
     { overlap, userStop }: { overlap?: boolean; userStop?: boolean } = {}) {
     const prior = this.link(agentId);
     if (!prior) return;
+    const held = !report?.line && prior.finished?.held && !workingReport(prior.finished.report?.line) && prior.finished;
     const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, ...(userStop && { userStop: turnId }),
-      finished: { turnId, access, report, ...(overlap && report && { overlap: true }) } });
+      finished: held || { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
   }
 
@@ -182,15 +183,22 @@ export class LaneState {
     this.db.run("UPDATE agent_links SET report_line = json_set(report_line, '$.finished.held', 1) WHERE agent_id = ?", [agentId]);
   }
 
+  closeReport(link: LaneLink, recipient?: string) {
+    this.db.run("UPDATE agent_links SET report_line = json_set(report_line, '$.deliverAfterClose', ?) WHERE agent_id = ?", [recipient ?? null, link.agentId]);
+    if (!recipient && link.reportTurnId) this.saveHeard(link.agentId, link.reportTurnId);
+  }
+
   // Runs inside store.write, so the browser feed carries the change.
   saveReport(agentId: string, report: LaneReport, access?: LaneAccess) {
     const link = this.link(agentId);
     const userStop = report.report === "STOPPED" && link?.userStop === report.turnId ? report.turnId : undefined;
-    const deliverAfterClose = link?.finished?.turnId === report.turnId ? link.finished.held : undefined;
+    const deliverAfterClose = report.report === "CHECKPOINT" && link
+      ? link.deliverAfterClose === undefined ? link.finished?.held : link.deliverAfterClose : undefined;
     const line = access || userStop || report.reply || deliverAfterClose
       ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
       WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
+    if (deliverAfterClose === null) this.saveHeard(agentId, report.turnId);
   }
 }
 
@@ -208,13 +216,13 @@ export type LaneLink = {
   reply?: ReportReply;
   reportAccess?: LaneAccess;
   finished?: FinishedTurn;
-  deliverAfterClose?: 1;
+  deliverAfterClose?: string | 1 | null;
 };
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
     const { line, access, finished, userStop, reply, deliverAfterClose } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: 1 };
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null };
     return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose };
   } catch {
     return { ...row, reportLine: null };

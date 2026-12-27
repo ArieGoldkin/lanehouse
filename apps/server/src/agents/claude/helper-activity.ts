@@ -21,6 +21,13 @@ export class HelperActivity {
     for (const task of this.tasks.values()) task.cancelMissing?.();
   }
 
+  finishTurn() {
+    for (const [id, task] of this.active) if (task.kind === "helper" && !task.background) {
+      task.absent = true;
+      this.active.delete(id);
+    }
+  }
+
   get summary() {
     if (!this.active.size) return;
     let helpers = 0;
@@ -95,7 +102,7 @@ export class HelperActivity {
     if (run && prior?.run && run < prior.run) return;
     const same = !run || !prior?.run || run === prior.run;
     const task: Task = same && prior ? prior : { kind: prior?.kind, name: prior?.name, ambient: prior?.ambient };
-    if (listed || !same) {
+    if (listed || !same || background && !task.background) {
       prior?.cancelMissing?.();
       task.cancelMissing = undefined;
       task.absent = false;

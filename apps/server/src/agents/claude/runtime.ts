@@ -1835,6 +1835,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       super.finish(room, outcome, fallback, source, this.ownWake(room, runtime, turn.id));
       this.watchTurn(room, runtime);
     } else {
+      runtime?.helpers.finishTurn();
       super.finish(room, outcome, fallback, source, pending);
       if (runtime && !pending && room.binding.outcome !== "running") {
         runtime.lastBinding = this.store.conversations.get(room.binding.agentId);
@@ -1926,6 +1927,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!wake.notice && !turn.interrupt && (turn.own || !turn.delivered)) {
       delete turn.waking;
       if (turn.own) {
+        runtime.helpers.finishTurn();
         this.store.write(() => this.store.conversations.restoreTurn(wake.previous, turn.id));
         room.binding = wake.previous;
         room.turn = undefined;

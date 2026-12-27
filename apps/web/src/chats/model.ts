@@ -394,7 +394,7 @@ export function laneRowAction(chat: Chat, canClose: boolean): "answer" | "close"
 // One phrase for why a chat, lane or not, is where it is. `working`: the live text of a running turn.
 export function lanePhrase(chat: Chat, working = "Working"): string {
   const { helpers = 0, commands = 0 } = chat.tasks ?? {};
-  if (helpers && chatStatus(chat).group === "working") return `Working · ${helpers} helper${helpers === 1 ? "" : "s"}`;
+  if (helpers && chatStatus(chat).group === "working") return `${working.split(" · ", 1)[0]} · ${helpers} helper${helpers === 1 ? "" : "s"}`;
   const phrase = chatPhrase(chat, working);
   return commands ? `${phrase} · ${commands} command${commands === 1 ? "" : "s"} running` : phrase;
 }

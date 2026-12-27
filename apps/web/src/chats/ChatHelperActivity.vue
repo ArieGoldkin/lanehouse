@@ -10,8 +10,8 @@ const counts = computed(() => [
 </script>
 
 <template>
-  <p class="helper-activity" role="status">
-    <span>{{ counts }}</span><span v-if="tasks.names.length" class="helper-names"> · {{ tasks.names.join(", ") }}</span>
+  <p class="helper-activity">
+    <span role="status">{{ counts }}</span><span v-if="tasks.names.length" class="helper-names"> · {{ tasks.names.join(", ") }}</span>
   </p>
 </template>
 

@@ -17,7 +17,7 @@ import type { AgentReply, AgentVerbs, LeadAnswer, LeadPass, StartArgs } from "./
 import type { SavedQuestion } from "../agents/conversation-state.ts";
 import { chatClock, type ChatClock } from "../agents/claude/port.ts";
 import type { LaneLink, LaneReport } from "./lane-state.ts";
-import { laneState, parseReport, statusWord, type LaneState } from "./report.ts";
+import { laneState, parseReport, workingReport, type LaneState } from "./report.ts";
 
 export const WAIT_DEFAULT_S = 300;
 export const WAIT_MAX_S = 540;
@@ -128,7 +128,7 @@ export class LaneService implements AgentVerbs {
       this.recovering = false;
     }
     for (const { agentId, report, reportTurnId } of this.store.lanes.openLinks()) {
-      if (reportTurnId && isRequestReport(report)) this.trackAsk(agentId, reportTurnId, this.clock.now()).released = true;
+      if (reportTurnId && isRequestReport(report) && !this.asks.has(reportTurnId)) this.trackAsk(agentId, reportTurnId, this.clock.now()).released = true;
     }
     // A report its chat had not heard when Lanehouse stopped, or first read now, is passed on as any other.
     for (const laneId of this.store.lanes.unheard()) this.unheard.add(laneId);
@@ -419,7 +419,7 @@ export class LaneService implements AgentVerbs {
     if (state === "closed") return fail("NOT_FOUND", `lane ${short(lane.link.agentId)} is closed`);
     // Never queued, so a restart cannot drop it. A lane in `starting` has no turn reserved (its first message
     // was refused and the close after it failed too), so it is not busy: this send starts its first turn.
-    if (state === "working" || state === "waiting_on_you") {
+    if (state === "waiting_on_you" || state === "working" && this.store.conversations.get(lane.link.agentId)?.outcome !== "completed") {
       return fail("BUSY", `lane ${short(lane.link.agentId)} is ${state}: run lanehouse lane wait first`);
     }
     const passed = () => passLocked(this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "")) && this.hearing(lane.link.agentId) === agentId;
@@ -646,6 +646,13 @@ export class LaneService implements AgentVerbs {
     }
   }
 
+  closedChat(agentId: string | undefined) {
+    const link = agentId ? this.store.lanes.link(agentId) : undefined;
+    if (link && (link.finished?.held || link.deliverAfterClose === 1)) {
+      this.store.lanes.closeReport(link, this.closing.has(link.agentId) ? undefined : this.hears(link));
+    }
+  }
+
   private async closeLane(agentId: string, lane: Lane, target: { sessionId: string; agentId: string },
     removing: Worktree | undefined): Promise<AgentReply> {
     const id = short(lane.link.agentId);
@@ -799,8 +806,7 @@ export class LaneService implements AgentVerbs {
     const lead = this.hears(lane.link);
     const tasks = this.commands.chatTasks(laneId);
     if (!tasks || (held?.turnId === report.turnId && held.lead !== lead)) return false;
-    const word = statusWord(report.line)?.toUpperCase();
-    const working = word === "WORKING" || word === "IN_PROGRESS";
+    const working = workingReport(report.line);
     const now = this.clock.now();
     const grace = working ? Math.max(Date.parse(session.updatedAt), tasks.lastEnd) + WORKING_REPORT_GRACE_MS : 0;
     const deadline = Math.max(grace, tasks.graceUntil);
@@ -981,9 +987,14 @@ export class LaneService implements AgentVerbs {
       if (!overlap && (now?.turnId !== turnId || (ended === "completed" ? now.outcome !== "completed"
         : now.outcome === "running" || now.outcome === "completed"))) return;
       const access = link.finished?.turnId === turnId ? link.finished.access : undefined;
+      const held = link.finished?.held && link.finished.turnId !== turnId && link.finished.report;
+      if (!report.line && held && !workingReport(held.line)) {
+        report = { ...held, turnId };
+        cause = undefined;
+      }
       this.store.lanes.saveReport(laneId, report, access);
-      if (!this.recovering && this.stillOpen(laneId) && isRequestReport(report.report)) {
-        const observedAt = this.store.get("agent", laneId)?.status.observedAt;
+      if ((!this.recovering || link.finished?.held) && this.stillOpen(laneId) && isRequestReport(report.report)) {
+        const observedAt = !link.finished?.held && this.store.get("agent", laneId)?.status.observedAt;
         this.trackAsk(laneId, turnId, observedAt ? Math.min(Date.parse(observedAt), this.clock.now()) : this.clock.now());
       }
       saved = { access };
@@ -1007,6 +1018,7 @@ export class LaneService implements AgentVerbs {
   // The chat that hears this lane's reports: the agent that started it while that agent controls it, else the
   // project's current lead (a closed parent's lanes are the lead's).
   private hears(link: LaneLink): string | undefined {
+    if (link.deliverAfterClose !== undefined && link.deliverAfterClose !== 1) return link.deliverAfterClose ?? undefined;
     const parent = link.parentAgentId ? this.scope(link.parentAgentId) : undefined;
     if (parent?.ok && parent.scope.projectId === link.projectId) return link.parentAgentId!;
     const lead = this.store.projectLeadSession(link.projectId);
@@ -1177,10 +1189,10 @@ export class LaneService implements AgentVerbs {
     for (const laneId of this.unheard) {
       const link = this.store.lanes.link(laneId);
       const facts = this.store.lanes.facts(laneId);
-      // A closed lane's report, or one heard already, is never sent.
+      // A closed lane's report requires a recipient saved at closure.
       const cut = this.cuts.get(laneId);
       // A report with no STATUS line is passed on only for its known failure or restart cut.
-      if (!link || link.heardTurnId === link.reportTurnId || !facts || (facts.closed && !link.deliverAfterClose)
+      if (!link || link.heardTurnId === link.reportTurnId || !facts || (facts.closed && typeof link.deliverAfterClose !== "string")
         || (link.reportLine === null && cut?.turnId !== link.reportTurnId)) {
         this.unheard.delete(laneId);
         continue;
@@ -1194,7 +1206,10 @@ export class LaneService implements AgentVerbs {
       const target = { sessionId: agent.sessionId, agentId: to };
       const reportTurnId = link.reportTurnId!;
       const sent = this.wakes.get(to)?.get(laneId) ?? 0;
-      const allowed = () => this.store.lanes.link(laneId)?.reportTurnId === reportTurnId && this.hears(link) === to;
+      const allowed = () => {
+        const current = this.store.lanes.link(laneId);
+        return current?.reportTurnId === reportTurnId && this.hears(current) === to;
+      };
       // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
       if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
       const { outcome } = this.store.conversations.get(to) ?? {};
@@ -1231,7 +1246,7 @@ export class LaneService implements AgentVerbs {
           if (still) {
             this.owed.delete(laneId);
             this.unheard.add(laneId);
-            if (this.hears(link) === to) this.tellWaiting(target, laneId, reportTurnId);
+            if (allowed()) this.tellWaiting(target, laneId, reportTurnId);
           }
           return;
         }

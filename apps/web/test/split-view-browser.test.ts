@@ -807,8 +807,10 @@ test("long helper names stay on one line and belong to their own chat after relo
       task_id: String(i), run_id: "run-1", task_type: "local_agent", is_backgrounded: true,
       description: `<Check ${i}> ${"a long description ".repeat(9)}` });
     query.result();
-    const activity = page.getByRole("status").filter({ hasText: "8 helpers running" });
-    await activity.waitFor({ timeout: 2_000 });
+    const announcement = page.getByRole("status").filter({ hasText: "8 helpers running" });
+    await announcement.waitFor({ timeout: 2_000 });
+    expect(await announcement.innerText()).toBe("8 helpers running");
+    const activity = page.locator(".helper-activity");
     await page.setViewportSize({ width: 390, height: 780 });
     const fits = await activity.evaluate((row) => {
       const names = row.lastElementChild!;
