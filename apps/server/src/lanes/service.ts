@@ -17,6 +17,7 @@ import type { AgentReply, AgentVerbs, LeadAnswer, LeadPass, StartArgs } from "./
 import type { SavedQuestion } from "../agents/conversation-state.ts";
 import { chatClock, type ChatClock } from "../agents/claude/port.ts";
 import type { LaneLink, LaneReport } from "./lane-state.ts";
+import { laneApprovalText, USER_ANSWERS_CARD } from "./lane-approvals.ts";
 import { laneState, parseReport, workingReport, type LaneState } from "./report.ts";
 
 export const WAIT_DEFAULT_S = 300;
@@ -48,7 +49,7 @@ type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
 type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" | "claudeLaneCapacity" | "discardLaneWorktree" |
   "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "runningChatMode" |
-  "chatLeadAnswer" | "chatStopping" | "chatTasks">;
+  "chatLeadAnswer" | "chatStopping" | "chatTasks" | "chatLaneApprovals">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
 // Where the `lanehouse` command is, for a Codex lane's notify setting, and what reads and types into Codex lanes.
 // `tasks` is the folder for a Codex lane message too long for its prompt.
@@ -393,15 +394,24 @@ export class LaneService implements AgentVerbs {
     const caller = this.scope(agentId);
     if (!caller.ok) return caller.reply;
     const lines: string[] = [];
-    for (const link of this.links(caller.scope)) {
+    const links = this.links(caller.scope);
+    for (const link of links) await this.reconcile(link.agentId);
+    for (const link of links) {
       const lane = this.lane(link.agentId);
       if (!lane) continue;
-      await this.reconcile(link.agentId);
       const state = this.state(lane);
       if (state === "closed") continue;
-      // Last column: `here` for a lane in the project's own folder, otherwise the folder it runs in.
+      // The folder stays in the fifth column, including when a waiting detail follows it.
       const folder = sameFolder(lane.worktreeRoot, this.store.get("project", link.projectId)?.root) ? "here" : lane.worktreeRoot;
-      lines.push([short(link.agentId), link.role, state, this.report(link.agentId)?.reportLine ?? "", folder].join("\t"));
+      const row = [short(link.agentId), link.role, state, this.report(link.agentId)?.reportLine ?? "", folder];
+      if (state === "waiting_on_you" && this.hearing(link.agentId) === agentId) {
+        this.collectQuestions();
+        const turnId = this.store.lanes.facts(link.agentId)?.turnId;
+        const question = this.savedQuestions.some((ask) => ask.agentId === link.agentId && ask.turnId === turnId);
+        const card = this.cards(agentId, lane).length > 0;
+        if (card || question) row.push(card ? (question ? "permission card and question" : "permission card") : "question");
+      }
+      lines.push(row.join("\t"));
     }
     const now = this.scope(agentId);
     if (!now.ok) return now.reply;
@@ -417,6 +427,7 @@ export class LaneService implements AgentVerbs {
     if (stale) return stale;
     const state = this.state(lane);
     if (state === "closed") return fail("NOT_FOUND", `lane ${short(lane.link.agentId)} is closed`);
+    if (this.cards(agentId, lane).length) return fail("BUSY", USER_ANSWERS_CARD);
     // Never queued, so a restart cannot drop it. A lane in `starting` has no turn reserved (its first message
     // was refused and the close after it failed too), so it is not busy: this send starts its first turn.
     if (state === "waiting_on_you" || state === "working" && this.store.conversations.get(lane.link.agentId)?.outcome !== "completed") {
@@ -453,7 +464,8 @@ export class LaneService implements AgentVerbs {
       generation: view.generation, revision: 0, reply: { kind: "answers", answers: args.answers } }, () => authorized() && !passed());
     if (receipt.status === "applied") return { ok: true, text: "Answered the lane's question." };
     if (receipt.code === "QUESTION_ANSWERED") return fail("FAILED", "This question was already answered.");
-    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", view.requests?.some(({ id }) => id === args.request)
+    if (receipt.code === "STALE_REQUEST") return fail("NOT_FOUND", this.cards(agentId, target.lane).length
+      ? USER_ANSWERS_CARD : view.requests?.some(({ id }) => id === args.request)
       ? "If the question is still open, answer it in the lane's chat." : "This question is no longer pending.");
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
     if (!authorized()) return isCurrent() && this.scope(agentId).ok ? this.wrongHearer(link.agentId) : notLead();
@@ -469,7 +481,8 @@ export class LaneService implements AgentVerbs {
     const report = this.store.lanes.link(laneId);
     const isReport = report?.reportTurnId === args.request && isRequestReport(report.report) && this.state(target.lane) === "reported";
     const ask = this.asks.get(args.request) ?? (isReport ? this.trackAsk(laneId, args.request, this.clock.now()) : undefined);
-    if (!ask || ask.agentId !== laneId || !this.askOpen(ask)) return fail("NOT_FOUND", "This request is no longer pending.");
+    if (!ask || ask.agentId !== laneId || !this.askOpen(ask)) return fail("NOT_FOUND", this.cards(agentId, target.lane).length
+      ? USER_ANSWERS_CARD : "This request is no longer pending.");
     if (ask.pass) return fail("FAILED", "This request was already passed to the user.");
     ask.pass = { reason: args.reason, suggestion: args.suggestion };
     ask.released = true;
@@ -501,7 +514,7 @@ export class LaneService implements AgentVerbs {
       if (stale) return stale;
       const state = this.state(lane);
       const ask = !signal?.aborted && this.waitQuestion(agentId);
-      if (ask) return { ok: true, text: this.questionPrompt(ask, lane.link.agentId, state) };
+      if (ask) return this.waitQuestionReply(ask, agentId, lane, state);
       if (this.closed) return fail("UNAVAILABLE", "Lanehouse is stopping: run lanehouse lane wait again");
       if (signal?.aborted) return fail("TIMEOUT", "the waiting command is gone");
       if (!read && Date.now() < deadline) continue;
@@ -513,7 +526,7 @@ export class LaneService implements AgentVerbs {
         if (commit && !(await Promise.race([commit.then(() => true), changed()]))) {
           if (Date.now() < deadline) continue;
           const ask = !signal?.aborted && this.waitQuestion(agentId);
-          if (ask) return { ok: true, text: this.questionPrompt(ask, lane.link.agentId, state) };
+          if (ask) return this.waitQuestionReply(ask, agentId, lane, state);
           return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is ${state}; Lanehouse is still committing its work`);
         }
         if (!signal?.aborted) {
@@ -521,7 +534,8 @@ export class LaneService implements AgentVerbs {
           if (request?.lead === agentId) this.received(request);
           this.heard(lane.link.agentId, agentId);
         }
-        return { ok: true, text: this.summary(lane, state) };
+        const cards = signal?.aborted ? "" : laneApprovalText(this.cards(agentId, lane));
+        return { ok: true, text: this.summary(lane, this.state(lane)) + cards };
       }
       if (Date.now() >= deadline) return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is still ${state}`);
       await this.changed(Math.min(POLL_MS, deadline - Date.now()));
@@ -571,6 +585,8 @@ export class LaneService implements AgentVerbs {
       lines.push(`Still running: ${counts.join(" and ")} · ${active.names.join(", ")}`);
     }
     if (link.taskFile) lines.push(`task: ${link.taskFile}`);
+    const cards = laneApprovalText(this.cards(agentId, lane));
+    if (cards) lines.push(cards.trimStart());
     this.collectQuestions();
     if (this.hears(link) === agentId) for (const question of this.savedQuestions) {
       if (question.agentId === link.agentId) lines.push(this.questionPrompt({ agentId: link.agentId, id: question.id, question }));
@@ -773,6 +789,12 @@ export class LaneService implements AgentVerbs {
   private state(lane: Lane): LaneState {
     const facts = this.store.lanes.facts(lane.link.agentId);
     return facts ? laneState(facts) : "closed";
+  }
+
+  private cards(caller: string, lane: Lane) {
+    const { agentId } = lane.link;
+    return this.state(lane) === "waiting_on_you" && this.hearing(agentId) === caller
+      ? this.commands.chatLaneApprovals({ agentId, sessionId: lane.sessionId }) : [];
   }
 
   private summary(lane: Lane, state: LaneState) {
@@ -1121,6 +1143,12 @@ export class LaneService implements AgentVerbs {
       (!item.heard || !item.turnId || item.turnId === turn?.turnId && turn?.outcome === "running"));
     if (ask) this.received(ask, turn?.outcome === "running" ? turn.turnId : null);
     return ask;
+  }
+
+  private waitQuestionReply(ask: LeadAsk, caller: string, lane: Lane, state: LaneState): AgentReply {
+    const laneId = lane.link.agentId;
+    const cards = ask.agentId === laneId ? laneApprovalText(this.cards(caller, lane)) : "";
+    return { ok: true, text: this.questionPrompt(ask, laneId, state) + cards };
   }
 
   private deliverQuestions() {
