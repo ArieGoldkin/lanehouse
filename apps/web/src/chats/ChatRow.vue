@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import RequestState from "./RequestState.vue";
 import { computed, inject, type ComputedRef } from "vue";
 import { Eye, SquareTerminal } from "lucide-vue-next";
 import type { ChatActivity, ChatProfile, RequestState as RequestReading } from "@lanehouse/contracts";
@@ -52,17 +51,23 @@ const runsOn = computed(() => {
   return settings.value?.startsWith(name) ? [settings.value] : [name, settings.value].filter((word) => word !== undefined);
 });
 const laneRequests = inject<ComputedRef<ReadonlyMap<string, RequestReading> | undefined>>("laneRequests");
+const answer = computed(() => props.chat.lane && laneRequests?.value?.get(props.chat.lane.id));
+const request = computed(() => answer.value?.state === "read" ? answer.value.request : answer.value?.state === "unavailable" ? answer.value.last?.request : undefined);
+const checks = computed(() => {
+  const result = request.value?.checks;
+  return result?.old || result?.incomplete && !result.failed ? undefined : result;
+});
+const attention = computed(() => checks.value?.failed ? `${checks.value.failed} failed` : checks.value?.running ? "running" : checks.value?.waiting ? "waiting" : "");
+const requestTitle = computed(() => request.value && `#${request.value.number} ${request.value.state}${attention.value ? ` · ${attention.value}` : ""}`);
 const description = computed(() => {
   const { chat } = props;
-  const answer = chat.lane && laneRequests?.value?.get(chat.lane.id);
-  const request = answer?.state === "read" ? answer.request : answer?.state === "unavailable" ? answer.last?.request : undefined;
   return [props.leads !== undefined && "Project lead", chat.lane && `Lane ${chat.lane.role} ${chat.lane.id.slice(0, 8)}`,
-    laneFromText(chat), phrase.value, lanes.value, ...runsOn.value, request && `#${request.number} ${request.state}`,
-    request?.different && "Not the lane's current commit", answer?.state === "unavailable" && "Request status unavailable",
+    laneFromText(chat), phrase.value, lanes.value, ...runsOn.value, requestTitle.value,
+    request.value?.different && "Not the lane's current commit", answer.value?.state === "unavailable" && "Request status unavailable",
     chat.worktree && chat.branch && `worktree ${chat.branch}`, unread.value && "unread reply"].filter(Boolean).join(", ");
 });
 const tooltip = computed(() => [props.chat.title, props.chat.lane?.id.slice(0, 8), phrase.value,
-  runsOn.value.join(" · "), laneFromText(props.chat),
+  runsOn.value.join(" · "), laneFromText(props.chat), requestTitle.value, request.value?.different && "Not the lane's current commit",
   props.chat.worktree && props.chat.branch].filter(Boolean).join("\n"));
 
 function onOpen(event: MouseEvent) {
@@ -83,7 +88,9 @@ function onOpen(event: MouseEvent) {
           <time v-else :datetime="chat.updatedAt">{{ age }}</time></span>
         <span class="row-line"><AgentIcon v-if="marked" class="row-agent" :agent="agent!" /><SquareTerminal v-else class="row-agent"
           :size="13" :stroke-width="1.75" data-agent-icon="Terminal" aria-hidden="true" /><span v-if="phrase" class="row-phrase">{{ phrase }}</span><span v-if="extra" class="row-extra">{{ extra }}</span><code
-          v-if="branch" class="row-extra" data-chat-branch>{{ branch }}</code><RequestState :lane-id="chat.lane?.id" sidebar /></span>
+          v-if="branch" class="row-extra" data-chat-branch>{{ branch }}</code>
+          <span v-if="request" data-lane-request>#{{ request.number }}<span v-if="attention" :style="{ color: checks?.failed ? 'var(--red)' : undefined }"> · {{ attention }}</span>{{ attention ? "" : ` ${request.state}` }}</span>
+          <span v-if="answer?.state === 'unavailable'" role="img" aria-label="Request status unavailable" title="Request status unavailable"> ·</span></span>
       </a>
     </ChatActionMenu>
     <button class="icon-button row-peek" type="button" :aria-label="`Peek at ${chat.title}`" title="Peek" data-peek-trigger
@@ -112,6 +119,7 @@ function onOpen(event: MouseEvent) {
 .row-end { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--chats-text-small); }
 time { font-variant-numeric: tabular-nums; }
 .row-line { grid-column: 2 / 4; display: flex; align-items: center; gap: 0.35em; min-height: 1.35em; color: var(--muted); font-size: var(--chats-text-small); }
+.row-line:has([data-lane-request]) { flex-wrap: wrap; row-gap: 0; white-space: normal; overflow-wrap: anywhere; }
 .row-agent { flex: none; margin-inline-end: 2px; }
 .row-phrase { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .row-extra { flex: 0 99 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: inherit; }

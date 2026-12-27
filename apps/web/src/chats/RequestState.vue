@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { computed, inject, type ComputedRef } from "vue";
 import type { RequestState } from "@lanehouse/contracts";
+import RequestChecks from "./RequestChecks.vue";
 
-const props = defineProps<{ laneId?: string; sidebar?: boolean; panel?: boolean }>();
+const props = defineProps<{ laneId?: string; panel?: boolean }>();
 const answers = inject<ComputedRef<ReadonlyMap<string, RequestState> | undefined>>("laneRequests");
 const answer = computed(() => props.laneId ? answers?.value?.get(props.laneId) : undefined);
 const failed = computed(() => answer.value?.state === "unavailable" ? answer.value : undefined);
 const request = computed(() => answer.value?.state === "read" ? answer.value.request : failed.value?.last?.request);
+const checks = computed(() => request.value?.checks);
+const showChecks = computed(() => checks.value && (props.panel || !checks.value.incomplete || !!checks.value.failed));
+const hideMerge = computed(() => request.value?.merge === "Checks have not passed" ? checks.value?.failed :
+  request.value?.merge === "Waiting for checks" && (props.panel || !checks.value?.incomplete) && (checks.value?.running || checks.value?.waiting));
 const different = "Not the lane's current commit";
 const time = (value: string) => {
   const date = new Date(value);
@@ -31,18 +36,16 @@ const detail = computed(() => {
 </script>
 
 <template>
-  <span v-if="request || failed" class="request-state" :class="{ compact: sidebar }" data-lane-request>
+  <component :is="panel ? 'div' : 'span'" v-if="request || failed" class="request-state" data-lane-request>
     <template v-if="request">
-      <span v-if="sidebar" :title="request.different ? different : undefined">#{{ request.number }} {{ request.state }}</span>
-      <template v-else>
-        <a :href="request.url" target="_blank" rel="noopener noreferrer">#{{ request.number }} <span class="request-word">{{ request.state }}</span></a>
-        <span v-if="request.merge" class="request-word">{{ request.merge }}</span>
-        <span v-if="request.different" class="request-word">{{ different }}</span>
-      </template>
+      <a :href="request.url" target="_blank" rel="noopener noreferrer">#{{ request.number }} <span class="request-word">{{ request.state }}</span></a>
+      <span v-if="request.merge && !hideMerge" class="request-word">{{ request.merge }}</span>
+      <span v-if="request.different && (!checks?.old || !showChecks)" class="request-word">{{ different }}</span>
+      <RequestChecks v-if="checks && showChecks" :checks="checks" :different="request.different" :panel="panel" />
     </template>
     <span v-if="failed && panel" class="request-error">{{ detail }}</span>
     <span v-else-if="failed" role="img" aria-label="Request status unavailable" title="Request status unavailable"> ·</span>
-  </span>
+  </component>
 </template>
 
 <style scoped>
@@ -50,6 +53,5 @@ const detail = computed(() => {
 .request-state a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .request-word::before { content: " · "; }
 .request-error { display: block; }
-.compact { flex: none; }
 @media (max-width: 900px) { a .request-word::before { content: ""; } }
 </style>
