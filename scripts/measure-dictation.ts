@@ -21,6 +21,7 @@ try {
   const rounds = [];
   for (const [i, url] of links.entries()) {
     const page = await browser.newPage();
+    if (input === "--live") await page.context().grantPermissions(["microphone"], { origin: new URL(url).origin });
     const version = i === 0 ? "Before" : "After";
     await page.goto(url).catch(() => { throw new Error(version + " launch could not be opened"); });
     console.log(version + " · Open a chat with an empty draft. When ready, click Dictate, then the microphone again to finish.");
