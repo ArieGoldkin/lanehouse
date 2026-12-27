@@ -28,6 +28,7 @@ import { ClaudeCompatibility, type CompatibilityStart, type UnknownApprovalName 
 import { windowKey } from "./compact-settings.ts";
 import { isUserPrompt, RoleNotices } from "../../roles/notices.ts";
 import { LANEHOUSE_CONTRACT } from "../../roles/texts.ts";
+import { BACKGROUND_WAKE_GRACE_MS, HelperActivity } from "./helper-activity.ts";
 import { BACKGROUND_WAKE, MONITOR_WAKE, backgroundTaskNotice, displayMessages, hasSavedEcho, QUESTION_TOOL, questionItems, isPeekFinal, isInterruptPlaceholder, label, locateHistory, MissingHistoryError, projectHistory, providerTimestamp, readHistory, readPeekHistory, readStepResult, record, textContent, Timeline } from "./timeline.ts";
 
 // Keep a few quiet children for quick reuse. At roughly 200 MB per child, twelve
@@ -41,7 +42,6 @@ const MAX_ASKS = 4;
 const IDLE_MS = 300_000;
 // Give background jobs time to report back without holding a warm slot indefinitely.
 const BACKGROUND_IDLE_MS = 60 * 60_000;
-const BACKGROUND_WAKE_GRACE_MS = 1_000;
 // Compaction point as a share of the model's context window; Claude Code refuses windows under 100,000.
 const COMPACT_SHARE = 0.8;
 const MIN_COMPACT_WINDOW = 100_000;
@@ -133,6 +133,7 @@ type Runtime = {
   answeredModel?: string;
   // Background tasks of this CLI: the latest background_tasks_changed level, and backgrounded tasks not yet
   // settled by their task_notification or a final task_updated (an empty level can come before it).
+  helpers: HelperActivity;
   backgroundLevel: Set<string>;
   backgroundOpen: Map<string, string | undefined>;
   settledTasks?: Map<string, string | undefined>;
@@ -1374,7 +1375,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const effort = sent === "default" ? undefined : sent;
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
-      backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
+      helpers: new HelperActivity(this.clock, this.capacityFreed), backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
       model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
@@ -1451,7 +1452,22 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           this.stopBinding(room, runtime, "conversation_reset", cwd);
           return;
         }
-        if (frame.session_id === room.binding.nativeId) trackActivity(runtime, frame, this.clock.monotonicNow());
+        if (frame.session_id === room.binding.nativeId) {
+          trackActivity(runtime, frame, this.clock.monotonicNow());
+          if (frame.type === "system" && typeof frame.subtype === "string" &&
+              (frame.subtype.startsWith("task_") || frame.subtype === "background_tasks_changed")) {
+            const prior = runtime.helpers.summary;
+            const lastHelperEnd = runtime.helpers.lastHelperEnd;
+            for (const result of runtime.helpers.update(frame, this.clock.now()) ?? []) {
+              if (!result) continue;
+              if (room.timeline.helperNotice(result.id, result.text, room.turn?.id)) room.revision++;
+              room.timeline.wakeAlias(result.runId, result.id);
+            }
+            const active = runtime.helpers.summary;
+            if (active?.helpers !== prior?.helpers || active?.commands !== prior?.commands ||
+                runtime.helpers.lastHelperEnd !== lastHelperEnd) this.capacityFreed?.();
+          }
+        }
         if (frame.type === "system" && frame.subtype === "commands_changed") {
           if (frame.session_id === room.binding.nativeId) {
             const update = providerCatalog(frame.commands, "live");
@@ -1857,6 +1873,21 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.observe(room, "working");
   }
 
+  liveTasks(agentId: string) {
+    const runtime = this.rooms.get(agentId)?.runtime;
+    return runtime && !runtime.closing ? {
+      active: runtime.helpers.summary, lastEnd: runtime.helpers.lastEnd,
+      graceUntil: runtime.helpers.lastHelperEnd ? runtime.helpers.lastHelperEnd + BACKGROUND_WAKE_GRACE_MS : 0,
+    } : undefined;
+  }
+
+  taskActivity() {
+    return [...this.rooms.keys()].flatMap((agentId) => {
+      const active = this.liveTasks(agentId)?.active;
+      return active ? [{ agentId, ...active }] : [];
+    });
+  }
+
   private showWake(room: Room, runtime: Runtime, turn: Turn, frame: Record<string, unknown>) {
     const wake = runtime.wake!;
     const message = record(frame.message);
@@ -1867,11 +1898,13 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return type === "tool_use" || type === "text" && typeof text === "string" && text.trim();
     }) || record(event.content_block).type === "tool_use" || record(event.delta).type === "text_delta";
     if (!wake.notice && visible && !isInterruptPlaceholder(frame.message, !!turn.interrupt)) {
-      wake.notice = crypto.randomUUID();
-      room.timeline.wakeNotice(wake.notice, wake.text, turn.id);
-      for (const key of runtime.wakeTasks?.keys() ?? []) room.timeline.wakeAlias(key, wake.notice);
+      const keys = [...runtime.wakeTasks?.keys() ?? []];
+      const results = keys.map((key) => room.timeline.wakeAlias(key));
+      wake.notice = keys.length && results.every(Boolean) ? results[0]! : crypto.randomUUID();
+      if (!results.includes(wake.notice)) room.timeline.wakeNotice(wake.notice, wake.text, turn.id);
+      for (const key of keys) if (!room.timeline.wakeAlias(key)) room.timeline.wakeAlias(key, wake.notice);
     }
-    if (wake.key && wake.notice) room.timeline.wakeAlias(wake.key, wake.notice);
+    if (wake.key && wake.notice && !room.timeline.wakeAlias(wake.key)) room.timeline.wakeAlias(wake.key, wake.notice);
   }
 
   private wakeResult(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
@@ -1957,6 +1990,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     if (frame.type === "user") {
       const content = record(frame.message).content;
+      runtime.helpers.finishForeground(content, frame, this.clock.now());
       room.timeline.results(content, frame);
       this.notePlanResults(turn, content);
       const text = frame.uuid === turn.commandId && !turn.own && !frame.isSynthetic && record(frame.origin).kind !== "task-notification"
@@ -2400,6 +2434,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected release(room: Room, runtime: Runtime, preserveGeneration = false, unconfirmed = EXIT_UNCONFIRMED) {
     if (runtime.closing) return runtime.closing;
     runtime.timeout?.();
+    runtime.helpers.close();
     runtime.cancelModelDiscovery?.();
     runtime.startup.exited.resolve(false);
     runtime.input.close();

@@ -423,7 +423,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
         :view="chatView" :rejected-view="rejectedView" :agent-turn-id="agent.activeTurnId"
-        :runtime="runtime" :draft="draft" :activity="activity" :lead-passes="chat.leadPasses" :live="live" :read-only="!showChatBody"
+        :runtime="runtime" :draft="draft" :activity="activity" :tasks="chat.tasks" :lead-passes="chat.leadPasses" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"

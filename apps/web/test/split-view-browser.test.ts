@@ -794,3 +794,37 @@ if (process.env.LANEHOUSE_SPLIT_TIMING === "1") {
     });
   }, 90_000);
 }
+
+test("long helper names stay on one line and belong to their own chat after reload", async () => {
+  await withSplitBrowser(async (page, fake, dir) => {
+    await createChat(page, dir, "Receipt work");
+    const textbox = page.getByRole("textbox", { name: "Message", exact: true });
+    await textbox.fill("Start the checks");
+    await textbox.press("Enter");
+    const query = await fake.liveQuery(0);
+    await beginReply(query, "first", "Checks started.");
+    for (let i = 0; i < 8; i++) query.emit({ type: "system", subtype: "task_started",
+      task_id: String(i), run_id: "run-1", task_type: "local_agent", is_backgrounded: true,
+      description: `<Check ${i}> ${"a long description ".repeat(9)}` });
+    query.result();
+    const activity = page.getByRole("status").filter({ hasText: "8 helpers running" });
+    await activity.waitFor({ timeout: 2_000 });
+    await page.setViewportSize({ width: 390, height: 780 });
+    const fits = await activity.evaluate((row) => {
+      const names = row.lastElementChild!;
+      return row.getBoundingClientRect().right <= innerWidth &&
+        getComputedStyle(names).whiteSpace === "nowrap" && names.scrollWidth > names.clientWidth &&
+        names.textContent?.includes("<Check 0>");
+    });
+    expect(fits).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await createChat(page, dir, "Other conversation");
+    await openBeside(page, "Receipt work");
+    const split = page.getByRole("group", { name: "Two chats side by side" });
+    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
+    expect(await split.locator('[data-chat-pane="0"]').getByText("8 helpers running", { exact: true }).count()).toBe(0);
+    await page.reload();
+    await waitForLive(page);
+    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
+  });
+}, 25_000);

@@ -473,3 +473,116 @@ test("an established wake result settles if the provider never sends idle", asyn
   clock.advance(600_000);
   expect(view().turn?.outcome).toBe("completed");
 });
+
+test("three helpers and a command survive the reply, then helpers settle once per run", async () => {
+  const { nativeId, target, view, query, frames } = await open("approval", 7);
+  emit(query, frames.slice(9, 12));
+  const first = { task_id: "first", run_id: "run-1", task_type: "local_agent", description: "Check\u202e receipts\nnext line" };
+  const second = { ...first, task_id: "second", run_id: "run-2", description: "<Review margins>" };
+  const third = { ...first, task_id: "third", run_id: "run-3", description: "Count sheets" };
+  const shell = { task_id: "shell", task_type: "local_bash", description: "Build" };
+  for (const task of [first, second, third, { ...third, task_id: "ambient", ambient: true },
+      { ...shell, task_id: "watch", task_type: "local_monitor" }]) {
+    query.emit({ type: "system", subtype: "task_started", ...task, is_backgrounded: false });
+  }
+  const activity = () => commands.chatActivity();
+  const running = { tasks: [{ agentId: target.agentId, helpers: 3, commands: 1,
+    names: ["Check receipts", "<Review margins>", "Count sheets", "Build"] }] };
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [first, shell] });
+  await drain();
+  expect(activity()).toMatchObject(running);
+  emit(query, frames.slice(12, 16));
+  await drain();
+  expect(view().turn?.outcome).toBe("completed");
+  expect(activity()).toMatchObject(running);
+
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+  await drain();
+  expect(activity()).toMatchObject(running);
+  for (const [task, status] of [[first, "completed"], [second, "failed"], [third, "stopped"]] as const) {
+    const frame = { type: "system", subtype: "task_notification", ...task, status, summary: "Reviewed the workbook" };
+    query.emit(frame);
+    query.emit(frame);
+    query.emit({ type: "system", subtype: "task_started", ...task, is_backgrounded: true });
+  }
+  query.emit({ type: "system", subtype: "task_notification", ...shell, status: "completed" });
+  await drain();
+  expect(activity()).not.toHaveProperty("tasks");
+  const notices = () => view().entries.filter(({ role }) => role === "notice").map(({ text }) => text);
+  expect(notices()).toEqual([
+    "Check receipts · Finished · Reviewed the workbook", "<Review margins> · Failed · Reviewed the workbook",
+    "Count sheets · Stopped · Reviewed the workbook",
+  ]);
+  const reload = commands.chatView({ ...target, watchId: crypto.randomUUID() })!;
+  expect(reload.entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual(notices());
+
+  const messages = saved("approval", nativeId).filter((row) => !("origin" in row));
+  for (const [task, status] of [[first, "completed"], [second, "failed"], [third, "stopped"]] as const) {
+    const name = task === first ? "Check receipts" : task.description;
+    messages.push({ type: "user", uuid: crypto.randomUUID(), session_id: nativeId,
+      message: { role: "user", content: `<task-notification>\n<summary>Agent "${name}" ${status}</summary>\n</task-notification>` },
+      origin: { kind: "task-notification", producer: "session-task", runId: task.run_id }, parent_tool_use_id: null, parent_agent_id: null } as SessionMessage);
+  }
+  fake.save(nativeId, root, messages);
+  await commands.close();
+  store.close();
+  start();
+  await ready(() => notices().length === 3);
+  expect(notices()).toEqual(["Check receipts · Finished", "<Review margins> · Failed", "Count sheets · Stopped"]);
+  expect(activity()).not.toHaveProperty("tasks");
+});
+
+test("the foreground Agent tool result closes its activity and can be restored without a notification", async () => {
+  const { nativeId, view, query, frames } = await open("approval", 7);
+  const tool_use_id = "toolu_foreground";
+  const task = { task_id: "foreground", run_id: "foreground-1", task_type: "local_agent", tool_use_id,
+    description: "Check sums", is_backgrounded: false };
+  const tool = { type: "tool_use", id: tool_use_id, name: "Agent", input: { description: task.description } };
+  const result = { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id, content: "Sums agree" }] },
+    tool_use_result: { status: "completed", content: [{ type: "text", text: "Sums agree" }] } };
+  query.final("msg_agent", tool);
+  query.emit({ type: "system", subtype: "task_started", ...task });
+  await drain();
+  expect(commands.chatActivity()).toHaveProperty("tasks");
+  query.emit(result);
+  query.emit({ type: "system", subtype: "task_notification", ...task, status: "completed" });
+  await drain();
+  expect(commands.chatActivity()).not.toHaveProperty("tasks");
+  const notices = () => view().entries.filter(({ role }) => role === "notice").map(({ text }) => text);
+  expect(notices()).toEqual(["Check sums · Finished · Sums agree"]);
+
+  const messages = saved("approval", nativeId).slice(0, 1);
+  const withIds = (row: object) => ({ ...row, uuid: crypto.randomUUID(), session_id: nativeId,
+    parent_tool_use_id: null, parent_agent_id: null } as SessionMessage);
+  messages.push(withIds({ type: "assistant", message: { id: "msg_agent", role: "assistant", content: [tool] } }), withIds(result));
+  fake.save(nativeId, root, messages);
+  emit(query, frames.slice(12, 15));
+  await drain();
+  await commands.close();
+  store.close();
+  start();
+  await ready(() => notices().length === 1);
+  expect(notices()).toEqual(["Check sums · Finished · Sums agree"]);
+});
+
+test("a missing terminal edge clears after wake grace, and a terminal frame can arrive before its label", async () => {
+  const { query, view } = await open("approval", 7);
+  const task = { task_id: "helper", run_id: "late-1", task_type: "local_agent", description: "Check sums" };
+  const level = (tasks: object[]) => query.emit({ type: "system", subtype: "background_tasks_changed", tasks });
+  level([task]);
+  await drain();
+  expect(commands.chatActivity()).toHaveProperty("tasks");
+  level([]);
+  await drain();
+  expect(commands.chatActivity()).toHaveProperty("tasks");
+  clock.advance(1_000);
+  expect(commands.chatActivity()).not.toHaveProperty("tasks");
+  query.emit({ type: "system", subtype: "task_notification", task_id: task.task_id, run_id: "late-2",
+    status: "failed", summary: "Found an error" });
+  level([{ ...task, run_id: "late-2" }]);
+  await drain();
+  expect(commands.chatActivity()).not.toHaveProperty("tasks");
+  expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([
+    "Check sums · Failed · Found an error",
+  ]);
+});

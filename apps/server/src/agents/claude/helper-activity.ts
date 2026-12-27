@@ -1,0 +1,127 @@
+import { helperResult, helperText, label, record, textContent } from "./timeline.ts";
+import type { ChatClock } from "./port.ts";
+
+export const BACKGROUND_WAKE_GRACE_MS = 1_000;
+
+type Task = {
+  run?: string; kind?: "helper" | "command"; name?: string; ambient?: boolean; background?: boolean; ended?: string; summary?: string; notified?: true; tool?: string;
+  cancelMissing?: () => void; absent?: boolean;
+};
+
+export class HelperActivity {
+  private readonly tasks = new Map<string, Task>();
+  private readonly active = new Map<string, Task>();
+  lastEnd = 0;
+  lastHelperEnd = 0;
+
+  constructor(private readonly clock: ChatClock, private readonly changed?: () => void) {}
+
+  close() {
+    for (const task of this.tasks.values()) task.cancelMissing?.();
+  }
+
+  get summary() {
+    if (!this.active.size) return;
+    let helpers = 0;
+    const names: string[] = [];
+    for (const task of this.active.values()) {
+      if (task.kind === "helper") helpers++;
+      if (names.length < 4) names.push(task.name ?? (task.kind === "helper" ? "Helper" : "Command"));
+    }
+    return { helpers, commands: this.active.size - helpers, names };
+  }
+
+  update(frame: Record<string, unknown>, now: number) {
+    switch (frame.subtype) {
+      case "background_tasks_changed":
+        if (Array.isArray(frame.tasks)) return this.level(frame.tasks, now);
+        break;
+      case "task_started":
+      case "task_progress":
+      case "task_notification":
+      case "task_updated":
+        return [this.record(frame, frame.is_backgrounded === true || record(frame.patch).is_backgrounded === true, now)];
+    }
+  }
+
+  private level(values: unknown[], now: number) {
+    const tasks = values.map(record);
+    const present = new Set(tasks.map(({ task_id }) => label(task_id)));
+    const results = tasks.map((task) => this.record(task, true, now, true));
+    for (const [id, task] of this.active) {
+      if (present.has(id) || !task.background || task.cancelMissing) continue;
+      task.cancelMissing = this.clock.after(BACKGROUND_WAKE_GRACE_MS, () => {
+        task.cancelMissing = undefined;
+        task.absent = true;
+        if (this.active.get(id) === task) {
+          this.remove(id, task, now);
+          this.changed?.();
+        }
+      });
+    }
+    return results;
+  }
+
+  private remove(id: string, task: Task, now: number) {
+    if (!this.active.delete(id)) return;
+    this.lastEnd = now;
+    if (task.kind === "helper") this.lastHelperEnd = now;
+  }
+
+  finishForeground(content: unknown, frame: Record<string, unknown>, now: number) {
+    const detail = record(frame.tool_use_result);
+    if (!Array.isArray(content) || detail.status !== "completed") return;
+    for (const block of content.map(record)) {
+      if (block.type !== "tool_result") continue;
+      const match = [...this.tasks].find(([, task]) => task.kind === "helper" && !task.background && task.tool &&
+        task.tool === block.tool_use_id);
+      if (!match) continue;
+      this.record({ task_id: match[0], patch: { status: "completed" }, summary: textContent(detail.content) }, false, now);
+    }
+  }
+
+  private record(frame: Record<string, unknown>, background: boolean, now: number, listed = false) {
+    const id = label(frame.task_id);
+    if (!id) return;
+    const prior = this.tasks.get(id);
+    const run = label(frame.run_id);
+    if (run && prior?.run && run < prior.run) return;
+    const same = !run || !prior?.run || run === prior.run;
+    const task: Task = same && prior ? prior : { kind: prior?.kind, name: prior?.name, ambient: prior?.ambient };
+    if (listed || !same) {
+      prior?.cancelMissing?.();
+      task.cancelMissing = undefined;
+      task.absent = false;
+    }
+    task.run = run ?? task.run;
+    task.tool = label(frame.tool_use_id) ?? task.tool;
+    const patch = record(frame.patch);
+    const kind = frame.task_type;
+    if (kind === "local_agent" || (!kind && frame.subagent_type)) task.kind = "helper";
+    if (kind === "local_bash") task.kind = "command";
+    task.background ||= background;
+    if (typeof frame.ambient === "boolean") task.ambient = frame.ambient;
+    if (kind === "local_monitor" || frame.subagent_type === "main-session" || frame.skip_transcript === true) task.ambient = true;
+    task.name = helperText(patch.description ?? frame.description) ?? task.name;
+    const status = frame.subtype === "task_notification" ? frame.status : patch.status;
+    const ended = status === "completed" || status === "failed" || status === "stopped" || status === "killed" ? status : undefined;
+    task.ended ??= ended;
+    this.tasks.set(id, task);
+    if ((task.kind === "helper" || task.kind === "command" && task.background) && !task.ambient && !task.ended && !task.absent) {
+      this.active.set(id, task);
+    } else this.remove(id, task, now);
+    if (task.ended) {
+      task.cancelMissing?.();
+      task.cancelMissing = undefined;
+      task.summary = helperText(frame.summary) ?? task.summary;
+    }
+    if (task.ended && task.kind === "helper" && !task.ambient) {
+      if (!task.notified && frame.subtype === "task_notification") {
+        task.notified = true;
+        this.lastHelperEnd = now;
+      }
+      return { id: `helper:${!task.background && task.tool || task.run || id}`, runId: task.run ?? id,
+        text: helperResult(task.name ?? "Helper", task.ended, task.summary) };
+    }
+  }
+}

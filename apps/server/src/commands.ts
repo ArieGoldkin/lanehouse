@@ -364,14 +364,19 @@ export class CommandService {
     return this.chats(target.agentId)?.peek(target);
   }
 
+  chatTasks(agentId: string) {
+    return this.conversations?.liveTasks(agentId);
+  }
+
   chatActivity(): ChatActivityFrame {
+    const tasks = this.conversations?.taskActivity() ?? [];
     const commits = this.laneCards?.lastCommits() ?? [];
     const dirty = [...this.laneCards?.dirtyAtDone ?? []];
     const leadAsks = this.laneCards?.leadActivity() ?? [];
     const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
     return {
       type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
-      ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
+      ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
     };
   }

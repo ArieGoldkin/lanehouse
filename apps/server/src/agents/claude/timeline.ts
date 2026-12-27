@@ -366,6 +366,13 @@ export class Timeline {
     this.put({ id, role: "notice", text, turnId, at, streaming: false });
   }
 
+  helperNotice(id: string, text: string, turnId?: string, at?: string) {
+    const prior = this.entries.get(id);
+    if (prior?.text === text) return false;
+    this.wakeNotice(id, text, prior?.turnId ?? turnId, prior?.at ?? at);
+    return true;
+  }
+
   compact(nativeId: unknown, compaction: ChatCompaction, turnId?: string, at = this.timestamp(), olderReadable = false) {
     if (typeof nativeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(nativeId)) return;
     const id = "compact:" + nativeId;
@@ -488,7 +495,13 @@ export class Timeline {
       const hook = failed ? hookMessage(output, prior.tool.name)
         ?? (meta.refused_by === "hook" ? "The hook blocked this step." : undefined) : undefined;
       const spill = hook === undefined ? spilledOutput(output, detail) : undefined;
-      const legacy = isAgentTool(prior.tool.name) || !!prior.question;
+      const agent = isAgentTool(prior.tool.name);
+      if (agent && detail.status === "completed") {
+        const name = helperText(prior.tool.inputSummary) ?? "Helper";
+        this.helperNotice(`helper:${block.tool_use_id}`, helperResult(name, failed ? "failed" : "completed",
+          helperText(textContent(detail.content))), prior.turnId, providerTimestamp(frame.timestamp));
+      }
+      const legacy = agent || !!prior.question;
       const notice = !legacy && failed && isToolNotice(output);
       const partial = !legacy && !notice && (!!spill || outputTruncated(hook ?? output));
       const answers = new Map(Object.entries(prior.question && !failed ? record(detail.answers) : {}).slice(0, 4).flatMap(([question, answer]) =>
@@ -888,20 +901,27 @@ export function projectHistory(
       timeline.historySource = source;
       timeline.compact(item.uuid, item.compaction, historyTurn, at, item.olderReadable);
     } else if (item.type === "user") {
+      timeline.historySource = source;
       timeline.results(message.content, record(item));
       const text = textContent(message.content);
       const origin = wakeOrigin(item);
       if (origin) {
         if (record(item).isQueuedCommand) continue;
-        if (wake && !wake.id) {
+        const key = label(origin.runId);
+        const helper = savedHelper(text);
+        const helperId = helper && (key ? `helper:${key}` : item.uuid);
+        if (helper && helperId) {
+          timeline.historySource = source;
+          timeline.helperNotice(helperId, helper, historyTurn, at);
+        }
+        if (wake && !wake.id && !helperId) {
           wake.text = BACKGROUND_WAKE;
           if (lastWake === index) historyTurn = binding.turnId ?? historyTurn;
           continue;
         }
         endTurn();
-        const key = label(origin.runId);
         const summary = /^<summary>Background command "([^"\r\n]+)" (completed|failed|stopped)\b/mu.exec(text);
-        wake = { source, at, key, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
+        wake = { source, at, key, id: helperId, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
           : key ? BACKGROUND_WAKE : MONITOR_WAKE };
         historyTurn = (index === lastWake ? binding.turnId : undefined) ?? item.uuid;
         matchedCurrent ||= historyTurn === binding.turnId;
@@ -963,6 +983,12 @@ export function projectHistory(
   return timeline;
 }
 
+function savedHelper(text: string) {
+  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (completed|failed|stopped)\b([^<]*)/imu.exec(text);
+  const name = helperText(summary?.[1]);
+  if (name && summary) return helperResult(name, summary[2]!.toLowerCase(), helperText(summary[3]?.replace(/^\s*[:–—-]\s*/u, "")));
+}
+
 function wakeOrigin(item: SessionMessage) {
   const origin = record(record(item).origin);
   return item.type === "user" && origin.kind === "task-notification" ? origin : undefined;
@@ -978,6 +1004,16 @@ export function questionItems(input: unknown): ChatEntryQuestion["items"] {
     const header = label(item.header, 64);
     return text.trim() ? [{ ...(header && { header }), text }] : [];
   });
+}
+
+export function helperText(value: unknown) {
+  return typeof value === "string" ? label(value.split(/[\r\n\p{Zl}\p{Zp}]/u, 1)[0]!
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "")) : undefined;
+}
+
+export function helperResult(name: string, status: string, summary?: string) {
+  const outcome = status === "failed" ? "Failed" : status === "killed" || status === "stopped" ? "Stopped" : "Finished";
+  return `${name} · ${outcome}${summary ? ` · ${summary}` : ""}`;
 }
 
 export function label(value: unknown, max = 128) {

@@ -504,3 +504,27 @@ test("a report that asks something of you is said before the paused queue", () =
   const { chats } = model.projectChats([...base, ...blocked.rows], { paused: [blocked.agentId] });
   expect(model.lanePhrase(chats.get(blocked.id)!)).toBe("BLOCKED no test key");
 });
+
+test("helpers move a finished lane to Working while commands preserve unread state", () => {
+  const helping = lane("Checking receipts", "reported", report("DONE", "DONE"));
+  const serving = chat("Local server", "ready", { seen: false });
+  const noReport = lane("No report yet", "ended_without_status");
+  const blocked = lane("Blocked with helpers", "reported", report("BLOCKED", "BLOCKED"));
+  const question = lane("Question with helpers", "waiting_on_you", {}, "waiting_question");
+  const roster = model.projectChats([...base, ...helping.rows, ...serving.rows, ...noReport.rows, ...blocked.rows, ...question.rows], { tasks: [
+    { agentId: helping.agentId, helpers: 2, commands: 0, names: ["First", "Second"] },
+    { agentId: serving.agentId, helpers: 0, commands: 1, names: ["Serve"] },
+    ...[noReport, blocked, question].map(({ agentId }) => ({ agentId, helpers: 1, commands: 0, names: ["Review"] })),
+  ] });
+  const active = roster.chats.get(helping.id)!;
+  const idle = roster.chats.get(serving.id)!;
+  const groups = model.arrangeChats([active, idle]).groups;
+  expect(groups.working).toContain(active);
+  expect(model.lanePhrase(active)).toBe("Working · 2 helpers");
+  expect(groups.finished).toContain(idle);
+  expect(model.lanePhrase(idle)).toBe("New reply · 1 command running");
+  expect(model.activityStatus(active).group).toBe("idle");
+  expect(model.chatStatus(roster.chats.get(noReport.id)!).group).toBe("working");
+  expect(model.chatStatus(roster.chats.get(blocked.id)!).group).toBe("needs");
+  expect(model.chatStatus(roster.chats.get(question.id)!).group).toBe("needs");
+});
