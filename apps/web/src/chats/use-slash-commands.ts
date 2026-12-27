@@ -1,4 +1,4 @@
-import { computed, nextTick, ref, watch, type Ref } from "vue";
+import { computed, nextTick, ref, useId, watch, type Ref } from "vue";
 import { slashCommandTreatment, type ChatCommandRow } from "@lanehouse/contracts";
 import type { CommandCatalogState } from "../runtime.ts";
 import { MAX_DRAFT, type Draft } from "./conversation.ts";
@@ -9,7 +9,7 @@ const HELP_COMMAND: ChatCommandRow = { name: "help", description: "Show command 
 const CLEAR_COMMAND = { name: "clear", aliases: ["reset", "new"], description: "Start a fresh session with the next message" };
 
 export function useSlashCommands({
-  draft, catalog, codex, enabled, editor, request, edited, submit,
+  draft, catalog, codex, enabled, editor, request, edited,
 }: {
   draft: () => Draft;
   catalog: () => CommandCatalogState;
@@ -17,19 +17,26 @@ export function useSlashCommands({
   codex: () => boolean;
   enabled: () => boolean;
   editor: Ref<HTMLTextAreaElement | undefined>;
-  request: (refresh?: boolean) => void;
+  request: () => void;
   edited: () => void;
-  submit: () => void;
 }) {
-  const combo = ref<HTMLInputElement>();
-  const trigger = ref<CommandTrigger>();
+  const candidate = ref<CommandTrigger & { moved: boolean }>();
   const active = ref(0);
-  const dismissed = ref<string>();
-  const composing = ref(false);
-  const listId = "composer-commands";
+  let dismissed: { start: number; word: string } | undefined;
+  let inspectedText: string | undefined;
+  const listId = useId();
+  const middle = computed(() => !!candidate.value && !!draft().text.slice(0, candidate.value.start).trim());
   const matches = computed(() => {
-    const rows = codex() ? [] : [CLEAR_COMMAND, HELP_COMMAND, ...(catalog()?.rows ?? [])];
-    return rankCommands(rows, trigger.value?.query ?? "");
+    const rows = catalog()?.rows ?? [];
+    const suffix = draft().text.slice(candidate.value?.end);
+    const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + suffix))
+      : [CLEAR_COMMAND, HELP_COMMAND, ...rows];
+    return rankCommands(commands, candidate.value?.query ?? "", !middle.value);
+  });
+  const trigger = computed(() => {
+    const match = candidate.value;
+    if (!match || (match.moved && isComplete(match))) return;
+    if (!middle.value || matches.value.total) return match;
   });
   const hint = computed(() => {
     const state = catalog();
@@ -38,13 +45,9 @@ export function useSlashCommands({
     return state?.rows.find(({ name }) => "/" + name === text.trimEnd())?.argumentHint;
   });
 
-  watch([() => trigger.value?.query, () => matches.value.rows], () => { active.value = 0; });
-  watch(enabled, (ready) => {
-    if (ready || !trigger.value) return;
-    const focused = combo.value?.matches(":focus");
-    const caret = absoluteCaret();
-    if (focused && !composing.value) restore(caret);
-    else trigger.value = undefined;
+  watch([() => candidate.value?.start, () => candidate.value?.query, () => matches.value.rows], () => { active.value = 0; });
+  watch([enabled, () => draft().text], ([ready, text]) => {
+    if (!ready || text !== inspectedText) candidate.value = undefined;
   });
   watch(active, async () => {
     await nextTick();
@@ -54,103 +57,93 @@ export function useSlashCommands({
 
   function optionId(name: string) { return listId + "-" + encodeURIComponent(name); }
 
-  function absoluteCaret() {
-    return (trigger.value?.start ?? 0) + (combo.value?.selectionStart ?? 0);
+  function isComplete(match: CommandTrigger) {
+    const name = draft().text.slice(match.start + 1, match.end).toLowerCase();
+    return (!middle.value && (name === "clear" || CLEAR_COMMAND.aliases.includes(name))) ||
+      catalog()?.rows.some((row) => row.name.toLowerCase() === name);
   }
 
-  function focusInput(caret: number) {
-    void nextTick(() => {
-      combo.value?.focus({ preventScroll: true });
-      const offset = caret - (trigger.value?.start ?? 0);
-      combo.value?.setSelectionRange(offset, offset);
-    });
+  function findTrigger(text: string, caret: number) {
+    const match = commandTrigger(text, caret);
+    if (!match || match.start === dismissed?.start) return;
+    const inMiddle = !!text.slice(0, match.start).trim();
+    const treatment = inMiddle ? undefined : slashCommandTreatment(text);
+    if ((inMiddle && codex()) || (treatment && treatment !== "reset")) return;
+    return match;
   }
 
-  function inspect(text: string, caret: number, fromEditor = true) {
-    if (dismissed.value !== text) dismissed.value = undefined;
-    const treatment = slashCommandTreatment(text);
-    const match = enabled() && !composing.value && dismissed.value !== text && (!treatment || treatment === "reset")
-      ? commandTrigger(text, caret) : undefined;
-    if (!match) {
-      if (trigger.value) restore(caret);
-      return;
-    }
-    const opening = !trigger.value;
-    trigger.value = match;
-    if (opening) {
-      if (!codex()) request();
-      if (fromEditor) focusInput(caret);
-    }
+  function updateDismissal(text: string) {
+    if (!dismissed) return;
+    const previous = inspectedText ?? text;
+    const shifted = dismissed.start + text.length - previous.length;
+    if (shifted >= 0 && previous.slice(dismissed.start) === text.slice(shifted)) dismissed.start = shifted;
+    if (/^\S*/u.exec(text.slice(dismissed.start))?.[0] !== dismissed.word) dismissed = undefined;
   }
 
   function fromTextarea(event: Event) {
-    const element = event.target as HTMLTextAreaElement;
-    if (!(event as InputEvent).isComposing) inspectTextarea(element);
+    if (!(event as InputEvent).isComposing) inspectTextarea(event.target as HTMLTextAreaElement, event.type === "input");
   }
 
-  function inspectTextarea(element: HTMLTextAreaElement) {
+  function inspectTextarea(element: HTMLTextAreaElement, typing = false) {
     if (draft().composing || !element.matches(":focus")) return;
     // Native input runs with the new value even before Vue's model listener.
-    inspect(element.value, element.selectionStart);
-  }
-
-  function fromInput(event: Event) {
-    if (composing.value || (event as InputEvent).isComposing) return;
-    const element = event.target as HTMLInputElement;
-    const current = trigger.value;
-    if (!current) return;
-    const next = draft().text.slice(0, current.start) + element.value + draft().text.slice(current.end);
-    if (next !== draft().text) edited();
-    draft().text = next;
-    inspect(next, current.start + (element.selectionStart ?? element.value.length), false);
-  }
-
-  function restore(caret: number) {
-    trigger.value = undefined;
-    composing.value = false;
-    void nextTick(() => {
-      editor.value?.focus({ preventScroll: true });
-      editor.value?.setSelectionRange(caret, caret);
-    });
+    const { value: text, selectionStart, selectionEnd } = element;
+    updateDismissal(text);
+    inspectedText = text;
+    const match = enabled() && selectionStart === selectionEnd ? findTrigger(text, selectionStart) : undefined;
+    const previous = candidate.value;
+    if (!match) {
+      candidate.value = undefined;
+      return;
+    }
+    const sameWord = previous?.start === match.start;
+    const moved = !typing && (!sameWord || previous.moved);
+    if (sameWord && previous.end === match.end && previous.query === match.query && previous.moved === moved) return;
+    if (!previous && !codex()) request();
+    candidate.value = { ...match, moved };
   }
 
   function choose(row: ChatCommandRow) {
-    if (!trigger.value || !enabled() || composing.value) return;
-    const result = selectCommand(draft().text, trigger.value, row.name);
+    const field = editor.value;
+    const match = trigger.value;
+    if (!field || !match || !enabled()) return;
+    const before = field.value;
+    const result = selectCommand(before, match, row.name);
     if (result.text.length > MAX_DRAFT) return;
     edited();
+    dismissed = { start: match.start, word: "/" + row.name };
+    inspectedText = result.text;
+    candidate.value = undefined;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(match.start, before.length - (result.text.length - result.caret));
+    // Native insertion keeps the edit in the same undo history as typing.
+    field.ownerDocument.execCommand?.("insertText", false, result.text.slice(match.start, result.caret));
+    if (field.value !== result.text) field.value = result.text;
     draft().text = result.text;
-    restore(result.caret);
+    field.setSelectionRange(result.caret, result.caret);
   }
 
   function keydown(event: KeyboardEvent) {
     const current = trigger.value;
-    if (!current || event.isComposing || composing.value || event.keyCode === 229 ||
+    if (!current || event.isComposing || draft().composing || event.keyCode === 229 ||
         event.altKey || event.metaKey || event.ctrlKey) return;
     const { key, shiftKey } = event;
     if (key === "Escape") {
       event.preventDefault();
-      dismissed.value = draft().text;
-      restore(absoluteCaret());
-    } else if ((key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
+      dismissed = { start: current.start, word: draft().text.slice(current.start, current.end) };
+      candidate.value = undefined;
+    } else if (!shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
       event.preventDefault();
       const count = matches.value.rows.length;
       active.value = (active.value + (key === "ArrowDown" ? 1 : -1) + count) % count;
-    } else if (key === "Enter" && shiftKey) {
-      event.preventDefault();
-      const start = absoluteCaret();
-      const end = current.start + (combo.value?.selectionEnd ?? 0);
-      if (draft().text.length < MAX_DRAFT) draft().text = draft().text.slice(0, start) + "\n" + draft().text.slice(end);
-      restore(start + 1);
     } else if (!shiftKey && (key === "Enter" || key === "Tab")) {
       const row = matches.value.rows[active.value];
-      if (row || key === "Enter") event.preventDefault();
-      if (event.repeat) return;
-      if (row) choose(row);
-      else if (key === "Enter") {
-        restore(current.end);
-        submit();
+      if (!row) {
+        if (key === "Enter") candidate.value = undefined;
+        return;
       }
+      event.preventDefault();
+      if (!event.repeat) choose(row);
     }
   }
 
@@ -159,14 +152,9 @@ export function useSlashCommands({
     if (form.contains(event.relatedTarget as Node | null)) return;
     void nextTick(() => {
       if (form.contains(form.ownerDocument.activeElement)) return;
-      trigger.value = undefined;
-      composing.value = false;
+      candidate.value = undefined;
     });
   }
 
-  return { combo, trigger, active, matches, hint, listId, optionId, fromTextarea, inspectTextarea, fromInput,
-    choose, keydown, focusout,
-    commitComposition(event: CompositionEvent) { composing.value = false; fromInput(event); },
-    startComposition() { composing.value = true; }, composing,
-  };
+  return { trigger, active, matches, hint, listId, optionId, fromTextarea, inspectTextarea, choose, keydown, focusout };
 }

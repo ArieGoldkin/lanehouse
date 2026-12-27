@@ -2600,8 +2600,8 @@ test("/clear waits for a pending approval and keeps its row above the new sessio
     const armed = page.getByText("Your next message starts a fresh session", { exact: true });
     expect(await armed.count()).toBe(0);
 
-    const commandInput = page.getByRole("combobox", { name: "Claude command" });
-    await commandInput.press("Escape");
+    await page.getByRole("listbox", { name: "Claude commands" }).waitFor();
+    await composer.press("Escape");
     const allowed = page.locator('[data-approval-state="allowed"]');
     await card.getByRole("button", { name: "Allow once" }).click();
     await allowed.waitFor();
@@ -3029,7 +3029,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
 
     const composer = page.getByRole("textbox", { name: "Message" });
     await composer.waitFor();
-    const combo = page.getByRole("combobox", { name: "Claude command" });
+    const menu = page.getByRole("listbox", { name: "Claude commands" });
     const option = page.getByRole("option", { name: /kit:auto-research/ });
     const send = page.getByRole("button", { name: "Send", exact: true });
     const form = page.locator(".conversation-composer");
@@ -3039,34 +3039,34 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await mkdir(shots, { mode: 0o700 });
 
     await composer.fill("/src/a.ts");
-    expect(await combo.count()).toBe(0);
+    expect(await menu.count()).toBe(0);
     await composer.fill("");
     await composer.dispatchEvent("compositionstart");
     await page.keyboard.insertText("/kit:au");
-    expect(await combo.count()).toBe(0);
+    expect(await menu.count()).toBe(0);
     await composer.dispatchEvent("compositionend");
-    await combo.waitFor();
-    await combo.press("Escape");
+    await menu.waitFor();
+    await composer.press("Escape");
     expect(await composer.inputValue()).toBe("/kit:au");
     await composer.fill("");
     await page.keyboard.type("/kit:au");
     await option.waitFor();
-    expect(await combo.inputValue()).toBe("/kit:au");
+    expect(await composer.inputValue()).toBe("/kit:au");
     const optionId = await option.getAttribute("id");
-    await combo.fill("/kit:auto-");
+    await composer.fill("/kit:auto-");
     expect(await option.getAttribute("id")).toBe(optionId);
-    await combo.fill("/kit:au");
-    await combo.dispatchEvent("compositionstart");
+    await composer.fill("/kit:au");
+    await composer.dispatchEvent("compositionstart");
     expect(await send.isDisabled()).toBe(true);
-    await combo.dispatchEvent("compositionend");
+    await composer.dispatchEvent("compositionend");
     expect(await page.getByRole("option", { name: /resume/ }).count()).toBe(0);
-    await combo.press("ArrowDown");
+    await composer.press("ArrowDown");
     expect(await page.getByRole("option", { name: /kit:automate/ }).getAttribute("aria-selected")).toBe("true");
-    await combo.press("ArrowUp");
+    await composer.press("ArrowUp");
     for (const scheme of ["Light", "Dark"] as const) {
       await setTerminalTheme(page, scheme);
       // The theme menu takes focus. Restore the leading-token edit for the screenshot.
-      if (!await combo.isVisible()) {
+      if (!await menu.isVisible()) {
         await composer.press("End");
         await composer.press("ArrowRight");
       }
@@ -3074,10 +3074,10 @@ test("Claude command completion selects with keyboard and tap and preserves manu
       await page.screenshot({ path: join(shots, `commands-1280-${scheme.toLowerCase()}.png`), animations: "disabled" });
     }
 
-    await combo.dispatchEvent("keydown", { key: "Enter", repeat: true });
-    expect(await combo.inputValue()).toBe("/kit:au");
+    await composer.dispatchEvent("keydown", { key: "Enter", repeat: true });
+    expect(await composer.inputValue()).toBe("/kit:au");
     expect(fake.queries).toHaveLength(0);
-    await combo.press("Enter");
+    await composer.press("Enter");
     await composer.waitFor();
     expect(await composer.inputValue()).toBe("/kit:auto-research ");
     expect(fake.queries).toHaveLength(0);
@@ -3113,7 +3113,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
       expect(await send.isVisible()).toBe(true);
       await page.screenshot({ path: join(shots, `commands-390-${scheme.toLowerCase()}.png`), animations: "disabled" });
       if (scheme === "Light") {
-        await combo.press("Tab");
+        await composer.press("Tab");
         expect(await composer.inputValue()).toBe("/kit:auto-research ");
         await composer.fill("");
       }
@@ -3150,7 +3150,7 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await armed.waitFor({ state: "hidden" });
     await composer.fill("/new");
-    if (await combo.isVisible()) await combo.press("Escape");
+    if (await menu.isVisible()) await composer.press("Escape");
     await send.click();
     await armed.waitFor();
 
@@ -3185,6 +3185,221 @@ test("Claude command completion selects with keyboard and tap and preserves manu
   }
 }, 60_000);
 
+async function withSlashComposer(run: (
+  page: Page, box: Locator, menu: Locator, fake: FakeClaude, sends: string[], releaseCatalog: () => Promise<void>,
+) => Promise<void>, holdCatalog = false) {
+  const dir = await mkdtemp(join(tmpdir(), "lanehouse-slash-caret-"));
+  const project = await mkdtemp(join(dir, "project-"));
+  const webRoot = join(dir, "web");
+  const ports = await reserveTestPorts();
+  const fake = new FakeClaude();
+  const rows = [
+    { name: "review", argumentHint: "<topic>" }, { name: "review-more" },
+    { name: "other", description: "Unique wording" }, { name: "resume" },
+    ...Array.from({ length: 20 }, (_, index) => ({ name: "reference-" + index })),
+  ];
+  const catalogGate = Promise.withResolvers<void>();
+  if (!holdCatalog) catalogGate.resolve();
+  fake.onProbe = (query) => {
+    void catalogGate.promise.then(() =>
+      query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: rows }));
+  };
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  try {
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      commands: { claude: fake, chatClock: new FakeClock() } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage({ viewport: { width: 1280, height: 880 }, hasTouch: true });
+    page.setDefaultTimeout(5_000);
+    const sends: string[] = [];
+    const catalogReady = Promise.withResolvers<void>();
+    page.on("websocket", (socket) => {
+      socket.on("framesent", ({ payload }) => {
+        if (typeof payload !== "string") return;
+        const frame = JSON.parse(payload);
+        if (frame.op === "chat.send" || frame.op?.startsWith("chat.queue")) sends.push(frame.op);
+      });
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(typeof payload === "string" ? payload : payload.toString());
+        if (frame.type === "chat.commands" && frame.state === "ready") catalogReady.resolve();
+      });
+    });
+    await page.goto(await pairingLink(dir));
+    await waitForLive(page);
+    await createConversation(page, project, "Command editing");
+    await page.locator(".conversation-composer .model-mode-trigger:enabled").waitFor();
+    await run(page, page.getByRole("textbox", { name: "Message", exact: true }),
+      page.getByRole("listbox", { name: "Claude commands" }), fake, sends, async () => {
+        catalogGate.resolve();
+        await catalogReady.promise;
+        await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      });
+  } finally {
+    catalogGate.resolve();
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("slash caret completion keeps both lines and both words editable with browser undo", async () => {
+  await withSlashComposer(async (page, box, menu, fake) => {
+    await box.fill("Use /review\nThen ");
+    await box.press("ArrowUp");
+    expect(await menu.count()).toBe(0);
+    await box.press("ControlOrMeta+End");
+    await box.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(node.value.length, node.value.length));
+    await page.keyboard.type("/rev");
+    const review = menu.getByRole("option", { name: "/review", exact: true });
+    await review.waitFor();
+    expect(await box.inputValue()).toBe("Use /review\nThen /rev");
+    expect(await box.evaluate((node) => node === document.activeElement)).toBe(true);
+    expect(await box.getAttribute("aria-controls")).toBe(await menu.getAttribute("id"));
+    expect(await box.getAttribute("aria-autocomplete")).toBe("list");
+    expect(await box.getAttribute("aria-activedescendant")).toBe(await review.getAttribute("id"));
+    await box.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    await box.press("ArrowLeft");
+    expect(await menu.count()).toBe(0);
+    await box.press("Home");
+    await page.keyboard.type("Again ");
+    await box.press("End");
+    expect(await menu.count()).toBe(0);
+    await page.keyboard.type("i");
+    await review.waitFor();
+    await box.press("Tab");
+    expect(await box.inputValue()).toBe("Use /review\nAgain Then /review ");
+    await box.press("ControlOrMeta+z");
+    expect(await box.inputValue()).toBe("Use /review\nAgain Then /revi");
+    await box.fill("Use /review\nThen /revi  next");
+    await box.press("Home");
+    for (let step = 0; step < 8; step++) await box.press("ArrowRight");
+    await review.waitFor();
+    await box.press("Shift+ArrowRight");
+    await menu.waitFor({ state: "hidden" });
+    await box.press("ArrowLeft");
+    await review.waitFor();
+    await box.press("Enter");
+    expect(await box.inputValue()).toBe("Use /review\nThen /review  next");
+    expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart)).toBe("Use /review\nThen /review".length);
+    expect(fake.queries).toHaveLength(0);
+  });
+}, 45_000);
+
+test("slash caret navigation across a complete word stays closed when the catalog arrives", async () => {
+  await withSlashComposer(async (page, box, menu, _fake, _sends, releaseCatalog) => {
+    await box.fill("Use /review next");
+    await box.press("Home");
+    for (let step = 0; step < 8; step++) await box.press("ArrowRight");
+    expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart)).toBe(8);
+    await releaseCatalog();
+    expect(await menu.count()).toBe(0);
+    await page.keyboard.type("i");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+  }, true);
+}, 45_000);
+
+test("slash caret menu leaves Shift+ArrowUp to select text in the editor", async () => {
+  await withSlashComposer(async (_page, box, menu) => {
+    await box.fill("Earlier\nUse /re");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+    await box.press("Shift+ArrowUp");
+    expect(await box.evaluate((node: HTMLTextAreaElement) => node.selectionStart < node.selectionEnd)).toBe(true);
+    await menu.waitFor({ state: "hidden" });
+  });
+}, 45_000);
+
+test("slash caret menu with a match does not send on modified Enter", async () => {
+  await withSlashComposer(async (_page, box, menu, fake, sends) => {
+    await box.fill("Use /re");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+    await box.press("ControlOrMeta+Enter");
+    expect(await box.inputValue()).toBe("Use /re");
+    expect(sends).toEqual([]);
+    expect(fake.queries).toHaveLength(0);
+  });
+}, 45_000);
+
+test("slash caret matching filters middle words and Enter sends each unmatched draft once", async () => {
+  await withSlashComposer(async (page, box, menu, fake, sends) => {
+    await box.fill("Use /re");
+    await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
+    for (const word of ["/clear", "/reset", "/new", "/help", "/resume", "a/b", "and/or", "1/2", "12/31/26", "/usr/bin", "https://x", "/unique"]) {
+      await box.fill("Use " + word);
+      expect(await menu.count(), word).toBe(0);
+    }
+    await box.fill("Use /unique");
+    await box.press("Enter");
+    const query = await fake.liveQuery(0);
+    const middle = (await query.nextPrompt())!;
+    expect(middle.message.content).toBe("Use /unique");
+    query.init();
+    query.echo(middle);
+    query.result();
+    await visible(page, "Message sent.");
+
+    await box.fill("/unique");
+    await menu.getByRole("option", { name: /\/other/ }).waitFor();
+    await box.fill("/unmatched");
+    await visible(page, "No matching commands.");
+    await box.press("Enter");
+    const leading = (await query.nextPrompt())!;
+    expect(leading.message.content).toBe("/unmatched");
+    query.echo(leading);
+    query.result();
+    await visible(page, "Message sent.");
+    expect(sends).toEqual(["chat.send", "chat.send"]);
+  });
+}, 45_000);
+
+test("slash caret suggestions wait for IME and keep the phone editor in view", async () => {
+  await withSlashComposer(async (page, box, menu, fake) => {
+    await page.setViewportSize({ width: 390, height: 508 });
+    await box.fill("One line");
+    await box.press("Shift+Enter");
+    await box.dispatchEvent("compositionstart");
+    await page.keyboard.insertText("Use /re");
+    await box.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    expect(await menu.count()).toBe(0);
+    expect(fake.queries).toHaveLength(0);
+    await box.dispatchEvent("compositionend");
+    const option = menu.getByRole("option", { name: "/review", exact: true });
+    await option.waitFor();
+    expect(await box.inputValue()).toBe("One line\nUse /re");
+    const editor = (await box.boundingBox())!;
+    const list = (await menu.boundingBox())!;
+    expect(editor.y).toBeGreaterThanOrEqual(list.y + list.height);
+    expect(editor.y + editor.height).toBeLessThanOrEqual(508);
+    await expectNoPhoneOverflow(page, page.locator(".conversation-composer"));
+    await option.tap();
+    expect(await box.inputValue()).toBe("One line\nUse /review ");
+    expect(await page.getByText("<topic>", { exact: true }).count()).toBe(0);
+  });
+}, 45_000);
+
+test("slash caret replacement falls back to the model and respects the draft limit", async () => {
+  await withSlashComposer(async (page, box, menu) => {
+    const review = menu.getByRole("option", { name: "/review", exact: true });
+    await box.fill("Use /re");
+    await review.waitFor();
+    await page.evaluate(() => { document.execCommand = () => false; });
+    await box.press("Enter");
+    expect(await box.inputValue()).toBe("Use /review ");
+    expect(await box.page().locator(".composer-count").textContent()).toMatch(/^12 \/ /u);
+    await box.press("Space");
+    expect(await box.inputValue()).toBe("Use /review  ");
+    const long = "x".repeat(15_996) + " /re";
+    await box.fill(long);
+    await review.waitFor();
+    await box.press("Tab");
+    expect(await box.inputValue()).toBe(long);
+  });
+}, 45_000);
+
 test("an approval arriving with the slash menu open preserves the draft and keyboard focus", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-approval-slash-browser-")));
   const project = await mkdtemp(join(dir, "project-"));
@@ -3215,19 +3430,18 @@ test("an approval arriving with the slash menu open preserves the draft and keyb
     query.emit({ type: "system", subtype: "commands_changed", commands: [{ name: "review" }, { name: "review-status" }] });
     await visible(page, "Message sent.");
 
-    const combo = page.getByRole("combobox", { name: "Claude command" });
     const menu = page.getByRole("listbox", { name: "Claude commands" });
     await composer.fill("/rev");
     await visible(page, "Claude updates this list when it loads command changes.");
     await menu.getByRole("option", { name: "/review", exact: true }).waitFor();
-    expect(await combo.evaluate((node) => node === document.activeElement)).toBe(true);
+    expect(await composer.evaluate((node) => node === document.activeElement)).toBe(true);
 
     fake.approve("Bash", { command: "printf sample" });
     const card = page.locator(".approval-card");
     await card.getByRole("heading", { name: "Approve Bash" }).waitFor();
     expect(await menu.isVisible()).toBe(true);
-    expect(await combo.inputValue()).toBe("/rev");
-    expect(await combo.evaluate((node) => node === document.activeElement)).toBe(true);
+    expect(await composer.inputValue()).toBe("/rev");
+    expect(await composer.evaluate((node) => node === document.activeElement)).toBe(true);
 
     await page.keyboard.press("ArrowDown");
     expect(await menu.getByRole("option", { name: "/review-status" }).getAttribute("aria-selected")).toBe("true");

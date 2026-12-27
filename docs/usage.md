@@ -281,7 +281,8 @@ while all 12 places are occupied. If Lanehouse ends idle background work to free
 the message or lane form keeps what you typed and asks you to try again after a turn finishes.
 
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
-it would open the keyboard. Type **/** in the message box for commands. The model, effort and mode control sits next to the
+it would open the keyboard. Type **/** at the start of the message or after a space or line break for commands.
+A command in the middle goes to Claude as text, and Claude decides whether to use it. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 After its meaning changes it ignores clicks for half a second, and Enter is ignored for as long after a Stop, so a late
 click or key never does the wrong thing; your text stays in the box. While you type during a reply, **Stop** is in the

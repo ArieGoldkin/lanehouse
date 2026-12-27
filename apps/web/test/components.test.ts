@@ -2160,7 +2160,7 @@ test("a Codex chat's typed / menu has no Claude commands and says where Codex's 
   await nextTick();
   expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
   expect(host.querySelectorAll('.command-menu [role="option"]')).toHaveLength(0);
-  expect(host.querySelector(".command-input")?.getAttribute("aria-label")).toBe("Codex command");
+  expect(composer(host).labels?.item(0)?.textContent).toBe("Message");
   expect(runtime.requestChatCommands).not.toHaveBeenCalled();
 });
 

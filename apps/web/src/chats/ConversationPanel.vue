@@ -311,7 +311,7 @@ const voice = useDictation((words) => {
   if (props.paneFocused !== false) editor.value?.focus();
 });
 const canSubmit = computed(() => canWrite.value && !voice.active.value &&
-  !commandComposing.value && !settingsPending.value);
+  !props.draft.composing && !settingsPending.value);
 const restoredUnconfirmed = computed(() => Boolean(unconfirmedRestore(props.draft)));
 const canSend = computed(() => canSubmit.value && !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
@@ -331,7 +331,7 @@ const queueFull = computed(() => (view.value?.queue?.items.length ?? 0) >= CHAT_
 // Only a turn Claude really has (the server says it was delivered): while its prompt is pending, or a fresh session
 // is still being prepared, Enter neither queues nor clears the draft.
 const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value && !voice.active.value &&
-  !commandComposing.value && !settingsPending.value &&
+  !props.draft.composing && !settingsPending.value &&
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
 const canQueue = computed(() => running.value && viewMatchesTurn.value && !!view.value?.turn?.delivered &&
@@ -1043,7 +1043,7 @@ function focusQuestion() {
 }
 function idleRoomFocus() {
   const panel = conversation.value;
-  if (!panel || props.paneFocused === false || props.draft.composing || commandComposing.value || trigger.value) return false;
+  if (!panel || props.paneFocused === false || props.draft.composing || trigger.value) return false;
   const { activeElement, body } = panel.ownerDocument;
   return activeElement === body || activeElement === panel || activeElement === props.roomHeading;
 }
@@ -1107,15 +1107,17 @@ function endComposition() {
   queueMicrotask(() => {
     finishComposition(draft, text, takeComposerEdit(draft, draft.text));
     const current = editor.value;
-    if (current) commands.inspectTextarea(current);
+    if (current) commands.inspectTextarea(current, true);
   });
 }
 
 function keydown(event: KeyboardEvent) {
+  commands.keydown(event);
+  if (event.defaultPrevented) return;
   const { key, shiftKey, altKey, isComposing, keyCode, repeat } = event;
   if (key !== "Enter" || shiftKey || altKey || isComposing || props.draft.composing || keyCode === 229) return;
   event.preventDefault();
-  if (!repeat) enter();
+  if (!repeat && !(trigger.value && matches.value.total)) enter();
 }
 // What a Codex chat's / menu says, and why it refuses /clear and the other commands.
 const CODEX_COMMANDS = "Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.";
@@ -1125,10 +1127,10 @@ const commandEnabled = computed(() => canCompose.value && !props.draft.composing
 const catalog = toRef(props, "commandCatalog");
 const commands = useSlashCommands({
   draft: () => props.draft, catalog: () => props.commandCatalog, codex: () => !!props.codex, enabled: () => commandEnabled.value && !questionDeck.value?.containsFocus(),
-  editor, request: (refresh) => props.runtime.requestChatCommands(refresh),
-  edited: clearComposerNotices, submit: enter,
+  editor, request: () => props.runtime.requestChatCommands(),
+  edited: clearComposerNotices,
 });
-const { combo, trigger, active, matches, hint, listId, composing: commandComposing } = commands;
+const { trigger, active, matches, hint, listId } = commands;
 watch(canRetry, (allowed) => { if (!allowed) confirmRetry.value = false; });
 const commandStatus = computed(() => {
   if (catalog.value?.restartRequired) return "Claude commands need a Lanehouse restart to load.";
@@ -1277,10 +1279,10 @@ const commandStatus = computed(() => {
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
         :disabled="!live || readOnly || freshPending" @click="changeFreshContext('arm')">Start a fresh session</button>
       <p v-if="freshFeedback" class="composer-refusal" role="status">{{ freshFeedback }}</p>
-      <div v-if="codex && trigger && !commandComposing && !visibleRefusal" class="command-menu">
+      <div v-if="codex && trigger && !visibleRefusal" class="command-menu">
         <p role="status" class="command-status">{{ CODEX_COMMANDS }}</p>
       </div>
-      <div v-else-if="!codex && trigger && !commandComposing" class="command-menu">
+      <div v-else-if="!codex && trigger" class="command-menu">
         <div class="command-menu-heading">
           <strong>Claude commands</strong>
           <button v-if="catalog?.source !== 'live' && !catalog?.restartRequired" class="chats-ghost" type="button"
@@ -1307,18 +1309,11 @@ const commandStatus = computed(() => {
           @click="suggest(suggestion)">{{ suggestion }}</button>
       </div>
       <label class="sr-only" :for="'conversation-message' + (idSuffix ?? '')">Message</label>
-      <input v-if="trigger" :id="'composer-command' + (idSuffix ?? '')" ref="combo" class="command-input" type="text" role="combobox"
-        :aria-label="codex ? 'Codex command' : 'Claude command'" :aria-expanded="!codex && !commandComposing" :aria-controls="codex ? undefined : listId" aria-autocomplete="list"
-        :aria-activedescendant="!commandComposing && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
-        :value="draft.text.slice(trigger.start, trigger.end)" :maxlength="MAX_DRAFT - (draft.text.length - trigger.end + trigger.start)"
-        :disabled="readOnly || stopped"
-        autocomplete="off" autocapitalize="off" :spellcheck="false"
-        @input="commands.fromInput" @keydown="commands.keydown" @click="commands.fromInput"
-        @keyup.left="commands.fromInput" @keyup.right="commands.fromInput"
-        @compositionstart="commands.startComposition" @compositionend="commands.commitComposition" />
-      <textarea v-show="!trigger" :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
+      <textarea :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
+        :aria-controls="trigger && !codex ? listId : undefined" :aria-autocomplete="trigger && !codex ? 'list' : undefined"
+        :aria-activedescendant="trigger && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
         placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
-        @keyup.left="commands.fromTextarea" @keyup.right="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
+        @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">
@@ -1507,7 +1502,7 @@ const commandStatus = computed(() => {
   margin-block-end: var(--chats-space-4);
 }
 .question-notice { color: var(--muted); font-size: var(--chats-text-small); }
-.conversation-composer :is(textarea, .command-input) {
+.conversation-composer textarea {
   min-width: 0;
   border: 0;
   display: block;
@@ -1522,7 +1517,6 @@ const commandStatus = computed(() => {
   color: var(--text);
   font: var(--chats-text-base)/1.55 var(--sans);
 }
-.conversation-composer .command-input { min-height: 2em; }
 @media (max-width: 900px) {
   .conversation:has(> :is(.question-deck, .approval-card)) { container-type: size; }
   .conversation:has(> :is(.question-deck, .approval-card)) .conversation-composer textarea {

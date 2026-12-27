@@ -555,9 +555,9 @@ test("split sizes, focus and drafts survive layout changes and reload", async ()
     await message(left).fill(leftDraft);
     await right.locator(".model-mode-trigger:enabled").waitFor();
     await message(right).fill("/rev");
-    await right.getByRole("combobox", { name: "Claude command" }).waitFor();
-    expect(await left.getByRole("combobox", { name: "Claude command" }).count()).toBe(0);
-    await right.getByRole("combobox", { name: "Claude command" }).press("Escape");
+    await right.getByRole("listbox", { name: "Claude commands" }).waitFor();
+    expect(await left.getByRole("listbox", { name: "Claude commands" }).count()).toBe(0);
+    await message(right).press("Escape");
     await message(right).fill(rightDraft);
 
     await split.getByRole("button", { name: "Expand Release notes" }).click();

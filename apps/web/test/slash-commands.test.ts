@@ -37,3 +37,22 @@ test("one clear action matches both aliases", () => {
     expect(rankCommands([action], alias).rows).toEqual([action]);
   }
 });
+
+test("a caret inside a later slash word selects that whole word and keeps surrounding whitespace", () => {
+  const text = "Start /first\nCheck /kit:auzz  next";
+  const start = text.indexOf("/kit");
+  const trigger = commandTrigger(text, start + "/kit:au".length);
+  expect(trigger).toMatchObject({ start, end: start + "/kit:auzz".length, query: "kit:au" });
+  expect(selectCommand(text, trigger!, "kit:auto")).toEqual({
+    text: "Start /first\nCheck /kit:auto  next", caret: start + "/kit:auto".length,
+  });
+  for (const word of ["a/b", "and/or", "1/2", "12/31/26", "/usr/bin", "https://x"]) {
+    expect(commandTrigger("Check " + word, 7 + word.indexOf("/"))).toBeUndefined();
+  }
+});
+
+test("name-only matching excludes descriptions", () => {
+  const byName = { name: "review" };
+  const byDescription = { name: "run", description: "Review changes" };
+  expect(rankCommands([byDescription, byName], "rev", false).rows).toEqual([byName]);
+});
