@@ -67,6 +67,7 @@ export function record(value: unknown): Record<string, unknown> {
 
 export function internalSavedUser(item: SessionMessage) {
   if (item.type !== "user") return false;
+  if (helperHandback(record(item).origin)) return true;
   const { isCompactSummary, isCompletedLocalCommand } = record(item);
   if (isCompactSummary === true) return true;
   if (isCompletedLocalCommand !== true) return false;
@@ -892,8 +893,13 @@ export function projectHistory(
     timeline.settle(historyTurn);
     if (needsInterruptNotice) timeline.interrupted(historyTurn);
   };
+  const handbacks = new Map<string, string>();
+  const helperResults = new Map<string, string>();
   for (const [index, item] of messages.entries()) {
-    if (!belongsToHistory(item, binding.nativeId) || internalSavedUser(item)) continue;
+    if (!belongsToHistory(item, binding.nativeId)) continue;
+    const handback = item.type === "user" ? helperHandback(record(item).origin) : undefined;
+    if (handback?.text) handbacks.set(handback.id, handback.text);
+    if (handback || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
     const at = providerTimestamp(record(item).timestamp);
@@ -908,7 +914,8 @@ export function projectHistory(
       if (origin) {
         if (record(item).isQueuedCommand) continue;
         const key = label(origin.runId);
-        const helper = savedHelper(text);
+        const helper = helperResults.get(key ?? item.uuid) ?? savedHelper(text, handbacks);
+        if (helper) helperResults.set(key ?? item.uuid, helper);
         const helperId = helper && (key ? `helper:${key}` : item.uuid);
         if (helper && helperId) {
           timeline.historySource = source;
@@ -983,10 +990,15 @@ export function projectHistory(
   return timeline;
 }
 
-function savedHelper(text: string) {
-  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (completed|failed|stopped)\b([^<]*)/imu.exec(text);
+function savedHelper(text: string, handbacks: Map<string, string>) {
+  const summary = /^<summary>(?:Background agent|Agent|Subagent) "([^"\r\n]+)" (completed|finished|failed|stopped)\b([^<]*)/imu.exec(text);
   const name = helperText(summary?.[1]);
-  if (name && summary) return helperResult(name, summary[2]!.toLowerCase(), helperText(summary[3]?.replace(/^\s*[:–—-]\s*/u, "")));
+  if (!name || !summary) return;
+  const id = label(/<task-id>([^<]+)<\/task-id>/u.exec(text)?.[1]);
+  const report = id && handbacks.get(id);
+  if (id) handbacks.delete(id);
+  const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
+  return helperResult(name, summary[2]!.toLowerCase(), report || helperText(result));
 }
 
 function wakeOrigin(item: SessionMessage) {
@@ -1011,9 +1023,17 @@ export function helperText(value: unknown) {
     .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "")) : undefined;
 }
 
+export function helperHandback(value: unknown) {
+  const origin = record(value);
+  const id = origin.kind === "peer" && label(origin.senderTaskId);
+  if (id && (origin.handback === true || typeof origin.handbackReportText === "string")) return { id, text: helperText(origin.handbackReportText) };
+}
+
 export function helperResult(name: string, status: string, summary?: string) {
   const outcome = status === "failed" ? "Failed" : status === "killed" || status === "stopped" ? "Stopped" : "Finished";
-  return `${name} · ${outcome}${summary ? ` · ${summary}` : ""}`;
+  const useful = summary && summary.toLowerCase() !== name.toLowerCase()
+    && !/^(?:this agent['’]s|the) report was delivered\b/iu.test(summary);
+  return `${name} · ${outcome}${useful ? ` · ${summary}` : ""}`;
 }
 
 export function label(value: unknown, max = 128) {

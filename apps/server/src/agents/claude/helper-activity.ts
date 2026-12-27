@@ -1,4 +1,4 @@
-import { helperResult, helperText, label, record, textContent } from "./timeline.ts";
+import { helperHandback, helperResult, helperText, label, record, textContent } from "./timeline.ts";
 import type { ChatClock } from "./port.ts";
 
 export const BACKGROUND_WAKE_GRACE_MS = 1_000;
@@ -11,6 +11,7 @@ type Task = {
 export class HelperActivity {
   private readonly tasks = new Map<string, Task>();
   private readonly active = new Map<string, Task>();
+  private readonly handbacks = new Map<string, string>();
   lastEnd = 0;
   lastHelperEnd = 0;
 
@@ -29,6 +30,12 @@ export class HelperActivity {
       if (names.length < 4) names.push(task.name ?? (task.kind === "helper" ? "Helper" : "Command"));
     }
     return { helpers, commands: this.active.size - helpers, names };
+  }
+
+  acceptHandback(value: unknown) {
+    const handback = helperHandback(value);
+    if (handback?.text) this.handbacks.set(handback.id, handback.text);
+    return !!handback;
   }
 
   update(frame: Record<string, unknown>, now: number) {
@@ -102,7 +109,8 @@ export class HelperActivity {
     task.background ||= background;
     if (typeof frame.ambient === "boolean") task.ambient = frame.ambient;
     if (kind === "local_monitor" || frame.subagent_type === "main-session" || frame.skip_transcript === true) task.ambient = true;
-    task.name = helperText(patch.description ?? frame.description) ?? task.name;
+    const canName = listed || frame.subtype === "task_started" || frame.subtype === "task_progress" && !task.name;
+    task.name = helperText(patch.description ?? (canName ? frame.description : undefined)) ?? task.name;
     const status = frame.subtype === "task_notification" ? frame.status : patch.status;
     const ended = status === "completed" || status === "failed" || status === "stopped" || status === "killed" ? status : undefined;
     task.ended ??= ended;
@@ -113,11 +121,13 @@ export class HelperActivity {
     if (task.ended) {
       task.cancelMissing?.();
       task.cancelMissing = undefined;
-      task.summary = helperText(frame.summary) ?? task.summary;
+      if (!task.notified) task.summary = helperText(frame.summary) ?? task.summary;
     }
     if (task.ended && task.kind === "helper" && !task.ambient) {
       if (!task.notified && frame.subtype === "task_notification") {
         task.notified = true;
+        task.summary = this.handbacks.get(id) ?? task.summary;
+        this.handbacks.delete(id);
         this.lastHelperEnd = now;
       }
       return { id: `helper:${!task.background && task.tool || task.run || id}`, runId: task.run ?? id,

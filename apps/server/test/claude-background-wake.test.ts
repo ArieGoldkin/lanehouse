@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Options, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import { getSessionMessages, type Options, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { projectHistory } from "../src/agents/claude/timeline.ts";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
@@ -11,6 +11,7 @@ import { LaneService } from "../src/lanes/service.ts";
 import { StateStore } from "../src/store.ts";
 import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import recordings from "./fixtures/background-wake.json";
+import handbacks from "./fixtures/helper-handback.json";
 import { command } from "./wire-client.ts";
 
 const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -585,4 +586,90 @@ test("a missing terminal edge clears after wake grace, and a terminal frame can 
   expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([
     "Check sums · Failed · Found an error",
   ]);
+});
+
+test("H1 progress can suggest a name but cannot replace a helper’s name", async () => {
+  const { query, view } = await open("approval", 7);
+  const progress = { task_id: "garden", run_id: "garden-1", subagent_type: "general-purpose" };
+  const task = { ...progress, task_type: "local_agent" };
+  const names = () => commands.chatActivity().tasks?.[0]?.names;
+  query.emit({ type: "system", subtype: "task_progress", ...progress, description: "Inspect the boards" });
+  await drain();
+  expect(names()).toEqual(["Inspect the boards"]);
+  query.emit({ type: "system", subtype: "task_started", ...task, description: "Check the shelf" });
+  query.emit({ type: "system", subtype: "task_progress", ...progress, description: "Running the level check" });
+  await drain();
+  expect(names()).toEqual(["Check the shelf"]);
+  query.emit({ type: "system", subtype: "task_updated", ...task, patch: { description: "Check both shelves" } });
+  query.emit({ type: "system", subtype: "task_progress", ...progress, description: "Measure the second shelf" });
+  await drain();
+  expect(names()).toEqual(["Check both shelves"]);
+  query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [{ ...task, description: "Check the display shelves" }] });
+  query.emit({ type: "system", subtype: "task_notification", ...task, status: "completed", description: "Final step" });
+  await drain();
+  expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual(["Check the display shelves · Finished"]);
+});
+
+test("H2 live hand-backs supply the result, with one notice for each resumed run", async () => {
+  const { query, view, frames } = await open("approval", 7);
+  emit(query, frames.slice(9, 15));
+  await drain();
+  const userRows = () => view().entries.filter(({ role }) => role === "user");
+  const userCount = userRows().length;
+  const results = () => view().entries.filter(({ role }) => role === "notice").map(({ text }) => text);
+  for (const [index, row] of handbacks.entries()) {
+    if (row.origin.kind === "peer") continue;
+    const peer = handbacks[index - 1]!;
+    if (peer.origin.kind !== "peer") continue;
+    const task = { task_id: peer.origin.senderTaskId, run_id: row.origin.runId, task_type: "local_agent", is_backgrounded: true };
+    query.emit({ ...task, type: "system", subtype: "task_started", description: peer.origin.name });
+    query.emit({ ...peer, uuid: crypto.randomUUID() });
+    const pointer = /<result>([\s\S]*?)<\/result>/u.exec(row.message.content)![1]!;
+    query.emit({ ...task, type: "system", subtype: "task_notification", status: "completed", summary: pointer });
+  }
+  const task = { task_id: "fixture-agent-1", task_type: "local_agent", is_backgrounded: true };
+  for (const run_id of ["fixture-run-11", "fixture-run-12"]) {
+    query.emit({ ...task, run_id, type: "system", subtype: "task_started", description: "Sort the cards" });
+    const stopped = { ...task, run_id, type: "system", subtype: "task_notification", status: "stopped",
+      summary: "This agent's report was delivered to you as a message from a helper." };
+    query.emit(stopped);
+    query.emit(stopped);
+  }
+  await drain();
+  expect(results()).toEqual([
+    "Sort the cards · Finished · Cards sorted by color.", "Count the sheets · Finished · Found six sheets.",
+    "Check the shelf · Finished · The shelf is level.", "Sort the cards · Stopped", "Sort the cards · Stopped",
+  ]);
+  expect(userRows()).toHaveLength(userCount);
+});
+
+test("H2 saved SDK history joins reports by task and keeps notification-only results", async () => {
+  const stop = { type: "user" as const, origin: { kind: "task-notification", runId: "fixture-run-12" },
+    message: { role: "user", content: '<task-notification>\n<task-id>fixture-agent-1</task-id>\n<summary>Agent "Sort the cards" stopped</summary>\n<result>Interrupted after sorting blue.</result>\n</task-notification>' } };
+  let parentUuid: string | null = null;
+  const raw = [{ type: "user", message: { role: "user", content: "Sort the supplies" } }, ...handbacks, stop, stop].map((value) => {
+    const uuid = crypto.randomUUID();
+    const row = { ...value, uuid, sessionId: session, parentUuid, timestamp: "2026-01-01T00:00:00.000Z" };
+    parentUuid = uuid;
+    return row;
+  });
+  const messages = await getSessionMessages(session, { dir: root,
+    sessionStore: { load: async () => raw, append: async () => { throw Error("read-only fixture"); } } });
+  const binding = { agentId: "fixture", nativeId: session, stopped: 0, stopReason: null, delivered: 1,
+    commandId: raw[0]!.uuid, turnId: raw[0]!.uuid, outcome: "completed" as const };
+  const timeline = projectHistory(messages, 0, binding, Date.now, () => new Map());
+  expect(timeline.rows.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["Sort the supplies"]);
+  expect(timeline.rows.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([
+    "Sort the cards · Finished · Cards sorted by color.", "Count the sheets · Finished · Found six sheets.",
+    "Check the shelf · Finished · The shelf is level.", "Sort the cards · Stopped · Interrupted after sorting blue.",
+  ]);
+});
+
+test("H3 a helper result that only repeats its name is omitted", async () => {
+  const { query, view } = await open("approval", 7);
+  const task = { task_id: "paint", run_id: "paint-1", task_type: "local_agent" };
+  query.emit({ ...task, type: "system", subtype: "task_started", description: "Paint the trim" });
+  query.emit({ ...task, type: "system", subtype: "task_notification", status: "stopped", summary: "Paint the trim" });
+  await drain();
+  expect(view().entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual(["Paint the trim · Stopped"]);
 });

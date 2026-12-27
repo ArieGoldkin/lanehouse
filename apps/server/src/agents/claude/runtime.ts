@@ -1953,6 +1953,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private frame(room: Room, runtime: Runtime, frame: Record<string, unknown>) {
     if (room.turn?.preparingFresh) return;
     this.watchTurn(room, runtime);
+    if (frame.type === "user" && runtime.helpers.acceptHandback(frame.origin)) return;
     if (frame.parent_tool_use_id || frame.parent_agent_id) return;
     if (runtime.wake) {
       const waiting = room.turn;
