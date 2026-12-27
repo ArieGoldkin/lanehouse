@@ -68,16 +68,19 @@ function decode(result: Awaited<ReturnType<typeof spawnGit>>) {
   try { body = JSON.parse(response && split ? payload.slice(split.index + split[0].length) : payload); } catch {}
   const message = result.stderr + (typeof record(body)?.message === "string" ? record(body)?.message : "");
   const time = header("retry-after");
-  const reset = (header("x-ratelimit-remaining") ?? header("ratelimit-remaining")) === "0"
+  const remaining = header("x-ratelimit-remaining");
+  const reset = (remaining ?? header("ratelimit-remaining")) === "0"
     ? Number(header("x-ratelimit-reset") ?? header("ratelimit-reset")) * 1000 : NaN;
   const retryAt = time ? /^\d+$/u.test(time) ? Date.now() + Number(time) * 1000 : Date.parse(time) : reset;
   const errors = record(body)?.errors;
   const graphqlErrors = Array.isArray(errors) ? errors.map(record) : [];
   const secondary = /secondary rate limit/iu.test(message) || graphqlErrors.some((error) => typeof error?.message === "string" && /secondary rate limit/iu.test(error.message));
-  const graphqlLimited = secondary || graphqlErrors.some((error) => error?.type === "RATE_LIMITED");
+  const graphqlLimited = secondary || (remaining === "0" && graphqlErrors.length > 0) || graphqlErrors.some((error) =>
+    error?.type === "RATE_LIMITED" || error?.type === "RATE_LIMIT" || error?.code === "graphql_rate_limit" ||
+    record(error?.extensions)?.code === "graphql_rate_limit");
   const noGraphqlData = status === 200 && !graphqlLimited && graphqlErrors.length > 0 && record(body)?.data == null;
   const noStatus = !Number.isFinite(status);
-  const problem: Problem | undefined = status === 429 || status === 403 && (graphqlLimited || Number.isFinite(retryAt) || /rate limit/iu.test(message)) ? "limited" :
+  const problem: Problem | undefined = status === 429 || graphqlLimited || status === 403 && (Number.isFinite(retryAt) || /rate limit/iu.test(message)) ? "limited" :
     status === 401 || noStatus && (result.code === 4 || /not (?:logged in|authenticated)|unauthenticated|no account|auth login|no token/iu.test(message)) ? "login" :
     status === 403 || status === 404 ? "access" :
     noStatus && (/connect|timed out|resolve host|network|no such host/iu.test(message) || result.timedOut) ? "offline" :

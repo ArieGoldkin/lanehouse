@@ -184,6 +184,18 @@ test("GitHub honors a secondary GraphQL rate limit without a RATE_LIMITED type",
   expect(result?.retryAt ?? 0).toBeGreaterThan(Date.now() + 59_000);
 }));
 
+const rateReset = Math.floor(Date.now() / 1000) + 600;
+test.each([
+  { form: "RATE_LIMIT", status: 200, error: { type: "RATE_LIMIT" }, headers: "", retryAt: undefined },
+  { form: "graphql_rate_limit", status: 502, error: { extensions: { code: "graphql_rate_limit" } }, headers: "", retryAt: undefined },
+  { form: "GraphQL errors with an exhausted rate window", status: 200, error: { message: "Could not read checks" },
+    headers: `X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${rateReset}\r\n`, retryAt: rateReset * 1000 },
+])("GitHub treats $form as a rate limit without retrying the base query", ({ status, error, headers, retryAt }) => fixture(async (tools, read) => {
+  await tools.reply({ ...githubReply(githubRow), withChecks: { status, code: 1, headers, body: { errors: [error] } } });
+  expect((await read()).get("lane/fixture")).toMatchObject({ problem: "limited", retryAt });
+  expect(await tools.calls()).toHaveLength(1);
+}));
+
 test("GitHub retries a GraphQL error without data once using the base query", () => fixture(async (tools, read) => {
   await tools.reply({ ...githubReply(githubRow), withChecks: { code: 1, body: { errors: [{ message: "Could not read the check rollup" }] } } });
   const result = (await read()).get("lane/fixture");
