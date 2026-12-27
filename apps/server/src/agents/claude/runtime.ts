@@ -16,6 +16,7 @@ import { ChatCore, beforeSegment, bindingStopMessage, earliestOrigin, jsonSize, 
 import type { AuthStatus, ChatClock, ClaudePort, QueryHandle } from "./port.ts";
 import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_COMMANDS, providerCatalog, queryCatalogMetadata,
   selectedProviderModel, WorkspaceCommandCatalog, type ClaudeModelCatalog } from "./command-catalog.ts";
+import { SavedCommands } from "./saved-commands.ts";
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { knownClaudeMessage } from "./sdk-messages.ts";
 import { claudeRetry, claudeUsageLimit, compactionCounts, isRetryProgress } from "./waiting.ts";
@@ -173,6 +174,7 @@ type Runtime = {
 export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   protected readonly profile = "conversation";
   private readonly catalogs: WorkspaceCommandCatalog;
+  private readonly savedCommands: SavedCommands;
   private readonly compatibility = new ClaudeCompatibility();
   private reported?: ClaudeModelCatalog;
   private readonly roles: RoleNotices;
@@ -192,6 +194,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   ) {
     super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
     this.catalogs = new WorkspaceCommandCatalog(port, clock, (reserved) => this.hasSpace(reserved));
+    this.savedCommands = new SavedCommands(store.directory);
     this.roles = new RoleNotices(store);
   }
 
@@ -307,8 +310,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.catalogs.forget(cwd);
   }
 
-  protected closeDriver() {
-    return this.catalogs.close();
+  protected async closeDriver() {
+    await Promise.all([this.catalogs.close(), this.savedCommands.close()]);
   }
 
   commandCatalog(target: Target) {
@@ -318,7 +321,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       return FAILED_COMMANDS;
     }
     const live = room.runtime && !room.runtime.closing ? room.runtime.catalog : undefined;
-    return live ?? this.catalogs.get(space.cwd) ?? LOADING_COMMANDS;
+    if (live) return live;
+    const projectId = this.store.get("session", target.sessionId)?.projectId;
+    const saved = this.savedCommands.get(space.cwd, (folder) => !!projectId && (
+      !!this.store.findWorktree(projectId, folder) || this.store.get("project", projectId)?.root === folder));
+    return saved ?? this.catalogs.get(space.cwd) ?? LOADING_COMMANDS;
   }
 
   async verifyCommandTarget(target: Target, probeCwd?: string) {
@@ -675,7 +682,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return room.runtime?.models ?? this.laneLists.get(room.binding.agentId) ?? retained ?? workspace;
   }
 
-  private discoverLiveCatalog(room: Room, runtime: Runtime) {
+  private setLiveCommands(runtime: Runtime, cwd: string, catalog: ChatCommandCatalog | undefined) {
+    if (!catalog) return;
+    runtime.catalog = this.savedCommands.record(cwd, catalog);
+  }
+
+  private discoverLiveCatalog(room: Room, runtime: Runtime, cwd: string) {
     if (!runtime.handle) return;
     const current = () => room.runtime === runtime && !runtime.closing;
     const metadata = queryCatalogMetadata(runtime.handle);
@@ -687,7 +699,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         runtime.models = null;
         this.compatibility.catalog(runtime.compatibilityStart, "model", false);
       }
-      if (!commandsSettled) this.compatibility.catalog(runtime.compatibilityStart, "command", !!runtime.catalog);
+      if (!commandsSettled) {
+        if (!runtime.commandUpdate) this.setLiveCommands(runtime, cwd, runtime.catalog);
+        this.compatibility.catalog(runtime.compatibilityStart, "command", !!runtime.catalog);
+      }
     });
     // A list that arrives after the deadline still wins over the "no list" the deadline set, and goes
     // out at once: no other event may follow to carry it.
@@ -709,7 +724,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     });
     void metadata.commands.then((commands) => {
       if (!current()) return;
-      if (!runtime.commandUpdate) runtime.catalog = providerCatalog(commands, "live") ?? runtime.catalog;
+      if (!runtime.commandUpdate) this.setLiveCommands(runtime, cwd, providerCatalog(commands, "live") ?? runtime.catalog);
       this.compatibility.catalog(runtime.compatibilityStart, "command", !!runtime.catalog);
     }).finally(() => {
       commandsSettled = true;
@@ -1482,7 +1497,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             if (update) {
               runtime.commandUpdate = update;
               if (runtime.initialized) {
-                runtime.catalog = update;
+                this.setLiveCommands(runtime, cwd, update);
                 this.compatibility.catalog(runtime.compatibilityStart, "command", true);
               }
             }
@@ -1510,7 +1525,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             for (const field of runtime.compatibilityBeforeInit ?? []) this.compatibility.unknownField(runtime.compatibilityStart, field);
             runtime.compatibilityBeforeInit = undefined;
             runtime.catalog = runtime.commandUpdate ?? providerCatalog(frame.slash_commands, "live");
-            this.discoverLiveCatalog(room, runtime);
+            if (runtime.commandUpdate) runtime.catalog = this.savedCommands.record(cwd, runtime.commandUpdate);
+            this.discoverLiveCatalog(room, runtime, cwd);
           }
           runtime.initialized = true;
           runtime.startup.exited.resolve(false);
