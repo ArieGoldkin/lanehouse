@@ -3303,6 +3303,23 @@ test("slash caret navigation across a complete word stays closed when the catalo
   }, true);
 }, 45_000);
 
+test("slash caret Escape leaves a second identical word eligible for completion", async () => {
+  await withSlashComposer(async (page, box, menu) => {
+    const option = menu.getByRole("option", { name: "/review", exact: true });
+    await box.fill("Use /re");
+    await option.waitFor();
+    await box.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    await page.keyboard.insertText(" /re");
+    await option.waitFor();
+    await box.press("Tab");
+    expect(await box.inputValue()).toBe("Use /re /review ");
+    await box.press("Home");
+    for (let step = 0; step < 6; step++) await box.press("ArrowRight");
+    expect(await menu.count()).toBe(0);
+  });
+}, 45_000);
+
 test("slash caret menu leaves Shift+ArrowUp to select text in the editor", async () => {
   await withSlashComposer(async (_page, box, menu) => {
     await box.fill("Earlier\nUse /re");

@@ -22,13 +22,13 @@ export function useSlashCommands({
 }) {
   const candidate = ref<CommandTrigger & { moved: boolean }>();
   const active = ref(0);
-  let dismissed: { start: number; word: string } | undefined;
+  let dismissed: { start: number; word: string }[] = [];
   let inspectedText: string | undefined;
   const listId = useId();
   const middle = computed(() => !!candidate.value && !!draft().text.slice(0, candidate.value.start).trim());
   const matches = computed(() => {
     const rows = catalog()?.rows ?? [];
-    const suffix = draft().text.slice(candidate.value?.end);
+    const suffix = middle.value ? draft().text.slice(candidate.value?.end) : "";
     const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + suffix))
       : [CLEAR_COMMAND, HELP_COMMAND, ...rows];
     return rankCommands(commands, candidate.value?.query ?? "", !middle.value);
@@ -65,19 +65,22 @@ export function useSlashCommands({
 
   function findTrigger(text: string, caret: number) {
     const match = commandTrigger(text, caret);
-    if (!match || match.start === dismissed?.start) return;
+    if (!match || dismissed.some(({ start }) => start === match.start)) return;
     const inMiddle = !!text.slice(0, match.start).trim();
     const treatment = inMiddle ? undefined : slashCommandTreatment(text);
     if ((inMiddle && codex()) || (treatment && treatment !== "reset")) return;
     return match;
   }
 
-  function updateDismissal(text: string) {
-    if (!dismissed) return;
+  function updateDismissal(text: string, caret: number) {
+    if (!dismissed.length) return;
     const previous = inspectedText ?? text;
-    const shifted = dismissed.start + text.length - previous.length;
-    if (shifted >= 0 && previous.slice(dismissed.start) === text.slice(shifted)) dismissed.start = shifted;
-    if (/^\S*/u.exec(text.slice(dismissed.start))?.[0] !== dismissed.word) dismissed = undefined;
+    dismissed = dismissed.filter((entry) => {
+      const shifted = entry.start + text.length - previous.length;
+      // A repeated word pasted farther down is not the dismissed word.
+      if (caret <= shifted && previous.slice(entry.start) === text.slice(shifted)) entry.start = shifted;
+      return /^\S*/u.exec(text.slice(entry.start))?.[0] === entry.word;
+    });
   }
 
   function fromTextarea(event: Event) {
@@ -88,7 +91,7 @@ export function useSlashCommands({
     if (draft().composing || !element.matches(":focus")) return;
     // Native input runs with the new value even before Vue's model listener.
     const { value: text, selectionStart, selectionEnd } = element;
-    updateDismissal(text);
+    updateDismissal(text, selectionStart);
     inspectedText = text;
     const match = enabled() && selectionStart === selectionEnd ? findTrigger(text, selectionStart) : undefined;
     const previous = candidate.value;
@@ -111,7 +114,8 @@ export function useSlashCommands({
     const result = selectCommand(before, match, row.name);
     if (result.text.length > MAX_DRAFT) return;
     edited();
-    dismissed = { start: match.start, word: "/" + row.name };
+    updateDismissal(result.text, result.caret);
+    dismissed.push({ start: match.start, word: "/" + row.name });
     inspectedText = result.text;
     candidate.value = undefined;
     field.focus({ preventScroll: true });
@@ -130,7 +134,7 @@ export function useSlashCommands({
     const { key, shiftKey } = event;
     if (key === "Escape") {
       event.preventDefault();
-      dismissed = { start: current.start, word: draft().text.slice(current.start, current.end) };
+      dismissed.push({ start: current.start, word: draft().text.slice(current.start, current.end) });
       candidate.value = undefined;
     } else if (!shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
       event.preventDefault();
