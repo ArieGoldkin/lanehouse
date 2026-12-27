@@ -128,6 +128,10 @@ const stopped = computed(() => view.value?.status.value === "unknown" && view.va
   !view.value.freshIntentId);
 const canUseConversation = computed(() => view.value?.state === "ready" || !!view.value?.canRetry ||
   (!!view.value?.canRecoverFresh && !!view.value.freshIntentId));
+const chatStarting = computed(() => props.live && !props.readOnly && !props.rejectedView &&
+  !canUseConversation.value && (!view.value || view.value.state === "loading"));
+const earlyEnter = ref(false);
+watch([chatStarting, () => props.draft.text], () => { earlyEnter.value = false; });
 const shownRunningTurn = computed(() => view.value?.turn?.outcome === "running" ? view.value.turn.id : undefined);
 // A refused view is still readable history. Only the roster describes its live turn.
 const runningTurn = computed(() => props.rejectedView ? props.agentTurnId : shownRunningTurn.value);
@@ -363,8 +367,10 @@ watch(runningTurn, (turn, before) => {
   if (before && before === stoppedTurn) holdEnter();
 }, { flush: "sync" });
 function enter() {
-  if (!enterHeld.value) submit();
-  else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
+  if (!enterHeld.value) {
+    if (chatStarting.value && props.draft.text.trim()) earlyEnter.value = true;
+    else submit();
+  } else if (props.draft.text.trim()) composerFeedback.value = "Your draft was kept. Press Enter again in a moment or click Send.";
 }
 // The button that has the focus can go away or stop working when a reply ends: the box takes the focus.
 watch(composerMode, () => {
@@ -1334,6 +1340,7 @@ const commandStatus = computed(() => {
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
         <span v-else-if="composerFeedback" class="composer-message" role="status" data-feedback="failed">{{ composerFeedback }}</span>
+        <span v-else-if="earlyEnter" class="composer-message" role="status">This chat is still starting. Your draft was kept.</span>
         <!-- With no queue yet there is no strip to carry the queue error. -->
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"

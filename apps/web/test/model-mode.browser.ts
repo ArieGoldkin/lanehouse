@@ -120,6 +120,93 @@ test("a running Codex chat explains a refused mode change and keeps its selectio
   }
 }, 35_000);
 
+for (const alternateProfile of [false, true]) {
+  test(`a starting chat explains an early send (${alternateProfile ? "alternate profile" : "default profile"})`, async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-early-send-")));
+    const ports = await reserveTestPorts();
+    let server: Awaited<ReturnType<typeof startServer>> | undefined;
+    let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+    try {
+      const projectRoot = join(dir, "Standalone");
+      await mkdir(projectRoot);
+      server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+        claude: new FakeClaude(), codexChat: { command: process.execPath,
+          args: ["--no-env-file", fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
+          unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex-state.json") }),
+        },
+      } });
+      browser = await launchHeadlessBrowser();
+      if (!browser) throw new Error("An installed headless browser is required.");
+      const page = await browser.newPage({ viewport: { width: 1280, height } });
+      page.setDefaultTimeout(8_000);
+      const ready = Promise.withResolvers<() => void>();
+      let sends = 0;
+      await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+        const upstream = socket.connectToServer();
+        socket.onMessage((data) => {
+          if (JSON.parse(String(data)).op === "chat.send") sends++;
+          upstream.send(data);
+        });
+        // Hold the real ready view, and keep later views in order until the test releases it.
+        const waiting: (string | Buffer)[] = [];
+        let holding = true;
+        upstream.onMessage((data) => {
+          const frame = JSON.parse(String(data));
+          if (holding && frame.type === "chat.view" && (frame.state === "ready" || waiting.length)) {
+            waiting.push(data);
+            ready.resolve(() => {
+              holding = false;
+              for (const view of waiting) socket.send(view);
+            });
+          } else socket.send(data);
+        });
+      });
+      await page.goto(await pairingLink(dir));
+      await waitForLive(page);
+      await openNewChatDialog(page);
+      const dialog = page.getByRole("dialog", { name: "New chat" });
+      await dialog.getByLabel("Folder", { exact: true }).fill(projectRoot);
+      if (alternateProfile) await dialog.getByRole("radio", { name: "Codex", exact: true }).check();
+      await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
+      const releaseReady = await ready.promise;
+      const editor = page.getByRole("textbox", { name: "Message", exact: true });
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      const notice = page.locator(".conversation-composer").getByRole("status")
+        .filter({ hasText: "This chat is still starting. Your draft was kept." });
+      const text = "approve this";
+      await editor.fill(text);
+      expect(await notice.isVisible()).toBe(false);
+      expect(await send.isDisabled()).toBe(true);
+      await send.click({ force: true });
+      expect(await notice.isVisible()).toBe(false);
+      await editor.press("Enter");
+      expect(await editor.inputValue()).toBe(text);
+      expect(sends).toBe(0);
+      expect(await notice.isVisible()).toBe(true);
+
+      await editor.fill("revised draft");
+      expect(await notice.isVisible()).toBe(false);
+      await editor.fill(text);
+      await editor.press("Enter");
+      expect(await notice.isVisible()).toBe(true);
+      releaseReady();
+      await send.and(page.locator(":enabled")).waitFor();
+      expect(await notice.isVisible()).toBe(false);
+      expect(await editor.inputValue()).toBe(text);
+      expect(sends).toBe(0);
+      if (alternateProfile) await send.click();
+      else await editor.press("Enter");
+      await page.locator(".conversation-thread").getByText(text, { exact: true }).waitFor();
+      expect(sends).toBe(1);
+    } finally {
+      await browser?.close();
+      await server?.stop();
+      ports.release();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 35_000);
+}
+
 test("standalone chat shortlists live models, gates Auto and reviews a Claude plan", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-mm-browser-")));
   const ports = await reserveTestPorts();
