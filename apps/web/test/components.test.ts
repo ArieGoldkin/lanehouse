@@ -4318,7 +4318,7 @@ test("the thread and composer render streamed roles, tool details and turn state
   expect(named(host, "Copy Markdown").querySelector('svg[aria-hidden="true"]')).not.toBeNull();
   const tool = host.querySelector('[data-role="tool"] .conversation-tool')!;
   expect(tool.textContent).toContain("src/routes.ts");
-  expect(tool.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  expect(tool.querySelector('.tool-icon[data-lamp-status="working"][aria-hidden="true"]')).not.toBeNull();
   expect(tool.querySelector("time")?.dateTime).toBe(stamp);
   expect(host.querySelector(".turn-status [role=status]")?.textContent).toBe("Sending…");
   const stop = named(host, "Stop") as HTMLButtonElement;
@@ -4679,7 +4679,7 @@ test("a tool that waits for approval does not say it is running", async () => {
   const words = (state: string) => {
     const host = mount(() => h(ToolRow, { entry: { id: "1", role: "tool", text: "", streaming: false, tool: { name: "Write", status: "running" },
       approval: { tool: "Write", summary: "note.txt", state } } as never }));
-    return [[...host.querySelectorAll(".tool-status")].map((part) => part.textContent), !!host.querySelector(".tool-running")];
+    return [[...host.querySelectorAll(".tool-status")].map((part) => part.textContent), !!host.querySelector('.tool-icon[data-lamp-status="working"]')];
   };
   expect(words("pending")).toEqual([["Waiting for approval"], false]);
   expect(words("allowed")).toEqual([["Allowed", "Running"], true]);

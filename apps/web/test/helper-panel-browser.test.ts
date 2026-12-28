@@ -24,7 +24,7 @@ function finish(query: FakeQuery, item: FakeTask, status = "completed", summary 
   query.emit({ type: "system", subtype: "task_notification", ...item, status, summary });
 }
 
-async function withPanel(run: (page: Page, world: LaneWorld, query: FakeQuery) => Promise<void>) {
+async function withPanel(run: (page: Page, world: LaneWorld, query: FakeQuery) => Promise<void>, prepare?: (page: Page) => Promise<void>) {
   const world = new LaneWorld();
   const browser = await launchHeadlessBrowser();
   try {
@@ -35,6 +35,7 @@ async function withPanel(run: (page: Page, world: LaneWorld, query: FakeQuery) =
     const query = await world.say(chat, "Check the garden", "The checks can run in the background.", true);
     const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(5500);
+    await prepare?.(page);
     await page.goto(await pairingLink(world.dir));
     await sidebar(page).getByRole("link", { name: "Garden notes", exact: true }).click();
     await run(page, world, query);
@@ -82,6 +83,35 @@ test("the helper panel shares the working ring and folds ended work without hidi
   await ended.waitFor();
   expect(await ended.getAttribute("aria-expanded")).toBe("true");
 }), 35_000);
+
+test("stopped and ended helpers use a quiet stop sign while finished and failed keep their signs", () => withPanel(async (page, _world, query) => {
+  const states = [
+    ["stopped", "Stopped", "circle-stop"], ["ended", "Ended", "circle-stop"],
+    ["completed", "Finished", "check"], ["failed", "Failed", "x"],
+  ] as const;
+  for (const [status] of states) {
+    const item = task(status, `Garden ${status}`);
+    query.emit({ type: "system", subtype: "task_started", ...item });
+    finish(query, item, status === "ended" ? "stopped" : status);
+  }
+  await page.getByRole("button", { name: /^Garden completed · Finished/u }).waitFor();
+  await openPanel(page);
+  for (const [key, state, icon] of states) {
+    const row = panel(page).getByRole("button", { name: `Garden ${key} · helper · ${state}`, exact: true });
+    await row.waitFor();
+    expect(await row.locator(`svg.lucide-${icon}`).count()).toBe(1);
+    if (icon === "circle-stop") expect(await row.locator("svg.lucide-check").count()).toBe(0);
+  }
+}, (page) => page.routeWebSocket(/.*/, (socket) => {
+  const upstream = socket.connectToServer();
+  upstream.onMessage((payload) => {
+    const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
+    if (frame?.type === "chat.helpers.result") {
+      for (const row of frame.rows) if (row.name === "Garden ended") row.state = "Ended";
+      socket.send(JSON.stringify(frame));
+    } else socket.send(payload);
+  });
+})), 35_000);
 
 test("command details show a compact clock and a bounded output that follows only at the end", () => withPanel(async (page, world, query) => {
   const command = Array.from({ length: 7 }, (_, i) => `printf 'Command line ${i + 1}\\n'`).join("\n");

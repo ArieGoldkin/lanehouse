@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Check, ChevronDown, Terminal, Wrench, X } from "lucide-vue-next";
+import { Check, ChevronDown, CircleStop, Terminal, Wrench, X } from "lucide-vue-next";
 import type { ChatHelpers } from "@lanehouse/contracts";
 import Lamp from "./Lamp.vue";
 import { helperTime } from "./helper-time.ts";
@@ -130,7 +130,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
           <button class="chats-ghost" type="button" :aria-label="`${name} · ${row.kind} · ${row.state}`" :aria-pressed="selected === row.id"
             :data-helper-row="row.id" :data-state="row.state" :data-ended="group === 'ended' || undefined" @click="select(row.id)">
             <Lamp v-if="running(row)" status="working" />
-            <component v-else :is="row.state === 'Failed' ? X : Check" :size="12" aria-hidden="true" />
+            <component v-else :is="row.state === 'Finished' ? Check : row.state === 'Failed' ? X : CircleStop" :size="12" aria-hidden="true" />
             <Terminal v-if="row.kind === 'command'" :size="12" aria-hidden="true" />
             <span class="helper-name" :title="name">{{ name }}</span><small v-if="exceptional(row.state)">{{ exceptional(row.state) }}</small>
             <small v-if="row.elapsed !== undefined" class="helper-time">{{ helperTime(row.elapsed) }}</small>
