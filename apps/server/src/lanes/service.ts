@@ -1428,6 +1428,7 @@ export class LaneService implements AgentVerbs {
   }
 
   private tellWaiting(chat: { sessionId: string; agentId: string }, laneId: string, turnId: string) {
+    if (this.restartBatches(true).get(chat.agentId)?.some((report) => report.laneId === laneId && report.id === turnId)) return;
     const told = this.toldWaiting.get(laneId);
     const recipients = told?.turnId === turnId ? told.recipients : new Set<string>();
     if (recipients.has(chat.agentId)) return;

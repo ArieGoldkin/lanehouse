@@ -15,7 +15,7 @@ export const statusLabels: Record<Status["value"], string> = {
 };
 
 type LeadAsk = NonNullable<ChatActivityFrame["leadAsks"]>[number];
-type LaneDisplay = Lane & { askedLead?: true; codexChat?: true };
+type LaneDisplay = Lane & { askedLead?: true; codexChat?: true; cutOff?: true; reportAt?: { id?: string; time: string } };
 export type Chat = Session & {
   projectLabel: string;
   branch?: string;
@@ -145,7 +145,8 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
       ...(leadPasses.length > 0 && { leadPasses }),
       ...(lane && { lane: { ...lane, ...(protocol?.profile === "codex-chat" && { codexChat: true as const }),
-        ...(askedLead && { askedLead: true as const }) } }),
+        reportAt: { id: session.latestReply?.turnId, time: session.updatedAt },
+        ...(askedLead && { askedLead: true as const }), ...(restartCuts.includes(lane.id) && { cutOff: true as const }) } }),
     };
     if (isLead) project.leadChat = chat;
     if (chat.lane) project.lanes.push(chat);
@@ -251,6 +252,7 @@ const LANE_STATE_WORDS: Record<Lane["state"], string> = {
   ended_without_status: "no status", stopped: "stopped", closed: "closed",
 };
 export function laneStage(lane: LaneDisplay) {
+  if (lane.state === "stopped" && lane.cutOff) return "cut off";
   if (lane.askedLead) return "Asked the lead";
   return lane.state === "reported" && lane.report ? lane.report.word : LANE_STATE_WORDS[lane.state];
 }

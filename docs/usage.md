@@ -176,7 +176,7 @@ A saved question still needs its answer. An old permission card expires and the 
 chat's settings. It keeps the draft and the paused queue. **Resume queue** is separate. Sending a message,
 continuing, dismissing the mark, or closing the chat clears the mark.
 
-A server restart, including an update, never starts an agent turn. Unheard lane reports wait in the recipient's chat.
+A server restart, including an update, never starts an agent turn. **Waiting since a restart** marks unheard lane reports in the recipient's chat.
 They go out with **Continue**, after the next message you send there, or a queue you resume.
 Continue takes up to eight reports at a time. Lanehouse never resumes the lane itself. Its lead can resume it once
 you let the lead go on.

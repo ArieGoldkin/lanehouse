@@ -20,6 +20,7 @@ import AssistantMessage from "./AssistantMessage.vue";
 import ConversationLane from "./ConversationLane.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import QueueStrip from "./QueueStrip.vue";
+import RestartNotice from "./RestartNotice.vue";
 import ComposerButton, { useHold, type ComposerMode } from "./ComposerButton.vue";
 import ChatModelModeMenu from "./ChatModelModeMenu.vue";
 import { shownEffort } from "./effort.ts";
@@ -635,8 +636,9 @@ function replyLane(entry: ChatEntry) {
   return card && lane?.state === "reported" && lane.report && latestReports.value.get(card.lane) === entry.id && sameReport(lane.report, card) ? lane : undefined;
 }
 function startMark(lane: Lane) {
-  if (latestReports.value.has(lane.id.slice(0, 8))) return { stage: "started", state: "started" as const };
-  return { stage: laneStage(lane), state: lane.state, line: lane.state === "reported" ? statusDescription(lane.report?.line) || undefined : undefined,
+  const stage = laneStage(lane);
+  if (stage !== "cut off" && latestReports.value.has(lane.id.slice(0, 8))) return { stage: "started", state: "started" as const };
+  return { stage, state: lane.state, line: lane.state === "reported" ? statusDescription(lane.report?.line) || undefined : undefined,
     description: lane.state === "closed" ? undefined : laneDescription(lane) };
 }
 function toggleReport(id: string, origin: HTMLElement) {
@@ -999,13 +1001,13 @@ function editQueued(itemId: string) {
   if (text !== undefined && !editWait(props.draft)) void takeQueued(itemId, text);
 }
 
-const restartPending = ref(false);
+const restartPending = ref<false | "continue" | "dismiss">(false);
 const restartError = ref("");
 async function restartChat(action: "continue" | "dismiss") {
   const current = view.value;
   const id = current?.restart?.cut ?? current?.restart?.reports;
   if (!current || !id || restartPending.value) return;
-  restartPending.value = true;
+  restartPending.value = action;
   restartError.value = "";
   try {
     const { sessionId, agentId, generation } = current;
@@ -1427,15 +1429,9 @@ const commandStatus = computed(() => {
         Passed by the lead. {{ pass?.reason }} Suggested answer: {{ pass?.suggestion }}
       </p>
     </template>
-    <div v-if="view?.restart" class="conversation-question question-notice" role="status">
-      <p v-if="view.restart.cut">Cut off by a restart. Any helpers and commands it had running have ended.</p>
-      <p v-if="view.restart.reports">Lane report waiting since restart.</p>
-      <button v-if="!pendingQuestion && !view.freshIntentId" class="chats-ghost" type="button" :disabled="!live || readOnly || view.state === 'loading' || running || restartPending"
-        @click="restartChat('continue')">Continue</button>
-      <button v-if="view.restart.cut" class="chats-ghost" type="button" :disabled="!live || readOnly || restartPending"
-        @click="restartChat('dismiss')">Dismiss</button>
-      <p v-if="restartError">{{ restartError }}</p>
-    </div>
+    <RestartNotice v-if="view?.restart" class="conversation-question" :cut="!!view.restart.cut" :reports="view.restart.reports" :lanes="lanes"
+      :question="!!pendingQuestion" :fresh="!!view.freshIntentId" :disabled="!live || readOnly || view.state === 'loading' || running"
+      :dismiss-disabled="!live || readOnly" :pending="restartPending" :error="restartError" @action="restartChat" />
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
       :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
       @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />
@@ -1690,6 +1686,9 @@ const commandStatus = computed(() => {
   flex: 0 0 32px;
   min-height: 0;
   margin-block-end: var(--chats-space-4);
+}
+@media (max-height: 520px) {
+  .restart-notice ~ .conversation-activity-row:not(:has([data-turn-activity], button)) { display: none; }
 }
 .question-notice { color: var(--muted); font-size: var(--chats-text-small); }
 .conversation-composer textarea {
