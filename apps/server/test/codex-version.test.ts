@@ -8,10 +8,10 @@ const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
 
 const CHAT_METHODS = ["initialize", "thread/start", "thread/resume", "thread/turns/list", "thread/items/list", "turn/start",
-  "turn/steer", "turn/interrupt", "model/list"];
+  "turn/steer", "turn/interrupt", "model/list", "account/read"];
 const REQUESTS = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"];
 const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
-  "serverRequest/resolved", "thread/tokenUsage/updated"];
+  "serverRequest/resolved", "thread/tokenUsage/updated", "account/updated"];
 const FIELDS: Record<string, string[]> = {
   ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions", "dynamicTools"],
   ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
@@ -74,6 +74,13 @@ test("a schema without a chat method or field is not supported, and names what i
   const { exec } = fakeCodex(["turn/steer", "TurnStartParams.effort"]);
   expect(await codexSupport("codex", await stateDir(), exec))
     .toEqual({ state: "unsupported", version: "0.177.4", missing: ["turn/steer", "TurnStartParams.effort"] });
+});
+
+test("a schema needs the account method and notification used by Codex chat", async () => {
+  const { exec } = fakeCodex(["account/read", "account/updated"]);
+  expect(await codexSupport("codex", await stateDir(), exec)).toMatchObject({
+    state: "unsupported", missing: ["account/read", "account/updated"],
+  });
 });
 
 test("a Codex whose threads and turns cannot name a permission profile runs no chat", async () => {

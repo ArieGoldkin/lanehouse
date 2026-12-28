@@ -365,7 +365,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const newWatch = !(room.watchIds ??= new Set()).has(target.watchId);
     room.watchIds.add(target.watchId);
     if (!room.loading || (room.loadFailed && newWatch)) this.startLoad(room, space.cwd);
-    const { models, selectedModel, settings, stillRuns, accessReview } = this.viewSettings(room, space.cwd, target.sessionId);
+    const { models, selectedModel, settings, stillRuns, accessReview } = this.viewSettings(room, space.cwd, target.sessionId,
+      target.watchId === target.agentId ? undefined : newWatch);
     if (models !== room.shownModels) {
       room.shownModels = models;
       room.revision++;
@@ -892,6 +893,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     // Only a running turn has a queue to wait behind. A tab whose view is stale sends instead, so every accepted
     // message goes through the one queue path (retention, capacity, pause).
     if (!room.turn) return reject("STALE_REQUEST");
+    if (this.profile === "codex-chat" && room.auth?.state === "signed_out") return reject("SIGN_IN_REQUIRED");
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS");
@@ -1486,7 +1488,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     reply: Exclude<Answer["reply"], { kind: "decline" }>, lead?: boolean): { result: Res; items: ChatEntryQuestion["items"] } | "INVALID_COMMAND";
   protected abstract endResult(ask: Ask<R, Res>, state: AskState): Res;
   // The model and mode the chat shows, with the model list.
-  protected abstract viewSettings(room: Room<R, Res>, cwd: string, sessionId: string):
+  protected abstract viewSettings(room: Room<R, Res>, cwd: string, sessionId: string, newWatch?: boolean):
     { models: ChatView["availableModels"]; selectedModel: ChatView["selectedModel"]; settings: ChatView["settings"];
       stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"] };
   // End the agent's process for this room.

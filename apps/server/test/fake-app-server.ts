@@ -46,11 +46,12 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "account", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
 let running: string | undefined;
+let deferredAuthFailure: string | undefined;
 // A prompt with "stuck": this process answers no interrupt and stays when its stdin closes, so only a kill ends it.
 let stuck = false;
 // The request Codex answered itself; a late reply to it is ignored, as Codex does.
@@ -98,6 +99,26 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return send({ id, result: {} });
   }
   if (!initialized) return send({ id, error: { code: -32600, message: "Not initialized" } });
+  if (method === "account/read") {
+    record("account", params);
+    const path = `${statePath}.account`;
+    const reply = statePath && existsSync(path) ? JSON.parse(readFileSync(path, "utf8"))
+      : { result: { account: { type: "apiKey" }, requiresOpenaiAuth: true } };
+    if (reply.failTurn && running) {
+      authFailure(running, !reply.deferFinish);
+      if (reply.deferFinish) deferredAuthFailure = running;
+      running = undefined;
+    }
+    if (reply.finishFailure && deferredAuthFailure) {
+      finishAuthFailure(deferredAuthFailure);
+      deferredAuthFailure = undefined;
+    }
+    if (reply.silent) return;
+    delete reply.failTurn;
+    delete reply.deferFinish;
+    delete reply.finishFailure;
+    return send({ id, ...reply });
+  }
   if (method === "model/list") {
     // A test's own list, when it wrote one.
     if (process.env.FAKE_MODELS && existsSync(process.env.FAKE_MODELS)) {
@@ -205,6 +226,11 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     save(saved);
     return;
   }
+  if (text === "login expired") {
+    authFailure(turnId);
+    save(saved);
+    return;
+  }
   if (text === "hang reasoning") {
     send({ method: "error", params: { threadId, turnId, willRetry: true, error: { message: "Retry", codexErrorInfo: "serverOverloaded" } } });
     send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id: "reason", summary: [], content: [] } } });
@@ -277,6 +303,23 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   // "blocked": a turn that ends needing its lead (no commit).
   complete(turnId, `Reply to ${text}\nSTATUS: ${text.includes("blocked") ? "BLOCKED stuck" : "DONE ok"}`, saved);
+}
+
+const authError = {
+  message: "unexpected status 401 Unauthorized: Incorrect API key provided: [key], url: [address], request id: [request], code: invalid_api_key",
+  codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
+};
+
+function authFailure(turnId: string, finish = true) {
+  const threadId = "thread-1";
+  send({ method: "error", params: { threadId, turnId, willRetry: true,
+    error: { message: authError.message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } } } });
+  send({ method: "error", params: { threadId, turnId, willRetry: false, error: authError } });
+  if (finish) finishAuthFailure(turnId);
+}
+
+function finishAuthFailure(turnId: string) {
+  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error: authError } } });
 }
 
 function complete(turnId: string, words: string, saved: Saved) {

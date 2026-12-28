@@ -696,7 +696,7 @@ const details = computed(() => {
   const codexModel = props.codex && context ? stillRuns?.model ?? selectedModel?.label ?? "Codex's own model" : undefined;
   const size = props.codex && context
     ? `${numbers.format(context.used)} of ${numbers.format(context.window ?? context.limit)} tokens in context` : undefined;
-  return [known ?? codexModel, signedOut.value ? undefined : auth?.label, context && compactsAt(context),
+  return [known ?? codexModel, signedOut.value || props.codex ? undefined : auth?.label, context && compactsAt(context),
     usage.value.join(" · ") || size].filter((part): part is string => !!part);
 });
 // The reading is still the old model's until the next message.
@@ -1296,7 +1296,7 @@ const commandStatus = computed(() => {
     </p>
     <template v-if="!rejectedView || (view && view.state !== 'loading')">
     <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
-      {{ codex ? 'Codex is signed out.' : 'Claude Code is signed out.' }}
+      {{ codex ? 'Codex is signed out or its login was refused.' : 'Claude Code is signed out.' }}
       Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell, then send your message.
     </p>
     <p v-if="view?.legacyTerminal === 'restored'" class="conversation-banner" role="status">

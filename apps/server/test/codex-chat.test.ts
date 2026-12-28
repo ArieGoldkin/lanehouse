@@ -40,9 +40,9 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
     { canControl: () => false });
   const target = { agentId: result!.agentId!, sessionId: result!.sessionId! };
   const agent = store.get("agent", target.agentId)!;
-  const driver = (clock = new FakeClock()) => {
+  const driver = (clock = new FakeClock(), supported = () => true) => {
     const chats = new CodexChats(store, clock, () => ({ agent, cwd: root }), verify, {
-      command: process.execPath, args: [FAKE], supported: () => true,
+      command: process.execPath, args: [FAKE], supported,
       env: (agentId) => (envFor.push(agentId), { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json"),
         FAKE_INIT_FAIL: join(dir, "init-fail"), FAKE_MODELS: join(dir, "models.json"), FAKE_CONFIG: join(dir, "config.json"), FAKE_WHO: agentId ?? "reader" }),
     });
@@ -52,14 +52,186 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
   return { target, driver };
 }
 
-async function until<T>(read: () => T, ok: (value: T) => boolean) {
-  for (let i = 0; i < 300; i++) {
+async function until<T>(read: () => T, ok: (value: T) => boolean, tries = 300) {
+  for (let i = 0; i < tries; i++) {
     const value = read();
     if (ok(value)) return value;
     await Bun.sleep(10);
   }
   throw new Error(`timed out; last ${JSON.stringify(read())}`);
 }
+
+const signedOut = { state: "signed_out", label: "Codex signed out", hint: expect.stringContaining("codex login") } as const;
+const fakeState = () => join(dir, "fake-state.json");
+const setAccount = (reply: object) => writeFile(`${fakeState()}.account`, JSON.stringify(reply));
+const logOut = () => setAccount({ result: { account: null, requiresOpenaiAuth: true } });
+const logIn = (account: object | null = { type: "apiKey" }) =>
+  setAccount({ result: { account, requiresOpenaiAuth: account !== null } });
+const accountReads = () => fakeRecords(fakeState(), "account").length;
+
+test("a new Codex chat reports that the app server requires sign-in", async () => {
+  await logOut();
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const opened = await until(view, (shown) => shown.state !== "loading");
+  expect(opened.auth).toEqual(signedOut);
+  store.write(() => chats.reserve({ ...target, generation: opened.generation, text: "draft", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  const refused = await until(view, (shown) => shown.turn?.outcome === "failed");
+  expect(refused.entries).toEqual([]);
+  expect(refused.queue).toBeUndefined();
+  expect(fakeRecords(fakeState(), "start")).toHaveLength(0);
+});
+
+test("closing a Codex chat during workspace verification leaves no chat app server", async () => {
+  const verifying = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const { target, driver } = await chat(async () => {
+    verifying.resolve();
+    await checked.promise;
+    return true;
+  });
+  const chats = driver();
+  chats.view({ ...target, watchId: "w" });
+  await verifying.promise;
+  await chats.forget(target.sessionId);
+  checked.resolve();
+  await Bun.sleep(10);
+  expect(envFor).not.toContain(target.agentId);
+});
+
+test("opening a saved Codex chat with an unsupported app server starts no process", async () => {
+  const { target, driver } = await chat();
+  const chats = driver(new FakeClock(), () => false);
+  await until(() => chats.view({ ...target, watchId: "w" }), (shown) => shown.state !== "loading");
+  expect(envFor).toEqual([]);
+});
+
+test("an open Codex chat notices when its account signs out", async () => {
+  const { target, driver } = await chat();
+  const clock = new FakeClock();
+  const chats = driver(clock);
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  await until(view, (shown) => shown.state === "ready");
+  await logOut();
+  await until(() => view("reload").auth, (auth) => auth?.state === "signed_out");
+  expect(view().auth).toEqual(signedOut);
+  const reads = accountReads();
+  await logIn();
+  clock.advance(9999);
+  expect(view().auth).toEqual(signedOut);
+  expect(accountReads()).toBe(reads);
+  clock.advance(1);
+  await until(view, (shown) => shown.auth?.state === "signed_in");
+  expect(accountReads()).toBe(reads + 1);
+});
+
+test("reading a signed-out Codex lane without a browser watch does not poll its account", async () => {
+  await logOut();
+  const { target, driver } = await chat();
+  const clock = new FakeClock();
+  const chats = driver(clock);
+  const view = () => chats.view({ ...target, watchId: target.agentId });
+  await until(view, (shown) => shown.state === "ready");
+  const reads = accountReads();
+  await logIn();
+  clock.advance(10_000);
+  view();
+  await Bun.sleep(150);
+  expect(view().auth).toEqual(signedOut);
+  expect(accountReads()).toBe(reads);
+  await until(() => chats.view({ ...target, watchId: "browser" }), (shown) => shown.auth?.state === "signed_in");
+});
+
+test("a Codex login that expires during a reply shows the sign-in hint", async () => {
+  const { target, driver } = await chat();
+  const clock = new FakeClock();
+  const chats = driver(clock);
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const { generation } = await until(view, (shown) => shown.state === "ready");
+  store.write(() => chats.reserve({ ...target, generation, text: "login expired", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  const failed = await until(view, (shown) => shown.turn?.outcome === "failed");
+  expect(failed.auth).toEqual(signedOut);
+  expect(failed.entries.map(({ text }) => text).join("\n")).not.toMatch(/\[key\]|\[address\]|\[request\]|invalid_api_key/u);
+  const reads = accountReads();
+  clock.advance(10_000);
+  await until(() => (view(), accountReads()), (count) => count > reads);
+  expect(view().auth).toEqual(signedOut);
+  store.write(() => chats.reserve({ ...target, generation, text: "try again", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  await until(view, (shown) => shown.turn?.outcome === "completed" && shown.auth?.state === "signed_in");
+});
+
+test.each([{ type: "apiKey" }, { type: "chatgpt" }, { type: "futureLogin" }, null])(
+  "a Codex chat accepts usable account mode %j and checks again on restart", async (account) => {
+    await logIn(account);
+    const { target, driver } = await chat();
+    const chats = driver();
+    const view = () => chats.view({ ...target, watchId: "w" });
+    const signedIn = await until(view, (shown) => shown.state === "ready");
+    expect(signedIn.auth?.state).toBe("signed_in");
+    store.write(() => chats.reserve({ ...target, generation: signedIn.generation, text: "before restart", effort: "default" },
+      crypto.randomUUID())).dispatch?.();
+    await until(view, (shown) => shown.turn?.outcome === "completed");
+    await chats.close();
+    await logOut();
+    const restarted = driver();
+    const cold = await until(() => restarted.view({ ...target, watchId: "cold" }), (shown) => shown.state === "ready");
+    expect(cold.auth).toEqual(signedOut);
+    expect(cold.entries.some(({ text }) => text === "before restart")).toBe(true);
+  });
+
+test.each([
+  [{ error: { code: -32603, message: "workspace routing discovery timed out" } }, "workspace routing discovery timed out"],
+  [{ silent: true }, "did not answer"],
+])("a Codex account-check failure stays unavailable and still permits a send: %j", async (response, words) => {
+  await setAccount(response);
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const settled = await until(view, (shown) => shown.state === "ready", 650);
+  expect(settled.auth).toMatchObject({ state: "unavailable", hint: expect.stringContaining(words) });
+  store.write(() => chats.reserve({ ...target, generation: settled.generation, text: "still send", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  await until(view, (shown) => shown.turn?.outcome === "completed", 650);
+  expect(view().auth?.state).toBe("unavailable");
+}, 15_000);
+
+test.each([false, true])("Codex auth recovery sends held queue items in order (before turn end: %s)", async (deferFinish) => {
+  const { target, driver } = await chat();
+  const clock = new FakeClock();
+  const chats = driver(clock);
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (shown) => shown.state === "ready");
+  store.write(() => chats.reserve({ ...target, generation, text: "hang", effort: "default" },
+    crypto.randomUUID())).dispatch?.();
+  await until(view, (shown) => shown.turn?.delivered === true);
+  for (const text of ["first in queue", "second in queue"]) {
+    expect(chats.enqueue({ ...target, generation, text, effort: "default" }, crypto.randomUUID()).status).toBe("applied");
+  }
+  await setAccount({ result: { account: null, requiresOpenaiAuth: true }, failTurn: true, deferFinish });
+  const failed = await until(() => view("reload"), (shown) => shown.auth?.state === "signed_out");
+  expect(failed.auth).toEqual(signedOut);
+  expect(failed.queue).toMatchObject({ items: [{ preview: "first in queue" }, { preview: "second in queue" }] });
+  if (!deferFinish) expect(failed.queue?.paused).toBe(true);
+  await logIn({ type: "chatgpt" });
+  clock.advance(10_000);
+  if (deferFinish) {
+    expect(chats.enqueue({ ...target, generation, text: "keep the draft", effort: "default" }, crypto.randomUUID())).toEqual({
+      status: "rejected", code: "SIGN_IN_REQUIRED",
+    });
+    const signedIn = await until(view, (shown) => shown.auth?.state === "signed_in");
+    expect(signedIn.turn?.outcome).toBe("running");
+    await setAccount({ result: { account: { type: "chatgpt" }, requiresOpenaiAuth: true }, finishFailure: true });
+    view("finish");
+  }
+  const recovered = await until(view, (shown) => shown.turn?.outcome === "completed" && !shown.queue);
+  expect(recovered.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual([
+    "hang", "first in queue", "second in queue",
+  ]);
+});
 
 test("a message runs a Codex turn: the reply shows, the turn completes, and the last reply has its STATUS line", async () => {
   const { target, driver } = await chat();

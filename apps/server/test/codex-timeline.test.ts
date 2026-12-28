@@ -113,7 +113,7 @@ test("user messages show only in a replay; reroutes, errors and compaction are n
   codex.error({ error: { message: "stream closed" }, willRetry: false }, "t1");
   codex.item({ type: "contextCompaction", id: "c1", completedAtMs: 9 }, "t1");
   expect(timeline.rows.filter((row) => row.role === "notice").map((row) => row.text)).toEqual([
-    "This turn ran on gpt-b instead of gpt-a.", "Codex reported an error: stream closed",
+    "This turn ran on gpt-b instead of gpt-a.", "Codex reported an error while replying.",
     "Conversation compacted",
   ]);
   codex.item({ type: "contextCompaction", id: "c1", completedAtMs: 9 }, "t1", true);

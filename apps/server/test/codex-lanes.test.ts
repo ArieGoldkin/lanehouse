@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
@@ -29,6 +29,16 @@ async function leadChat() {
   await world.setLead(lead, null);
   return lead;
 }
+
+test("a signed-out Codex lane tells its lead how to sign in before it starts", async () => {
+  const lead = await leadChat();
+  const state = join(world.dir, "fake-codex-state.json");
+  await writeFile(`${state}.account`, JSON.stringify({ result: { account: null, requiresOpenaiAuth: true } }));
+  const reply = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "work");
+  expect(reply.code).not.toBe(EXIT.ok);
+  expect(reply.err.trim().split("\n")).toEqual([expect.stringContaining("codex login")]);
+  expect(fakeRecords(state, "start")).toHaveLength(0);
+});
 
 test("lane start --agent codex starts a Codex chat lane, and its turn end reports the STATUS word", async () => {
   const lead = await leadChat();
