@@ -695,6 +695,68 @@ test("a Needs you row opens its request in the pane the user was not using", asy
   });
 }, 60_000);
 
+test("the helpers tray fits in a short split beside dictation and a question", async () => {
+  await withSplitBrowser(async (page, fake, dir) => {
+    await createChat(page, dir, "Other plot");
+    await createChat(page, dir, "Garden checks");
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("Check the garden.");
+    await page.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
+    await page.getByRole("textbox", { name: "Message", exact: true }).press("Enter");
+    const query = await fake.liveQuery(0);
+    await beginReply(query, "garden", "The checks are underway.");
+    for (let index = 0; index < 6; index++) query.emit({
+      type: "system", subtype: "task_started", task_id: `garden-${index}`, task_type: "local_agent",
+      description: `Check garden bed ${index + 1}`, is_backgrounded: true,
+    });
+    const split = await openBeside(page, "Other plot");
+    const room = split.locator(".conversation").filter({ has: page.getByRole("button", { name: "6 helpers running", exact: true }) });
+    const trayHead = room.getByRole("button", { name: "6 helpers running", exact: true });
+    const tray = room.getByRole("list", { name: "Running helpers and commands" });
+    await trayHead.press("Enter");
+    await tray.getByRole("button", { name: "Check garden bed 6", exact: true }).waitFor();
+    await page.setViewportSize({ width: 1280, height: 510 });
+    const checkFit = async (hasQuestion: boolean) => {
+      const fit = await room.evaluate((node, questionPresent) => {
+        const rect = (selector: string) => node.querySelector(selector)!.getBoundingClientRect();
+        const area = node.closest(".room-content")!.getBoundingClientRect();
+        const tray = rect(".helper-tray");
+        const composer = rect(".conversation-composer");
+        const contained = (box: DOMRect) => box.left >= area.left - 1 && box.right <= area.right + 1 &&
+          box.top >= area.top - 1 && box.bottom <= Math.min(area.bottom, innerHeight) + 1;
+        const question = questionPresent ? rect(".question-deck") : undefined;
+        const list = node.querySelector(".helper-tray-list")!;
+        return { tray: contained(tray), composer: contained(composer),
+          noOverlap: tray.bottom <= composer.top + 1 && (!question || contained(question) && question.bottom <= tray.top + 1),
+          noHorizontalScroll: node.scrollWidth <= node.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1 };
+      }, hasQuestion);
+      expect(fit).toEqual({ tray: true, composer: true, noOverlap: true, noHorizontalScroll: true });
+    };
+
+    await page.evaluate(() => {
+      class Recognition {
+        static available = async () => "available";
+        processLocally = false;
+        onend?: () => void;
+        start() {}
+        stop() { this.onend?.(); }
+        abort() {}
+      }
+      Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+    });
+    await room.getByRole("button", { name: "Dictate", exact: true }).click();
+    const stopDictation = room.getByRole("button", { name: "Stop dictation", exact: true });
+    await stopDictation.waitFor();
+    await checkFit(false);
+    await stopDictation.click();
+    await stopDictation.waitFor({ state: "detached" });
+
+    void query.ask([{ question: "Which bed should be checked first?", header: "Garden", multiSelect: false,
+      options: [{ label: "North bed", description: "Start with the north bed" }, { label: "South bed", description: "Start with the south bed" }] }]);
+    await room.getByRole("heading", { name: "Which bed should be checked first?", exact: true }).waitFor();
+    await checkFit(true);
+  });
+}, 60_000);
+
 test("a blocked split and draft store leaves the current view usable", async () => {
   await withSplitBrowser(async (page, _, dir) => {
     const project = join(dir, "blocked");

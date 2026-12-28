@@ -96,8 +96,10 @@ test("stopped and ended helpers use a quiet stop sign while finished and failed 
   }
   await page.getByRole("button", { name: /^Garden completed · Finished/u }).waitFor();
   await openPanel(page);
+  await panel(page).getByRole("button", { name: "1 finished, 1 failed, 1 stopped, 1 ended", exact: true }).waitFor();
   for (const [key, state, icon] of states) {
-    const row = panel(page).getByRole("button", { name: `Garden ${key} · helper · ${state}`, exact: true });
+    const kind = state === "Ended" ? "command" : "helper";
+    const row = panel(page).getByRole("button", { name: `Garden ${key} · ${kind} · ${state}`, exact: true });
     await row.waitFor();
     expect(await row.locator(`svg.lucide-${icon}`).count()).toBe(1);
     if (icon === "circle-stop") expect(await row.locator("svg.lucide-check").count()).toBe(0);
@@ -107,11 +109,50 @@ test("stopped and ended helpers use a quiet stop sign while finished and failed 
   upstream.onMessage((payload) => {
     const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
     if (frame?.type === "chat.helpers.result") {
-      for (const row of frame.rows) if (row.name === "Garden ended") row.state = "Ended";
+      for (const row of frame.rows) if (row.name === "Garden ended") Object.assign(row, { kind: "command", state: "Ended" });
       socket.send(JSON.stringify(frame));
     } else socket.send(payload);
   });
 })), 35_000);
+
+test("a failed command shows its non-zero exit code in the panel", () => withPanel(async (page, _world, query) => {
+  const command = { ...task("check", "Check the soil"), task_type: "local_bash" };
+  query.emit({ type: "system", subtype: "task_started", ...command });
+  await page.getByRole("button", { name: "1 command running", exact: true }).waitFor();
+  await openPanel(page);
+  await panel(page).getByRole("heading", { name: "Check the soil", exact: true }).waitFor();
+  finish(query, command, "failed");
+  await panel(page).getByText(/Exit code 7/u).waitFor({ timeout: 8000 });
+}, (page) => page.routeWebSocket(/.*/, (socket) => {
+  const upstream = socket.connectToServer();
+  upstream.onMessage((payload) => {
+    const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
+    if (frame?.type === "chat.helpers.result" && frame.detail?.kind === "command" && frame.detail.state === "Failed") {
+      frame.detail.exitCode = 7;
+      socket.send(JSON.stringify(frame));
+    } else socket.send(payload);
+  });
+})), 35_000);
+
+test("the panel shows the 40-row limit with the finished rows folded or open", () => withPanel(async (page, _world, query) => {
+  for (let index = 0; index < 41; index++) {
+    const item = task(`ended-${index}`, `Garden check ${index}`);
+    query.emit({ type: "system", subtype: "task_started", ...item });
+    finish(query, item);
+  }
+  query.emit({ type: "system", subtype: "task_started", ...task("active", "Watch the gate") });
+  await page.getByRole("button", { name: "1 helper running", exact: true }).waitFor();
+  await openPanel(page);
+  const note = panel(page).getByText("Showing the first 40 helpers and commands.", { exact: true });
+  const fold = panel(page).getByRole("button", { name: "39 finished", exact: true });
+  await note.waitFor();
+  expect(await fold.getAttribute("aria-expanded")).toBe("false");
+  const buttons = panel(page).locator("button[data-helper-row]");
+  expect(await buttons.count()).toBe(1);
+  await fold.press("Enter");
+  expect(await buttons.count()).toBe(40);
+  expect(await note.isVisible()).toBe(true);
+}), 35_000);
 
 test("reopening the finished fold keeps the rows unselected after a poll", () => withPanel(async (page, _world, query) => {
   const done = task("done", "Count the seeds");

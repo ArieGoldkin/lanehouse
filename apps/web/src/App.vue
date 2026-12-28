@@ -1546,7 +1546,7 @@ onUnmounted(() => {
               </template>
             </ChatRoom>
             <HelperDetailsPanel v-if="helperCover && helpers && helpers.chatId === pane?.chat?.id && (!onePane || focusedSlot === index)"
-              class="helper-cover" :data-chat-pane="split ? index : undefined" :selection="helpers" :read="readHelpers" @close="closeHelpers" />
+              class="helper-cover" :data-chat-pane="split ? index : undefined" :selection="helpers" :read="readHelpers" :hidden-commands="roomForChat(helpers.chatId)?.helperRows?.hiddenCommands" @close="closeHelpers" />
           </template>
         </SplitChatLayout>
         <div v-else-if="!form && !onHome" class="room-empty">
@@ -1587,7 +1587,7 @@ onUnmounted(() => {
       <div v-if="(panelChat || (helpers && !helperCover)) && !phone" class="side-surface">
         <PanelGrip class="side-grip" :label="helpers ? 'Resize helper details' : 'Resize changes'" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
-        <HelperDetailsPanel v-if="helpers" :key="helpers.chatId" :selection="helpers" :read="readHelpers" @close="closeHelpers" />
+        <HelperDetailsPanel v-if="helpers" :key="helpers.chatId" :selection="helpers" :read="readHelpers" :hidden-commands="roomForChat(helpers.chatId)?.helperRows?.hiddenCommands" @close="closeHelpers" />
         <WorkPanel v-else-if="panelChat" ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live"
           :push-label="pushLabel(panelChat)" :merge-number="mergeableRequest(panelChat)?.number" :merging="openingMerge"
           @merge="openMerge" @push="openPush" @close="closePanel" @review="openReview" />

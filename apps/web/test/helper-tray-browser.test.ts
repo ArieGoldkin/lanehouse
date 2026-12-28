@@ -231,6 +231,52 @@ test("the tray and panel update the helper command count between row reads", asy
   }));
 }, 30_000);
 
+test("a command started after a row snapshot is never counted as started by a helper", async () => {
+  const pending = Promise.withResolvers<{ socket: WebSocketRoute; payload: string }>();
+  let held = false;
+  await withTray(async (page, _world, query) => {
+    start(query, 1);
+    await page.getByRole("button", { name: "1 helper running", exact: true }).press("Enter");
+    const reply = await pending.promise;
+    query.emit({ type: "system", subtype: "task_started", ...task(2), task_type: "local_bash", description: "Watch the garden" });
+    await page.getByRole("button", { name: "1 helper and 1 command running", exact: true }).waitFor();
+    reply.socket.send(reply.payload);
+    await row(page, "Helper 1").waitFor();
+    expect(await list(page).getByText(/started by helpers/u).count()).toBe(0);
+  }, (page) => page.routeWebSocket(/.*/, (socket) => {
+    const upstream = socket.connectToServer();
+    upstream.onMessage((payload) => {
+      if (!held && typeof payload === "string" && JSON.parse(payload).type === "chat.helpers.result") {
+        held = true;
+        pending.resolve({ socket, payload });
+      } else socket.send(payload);
+    });
+  }));
+}, 30_000);
+
+test("a failed read keeps the tray's last clickable rows", async () => {
+  let failRead = false;
+  await withTray(async (page, _world, query) => {
+    start(query, 1, 2);
+    await head(page).press("Enter");
+    const retained = row(page, "Helper 1");
+    await retained.waitFor();
+    failRead = true;
+    await retained.press("Enter");
+    await panel(page).getByText("Details are not available.", { exact: true }).waitFor();
+    expect(await list(page).getByRole("button").count()).toBe(2);
+    expect(await retained.isEnabled()).toBe(true);
+    expect(await list(page).getByText("Details are not available.", { exact: true }).count()).toBe(0);
+  }, (page) => page.routeWebSocket(/.*/, (socket) => {
+    const upstream = socket.connectToServer();
+    upstream.onMessage((payload) => {
+      const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
+      socket.send(failRead && frame?.type === "chat.helpers.result"
+        ? JSON.stringify({ ...frame, rows: [], detail: undefined, more: undefined, stopFailed: undefined }) : payload);
+    });
+  }));
+}, 30_000);
+
 test("a count-only tray waits for a successful empty read before explaining the count", async () => {
   const reply = Promise.withResolvers<void>();
   try {
@@ -264,7 +310,11 @@ test("the expanded tray keeps its count and rows across a reconnect", async () =
   let connection: WebSocketRoute;
   await withTray(async (page, _world, query) => {
     start(query, 1, 2);
+    query.emit({ type: "system", subtype: "task_started", ...task(3), task_type: "local_bash", parent_task_id: task(1).task_id });
+    await page.getByRole("button", { name: "2 helpers and 1 command running", exact: true }).waitFor();
     await head(page).click();
+    const note = list(page).getByText("and 1 more, started by helpers", { exact: true });
+    await note.waitFor();
     await row(page, "Helper 1").focus();
     expect(await row(page, "Helper 1").evaluate((node) => node === document.activeElement)).toBe(true);
     await page.context().setOffline(true);
@@ -272,6 +322,7 @@ test("the expanded tray keeps its count and rows across a reconnect", async () =
     await page.locator('.chats-view[data-live="false"]').waitFor();
     expect(await head(page).getAttribute("aria-expanded", { timeout: 800 })).toBe("true");
     expect(await head(page).innerText()).toContain("2 helpers");
+    expect(await note.isVisible()).toBe(true);
     expect(await row(page, "Helper 1").isDisabled()).toBe(true);
     expect(await head(page).evaluate((node) => node === document.activeElement)).toBe(true);
     await page.context().setOffline(false);
@@ -306,11 +357,21 @@ test("a pointer click on a displaced row is ignored while the keyboard can open 
   await head(page).click();
   await row(page, "Helper 3").waitFor();
   const firstName = (await list(page).getByRole("button").first().innerText()).split("\n")[0]!;
+  await list(page).evaluate((node) => {
+    const original = node.querySelector("button[data-place]")!;
+    const observer = new MutationObserver(() => {
+      if (original.isConnected) return;
+      observer.disconnect();
+      const first = node.querySelector("button[data-place]")!;
+      node.setAttribute("data-displaced-click", String(first.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }))));
+    });
+    observer.observe(node, { childList: true, subtree: true });
+  });
   finish(query, Number(firstName.at(-1)));
   await row(page, firstName).waitFor({ state: "detached" });
+  await list(page).and(page.locator("[data-displaced-click]")).waitFor();
+  expect(await list(page).getAttribute("data-displaced-click")).toBe("false");
   const first = list(page).getByRole("button").first();
-  const allowed = await first.evaluate((node) => node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
-  expect(allowed).toBe(false);
   expect(await panel(page).count()).toBe(0);
   await first.press("Enter");
   await panel(page).waitFor();

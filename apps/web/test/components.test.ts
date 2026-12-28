@@ -1902,6 +1902,17 @@ test("a deck action cannot send when the composer changes before the buttons upd
   expect(runtime.command).not.toHaveBeenCalled();
 });
 
+test("the helper tray defaults to ready and honors an explicit not-ready state", () => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const draw = (tasksReady?: boolean) => mount(() => h(ConversationPanel, {
+    runtime, draft: { text: "" }, live: true, readOnly: false, tasks: { agentId: id, helpers: 1, commands: 0, names: ["Check the shed"] },
+    tray: { read: async () => undefined }, ...(tasksReady === undefined ? {} : { tasksReady }),
+  }));
+  expect(draw().querySelector(".helper-head")?.getAttribute("aria-label")).toBe("1 helper running");
+  expect(draw(false).querySelector(".helper-head")?.getAttribute("aria-label")).toBe("1 helper");
+});
+
 test("the command menu explains when a restart is required and offers refresh for retryable failures", async () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });

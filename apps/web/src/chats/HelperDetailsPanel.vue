@@ -5,15 +5,15 @@ import type { ChatHelpers } from "@lanehouse/contracts";
 import Lamp from "./Lamp.vue";
 import { helperTime } from "./helper-time.ts";
 
-const props = defineProps<{ selection: { entryId?: string; codex?: boolean }; read: (id?: string, version?: number, stop?: boolean) => Promise<ChatHelpers | undefined> }>();
+const props = defineProps<{ selection: { entryId?: string; codex?: boolean }; hiddenCommands?: number; read: (id?: string, version?: number, stop?: boolean) => Promise<ChatHelpers | undefined> }>();
 const emit = defineEmits<{ close: [] }>();
 const pane = ref<HTMLElement>();
 const close = ref<HTMLButtonElement>();
 const rows = ref<ChatHelpers["rows"]>([]);
 const detail = ref<ChatHelpers["detail"]>();
 const selected = ref(props.selection.entryId);
-const listing = ref<ChatHelpers & { hiddenCommands?: number }>();
-const more = computed(() => listing.value?.more || listing.value?.hiddenCommands || 0);
+const truncated = ref(false);
+const more = computed(() => truncated.value || props.hiddenCommands || 0);
 const error = ref("");
 const busy = ref(false);
 type Row = ChatHelpers["rows"][number];
@@ -38,8 +38,9 @@ const showEnded = computed(() => selectedEnded.value || (fold.value ?? !groups.v
 const foldLabel = computed(() => {
   const failed = groups.value.ended.filter(({ row }) => row.state === "Failed").length;
   const stopped = groups.value.ended.filter(({ row }) => row.state === "Stopped").length;
-  const finished = groups.value.ended.length - failed - stopped;
-  return [finished && `${finished} finished`, failed && `${failed} failed`, stopped && `${stopped} stopped`].filter(Boolean).join(", ");
+  const ended = groups.value.ended.filter(({ row }) => row.state === "Ended").length;
+  const finished = groups.value.ended.length - failed - stopped - ended;
+  return [finished && `${finished} finished`, failed && `${failed} failed`, stopped && `${stopped} stopped`, ended && `${ended} ended`].filter(Boolean).join(", ");
 });
 function toggleEnded() {
   fold.value = !showEnded.value;
@@ -91,7 +92,7 @@ async function refresh(stop = false) {
   if (id !== selected.value) { void refresh(); return; }
   if (!result) { error.value = stop ? "Could not stop this activity." : "Details are not available."; return; }
   rows.value = result.rows;
-  listing.value = result;
+  truncated.value = !!result.more;
   error.value = result.stopFailed ? "Could not stop this activity." : "";
   if (result.detail) {
     const keep = prior?.id === result.detail.id && (stop || prior?.version === result.detail.version);

@@ -40,7 +40,7 @@ import type { TurnActivityPhase } from "./working-activity.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
 import { rememberChatMode } from "./preferences.ts";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   leadPasses?: Chat["leadPasses"];
@@ -56,10 +56,10 @@ const props = defineProps<{
   codex?: boolean;
   lane?: boolean;
   projectRoot?: string;
-}>();
+}>(), { tasksReady: true });
 const emit = defineEmits<{ openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
-const tasksLive = computed(() => props.live && props.tasksReady !== false);
+const tasksLive = computed(() => props.live && props.tasksReady);
 const trayTasks = computed<Chat["tasks"]>((last) => props.tasks ?? (tasksLive.value ? undefined : last));
 const leadHintNow = computed(() => leadHint(view.value?.sessionId));
 // A lane's report can be the message that tells Claude, so nothing was sent from here.
@@ -1188,7 +1188,7 @@ function focusApproval(requested = false) {
   if (!props.readOnly && (requested || idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
   return !requested || approvalCard.value.containsFocus();
 }
-defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active });
+defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active, trayTasks });
 
 function clearComposerNotices() {
   commandRefusal.value = undefined;

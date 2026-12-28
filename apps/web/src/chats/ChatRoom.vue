@@ -33,7 +33,7 @@ const props = defineProps<{
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
   // `panel` is true while the work panel shows this chat's changes.
-  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperChatId?: string; tasksReady?: boolean;
+  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperChatId?: string; tasksReady: boolean;
   actions: ActionsForChat;
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
@@ -321,8 +321,14 @@ async function leaveReview(target: "back" | "draft" | "pending") {
   else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
 }
 
-const helperRows = shallowRef<(ChatHelpers & { hiddenCommands: number }) | null>();
-watch(() => props.agent?.id, () => { helperRows.value = undefined; }, { flush: "sync" });
+type HelperRead = { result: ChatHelpers; commandsAtRead: number; listedCommands: number };
+const helperSnapshot = shallowRef<HelperRead | null>();
+const commandCount = computed(() => conversationPanel.value?.trayTasks?.commands ?? props.chat?.tasks?.commands ?? 0);
+const helperRows = computed(() => {
+  const read = helperSnapshot.value;
+  return read && { ...read.result, hiddenCommands: read.result.more ? 0 : Math.max(0, Math.min(read.commandsAtRead, commandCount.value) - read.listedCommands) };
+});
+watch(() => props.agent?.id, () => { helperSnapshot.value = undefined; }, { flush: "sync" });
 const helperHere = computed(() => !!props.helperChatId && props.helperChatId === props.chat?.id);
 let helperRead: Promise<ChatHelpers | undefined> | undefined;
 async function readHelpers(id?: string, version?: number, stop?: boolean) {
@@ -330,17 +336,21 @@ async function readHelpers(id?: string, version?: number, stop?: boolean) {
   if (!watchId) return;
   while (helperRead) await helperRead;
   if (watchId !== chatWatchId.value) return;
+  const commandsAtRead = commandCount.value;
   helperRead = props.runtime.readHelpers(watchId, id, version, stop).finally(() => { helperRead = undefined; });
   const result = await helperRead;
+  if (watchId !== chatWatchId.value) return;
   const listedCommands = result?.rows.filter(({ kind, state }) => kind === "command" && ["Running", "Stopping"].includes(state)).length ?? 0;
-  const commandsAtRead = result?.more ? 0 : props.chat?.tasks?.commands ?? 0;
-  if (watchId === chatWatchId.value) helperRows.value = result?.more === undefined ? null : { ...result, get hiddenCommands() { return Math.max(0, Math.min(commandsAtRead, props.chat?.tasks?.commands ?? 0) - listedCommands); } };
-  return watchId === chatWatchId.value ? helperRows.value ?? undefined : undefined;
+  // An unavailable reply omits the more flag, even when it includes an empty rows array.
+  if (result?.more !== undefined) helperSnapshot.value = { result, commandsAtRead, listedCommands };
+  else if (!helperSnapshot.value?.result.rows.some(({ state }) => state === "Running" || state === "Stopping")) helperSnapshot.value = null;
+  return result?.more === undefined ? undefined : result;
 }
 function readTray() {
+  // The "rows" id reads the list without selecting an activity or fetching its details.
   return helperRead ?? readHelpers("rows");
 }
-defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat, readHelpers });
+defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat, readHelpers, helperRows });
 </script>
 
 <template>

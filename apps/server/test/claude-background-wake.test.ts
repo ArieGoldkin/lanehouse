@@ -475,6 +475,24 @@ test("an established wake result settles if the provider never sends idle", asyn
   expect(view().turn?.outcome).toBe("completed");
 });
 
+test("the four preview names keep child helpers with their parent and skip nested commands", async () => {
+  const { target, query } = await open("approval", 7);
+  for (const [id, description, task_type, parent_task_id] of [
+    ["oldest", "Read the fence", "local_agent", undefined],
+    ["path", "Check the path", "local_agent", undefined],
+    ["watch", "Watch the gate", "local_bash", undefined],
+    ["shed", "Check the shed", "local_agent", undefined],
+    ["shelf", "Check the shelf", "local_agent", "shed"],
+    ["nested", "Watch the shelf", "local_bash", "shelf"],
+  ] as const) {
+    clock.advanceWithoutTimers(1);
+    query.emit({ type: "system", subtype: "task_started", task_id: id, description, task_type, parent_task_id, is_backgrounded: true });
+  }
+  await drain();
+  expect(commands.chatActivity()).toMatchObject({ tasks: [{ agentId: target.agentId, helpers: 4, commands: 2,
+    names: ["Check the shed", "Check the shelf", "Watch the gate", "Check the path"] }] });
+});
+
 test("three background helpers and a command survive the reply, then helpers settle once per run", async () => {
   const { nativeId, target, view, query, frames } = await open("approval", 7);
   emit(query, frames.slice(9, 12));
