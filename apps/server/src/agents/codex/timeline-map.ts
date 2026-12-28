@@ -165,9 +165,11 @@ export class CodexTimeline {
     }
   }
 
-  error(params: unknown, turnId?: string) {
+  error(params: unknown, turnId?: string, unauthorized = false) {
     const { error, willRetry } = record(params);
+    if (willRetry === true) return;
+    if (unauthorized) return this.timeline.notice("Codex reported an authentication error while replying.", turnId);
     const message = stepText(text(record(error).message)).replace(/\s+/gu, " ").trim().slice(0, 500).toWellFormed();
-    if (message && willRetry !== true) this.timeline.notice(`Codex reported an error: ${message}`, turnId);
+    if (message) this.timeline.notice(`Codex reported an error: ${message}`, turnId);
   }
 }

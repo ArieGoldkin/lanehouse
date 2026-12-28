@@ -47,7 +47,7 @@ function sameFolder(folder: string, other: string | undefined) {
 // Whose lanes a caller controls. The lead: every lane of its project. A lane (`parent` set): only the ones it started.
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
-type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" | "claudeLaneCapacity" | "discardLaneWorktree" |
+type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" | "claudeLaneCapacity" | "discardLaneWorktree" | "codexLaneSignedOut" |
   "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "runningChatMode" |
   "chatLeadAnswer" | "chatStopping" | "chatTasks" | "chatLaneApprovals">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
@@ -341,17 +341,19 @@ export class LaneService implements AgentVerbs {
       return { reply: failed("Could not open the lane chat", opened), refused: opened };
     }
     const lane = this.lane(laneId)!;
-    const sent = await this.send_(lane, first, page?.mode !== undefined ? page.isActive
-      : () => page?.isActive?.() !== false && isCurrent?.() !== false && modeForStart() === mode);
+    const signedOut = codex && await this.commands.codexLaneSignedOut({ agentId: laneId, sessionId });
+    const sent: Receipt = signedOut ? { status: "rejected", code: "SIGN_IN_REQUIRED", detail: "Run codex login in the shell, then start the lane again." }
+      : await this.send_(lane, first, page?.mode !== undefined ? page.isActive
+        : () => page?.isActive?.() !== false && isCurrent?.() !== false && modeForStart() === mode);
     const where = `worktree: ${lane.worktreeRoot}`;
     if (sent.status !== "accepted" && sent.status !== "applied") {
       // No lane may stay in `starting` with no turn: a lane whose first message is refused is closed again.
       const closed = await this.run({ op: "session.close", args: { sessionId } });
-      if (closed.status === "applied" && sent.code === "CAPACITY" && sent.detail) {
+      if (closed.status === "applied" && (signedOut || sent.code === "CAPACITY") && sent.detail) {
         const worktreeId = opened.result?.worktreeId;
         const detail = !worktreeId || await this.commands.discardLaneWorktree(worktreeId) ? sent.detail
           : `${sent.detail} The lane was closed. Worktree kept at ${lane.worktreeRoot}.`;
-        return { reply: fail("BUSY", detail), refused: { ...sent, detail } };
+        return { reply: fail(signedOut ? "FAILED" : "BUSY", detail), refused: { ...sent, detail } };
       }
       const outcome = closed.status === "applied" ? "the lane was closed" : `closing the lane failed too (${closed.code ?? closed.status})`;
       return { reply: failed(`lane ${short(laneId)} (${where}): its first message was not sent; ${outcome}`, sent) };
