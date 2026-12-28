@@ -8,10 +8,11 @@ import {
 import DropdownMenu from "./ui/DropdownMenu.vue";
 import type { ChatAction, ChatActionId } from "./chat-actions.ts";
 
-const props = defineProps<{ title: string; actions: readonly ChatAction[]; contextOnly?: boolean }>();
-const emit = defineEmits<{ choose: [action: ChatActionId] }>();
+const props = defineProps<{ title: string; actions: readonly ChatAction[]; contextOnly?: boolean; hidden?: boolean }>();
+const emit = defineEmits<{ choose: [action: ChatActionId, origin?: HTMLElement] }>();
 const dropdown = ref(false);
 const context = ref(false);
+const trigger = ref<HTMLButtonElement>();
 
 function contextKey(event: KeyboardEvent) {
   if (!props.actions.length) return;
@@ -37,13 +38,13 @@ function contextKey(event: KeyboardEvent) {
     </ContextMenuContent>
   </ContextMenuRoot>
   <DropdownMenu v-if="!contextOnly && actions.length" v-model:open="dropdown" :modal="false">
-    <DropdownMenuTrigger class="chats-ghost chat-action-trigger" type="button" :aria-label="`Actions for ${title}`" :title="`Actions for ${title}`">
+    <DropdownMenuTrigger as-child><button v-show="!hidden" ref="trigger" class="chats-ghost chat-action-trigger" type="button" :aria-label="`Actions for ${title}`" :title="`Actions for ${title}`">
       <Ellipsis :size="16" :stroke-width="1.75" aria-hidden="true" />
-    </DropdownMenuTrigger>
+    </button></DropdownMenuTrigger>
     <DropdownMenuContent class="chats-popover theme-menu chat-action-menu" align="end" :side-offset="4" :collision-padding="8" loop>
       <template v-for="action in actions" :key="action.id">
         <DropdownMenuSeparator v-if="action.id === 'close' && actions.length > 1" class="separator" />
-        <DropdownMenuItem class="item" :disabled="!!action.disabledReason" @select="emit('choose', action.id)">
+        <DropdownMenuItem class="item" :disabled="!!action.disabledReason" @select="emit('choose', action.id, trigger)">
           <span>{{ action.label }}</span><small v-if="action.disabledReason">{{ action.disabledReason }}</small>
         </DropdownMenuItem>
       </template>

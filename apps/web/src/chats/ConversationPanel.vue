@@ -26,7 +26,7 @@ import { shownEffort } from "./effort.ts";
 import ChatTurnActivity from "./ChatTurnActivity.vue";
 import ChatRetryLine from "./ChatRetryLine.vue";
 import ChatUsageLimit from "./ChatUsageLimit.vue";
-import ChatHelperActivity from "./ChatHelperActivity.vue";
+import ChatHelperTray from "./ChatHelperTray.vue";
 import ChatCompactionLine from "./ChatCompactionLine.vue";
 import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
@@ -45,6 +45,7 @@ const props = defineProps<{
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   leadPasses?: Chat["leadPasses"];
   tasks?: Chat["tasks"];
+  tray?: Pick<InstanceType<typeof ChatHelperTray>["$props"], "rows" | "read" | "panelOpen">;
   waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -1421,8 +1422,8 @@ const commandStatus = computed(() => {
       </Transition>
     </div>
     <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
-    <ChatHelperActivity v-if="tasks || view?.helperDetails" :tasks="tasks"
-      :details="live && !readOnly" @details="showHelpers" />
+    <ChatHelperTray v-if="tray && tasks && (tasks.helpers || tasks.commands)" v-bind="tray" :tasks="tasks" :enabled="live && !readOnly"
+      @details="showHelpers" @focus-composer="focusComposer" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
@@ -1545,6 +1546,7 @@ const commandStatus = computed(() => {
   padding: var(--chats-space-12) var(--thread-gutter) var(--chats-space-24);
   mask-image: linear-gradient(to bottom, transparent, var(--text) var(--chats-space-12));
 }
+.conversation:has(.helper-tray) .conversation-thread { min-height: 64px; }
 .conversation-thread[data-following] { overflow-anchor: none; }
 .conversation-messages {
   display: flex;

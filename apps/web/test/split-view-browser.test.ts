@@ -813,7 +813,7 @@ test("long helper names stay on one line and belong to their own chat after relo
     const announcement = page.getByRole("status").filter({ hasText: "8 helpers running" });
     await announcement.waitFor({ timeout: 2_000 });
     expect(await announcement.innerText()).toBe("8 helpers running");
-    const activity = page.locator(".helper-activity");
+    const activity = page.locator(".helper-tray");
     await page.setViewportSize({ width: 390, height: 780 });
     const fits = await activity.evaluate((row) => {
       const names = row.querySelector(".helper-names")!;
@@ -826,10 +826,14 @@ test("long helper names stay on one line and belong to their own chat after relo
     await createChat(page, dir, "Other conversation");
     await openBeside(page, "Receipt work");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
-    expect(await split.locator('[data-chat-pane="0"]').getByText("8 helpers running", { exact: true }).count()).toBe(0);
+    const trayHead = split.locator('[data-chat-pane="1"]').getByRole("button", { name: "8 helpers running", exact: true });
+    await trayHead.waitFor();
+    expect(await split.locator('[data-chat-pane="0"]').getByRole("button", { name: "8 helpers running", exact: true }).count()).toBe(0);
+    await trayHead.press("Enter");
+    expect(await trayHead.getAttribute("aria-expanded")).toBe("true");
     await page.reload();
     await waitForLive(page);
-    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
+    await trayHead.waitFor();
+    expect(await trayHead.getAttribute("aria-expanded")).toBe("false");
   });
 }, 25_000);

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, useId, watch, watchEffect } from "vue";
 import { ChevronLeft, FileDiff, List, Maximize, Minimize, PanelBottom, PanelRight, Rows3, Slash, Square, Terminal as TerminalIcon, X } from "lucide-vue-next";
-import type { Agent, ChatActivity, ChatProfile, ChatView, Lane, Terminal } from "@lanehouse/contracts";
+import type { Agent, ChatActivity, ChatHelpers, ChatProfile, ChatView, Lane, Terminal } from "@lanehouse/contracts";
 import TerminalView, { shellStartFailureMessage } from "../TerminalView.vue";
 import type { TerminalFeed } from "../terminal-feed.ts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
@@ -14,7 +14,7 @@ import { draftCard } from "./lane-cards.ts";
 import { lanesStartedBy } from "./lane-rows.ts";
 import ChatActionMenu from "./ChatActionMenu.vue";
 import ChatDetails from "./ChatDetails.vue";
-import { type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
+import { helpersAction, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
 import { readReviewDraft, reviewDraftKey } from "./diff.ts";
@@ -33,7 +33,7 @@ const props = defineProps<{
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
   // `panel` is true while the work panel shows this chat's changes.
-  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperOpen?: boolean;
+  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperChatId?: string;
   actions: ActionsForChat;
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
@@ -116,7 +116,7 @@ const detailsButton = ref<HTMLButtonElement>();
 const detailsId = useId();
 const detailsOverlay = ref(false);
 const roomWidth = ref(0);
-const detailsAvailable = computed(() => !!props.chat && !props.helperOpen && showChatBody.value && !props.expanded && (!props.split || props.paneFocused));
+const detailsAvailable = computed(() => !!props.chat && !props.helperChatId && showChatBody.value && !props.expanded && (!props.split || props.paneFocused));
 const detailsBeside = computed(() => {
   const roomForCard = 280 + 12;
   const conversation = showTerminal.value ? 2 * (640 + 2 * 16) : 640 + 2 * 24;
@@ -136,7 +136,7 @@ watch([header, () => props.split, () => props.visible], ([element], _, cleanup) 
 watch([() => props.chat?.id, () => props.phone, detailsAvailable, detailsBeside], () => { detailsOverlay.value = false; });
 
 function toggleDetails() {
-  if (props.helperOpen) {
+  if (props.helperChatId) {
     emit("helpers");
     void nextTick(() => {
       roomWidth.value = header.value?.clientWidth ?? roomWidth.value;
@@ -321,8 +321,22 @@ async function leaveReview(target: "back" | "draft" | "pending") {
   else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
 }
 
-function readHelpers(id?: string, version?: number, stop?: boolean) {
-  return chatWatchId.value ? props.runtime.readHelpers(chatWatchId.value, id, version, stop) : Promise.resolve(undefined);
+const helperRows = shallowRef<ChatHelpers["rows"]>();
+watch(chatWatchId, () => { helperRows.value = undefined; }, { flush: "sync" });
+const helperHere = computed(() => !!props.helperChatId && props.helperChatId === props.chat?.id);
+let trayRead: Promise<ChatHelpers | undefined> | undefined;
+async function readHelpers(id?: string, version?: number, stop?: boolean) {
+  const watchId = chatWatchId.value;
+  if (!watchId) return;
+  await trayRead;
+  if (watchId !== chatWatchId.value) return;
+  const result = await props.runtime.readHelpers(watchId, id, version, stop);
+  if (watchId === chatWatchId.value) helperRows.value = result?.rows ?? [];
+  return result;
+}
+function readTray() {
+  if (helperHere.value) return Promise.resolve(undefined);
+  return trayRead ??= readHelpers().finally(() => { trayRead = undefined; });
 }
 defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat, readHelpers });
 </script>
@@ -348,8 +362,9 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
           class="room-lane-id">{{ chat.lane.id.slice(0, 8) }}</span></h2>
       </div>
       <span v-if="chat?.lane || agent?.profile === 'codex-chat'" class="room-lane-kind" data-lane-kind>{{ chat?.lane ? laneKind(chat.lane) : "Codex" }}</span>
-      <ChatActionMenu v-if="chat && !phoneTower" :title="chat.title" :actions="actions(chat)"
-        @choose="emit('action', chat.id, $event)" />
+      <ChatActionMenu v-if="chat" :title="chat.title" :hidden="phoneTower"
+        :actions="protocol ? [...actions(chat), helpersAction(live, !!(chatView?.helperDetails || chat.tasks))] : actions(chat)"
+        @choose="(action, origin) => action === 'helpers' ? emit('helpers', origin) : emit('action', chat!.id, action)" />
     </div>
     <div class="header-actions">
       <span v-if="chat && !(signedOutChat && status === 'ready')" class="room-status" :data-status="opening ? 'opening' : status">
@@ -436,7 +451,8 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
         :view="chatView" :rejected-view="rejectedView" :agent-turn-id="agent.activeTurnId"
-        :runtime="runtime" :draft="draft" :activity="activity" :tasks="chat.tasks" :lead-passes="chat.leadPasses" :live="live" :read-only="!showChatBody"
+        :runtime="runtime" :draft="draft" :activity="activity" :tasks="chat.tasks"
+        :tray="{ rows: helperRows, read: readTray, panelOpen: helperHere }" :lead-passes="chat.leadPasses" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"

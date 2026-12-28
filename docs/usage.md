@@ -202,14 +202,12 @@ box. When the agent supplies a reset time, the notice shows it in your local tim
 agent decides whether it can run. If a limit and a retry overlap, the limit notice takes precedence for the time shown.
 Neither notice by itself puts a chat in **Needs you**.
 
-In Claude chats, the line above the message box counts and names running helpers and background commands.
-Use **Details** beside that line or open a helper's result in the conversation to see its prompt, steps, duration
-and result where Claude provides them. Command details show the command and any output Claude sent. **Stop** ends
-only the selected running helper or command. After reopening Lanehouse, you can read ended helpers from their
-saved result lines when Claude retained the details.
-Helpers keep the chat in **Working**. Commands are listed beside the chat's current state. When a helper finishes,
-fails or stops, its result appears in the conversation. After a restart, saved helper results are shown where Claude
-recorded them.
+In Claude and Codex chats, the tray attached to the top of the message box counts running helpers and background
+commands. Open the tray to see their names and times, then choose a row for details. The tray disappears when
+everything ends. Open a result in the conversation or choose **Helpers and commands** from the chat's **⋯** menu
+to see available history. Saved results can still open after a restart where the provider retained their details.
+The panel shows prompts, steps, results and command output where available. **Stop** ends the selected activity
+when the provider allows it.
 
 **Conversation compacted** marks where the agent shortened the context it sends to the model. Token counts appear
 when the agent supplies them.
