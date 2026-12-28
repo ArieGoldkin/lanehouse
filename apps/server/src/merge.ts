@@ -1,22 +1,23 @@
 import { GITHUB_ACCOUNT, greenChecks, type MergeRequest, type MergeResponse, type Worktree } from "../../../packages/contracts/src/index.ts";
 import { mergeCheckout, PushRefusal } from "./push.ts";
-import { commitId, githubChecks, githubCommit, record, type Raw } from "./request-checks.ts";
+import { commitId, githubChecks, githubCommit, gitlabChecks, record, type Raw } from "./request-checks.ts";
 import { parseRequest, requestCli, type Answer, type Call } from "./request-hosts.ts";
+import { gitlabAccount, gitlabActorMatches, gitlabBlock, gitlabCommit, readGitLab, submitGitLab } from "./merge-gitlab.ts";
 
 type Checkout = NonNullable<Awaited<ReturnType<typeof mergeCheckout>>>;
 type Preview = Extract<MergeResponse, { state: "preview" }>;
 type Lane = { worktree: Worktree; root: string; turn: string };
 type Context = { session: string; lane: () => Lane | undefined; gone: AbortSignal; stopping: AbortSignal; refresh: (web?: string) => void };
 type Slot = { session: string; laneId: string; worktreeId: string; turn: string; shown: Preview; expires: number;
-  address: string; branch: string; version: string; credential?: string };
-type Operation = { lane: Lane; slot?: Slot; credential?: string; stop: AbortSignal };
+  address: string; branch: string; version: string; projectId?: number; credential?: string | null };
+type Operation = { lane: Lane; slot?: Slot; credential?: string | null; stop: AbortSignal };
 const again = "Open the window again to confirm.";
 const newHead = "The request has a new commit. Nothing was merged. " + again;
 const refused = (detail: string, url?: string): MergeResponse => ({ state: "refused", detail, ...(url && { url }) });
 const alreadyMerged = (oid: unknown, url: string) => refused(commitId(oid) ? "Already merged as " + oid.slice(0, 8) + "." : "Already merged.", url);
 const unknown: MergeResponse = { state: "unknown" };
-const clean = (value: unknown, credential: string, limit = 240) => typeof value === "string"
-  ? value.replaceAll(credential, "[redacted]").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "�").slice(0, limit) : "";
+const clean = (value: unknown, credential?: string, limit = 240) => typeof value === "string"
+  ? (credential ? value.replaceAll(credential, "[redacted]") : value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "�").slice(0, limit) : "";
 const canWrite = (permission: unknown) => ["WRITE", "MAINTAIN", "ADMIN"].includes(String(permission));
 const query = "query LanehouseMerge($owner:String!,$repo:String!,$number:Int!){viewer{login}repository(owner:$owner,name:$repo,followRenames:false){" +
   "nameWithOwner viewerPermission viewerDefaultMergeMethod pullRequest(number:$number){number state isDraft isCrossRepository headRefName headRefOid " +
@@ -35,7 +36,7 @@ async function read(call: Call, local: Checkout, number: number) {
   const repositoryMoved = typeof repository?.nameWithOwner !== "string" || repository.nameWithOwner.toLowerCase() !== (owner + "/" + repo).toLowerCase();
   const errors = record(response.body)?.errors;
   const denied = !repository && Array.isArray(errors) && errors.some((error) => ["NOT_FOUND", "FORBIDDEN"].includes(String(record(error)?.type)));
-  return { raw, row: row?.number === number ? row : undefined, account: typeof account === "string" && GITHUB_ACCOUNT.test(account) ? account : "",
+  return { raw, projectId: undefined, train: false, row: row?.number === number ? row : undefined, account: typeof account === "string" && GITHUB_ACCOUNT.test(account) ? account : "",
     method: typeof repository?.viewerDefaultMergeMethod === "string" ? repository.viewerDefaultMergeMethod.toLowerCase() : "",
     permission: repository?.viewerPermission, repositoryMoved, problem: denied ? "access" : response.problem ?? (errors ? "error" : undefined) };
 }
@@ -101,7 +102,7 @@ export class RequestMerges {
     const slot = frame.action === "preview" ? undefined : this.slots.get(frame.previewId);
     if (frame.action !== "preview" && (!slot || slot.session !== context.session || slot.laneId !== frame.laneId ||
         slot.worktreeId !== frame.worktreeId || slot.expires <= performance.now() || slot.shown.commit !== frame.commit ||
-        slot.shown.number !== frame.number || (frame.action === "confirm") !== !!slot.credential)) {
+        slot.shown.number !== frame.number || (frame.action === "confirm") !== (slot.credential !== undefined))) {
       return frame.action === "check" ? { state: "unknown", lost: true } : refused(again);
     }
     const lane = context.lane();
@@ -131,39 +132,42 @@ export class RequestMerges {
     const { lane, slot, credential, stop } = operation;
     const checkout = () => mergeCheckout(lane.worktree, lane.root, directory, env, stop);
     const local = await checkout();
-    if (!local) return frame.action === "check" ? unknown : refused("Could not verify the lane's GitHub request.");
-    const url = local.web + "/pull/" + frame.number;
+    if (!local) return frame.action === "check" ? unknown : refused("Could not verify the lane's request.");
+    const gitlab = local.host === "gitlab", host = gitlab ? "GitLab" : "GitHub";
+    const url = local.web + (gitlab ? "/-/merge_requests/" : "/pull/") + frame.number;
     const unreadable = (detail: string) => frame.action === "check" ? unknown : refused(detail, url);
     if (slot && (slot.address !== local.address || slot.branch !== local.branch)) {
       return frame.action === "check" ? unknown : refused("The Git address or branch changed. " + again, slot.shown.url);
     }
     if (slot && frame.action === "confirm" && slot.version !== local.version) return refused("The Git login changed. " + again, url);
     const cli = requestCli(local, directory, { ...env, PATH: local.path }, local.safe);
-    if (!cli) return unreadable("Install gh and sign in to GitHub.");
+    if (!cli) return unreadable(gitlab ? "Install glab and sign in to GitLab." : "Install gh and sign in to GitHub.");
     await cli.prepare();
-    let identity = slot && credential ? slot.shown.login : "project";
-    let value = credential ?? await local.fill();
+    let identity = frame.action === "confirm" && slot ? slot.shown.login : "project";
+    let value = frame.action === "confirm" ? credential ?? undefined : await local.fill();
     const call: Call = (args) => cli.call(args, stop, value);
-    let answer = value ? await read(call, local, frame.number) : undefined;
-    if (!credential && (!answer || answer.problem === "access" || answer.problem === "login" ||
+    const readHost = () => gitlab ? readGitLab(call, local.web, frame.number) : read(call, local, frame.number);
+    let answer = value || identity === "glab" ? await readHost() : undefined;
+    if (frame.action !== "confirm" && (!answer || answer.problem === "access" || answer.problem === "login" ||
         (!answer.problem && !canWrite(answer.permission)))) {
-      identity = "gh";
-      value = await cli.token(stop);
-      answer = value ? await read(call, local, frame.number) : undefined;
+      identity = gitlab ? "glab" : "gh";
+      value = gitlab ? undefined : await cli.token(stop);
+      answer = gitlab || value ? await readHost() : undefined;
     }
     if (value && url.includes(value)) return refused("Could not safely show the merge destination.");
-    if (!value || !answer || answer.problem === "login") return unreadable("Sign in to GitHub with gh auth login.");
-    if (answer.problem === "limited") return unreadable("GitHub is limiting requests. Try again later.");
+    if (!answer || answer.problem === "login") return unreadable(gitlab ? "Sign in with glab auth login --hostname " + new URL(local.web).host + "." : "Sign in to GitHub with gh auth login.");
+    if (answer.problem === "limited") return unreadable(host + " is limiting requests. Try again later.");
     const { raw, row, account } = answer;
-    if (!account || account.includes(value)) return unreadable("Could not verify the GitHub account.");
-    if (answer.problem || !raw || !row) return unreadable("Could not read the request on GitHub.");
-    if (answer.repositoryMoved) return unreadable("Could not verify the GitHub repository address.");
+    if (!account || (value && account.includes(value))) return unreadable("Could not verify the " + host + " account.");
+    if (gitlab && (answer.repositoryMoved || raw?.source_branch !== local.branch)) return unreadable("Could not verify the GitLab repository address or source branch.");
+    if (answer.problem || !raw || !row) return unreadable("Could not read the request on " + host + ".");
+    if (answer.repositoryMoved || (slot && slot.projectId !== answer.projectId)) return unreadable("Could not verify the " + host + " repository address.");
     if (row.state === "Merged" || row.state === "Closed") {
       if (frame.action === "check") context.refresh(row.state === "Merged" ? local.web : undefined);
       if (row.state === "Closed") return refused("This request is closed.", url);
-      const oid = record(raw.mergeCommit)?.oid;
-      if (frame.action === "check" && slot && row.sha === slot.shown.commit &&
-          raw.baseRefName === slot.shown.target && commitId(oid)) return { state: "merged", commit: oid };
+      const oid = gitlab ? gitlabCommit(raw, slot?.shown.method) : record(raw.mergeCommit)?.oid;
+      if (frame.action === "check" && slot && row.sha === slot.shown.commit && (!gitlab || gitlabActorMatches(raw, slot.shown.account)) &&
+          (gitlab ? raw.target_branch : raw.baseRefName) === slot.shown.target && commitId(oid)) return { state: "merged", commit: oid };
       return alreadyMerged(oid, url);
     }
     if (slot && frame.action === "confirm" && slot.shown.commit !== local.commit) return refused("The lane's commit is not the request's commit. Push it first.", url);
@@ -173,23 +177,26 @@ export class RequestMerges {
   }
 
   private async ready(frame: MergeRequest, context: Context, { lane, slot }: Operation,
-    options: { local: Checkout; answer: Awaited<ReturnType<typeof read>>; call: Call; checkout: () => Promise<Checkout | undefined>;
-    value: string; identity: Preview["login"]; cli: NonNullable<ReturnType<typeof requestCli>> }): Promise<MergeResponse> {
-    const { local, answer: { raw, row, account, method, permission }, call, checkout, value, identity, cli } = options;
+    options: { local: Checkout; answer: Awaited<ReturnType<typeof read | typeof readGitLab>>; call: Call; checkout: () => Promise<Checkout | undefined>;
+    value?: string; identity: Preview["login"]; cli: NonNullable<ReturnType<typeof requestCli>> }): Promise<MergeResponse> {
+    const { local, answer: { raw, row, account, method, permission, projectId, train }, call, checkout, value, identity, cli } = options;
     if (!raw || !row) return refused("Could not verify the GitHub request.");
     const url = row.url;
     if (row.sha !== local.commit) return refused("The lane's commit is not the request's commit. Push it first.", url);
-    if (raw.isCrossRepository !== false || raw.headRefName !== local.branch) return refused("GitHub blocks this merge: the source branch could not be verified.", url);
+    if (!projectId && (raw.isCrossRepository !== false || raw.headRefName !== local.branch)) return refused("GitHub blocks this merge: the source branch could not be verified.", url);
     if (!canWrite(permission)) return refused(account + " may not merge here.", url);
-    const reason = blocked(raw, row);
+    const reason = projectId ? gitlabBlock(raw, train) : blocked(raw, row);
     if (reason) return refused(reason, url);
     const answers = new Map<string, Answer>([["request", { request: row }]]);
-    await githubChecks(call, new Map(row.commit ? [["request", row.commit]] : []), answers);
-    if (answers.get("request")?.problem === "limited") return refused("GitHub is limiting requests. Try again later.", url);
-    if (!row.checks) return refused("This request has no confirmed checks. Merge it on GitHub.", url);
-    if (row.checksSha !== row.sha || !greenChecks(row.checks)) return refused("Not all checks have passed.", url);
-    const target = clean(raw.baseRefName, value, 255);
-    if (!target || target !== raw.baseRefName || (method !== "merge" && method !== "squash" && method !== "rebase")) {
+    if (projectId) answers.set("request", await gitlabChecks(call, "projects/" + projectId, row, undefined, raw));
+    else await githubChecks(call, new Map("commit" in row && row.commit ? [["request", row.commit]] : []), answers);
+    const checked = answers.get("request"), host = projectId ? "GitLab" : "GitHub";
+    if (checked?.problem === "limited") return refused(host + " is limiting requests. Try again later.", url);
+    const checks = checked?.request?.checks;
+    if (!checks) return refused("This request has no confirmed checks. Merge it on " + host + ".", url);
+    if (checked?.request?.checksSha !== row.sha || !greenChecks(checks)) return refused("Not all checks have passed.", url);
+    const base = projectId ? raw.target_branch : raw.baseRefName, target = clean(base, value, 255);
+    if (!target || target !== base || !method || (!projectId && method !== "merge" && method !== "squash" && method !== "rebase")) {
       return refused("Could not verify the target branch or merge method.", url);
     }
     const current = context.lane();
@@ -198,13 +205,14 @@ export class RequestMerges {
     const changesRequested = raw.reviewDecision === "CHANGES_REQUESTED" || undefined;
     if (frame.action === "preview") {
       const shown: Preview = { state: "preview", previewId: crypto.randomUUID(), number: frame.number, url,
-        repository: new URL(local.web).host + new URL(local.web).pathname, title: clean(raw.title, value), subject: clean(row.commit?.messageHeadline, value),
-        target, method, account, commit: row.sha, passed: row.checks.passed, login: identity, otherPushLogin: local.own && identity === "gh",
+        repository: new URL(local.web).host + new URL(local.web).pathname, title: clean(raw.title, value),
+        subject: clean(projectId ? await local.subject() : "commit" in row ? row.commit?.messageHeadline : undefined, value),
+        target, method: method as Preview["method"], account, commit: row.sha, passed: checks.passed, login: identity, otherPushLogin: local.own && identity !== "project",
         ...(changesRequested && { changesRequested }) };
-      if (JSON.stringify(shown).includes(value)) return refused("Could not safely show the merge preview.");
+      if (value && JSON.stringify(shown).includes(value)) return refused("Could not safely show the merge preview.");
       if (this.slots.size >= 64) this.slots.delete(this.slots.keys().next().value!);
       this.slots.set(shown.previewId, { shown, session: context.session, laneId: frame.laneId, worktreeId: frame.worktreeId,
-        turn: lane.turn, expires: performance.now() + 300_000, address: local.address, branch: local.branch, version: local.version, credential: value });
+        turn: lane.turn, expires: performance.now() + 300_000, address: local.address, branch: local.branch, version: local.version, projectId, credential: value ?? null });
       return shown;
     }
     if (!slot) return refused(again);
@@ -215,18 +223,20 @@ export class RequestMerges {
     if (!latest || latest.commit !== local.commit || latest.address !== local.address || latest.branch !== local.branch || latest.version !== local.version) {
       return refused("The lane's commit, Git address or login changed. " + again, url);
     }
+    if (identity === "glab" && (await gitlabAccount(call, local.web)).account !== account) return refused("The account changed. Nothing was merged. " + again, url);
     const finalLane = context.lane();
     if (finalLane?.turn !== slot.turn || finalLane.root !== lane.root || finalLane.worktree.root !== lane.worktree.root ||
         finalLane.worktree.checkout !== lane.worktree.checkout) return refused("The page signed out or the lane worked again. " + again, url);
     if (slot.expires <= performance.now()) return refused(again, url);
     slot.expires = performance.now() + 360_000; // Keep the read-only receipt through polling and the user's follow-up.
     for (const [id, other] of this.slots) {
-      if (other.credential && other.shown.url.toLowerCase() === slot.shown.url.toLowerCase()) this.slots.delete(id);
+      if (other.credential !== undefined && other.shown.url.toLowerCase() === slot.shown.url.toLowerCase()) this.slots.delete(id);
     }
     const endpoint = "repos" + new URL(local.web).pathname + "/pulls/" + frame.number + "/merge-async";
     const polling = AbortSignal.any([context.stopping, AbortSignal.timeout(60_000)]);
     try {
-      return await submit(endpoint, slot.shown, (args) => cli.call([...args, "-H", "X-GitHub-Api-Version: 2026-03-10"], polling, value), value, polling);
+      return projectId ? await submitGitLab((args) => cli.call(args, polling, value), projectId, slot.shown, local.branch, newHead) :
+        await submit(endpoint, slot.shown, (args) => cli.call([...args, "-H", "X-GitHub-Api-Version: 2026-03-10"], polling, value), value!, polling);
     } catch { return unknown; }
   }
 }

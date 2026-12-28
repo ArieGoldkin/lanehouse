@@ -104,14 +104,14 @@ export async function githubChecks(call: Call, selected: Map<string, Raw>, answe
   }
 }
 
-export async function gitlabChecks(call: Call, project: string, request: Request, previous?: Pipeline): Promise<Answer> {
+export async function gitlabChecks(call: Call, project: string, request: Request, previous?: Pipeline, raw?: Raw): Promise<Answer> {
   const get = (endpoint: string) => call(["--method", "GET", project + endpoint]);
-  const detail = await get("/merge_requests/" + request.number);
-  const detailProblem = checkProblem(detail);
+  const detail = raw ? undefined : await get("/merge_requests/" + request.number);
+  const detailProblem = detail && checkProblem(detail);
   if (detailProblem) return detailProblem;
-  const pipeline = record(record(detail.body)?.head_pipeline);
+  const pipeline = record((raw ?? record(detail?.body))?.head_pipeline);
   const { id, sha, status } = pipeline ?? {};
-  if (detail.problem || detail.code || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 ||
+  if (detail?.problem || detail?.code || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 ||
       !commitId(sha) || typeof status !== "string") return { request };
   if (previous?.id === id && previous.sha === sha && previous.status === status && !previous.checks.running && !previous.checks.incomplete &&
       ["success", "failed", "canceled", "skipped", "manual", "blocked"].includes(status)) {
@@ -124,6 +124,12 @@ export async function gitlabChecks(call: Call, project: string, request: Request
     const jobsProblem = checkProblem(jobs);
     if (jobsProblem) return jobsProblem;
     if (jobs.problem || jobs.code || !Array.isArray(jobs.body)) return { request };
+    if (raw && (jobs.status !== 200 || jobs.body.some((value) => {
+      const job = record(value), run = record(job?.pipeline);
+      return (job?.web_url !== undefined && (typeof job.web_url !== "string" || !isRequestCheckLink(job.web_url, request.url))) ||
+        (run?.id !== undefined && run.id !== id) || (run?.sha !== undefined && run.sha !== sha) ||
+        (run?.project_id !== undefined && run.project_id !== raw.target_project_id);
+    }))) return { request };
     rows.push(...jobs.body);
     if (!jobs.next) break;
     const next = /^\d+$/u.test(jobs.next) ? Number(jobs.next) : 0;

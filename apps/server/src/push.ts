@@ -286,7 +286,7 @@ export async function mergeCheckout(worktree: Worktree, root: string, directory:
   const head = owned ? { branch: owned.branch, commit: await current(owned.git, owned.branch) } : local && await requestCheckout(local);
   if (!local || !head) return;
   const origin = await addressOf({ local }, true);
-  if (origin.host !== "github" || new URL(origin.web).host !== "github.com") return;
+  if (origin.host === "github" && new URL(origin.web).host !== "github.com") return;
   const git = owned?.git ?? gitForProject(root, env, signal);
   if (git) await inspect(git, true);
   const login = git ? selectSettings(git, (await readGitSettings(git)).filter(({ key }) => LOGIN.test(key)), origin.address, directory).login : [];
@@ -301,7 +301,8 @@ export async function mergeCheckout(worktree: Worktree, root: string, directory:
     }
     return fillMergeLogin(git, directory, origin.address, login);
   };
-  return { ...origin, ...head, own, path, safe, version: loginVersion(login), fill };
+  const subject = async () => (await local(["log", "-1", "--format=%s", head.commit])).stdout.trim();
+  return { ...origin, ...head, own, path, safe, version: loginVersion(login), fill, subject };
 }
 
 async function fillMergeLogin(git: Git, directory: string, address: string, login: Setting[]) {

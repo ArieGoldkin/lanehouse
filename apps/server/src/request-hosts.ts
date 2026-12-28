@@ -164,7 +164,7 @@ export function requestCli({ host, web }: Destination, directory: string, source
   if (!command || safe?.(command) === false) return;
   const cwd = join(directory, "request-cli");
   const invoke = (argv: string[], signal: AbortSignal, credential?: string) => spawnGit(cwd, argv,
-    { ...env, ...(credential && { GH_TOKEN: credential }) }, 15_000, signal, undefined, "SIGKILL", 512 * 1024,
+    { ...env, ...(credential && (host === "github" ? { GH_TOKEN: credential } : { GITLAB_TOKEN: credential, GITLAB_HOST: url.host })) }, 15_000, signal, undefined, "SIGKILL", 512 * 1024,
     { detached: true, keepPrefix: false, command });
   return {
     call: async (argv: string[], signal: AbortSignal, credential?: string) =>

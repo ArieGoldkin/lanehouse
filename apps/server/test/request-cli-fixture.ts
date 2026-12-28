@@ -7,7 +7,7 @@ export async function fakeRequestTools(dir: string, toolRoot = dir) {
   await mkdir(bin);
   for (const tool of ["gh", "glab"]) {
     await writeFile(join(bin, tool), `#!${process.execPath}
-import { appendFileSync, readdirSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync } from "node:fs";
 const [command, ...argv] = Bun.argv.slice(1);
 const home = process.env.HOME;
 const tool = command.split("/").at(-1);
@@ -33,6 +33,13 @@ if (isMerge) {
   const kind = argv.includes("PUT") ? "put" : argv.includes("GET") ? "poll" : call.mergeIdentity ?? "gh";
   reply = reply.merge[kind] ?? reply.merge.gh;
 }
+if (tool === "glab" && reply.gitlabMerge) {
+  const { routes, project, afterPut } = reply.gitlabMerge;
+  const endpoint = argv[6];
+  const key = argv[5] + " " + endpoint;
+  const wrote = afterPut && readFileSync(home + "/request-calls", "utf8").includes('"PUT"');
+  reply = (wrote && afterPut[key]) || (process.env.GITLAB_TOKEN && project?.[key]) || routes[key] || { status: 404, body: {}, code: 1 };
+}
 if (reply.endpoints && reply.endpoints[argv.at(-1)]) reply = reply.endpoints[argv.at(-1)];
 if (reply.byArgument) reply = argv.map(arg => reply.byArgument[arg]).find(Boolean) ?? reply;
 if (reply.withChecks && argv.some(arg => arg.includes("statusCheckRollup"))) reply = reply.withChecks;
@@ -55,7 +62,7 @@ process.exit(reply.code ?? 0);
     env: { HOME: dir, USER: "fixture", PATH: bin + ":" + (process.env.PATH ?? ""), GH_TOKEN: "excluded", GITLAB_TOKEN: "excluded" },
     reply: (answer: object) => writeFile(join(dir, "request-reply"), JSON.stringify(answer)),
     call: async () => JSON.parse(await readFile(join(dir, "request-call"), "utf8")),
-    calls: async (): Promise<{ argv: string[] }[]> => (await readFile(join(dir, "request-calls"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)),
+    calls: async (): Promise<{ argv: string[]; keys: string[] }[]> => (await readFile(join(dir, "request-calls"), "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)),
   };
 }
 

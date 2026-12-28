@@ -377,7 +377,8 @@ function mergeNumber(chat: Chat) {
   const answer = state.value.laneRequests?.get(chat.lane.id);
   const request = answer?.state === "read" ? answer.request : undefined;
   if (request?.state === "Open" && request.merge === "Can merge" && !request.different &&
-      request.url.startsWith("https://github.com/") && greenChecks(request.checks)) return request.number;
+      (request.url.startsWith("https://github.com/") || /^https:\/\/[a-z0-9.-]*gitlab[a-z0-9.-]*(?::\d+)?\/.+\/-\/merge_requests\/\d+$/u.test(request.url)) &&
+      greenChecks(request.checks)) return request.number;
 }
 
 async function openMerge(chat: Chat, origin: HTMLElement) {

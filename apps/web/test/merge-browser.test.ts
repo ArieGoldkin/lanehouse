@@ -235,7 +235,7 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
     for (const item of [
       undefined, { ...ready, state: "Draft" }, { ...ready, state: "Closed" }, { ...ready, state: "Merged" },
       { ...ready, merge: "Conflicts" }, { ...ready, different: true },
-      { ...ready, url: "https://gitlab.com/example/repository/-/merge_requests/42" },
+      { ...ready, url: "https://unsupported.example.test/example/repository/-/merge_requests/42" },
       { ...ready, checks: undefined }, { ...ready, checks: { ...checks, passed: 0 } },
       ...(["running", "failed", "cancelled", "waiting"] as const).map((key) => ({ ...ready, checks: { ...checks, [key]: 1 } })),
       { ...ready, checks: { ...checks, old: true } }, { ...ready, checks: { ...checks, incomplete: true } },

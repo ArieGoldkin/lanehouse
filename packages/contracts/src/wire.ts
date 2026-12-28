@@ -21,7 +21,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
 // 53: browser-only confirmation of a GitHub pull request merge.
-export const PROTOCOL_VERSION = 53;
+// 55: GitLab merge methods and login source in the shared browser preview.
+export const PROTOCOL_VERSION = 55;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -350,8 +351,8 @@ export type PushResponse = v.InferOutput<typeof pushResponse>;
 const mergeResponse = v.union([
   v.strictObject({ state: v.literal("preview"), previewId: IdSchema, number: mergeNumber, url: requestLink.url,
     repository: pushText(1024), title: pushText(256), target: pushText(255), commit: mergeCommit, subject: pushText(256),
-    passed: CursorNumberSchema, method: v.picklist(["merge", "squash", "rebase"]), account: v.pipe(v.string(), v.regex(GITHUB_ACCOUNT)),
-    login: v.picklist(["project", "gh"]), otherPushLogin: v.boolean(), changesRequested: v.optional(v.literal(true)) }),
+    passed: CursorNumberSchema, method: v.picklist(["merge", "squash", "rebase", "merge-squash", "semi-linear", "semi-linear-squash", "ff", "ff-squash"]),
+    account: v.pipe(v.string(), v.regex(GITHUB_ACCOUNT)), login: v.picklist(["project", "gh", "glab"]), otherPushLogin: v.boolean(), changesRequested: v.optional(v.literal(true)) }),
   v.strictObject({ state: v.literal("refused"), detail: pushText(512), url: v.optional(requestLink.url) }),
   v.strictObject({ state: v.literal("merged"), commit: mergeCommit }),
   v.strictObject({ state: v.literal("unknown"), lost: v.optional(v.literal(true)) }),
