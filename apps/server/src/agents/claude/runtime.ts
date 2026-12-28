@@ -1952,6 +1952,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!turn) return;
     if (!wake.notice && !turn.interrupt && (turn.own || !turn.delivered)) {
       delete turn.waking;
+      room.revision++;
       if (turn.own) {
         runtime.helpers.finishTurn();
         this.store.write(() => this.store.conversations.restoreTurn(wake.previous, turn.id));

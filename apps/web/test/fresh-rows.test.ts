@@ -178,6 +178,26 @@ test("a view that changes only an unshown field makes no scroll write", async ()
   scope.stop();
 });
 
+test("following catches up after a held resize even when the next view has the same height", async () => {
+  const held = ref(false);
+  const { current, history, scope } = setup(view([entry("a")]), [], () => held.value);
+  const list = fakeThread(100);
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  held.value = true;
+  list.clientHeight -= 150;
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(list.scrollTop).toBe(100);
+  expect(history.following.value).toBe(true);
+
+  held.value = false;
+  current.value = { ...view([entry("a")]), revision: 2 };
+  await nextTick();
+  await nextTick();
+  expect(list.scrollTop).toBe(250);
+  scope.stop();
+});
+
 test("layout anchoring keeps follow while a one pixel upward move leaves it", async () => {
   const { history, scope } = setup(view([entry("a")]));
   const list = fakeThread(100);
@@ -197,7 +217,7 @@ test("layout anchoring keeps follow while a one pixel upward move leaves it", as
   scope.stop();
 });
 
-test("a glide that never reports its end keeps following until the reader scrolls up", async () => {
+test("a glide that never reports its end stops holding follow after a second without scroll events", async () => {
   const { history, scope } = setup(view([entry("a")]));
   const list = fakeThread(2000);
   history.thread.value = list as unknown as HTMLElement;
@@ -209,9 +229,6 @@ test("a glide that never reports its end keeps following until the reader scroll
   history.scroll();
   expect(history.following.value).toBe(true);
   await Bun.sleep(1100);
-  expect(history.following.value).toBe(true);
-  list.scrollTop--;
-  history.scroll();
   expect(history.following.value).toBe(false);
   scope.stop();
 });
@@ -232,7 +249,7 @@ test("a glide that is still scrolling keeps following past a second", async () =
   // 1.2 s after the jump, 400 ms after the last scroll event.
   expect(history.following.value).toBe(true);
   await Bun.sleep(1100);
-  expect(history.following.value).toBe(true);
+  expect(history.following.value).toBe(false);
   scope.stop();
 });
 

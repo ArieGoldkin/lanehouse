@@ -1172,7 +1172,7 @@ function idleRoomFocus() {
   const panel = conversation.value;
   if (!panel || props.paneFocused === false || props.draft.composing || trigger.value) return false;
   const { activeElement, body } = panel.ownerDocument;
-  return activeElement === body || activeElement === panel || activeElement === props.roomHeading;
+  return activeElement === body || activeElement === panel || activeElement === props.roomHeading || activeElement === thread.value;
 }
 function focusApproval(requested = false) {
   if (!approvalCard.value) return false;
