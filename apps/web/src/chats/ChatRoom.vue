@@ -14,7 +14,7 @@ import { draftCard } from "./lane-cards.ts";
 import { lanesStartedBy } from "./lane-rows.ts";
 import ChatActionMenu from "./ChatActionMenu.vue";
 import ChatDetails from "./ChatDetails.vue";
-import { helpersAction, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
+import { withHelpersAction, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
 import { readReviewDraft, reviewDraftKey } from "./diff.ts";
@@ -363,7 +363,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       </div>
       <span v-if="chat?.lane || agent?.profile === 'codex-chat'" class="room-lane-kind" data-lane-kind>{{ chat?.lane ? laneKind(chat.lane) : "Codex" }}</span>
       <ChatActionMenu v-if="chat" :title="chat.title" :hidden="phoneTower"
-        :actions="protocol ? [...actions(chat), helpersAction(live, !!(chatView?.helperDetails || chat.tasks))] : actions(chat)"
+        :actions="protocol ? withHelpersAction(actions(chat), live, !!(chatView?.helperDetails || chat.tasks)) : actions(chat)"
         @choose="(action, origin) => action === 'helpers' ? emit('helpers', origin) : emit('action', chat!.id, action)" />
     </div>
     <div class="header-actions">

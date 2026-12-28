@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { ChevronDown, LoaderCircle } from "lucide-vue-next";
+import { ChevronUp, LoaderCircle } from "lucide-vue-next";
 import type { ChatHelpers, ChatTasks } from "@lanehouse/contracts";
 import { guardClick, rowGuard } from "./row-moves.ts";
 
@@ -75,7 +75,7 @@ function elapsed(ms: number) {
       :aria-expanded="open" @click="open = !open">
       <LoaderCircle class="helper-spinner motion-safe:animate-spin" :size="16" aria-hidden="true" />
       <strong>{{ count }}</strong><span class="helper-names">{{ open ? '' : tasks.names.join(', ') }}</span>
-      <ChevronDown :size="16" aria-hidden="true" />
+      <ChevronUp :size="16" aria-hidden="true" />
     </button>
     <ul v-if="open" ref="list" class="helper-tray-list" aria-label="Running helpers and commands"
       @click.capture="guardClick(guard, $event)">

@@ -395,6 +395,9 @@ test("the helpers tray preserves the draft and reading position when it opens an
     const head = page.getByRole("button", { name: "7 helpers running", exact: true });
     await head.waitFor();
     expect(await head.getAttribute("aria-expanded")).toBe("false");
+    const arrow = head.locator("svg").last();
+    expect(await arrow.getAttribute("class")).toContain("lucide-chevron-up");
+    expect(await arrow.evaluate((node) => getComputedStyle(node).transform)).toBe("none");
     expect(reads).toHaveLength(0);
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     const thread = page.locator(".conversation-thread");
@@ -413,6 +416,7 @@ test("the helpers tray preserves the draft and reading position when it opens an
       await page.getByRole("button", { name: /^Jump to latest/u }).waitFor();
       const readingAt = await thread.evaluate((node) => node.scrollTop);
       await head.press("Enter");
+      expect(await arrow.evaluate((node) => new DOMMatrix(getComputedStyle(node).transform).a)).toBe(-1);
       if (viewport.width === 1280) {
         await list.getByText(/^Shelf helper/u).first().waitFor();
         expect(await list.getByRole("button").count()).toBe(0);
@@ -481,6 +485,10 @@ test("the chat header menu explains an empty history and opens an ended helper",
     const item = page.getByRole("menuitem", { name: /^Helpers and commands/u });
     await trigger.press("Enter");
     await item.waitFor();
+    const items = page.getByRole("menuitem");
+    expect(await items.last().locator("span").first().innerText()).toBe("Close…");
+    expect(await items.nth(await items.count() - 2).locator("span").first().innerText()).toBe("Helpers and commands");
+    expect(await items.last().evaluate((node) => node.previousElementSibling?.getAttribute("role"))).toBe("separator");
     expect(await item.getAttribute("aria-disabled")).toBe("true");
     expect(await item.innerText()).toContain("No helpers or commands yet");
     await page.keyboard.press("Escape");

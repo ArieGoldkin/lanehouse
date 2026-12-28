@@ -3,9 +3,11 @@ import { activityStatus, type Chat, type ChatProject } from "./model.ts";
 export type ChatActionId = "open-beside" | "mark-unread" | "make-lead" | "clear-lead" | "open-terminal" | "helpers" | "close";
 export type ChatAction = { id: ChatActionId; label: string; disabledReason?: string };
 export type ChatActionMenu = (chat: Chat) => readonly ChatAction[];
-export const helpersAction = (available: boolean, hasRows: boolean): ChatAction => ({
-  id: "helpers", label: "Helpers and commands", disabledReason: !hasRows ? "No helpers or commands yet" : available ? undefined : "Wait for the connection.",
-});
+export function withHelpersAction(actions: readonly ChatAction[], available: boolean, hasRows: boolean): ChatAction[] {
+  const helpers: ChatAction = { id: "helpers", label: "Helpers and commands",
+    disabledReason: !hasRows ? "No helpers or commands yet" : available ? undefined : "Wait for the connection." };
+  return [...actions.filter(({ id }) => id !== "close"), helpers, ...actions.filter(({ id }) => id === "close")];
+}
 export const CLOSE_REPLY_REASON = "Stop the reply to close";
 export const CLOSE_REQUEST_REASON = "Answer or decline its request first";
 // Closing would drop the queued messages, which the server keeps only while the chat is open.
