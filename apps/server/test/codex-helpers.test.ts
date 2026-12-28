@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerMessage } from "@lanehouse/contracts";
 import { runAgentCli } from "../src/lanes/cli.ts";
@@ -18,8 +19,12 @@ const childId = "00000000-0000-4000-8000-000000000004";
 const childTurn = (method: string, status?: string) => ({ method, params: { threadId: childId, turn: { id: "follow-up", status } } });
 const childItem = (kind: string, method = "item/started") => ({ method, params: { item:
   { type: "subAgentActivity", kind, id: `${kind}-follow-up`, agentThreadId: childId, agentPath: "/root/shed_note" } } });
-const events = (n: number, ...frames: unknown[]) =>
-  Bun.write(join(world.dir, `fake-codex-state.json.helper-event-${n}`), JSON.stringify(frames));
+// Renamed into place, since the fake reads the file as soon as it exists.
+const events = async (n: number, ...frames: unknown[]) => {
+  const path = join(world.dir, `fake-codex-state.json.helper-event-${n}`);
+  await Bun.write(`${path}.part`, JSON.stringify(frames));
+  await rename(`${path}.part`, path);
+};
 const nextView = (peer: WireClient, watchId: string, after: number, match = (_view: View) => true) =>
   peer.find((frame): frame is View => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
     frame.watchId === watchId && frame.revision > after && match(frame));
