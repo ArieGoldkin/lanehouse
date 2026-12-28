@@ -71,6 +71,130 @@ const logIn = (account: object | null = { type: "apiKey" }) =>
 const accountReads = () => fakeRecords(fakeState(), "account").length;
 const say = (chats: CodexChats, target: { agentId: string; sessionId: string }, generation: string, text: string) =>
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
+const nativeStarts = () => fakeRecords(fakeState(), "start").length;
+
+test("a signed-out reading during output holds both queued prompts until a fresh check finds login", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in");
+  say(chats, target, generation, "hang");
+  await until(view, (v) => v.turn?.delivered === true);
+  for (const text of ["first held", "second held"]) {
+    expect(chats.enqueue({ ...target, generation, text, effort: "default" }, crypto.randomUUID()).status).toBe("applied");
+  }
+  const result = { account: null, requiresOpenaiAuth: true };
+  await setAccount({ result });
+  await until(() => view("sign-out"), (v) => v.auth?.state === "signed_out");
+  await setAccount({ result, streamTurn: true });
+  const streaming = await until(() => view("stream"), (v) => v.entries.some(({ text }) => text === "Still replying"));
+  expect(streaming.auth).toEqual(signedOut);
+
+  const reads = accountReads();
+  await setAccount({ result, finishTurn: true });
+  view("finish");
+  await until(accountReads, (n) => n === reads + 2);
+  expect(view()).toMatchObject({ auth: signedOut, turn: { outcome: "completed" },
+    queue: { paused: true, items: [{ preview: "first held" }, { preview: "second held" }] } });
+  expect(nativeStarts()).toBe(1);
+
+  expect(await chats.laneSignedOut(target)).toBe(true);
+  await logIn();
+  const recovered = await until(() => view("login"), (v) => v.turn?.outcome === "completed" && !v.queue);
+  expect(recovered.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["hang", "first held", "second held"]);
+  expect(nativeStarts()).toBe(3);
+});
+
+test("sign-out reported during thread startup refuses before the first native turn", async () => {
+  await setAccount({ result: { account: null, requiresOpenaiAuth: true }, atThreadStart: true });
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const { generation } = await until(view, (v) => v.state === "ready");
+  say(chats, target, generation, "draft for later");
+  const refused = await until(view, (v) => !!v.turn && v.turn.outcome !== "running");
+  expect(refused.turn?.outcome).toBe("failed");
+  expect(refused.auth).toEqual(signedOut);
+  expect(refused.entries).toEqual([]);
+  expect(nativeStarts()).toBe(0);
+});
+
+async function authPausedQueue() {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in");
+  say(chats, target, generation, "hang");
+  await until(view, (v) => v.turn?.delivered === true);
+  expect(chats.enqueue({ ...target, generation, text: "held", effort: "default" }, crypto.randomUUID()).status).toBe("applied");
+  await setAccount({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true }, failTurn: true });
+  view("401");
+  expect((await until(view, (v) => v.turn?.outcome === "failed")).queue?.paused).toBe(true);
+  return { target, chats, view, generation };
+}
+
+test("a non-auth failure after sign-in keeps the queue paused until Resume", async () => {
+  const { target, chats, view, generation } = await authPausedQueue();
+  await logIn({ type: "chatgpt" });
+  say(chats, target, generation, "quota denied");
+  const failed = await until(view, (v) => !!v.usageLimit && v.turn?.outcome !== "running");
+  const head = failed.queue?.items[0];
+  expect(failed.queue).toMatchObject({ paused: true, items: [{ preview: "held" }] });
+  expect(nativeStarts()).toBe(2);
+  expect(chats.resumeQueue({ ...target, itemId: head!.id, effort: "default" }).status).toBe("applied");
+  await until(view, (v) => v.entries.some(({ text }) => text.startsWith("Reply to held")));
+  expect(nativeStarts()).toBe(3);
+});
+
+test("an account notice burst during a check schedules just one more read", async () => {
+  await setAccount({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true }, notify: true });
+  const { target, driver } = await chat();
+  const chats = driver();
+  await until(() => chats.view({ ...target, watchId: "w" }), (v) => v.auth?.state === "signed_in");
+  await until(accountReads, (n) => n >= 2);
+  // The fixture issues a notice before each answer, including this follow-up.
+  expect(accountReads()).toBe(2);
+});
+
+test("a waiter uses a replacement check's sign-out result even after it settles", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in");
+  say(chats, target, generation, "hang");
+  await until(view, (v) => v.turn?.delivered === true);
+  await logOut();
+  await until(() => view("sign-out"), (v) => v.auth?.state === "signed_out");
+  const reads = accountReads();
+  await setAccount({ result: { account: null, requiresOpenaiAuth: true }, finishTurn: true, finishDelay: 150 });
+  expect(await chats.laneSignedOut(target)).toBe(true);
+  expect(view().turn?.outcome).toBe("completed");
+  expect(view().auth).toEqual(signedOut);
+  expect(accountReads()).toBe(reads + 2);
+});
+
+test("the app-server unauthorized enum shows sign-in and hides provider details", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in");
+  say(chats, target, generation, "login unauthorized");
+  const failed = await until(view, (v) => v.turn?.outcome === "failed");
+  expect(failed.auth).toEqual(signedOut);
+  expect(JSON.stringify(failed.entries)).not.toMatch(/invalid_api_key|\[key\]|\[address\]|\[request\]/u);
+});
+
+test("Stop cancels automatic resume of a queue already held by a 401", async () => {
+  const { target, chats, view, generation } = await authPausedQueue();
+  await logIn();
+  say(chats, target, generation, "hang again");
+  const running = await until(view, (v) => v.turn?.delivered === true && v.turn.outcome === "running");
+  expect(await chats.interrupt({ ...target, generation, turnId: running.turn!.id }, true)).toMatchObject({ status: "applied" });
+  await logIn({ type: "chatgpt" });
+  const recovered = await until(() => view("after-stop"), (v) => v.auth?.state === "signed_in");
+  expect(recovered.queue).toMatchObject({ paused: true, items: [{ preview: "held" }] });
+  expect(nativeStarts()).toBe(2);
+});
 
 test("model output clears a 401 banner and allows queueing before the reply finishes", async () => {
   const { target, driver } = await chat();

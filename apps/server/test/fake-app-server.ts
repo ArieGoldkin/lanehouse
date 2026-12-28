@@ -51,6 +51,8 @@ const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interr
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
 let running: string | undefined;
+let accountAtThreadStart: (() => void) | undefined;
+let accountNotices = 0;
 let deferredAuthFailure: string | undefined;
 // A prompt with "stuck": this process answers no interrupt and stays when its stdin closes, so only a kill ends it.
 let stuck = false;
@@ -120,15 +122,22 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       finishAuthFailure(deferredAuthFailure);
       deferredAuthFailure = undefined;
     }
-    if (reply.finishTurn && running) complete(running, "Finished", load());
+    const finishing = reply.finishTurn && running;
+    if (finishing) complete(finishing, "Finished", load());
+    if (reply.streamTurn && running) send({ method: "item/agentMessage/delta", params: {
+      threadId, turnId: running, itemId: `msg-${running}`, delta: "Still replying",
+    } });
     if (reply.silent) return;
     delete reply.failTurn;
     delete reply.deferFinish;
     delete reply.finishFailure;
     delete reply.finishTurn;
-    const { delay, ...response } = reply;
+    const { delay = finishing ? reply.finishDelay : undefined, finishDelay: _finishDelay,
+      streamTurn: _streamTurn, atThreadStart, notify, ...response } = reply;
+    if (atThreadStart) { accountAtThreadStart = () => send({ id, ...response }); return; }
+    if (notify && accountNotices++ < 4) send({ method: "account/updated", params: { authMode: "apiKey" } });
     if (delay) return void setTimeout(() => send({ id, ...response }), delay);
-    return send({ id, ...reply });
+    return send({ id, ...response });
   }
   if (method === "model/list") {
     // A test's own list, when it wrote one.
@@ -147,7 +156,11 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     ? JSON.parse(readFileSync(process.env.FAKE_CONFIG, "utf8")) as { model?: string; model_reasoning_effort?: string } : {};
   if (method === "config/read") return send({ id, result: { config, origins: {} } });
   const settings = { model: saved.model ?? config.model ?? "sol", reasoningEffort: saved.effort ?? config.model_reasoning_effort ?? "medium" };
-  if (method === "thread/start") return send({ id, result: { thread: { id: threadId }, ...settings } });
+  if (method === "thread/start") {
+    accountAtThreadStart?.();
+    accountAtThreadStart = undefined;
+    return send({ id, result: { thread: { id: threadId }, ...settings } });
+  }
   if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
   if (method === "thread/items/list") {
     const all = [...saved.items].reverse();
@@ -237,8 +250,8 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     save(saved);
     return;
   }
-  if (text === "login expired") {
-    authFailure(turnId);
+  if (text === "login expired" || text === "login unauthorized") {
+    authFailure(turnId, true, text === "login unauthorized" ? { ...authError, codexErrorInfo: "unauthorized" } : authError);
     save(saved);
     return;
   }
@@ -334,16 +347,16 @@ const authError = {
   codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
 };
 
-function authFailure(turnId: string, finish = true) {
+function authFailure(turnId: string, finish = true, error: { message: string; codexErrorInfo: unknown } = authError) {
   const threadId = "thread-1";
   send({ method: "error", params: { threadId, turnId, willRetry: true,
     error: { message: authError.message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } } } });
-  send({ method: "error", params: { threadId, turnId, willRetry: false, error: authError } });
-  if (finish) finishAuthFailure(turnId);
+  send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+  if (finish) finishAuthFailure(turnId, error);
 }
 
-function finishAuthFailure(turnId: string) {
-  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error: authError } } });
+function finishAuthFailure(turnId: string, error: { message: string; codexErrorInfo: unknown } = authError) {
+  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error } } });
 }
 
 function complete(turnId: string, words: string, saved: Saved) {
