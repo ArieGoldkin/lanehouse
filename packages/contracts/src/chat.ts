@@ -294,6 +294,7 @@ export const ChatViewSchema = v.strictObject({
   status: StatusSchema,
   auth: v.optional(ChatAuthSchema),
   helperDetails: v.optional(v.literal(true)),
+  restart: v.optional(v.strictObject({ cut: v.optional(IdSchema), reports: v.optional(IdSchema) })),
   entries: v.pipe(v.array(ChatEntrySchema), v.maxLength(100)),
   truncated: v.boolean(),
   // `delivered`: Claude has this running turn's prompt (echo, stream or reply), so a message can wait behind it.
@@ -378,6 +379,8 @@ export const ChatActivityFrameSchema = v.strictObject({
   dirty: v.optional(v.array(IdSchema)),
   // 31: the chats whose queue is paused with messages in it.
   paused: v.optional(v.array(IdSchema)),
+  restartCuts: v.optional(v.array(IdSchema)),
+  restartReports: v.optional(v.array(IdSchema)),
   leadAsks: v.optional(v.array(v.strictObject({
     agentId: IdSchema, requestId: IdSchema, held: v.optional(v.literal(true)),
     pass: v.optional(v.strictObject({ reason: filled(500), suggestion: filled(500) })),

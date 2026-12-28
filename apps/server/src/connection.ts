@@ -140,7 +140,7 @@ class Peer {
   private closed = false;
   private inFlight = 0;
   private chat?: Extract<ClientMessage, { type: "chat.watch" }>;
-  private lastChat?: Pick<ChatView, "generation" | "revision">;
+  private lastChat?: Pick<ChatView, "generation" | "revision" | "restart">;
   private catalog?: ChatCommandCatalog;
   private catalogRevision = 0;
   private catalogOrder = 0;
@@ -382,14 +382,16 @@ class Peer {
     }
     if (this.inFlight >= COMMANDS_PER_PEER) return this.ack(frame, { status: "rejected", code: "CAPACITY" });
     this.inFlight += 1;
+    let sent = false;
     void this.commands.run(frame, {
       signedInPage: this.session !== undefined,
       canControl: (target, id) => this.state.ready && !this.closed && this.terminal.canControl(target, id),
       isActive: () => this.state.ready && this.authorized(),
+      chatSent: () => { sent = true; },
     }).then((receipt) => {
       // Only the user writes through a browser; a lane's wake never comes this way.
-      if ((frame.op === "chat.send" || frame.op === "chat.queue") && receipt.status !== "rejected") {
-        this.commands.laneCards?.userWrote(frame.args.agentId);
+      if ((frame.op === "chat.send" || frame.op === "chat.queue" || frame.op === "question.answer") && receipt.status !== "rejected") {
+        this.commands.laneCards?.userWrote(frame.args.agentId, sent ? frame.commandId : undefined);
       }
       // A chat can become free for a lane's report with no store change: its last queued message is removed, or its
       // fresh context is cancelled.
@@ -406,9 +408,10 @@ class Peer {
     }
     const view = this.commands.chatView(this.chat);
     if (!view) return;
-    if (view.revision === this.lastChat?.revision && view.generation === this.lastChat.generation) return;
+    if (view.revision === this.lastChat?.revision && view.generation === this.lastChat.generation &&
+        view.restart?.cut === this.lastChat.restart?.cut && view.restart?.reports === this.lastChat.restart?.reports) return;
     if (this.send(view)) {
-      this.lastChat = { revision: view.revision, generation: view.generation };
+      this.lastChat = { revision: view.revision, generation: view.generation, restart: view.restart };
       this.rememberStepOutputs(view);
     }
   }

@@ -83,7 +83,7 @@ export class LaneService implements AgentVerbs {
   // The `lane wait` calls running now, and the lanes `lane close` is closing: no report is sent past either.
   private readonly waiting = new Set<{ caller: string; laneId: string }>();
   private readonly closing = new Set<string>();
-  private recovering = false;
+  private readonly restartReleased = new Map<string, string>();
   private readonly heldReports = new Map<string, { turnId: string; lead?: string; cancel?: () => void }>();
   // The Codex lanes whose DONE work Lanehouse is committing now (their report waits for it), and the
   // note each lane's last commit attempt left, for its report's turn. In memory: after a restart a report goes out
@@ -104,7 +104,7 @@ export class LaneService implements AgentVerbs {
   private ready = false;
 
   constructor(private readonly store: StateStore, private readonly commands: Commands, private readonly launchId: string,
-    private readonly clock: ChatClock = chatClock) {
+    private readonly clock: ChatClock = chatClock, private recovering = false) {
     this.unsubscribe = store.subscribe(() => {
       this.wake();
       this.settle();
@@ -122,6 +122,7 @@ export class LaneService implements AgentVerbs {
   async recover() {
     // Reports are read first, all of them; then each one its chat has not heard is passed on below.
     this.recovering = true;
+    this.holdRestartReports(this.store.lanes.unheard());
     try {
       const lanes = new Set([...this.store.lanes.openLinks().map(({ agentId }) => agentId), ...this.store.lanes.unreported()]);
       await Promise.all([...lanes].map((id) => this.reconcile(id)));
@@ -135,6 +136,7 @@ export class LaneService implements AgentVerbs {
     for (const laneId of this.store.lanes.unheard()) this.unheard.add(laneId);
     // So is a turn this restart cut, or one that failed, read now.
     for (const [laneId, cut] of this.cuts) if (this.store.lanes.link(laneId)?.reportTurnId === cut.turnId) this.unheard.add(laneId);
+    this.holdRestartReports(new Set([...this.unheard, ...this.store.conversations.restartCuts()]));
     this.ready = true;
     this.settle();
   }
@@ -149,7 +151,7 @@ export class LaneService implements AgentVerbs {
     this.settling = true;
     queueMicrotask(() => {
       this.settling = false;
-      if (this.closed) return;
+      if (this.closed || this.recovering) return;
       let due: string[];
       try {
         due = [...new Set([...this.store.lanes.unreported(), ...this.heldReports.keys()])];
@@ -1059,7 +1061,10 @@ export class LaneService implements AgentVerbs {
   // The chat that hears this lane's reports: the agent that started it while that agent controls it, else the
   // project's current lead (a closed parent's lanes are the lead's).
   private hears(link: LaneLink): string | undefined {
-    if (link.deliverAfterClose !== undefined && link.deliverAfterClose !== 1) return link.deliverAfterClose ?? undefined;
+    const recipient = link.deliverAfterClose;
+    if (recipient === null) return;
+    const session = typeof recipient === "string" && this.store.get("session", this.store.get("agent", recipient)?.sessionId ?? "");
+    if (typeof recipient === "string" && session && !session.closedAt) return recipient;
     const parent = link.parentAgentId ? this.scope(link.parentAgentId) : undefined;
     if (parent?.ok && parent.scope.projectId === link.projectId) return link.parentAgentId!;
     const lead = this.store.projectLeadSession(link.projectId);
@@ -1159,6 +1164,7 @@ export class LaneService implements AgentVerbs {
       if (!ask.question || ask.released || ask.sending || ask.heard || !ask.lead) continue;
       const to = ask.lead;
       const agent = this.store.get("agent", to);
+      if (this.store.conversations.restartCut(to) || this.restartBatches().has(to)) continue;
       if (sending.has(to) || [...this.waiting].some((wait) => wait.caller === to) ||
           this.store.conversations.get(to)?.outcome === "running") continue;
       const sent = this.wakes.get(to)?.get(ask.agentId) ?? 0;
@@ -1199,6 +1205,8 @@ export class LaneService implements AgentVerbs {
       this.owed.delete(laneId);
       this.toldWaiting.delete(laneId);
       if (link.reportTurnId) this.saveHeard(laneId, link.reportTurnId);
+      if (link.restartReports?.length) this.store.write(() => this.store.lanes.saveRestartReports(laneId,
+        link.restartReports!.filter(({ id }) => id !== link.reportTurnId)));
       const note = this.commitNotes.get(laneId);
       if (note && note.turnId === link.reportTurnId) note.heard = true;
     }
@@ -1209,9 +1217,93 @@ export class LaneService implements AgentVerbs {
     this.store.write(() => this.store.lanes.saveHeard(laneId, reportTurnId));
   }
 
+  private holdRestartReports(lanes: Iterable<string>) {
+    this.store.write(() => {
+      for (const laneId of lanes) {
+        const link = this.store.lanes.link(laneId);
+        if (!link) continue;
+        const reports = [...link.restartReports ?? []];
+        const cut = this.store.conversations.restartCut(laneId);
+        for (const id of [link.reportTurnId, cut === this.store.conversations.get(laneId)?.turnId ? undefined : cut]) {
+          if (!id || id === link.heardTurnId || reports.some((report) => report.id === id)) continue;
+          const text = this.wakeText(id === link.reportTurnId ? link : { ...link, reportTurnId: id, reportLine: null }, 0);
+          if (text) reports.push({ id, text });
+        }
+        if (reports.length > (link.restartReports?.length ?? 0)) this.store.lanes.saveRestartReports(laneId, reports);
+      }
+    });
+  }
+
+  restartBatches() {
+    const batches = new Map<string, { laneId: string; id: string; text: string }[]>();
+    for (const link of this.store.lanes.restartLinks()) {
+      const to = (typeof link.deliverAfterClose === "string" || this.stillOpen(link.agentId)) && this.hears(link);
+      const pending = link.restartReports?.filter(({ commandId, heard }) => !commandId && !heard);
+      if (to && pending?.length) batches.set(to, [...batches.get(to) ?? [],
+        ...pending.map(({ id, text }) => ({ laneId: link.agentId, id, text }))]);
+    }
+    return batches;
+  }
+
+  claimRestart(batch: { laneId: string; id: string }[], commandId: string) {
+    for (const laneId of new Set(batch.map((report) => report.laneId))) {
+      const reports = this.store.lanes.link(laneId)?.restartReports ?? [];
+      this.store.lanes.saveRestartReports(laneId, reports.map((report) =>
+        batch.some(({ id }) => id === report.id) ? { ...report, commandId } : report));
+    }
+  }
+
+  private deliverRestart() {
+    for (const link of this.store.lanes.restartLinks()) {
+      const reports = link.restartReports ?? [];
+      if (!reports.some(({ commandId }) => commandId && this.store.receipt(commandId)?.receipt.status !== "accepted")) continue;
+      this.store.write(() => this.store.lanes.saveRestartReports(link.agentId, reports.flatMap((report) => {
+        if (!report.commandId) return [report];
+        const receipt = this.store.receipt(report.commandId)?.receipt;
+        if (receipt?.status === "accepted") return [report];
+        if (receipt?.status !== "applied") {
+          if (receipt?.code !== "CAPACITY") this.restartReleased.delete(this.hears(link) ?? "");
+          return [{ id: report.id, text: report.text }];
+        }
+        if (link.reportTurnId === report.id) this.store.lanes.saveHeard(link.agentId, report.id);
+        return this.store.conversations.restartCut(link.agentId) === report.id
+          ? [{ id: report.id, text: report.text, heard: true as const }] : [];
+      })));
+    }
+    const batches = this.restartBatches();
+    for (const [agentId, batch] of batches) {
+      const releasedBy = this.restartReleased.get(agentId);
+      const agent = this.store.get("agent", agentId);
+      if (!agent || !releasedBy || this.store.receipt(releasedBy.toLowerCase())?.receipt.status !== "applied" ||
+          this.store.conversations.get(agentId)?.outcome === "running" ||
+          (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) continue;
+      const id = Bun.randomUUIDv7(), first = batch.slice(0, 8);
+      void this.say({ agentId, sessionId: agent.sessionId }, first.map(({ text }) => text).join("\n\n"),
+        id, () => first.every((report) => this.restartBatches().get(agentId)?.some(({ id }) => id === report.id)),
+        { chatSent: () => this.claimRestart(first, id) }).catch(() => undefined);
+    }
+    return batches;
+  }
+
+  private wakeText(link: LaneLink, sent: number) {
+    const { agentId: laneId, reportTurnId } = link;
+    const cut = this.cuts.get(laneId), facts = this.store.lanes.facts(laneId);
+    const cause = cut?.turnId === reportTurnId ? cut?.cause : reportTurnId && this.store.conversations.restartCut(laneId) === reportTurnId &&
+      (facts?.outcome !== "completed" || facts.turnId !== reportTurnId) ? "restart" : undefined;
+    const shown = { id: short(laneId), title: this.title(laneId), last: sent + 1 === WAKE_LIMIT };
+    const wake = link.reportLine !== null ? { ...shown, line: link.reportLine, resultPath: link.resultPath }
+      : cause ? { ...shown, cause } : undefined;
+    if (!wake) return;
+    const request = !facts?.closed && isRequestReport(link.report) ? `\nRequest: ${reportTurnId}` : "";
+    const note = this.commitNote(link);
+    return renderWake(wake, this.store.directory) + request + (note ? `\n${note}` : "") +
+      (facts?.outcome === "running" ? `\n${WORKING_AGAIN_TEXT}` : "");
+  }
+
   // On every store change, each report nobody has heard goes to the chat that hears it now, as its next message,
   // once that chat is idle with nothing queued. A chat whose last turn was stopped or failed is left alone.
   private deliver() {
+    const restart = this.deliverRestart();
     // A report is heard once the turn its message started reaches the agent. A turn refused
     // or failed before then owes it again, unless a newer report of that lane came meanwhile. With no receipt left to
     // tell, it counts as heard, as before.
@@ -1261,7 +1353,7 @@ export class LaneService implements AgentVerbs {
       if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
       const { outcome } = this.store.conversations.get(to) ?? {};
       // A Codex report also waits for the note from any commit in progress.
-      if (this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
+      if (restart.has(to) || this.store.conversations.restartCut(to) || this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
           outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed() ||
           (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) {
         const ask = this.asks.get(reportTurnId);
@@ -1271,18 +1363,8 @@ export class LaneService implements AgentVerbs {
       }
       // Out of the set while it is sent, so the turn it starts does not send it again. A refused one goes back.
       this.unheard.delete(laneId);
-      // The user may have given the lane more work since; the report says so.
-      const again = facts.outcome === "running" ? `\n${WORKING_AGAIN_TEXT}` : "";
-      const shown = { id: short(laneId), title: this.title(laneId), last: sent + 1 === WAKE_LIMIT };
-      const wake = link.reportLine !== null ? { ...shown, line: link.reportLine, resultPath: link.resultPath }
-        : cut ? { ...shown, cause: cut.cause } : undefined;
-      if (!wake) {
-        this.unheard.delete(laneId);
-        continue;
-      }
-      const note = this.commitNote(link);
-      const request = !facts.closed && isRequestReport(link.report) ? `\nRequest: ${reportTurnId}` : "";
-      const text = renderWake(wake, this.store.directory) + request + (note ? `\n${note}` : "") + again;
+      const text = this.wakeText(link, sent);
+      if (!text) continue;
       const commandId = reportPromptId(text);
       const owed = { commandId, reportTurnId, recipient: to, sending: true };
       this.owed.set(laneId, owed);
@@ -1321,7 +1403,8 @@ export class LaneService implements AgentVerbs {
   }
 
   // The user wrote in this chat, so its lanes may wake it again.
-  userWrote(agentId: string) {
+  userWrote(agentId: string, commandId?: string) {
+    if (commandId && this.restartBatches().has(agentId)) this.restartReleased.set(agentId, commandId);
     this.wakes.delete(agentId);
     for (const ask of this.asks.values()) if (ask.pass && this.hearing(ask.agentId) === agentId) ask.unlocked = true;
   }

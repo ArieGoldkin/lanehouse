@@ -6,8 +6,8 @@ const id = crypto.randomUUID();
 const frame = { type: "worktree.merge", projectId: id, laneId: id, worktreeId: id, requestId: id, number: 42 };
 const shown = { previewId: id, commit: "a".repeat(40) };
 
-test("protocol 55 carries only the browser merge actions with server-owned destination and identity", () => {
-  expect(PROTOCOL_VERSION).toBe(55);
+test("protocol 56 carries only the browser merge actions with server-owned destination and identity", () => {
+  expect(PROTOCOL_VERSION).toBe(56);
   expect(safeParse(ClientMessageSchema, { ...frame, action: "preview" }).success).toBe(true);
   for (const action of ["confirm", "check"]) {
     const input = { ...frame, ...shown, action };

@@ -47,6 +47,21 @@ export class ConversationState {
     return this.db.query<CurrentBinding, [string]>(`SELECT ${fields} FROM protocol_chats WHERE agent_id = ?`).get(agentId) ?? undefined;
   }
 
+  restartCut(agentId: string): string | undefined {
+    return this.db.query<{ restart_cut: string | null }, [string]>(
+      "SELECT restart_cut FROM protocol_chats WHERE agent_id = ?").get(agentId)?.restart_cut ?? undefined;
+  }
+
+  markRestart(agentId: string, turnId: string | null) {
+    this.db.run("UPDATE protocol_chats SET restart_cut = ? WHERE agent_id = ?", [turnId, agentId]);
+  }
+
+  restartCuts() {
+    return this.db.query<{ agentId: string }, []>(`SELECT c.agent_id AS agentId FROM protocol_chats c
+      JOIN agents a ON a.id = c.agent_id JOIN sessions s ON s.id = a.session_id
+      WHERE c.restart_cut IS NOT NULL AND s.closed_at IS NULL`).all().map(({ agentId }) => agentId);
+  }
+
   pending() {
     return this.db.query<CurrentBinding, []>(`SELECT ${fields} FROM protocol_chats WHERE outcome = 'running'`).all();
   }
@@ -94,7 +109,7 @@ export class ConversationState {
     // fresh_start records that the segment began with a rotation and must never gate behavior as a pending flag.
     const updated = this.db.run(`UPDATE protocol_chats SET native_id = ?, ordinal = ?, boundary_at = ?,
       fresh_intent_id = NULL, fresh_start = 1, delivered = 0, stopped = 0, stop_reason = NULL,
-      turn_id = ?, command_id = ?, outcome = 'running'
+      turn_id = ?, command_id = ?, outcome = 'running', restart_cut = NULL
       WHERE agent_id = ? AND native_id = ? AND ordinal = ? AND fresh_intent_id = ?
         AND EXISTS (SELECT 1 FROM protocol_fresh_reservations WHERE agent_id = ? AND turn_id = ? AND command_id = ?)
         AND NOT EXISTS (SELECT 1 FROM protocol_chat_handoffs WHERE agent_id = ?)

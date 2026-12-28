@@ -8736,3 +8736,26 @@ test("a replayed lead answer is shown as plain question text", async () => {
   expect(row.textContent).toContain(text);
   expect(row.querySelector("pear")).toBeNull();
 });
+
+test("Continue leaves the draft and the separate paused queue intact", async () => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  const draft = reactive<Draft>({ text: "My unsent draft" });
+  const view: ChatView = {
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: "ready", status: chatAgent("ready").value.status,
+    entries: [], truncated: false, restart: { cut: id },
+    queue: { paused: true, items: [{ id, preview: "Queued text" }] },
+  };
+  const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false }));
+  const buttons = () => [...host.querySelectorAll("button")];
+  expect(buttons().some(({ textContent }) => textContent?.trim() === "Resume queue")).toBe(true);
+  buttons().find(({ textContent }) => textContent?.trim() === "Continue")!.click();
+  await nextTick();
+  expect(runtime.command).toHaveBeenCalledTimes(1);
+  expect(runtime.command).toHaveBeenCalledWith({ op: "chat.restart",
+    args: { agentId: id, sessionId: id, generation: id, id, action: "continue" } }, expect.any(String));
+  expect(composer(host).value).toBe("My unsent draft");
+  expect(host.textContent).toContain("Queued text");
+});

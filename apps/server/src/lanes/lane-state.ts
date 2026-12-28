@@ -73,6 +73,17 @@ export class LaneState {
       SELECT agents.id FROM agents JOIN sessions ON sessions.id = agents.session_id WHERE sessions.closed_at IS NULL)`).all().map(readLink);
   }
 
+  restartLinks() {
+    return this.db.query<LaneLink, []>(`${LINK_COLUMNS} WHERE CASE WHEN json_valid(report_line)
+      THEN json_array_length(report_line, '$.restartReports') > 0 END`).all().map(readLink);
+  }
+
+  saveRestartReports(agentId: string, reports: RestartReport[]) {
+    this.db.run(`UPDATE agent_links SET report_line = json_set(CASE WHEN json_valid(report_line)
+      THEN report_line ELSE json_object('line', report_line) END, '$.restartReports', json(?)) WHERE agent_id = ?`,
+    [JSON.stringify(reports), agentId]);
+  }
+
   saveLink(link: Pick<LaneLink, "agentId" | "parentAgentId" | "projectId" | "provider" | "role" | "taskFile" | "startedAt">) {
     this.db.run(`INSERT INTO agent_links (agent_id, parent_agent_id, project_id, provider, role, task_file, started_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -174,7 +185,7 @@ export class LaneState {
     const prior = this.link(agentId);
     if (!prior) return;
     const held = !report?.line && prior.finished?.held && prior.finished;
-    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, ...(userStop && { userStop: turnId }),
+    const line = JSON.stringify({ line: prior.reportLine, access: prior.reportAccess, reply: prior.reply, restartReports: prior.restartReports, ...(userStop && { userStop: turnId }),
       finished: held || { turnId, access, report, ...(overlap && report && { overlap: true }) } });
     this.db.run("UPDATE agent_links SET report_line = ? WHERE agent_id = ?", [line, agentId]);
   }
@@ -198,8 +209,9 @@ export class LaneState {
     const userStop = report.report === "STOPPED" && link?.userStop === report.turnId ? report.turnId : undefined;
     const deliverAfterClose = report.report === "CHECKPOINT" && link
       ? link.deliverAfterClose === undefined ? link.finished?.held : link.deliverAfterClose : undefined;
-    const line = access || userStop || report.reply || deliverAfterClose
-      ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose }) : report.line;
+    const restartReports = link?.restartReports;
+    const line = access || userStop || report.reply || deliverAfterClose || restartReports?.length
+      ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose, restartReports }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
       WHERE agent_id = ?`, [report.turnId, report.report, line, report.resultPath, agentId]);
     if (deliverAfterClose === null) this.saveHeard(agentId, report.turnId);
@@ -211,7 +223,9 @@ type ReportReply = { messageId?: string; text: string };
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null; reply?: ReportReply };
 type LaneAccess = "full" | "sandboxed";
 type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true; held?: 1 };
+type RestartReport = { id: string; text: string; commandId?: string; heard?: true };
 export type LaneLink = {
+  restartReports?: RestartReport[];
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
   taskFile: string | null; startedAt: string;
   reportTurnId: string | null; report: LaneReportKind | null; reportLine: string | null; resultPath: string | null;
@@ -225,9 +239,9 @@ export type LaneLink = {
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
-    const { line, access, finished, userStop, reply, deliverAfterClose } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null };
-    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose };
+    const { line, access, finished, userStop, reply, deliverAfterClose, restartReports } = JSON.parse(row.reportLine) as
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null; restartReports?: RestartReport[] };
+    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose, restartReports };
   } catch {
     return { ...row, reportLine: null };
   }

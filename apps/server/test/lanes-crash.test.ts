@@ -37,6 +37,7 @@ async function crash(scenario: string) {
   next.ports = await reserveTestPorts();
   for (const session of JSON.parse(state.sessions) as string[]) next.fake.save(session, root, []);
   await next.start();
+  expect(next.fake.queries).toHaveLength(0);
   return { world: next, state, lead: { agentId: state.lead, sessionId: state.leadSession } as Chat };
 }
 
@@ -80,6 +81,7 @@ function link(laneId: string) {
 
 test("hard kill: a report held for a working lead when the server is killed reaches it once after the restart", async () => {
   const { state, lead } = await crash("held");
+  expect((await view(lead)).restart).toMatchObject({ cut: expect.any(String), reports: expect.any(String) });
   await talk(lead, "hello after the crash");
   const reports = await reportsAfter(lead, state.id!, 1);
   expect(reports).toHaveLength(1);

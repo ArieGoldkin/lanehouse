@@ -380,8 +380,10 @@ test("a recovered pending question is immediately the user's even if the lead ha
     { type: "assistant", uuid: crypto.randomUUID(), session_id: native, parent_tool_use_id: null, parent_agent_id: null,
       message: { id: "msg_question", content: [{ type: "tool_use", id: request.entryId!.slice(5), name: "AskUserQuestion", input: { questions: [color] } }] } },
   ]);
+  const opened = world.fake.queries.length;
   await world.launch.stop();
   await world.start();
+  expect(world.fake.queries).toHaveLength(opened);
   expect((await pending(child)).request.id).toBe(request.id);
   expect(await holds()).toEqual([]);
   expect(await holds(true)).toContainEqual({ agentId: child.agentId, requestId: request.id });

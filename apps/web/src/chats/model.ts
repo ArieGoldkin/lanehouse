@@ -42,6 +42,7 @@ export type Chat = Session & {
   dirtyAtDone?: true;
   // Messages wait in its paused queue.
   queuePaused?: true;
+  restart?: "cut" | "reports";
   programInput?: true;
   tasks?: ChatTasks;
 };
@@ -69,7 +70,7 @@ export function stoppedConversation(agent?: Agent) {
   return agent?.mode === "protocol" && agent.status.value === "unknown" && agent.status.reason === "failed";
 }
 
-export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [], tasks = [] }: ChatMarks = {}) {
+export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [], tasks = [], restartCuts = [], restartReports = [] }: ChatMarks = {}) {
   const tasksOf = new Map(tasks.map((task) => [task.agentId, task]));
   const commitOf = new Map(commits.map(({ agentId, commit }) => [agentId, commit]));
   const projects = new Map<string, ChatProject>();
@@ -138,6 +139,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       ...(liveTasks && { tasks: liveTasks }),
       ...(protocol && programsWaiting.has(protocol.id) && { programInput: true as const }),
       stopped: stoppedConversation(protocol),
+      restart: protocol && (restartCuts.includes(protocol.id) ? "cut" : restartReports.includes(protocol.id) ? "reports" : undefined),
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
       ...(protocol && dirty.includes(protocol.id) && { dirtyAtDone: true as const }),
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
@@ -305,6 +307,7 @@ export function laneDone(lane: Lane) {
 }
 
 export function chatStatus(chat: Chat): { group: ChatGroup; status: Chat["status"] } {
+  if (chat.restart) return { group: "needs", status: "waiting" };
   // A lane chat's group comes from its lane, not from its chat status alone.
   if (chat.lane) {
     const { lane } = chat;
@@ -396,6 +399,7 @@ export function laneRowAction(chat: Chat, canClose: boolean): "answer" | "close"
 
 // One phrase for why a chat, lane or not, is where it is. `working`: the live text of a running turn.
 export function lanePhrase(chat: Chat, working = "Working"): string {
+  if (chat.restart) return chat.restart === "cut" ? "Cut off by a restart" : "Lane report waiting since restart";
   const { helpers = 0, commands = 0 } = chat.tasks ?? {};
   if (helpers && chatStatus(chat).group === "working") return `${working.split(" · ", 1)[0]} · ${helpers} helper${helpers === 1 ? "" : "s"}`;
   const phrase = chatPhrase(chat, working);

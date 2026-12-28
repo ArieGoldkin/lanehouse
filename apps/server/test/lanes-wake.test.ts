@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import { chatPromptCommandId, PROTOCOL_VERSION } from "../../../packages/contracts/src/index.ts";
+import { chatPromptCommandId, PROTOCOL_VERSION, type Command } from "../../../packages/contracts/src/index.ts";
 import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
@@ -76,6 +76,17 @@ async function send(chat: Chat, text: string) {
     expect(ack.status).toBe("accepted");
   });
 }
+async function continueChat(chat: Chat) {
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart } = await world.view(peer, chat);
+    expect(restart).toBeDefined();
+    const ack = await peer.command({ ...command("chat.restart", {
+      ...chat, generation, id: (restart?.cut ?? restart?.reports)!, action: "continue",
+    }), serverLaunchId });
+    expect(ack).toMatchObject({ status: "accepted" });
+  });
+}
+
 async function working(chat: Chat, text = "work on it") {
   await send(chat, text);
   const query = world.queries.get(chat.agentId)!;
@@ -316,6 +327,8 @@ test.each(["one lead", "two leads", "restart", "lead send refused"] as const)("a
     const resumedAt = world.fake.queries.length;
     await world.launch.stop();
     await world.start();
+    expect(world.fake.queries).toHaveLength(resumedAt);
+    await continueChat(lead);
     recipientQuery = await world.fake.liveQuery(resumedAt);
     recipientQuery.init();
   } else {
@@ -415,6 +428,8 @@ test.each(["user send", "report send", "nested report send"] as const)("a proces
   const index = world.fake.queries.length;
   await world.launch.stop();
   await world.start();
+  expect(world.fake.queries).toHaveLength(index);
+  await continueChat(lead);
   const query = await world.fake.liveQuery(index);
   query.init();
   const report = (await query.nextPrompt())!;
@@ -599,7 +614,7 @@ test("a lane turn that fails wakes its idle lead once, saying it failed and not 
 });
 
 // `streaming`: the lane's text is on screen, so the stop interrupts it first; that is still no Stop the user gave.
-test.each([["running turn", false], ["streaming reply", true]])("a restart that cuts a lane's %s wakes its idle lead once after the restart", async (_name, streaming) => {
+test.each([["running turn", false], ["streaming reply", true]])("a restart that cuts a lane's %s tells its idle lead once after Continue", async (_name, streaming) => {
   const lead = await leadChat();
   const { id, lane, before } = await startLane(lead);
   const cut = await running(lane, before);
@@ -621,6 +636,10 @@ test.each([["running turn", false], ["streaming reply", true]])("a restart that 
   await world.launch.stop();
   expect(cut.interrupts).toBe(streaming ? 1 : 0);
   await world.start();
+  expect(world.fake.queries).toHaveLength(after);
+  expect((await view(lane)).restart?.cut).toBeTruthy();
+  expect((await view(lead)).restart?.cut).toBeUndefined();
+  await continueChat(lead);
   const query = await Promise.race([world.fake.liveQuery(after), Bun.sleep(3000)]);
   if (!query) throw new Error("the lead was not woken");
   world.queries.set(lead.agentId, query);
@@ -637,6 +656,90 @@ test.each([["running turn", false], ["streaming reply", true]])("a restart that 
   expect(world.fake.queries.length).toBe(after + 1);
   expect(await wakesAbout(lead, id)).toHaveLength(1);
   expect((await lanehouse(lead, "lane", "list")).out).toBe(`${id}\tbuild\tstopped\t\there`);
+});
+
+test("Continue refuses at the chat limit and keeps the cut mark and waiting report", async () => {
+  const lead = await leadChat();
+  const cut = await startLane(lead);
+  await running(cut.lane, cut.before);
+  save(cut.lane);
+  await working(lead, "Keep the lead working until the restart");
+  save(lead);
+  await world.launch.stop();
+  await world.start();
+  const occupied = await occupyPlaces(12);
+  const waiting = (await view(lead)).restart;
+  expect(waiting?.cut).toBeTruthy();
+  expect(waiting?.reports).toBeTruthy();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    const ack = await peer.command({ ...command("chat.restart", {
+      ...lead, generation, id: waiting!.cut!, action: "continue",
+    }), serverLaunchId });
+    expect(ack).toMatchObject({ status: "rejected", code: "CAPACITY", detail: expect.stringContaining("12 chats") });
+  });
+  expect((await view(lead)).restart).toEqual(waiting);
+  expect((await view(cut.lane)).restart?.cut).toBeTruthy();
+  occupied[0]!.query.result();
+  occupied[0]!.query.emit({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await completed(occupied[0]!.chat);
+  const before = world.fake.queries.length;
+  await continueChat(lead);
+  await world.reply(lead, "Seen.", before);
+  await until(() => view(lead), ({ restart }) => !restart);
+});
+
+test("two cut lanes leave both reports for one Continue in the idle lead", async () => {
+  const lead = await leadChat();
+  const first = await startLane(lead);
+  const second = await startLane(lead);
+  await running(first.lane, first.before);
+  await running(second.lane, second.before);
+  for (const chat of [lead, first.lane, second.lane]) save(chat);
+  const before = world.fake.queries.length;
+  await world.launch.stop();
+  await world.start();
+  await world.launch.stop();
+  await world.start();
+  const leadView = await view(lead);
+  expect(world.fake.queries).toHaveLength(before);
+  expect(leadView.restart?.cut).toBeUndefined();
+  expect(leadView.restart?.reports).toBeTruthy();
+  await continueChat(lead);
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  const prompt = (await query.nextPrompt())!;
+  for (const lane of [first, second]) expect(prompt.message.content).toContain(`about lane ${lane.id}`);
+  query.echo(prompt);
+  query.result();
+  await completed(lead);
+  await until(() => view(lead), ({ restart }) => !restart);
+  expect(world.fake.queries).toHaveLength(before + 1);
+});
+
+test("replaying a completed send does not release a report held at startup", async () => {
+  const lead = await leadChat();
+  const old = await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    const sent = { ...command("chat.send", { ...lead, generation, text: "Earlier message", effort: "default" }), serverLaunchId };
+    expect((await peer.command(sent)).status).toBe("accepted");
+    return sent;
+  });
+  await world.reply(lead, "Earlier reply");
+  await completed(lead);
+  const cut = await startLane(lead);
+  await running(cut.lane, cut.before);
+  save(cut.lane);
+  save(lead);
+  const before = world.fake.queries.length;
+  await world.launch.stop();
+  await world.start();
+  await world.wire(async (peer, serverLaunchId) => {
+    expect((await peer.command({ ...old, serverLaunchId } satisfies Command)).status).toBe("applied");
+  });
+  await Bun.sleep(150);
+  expect(world.fake.queries).toHaveLength(before);
+  expect((await view(lead)).restart?.reports).toBeTruthy();
 });
 
 test("a lane turn the user stops still wakes nobody", async () => {

@@ -999,6 +999,29 @@ function editQueued(itemId: string) {
   if (text !== undefined && !editWait(props.draft)) void takeQueued(itemId, text);
 }
 
+const restartPending = ref(false);
+const restartError = ref("");
+async function restartChat(action: "continue" | "dismiss") {
+  const current = view.value;
+  const id = current?.restart?.cut ?? current?.restart?.reports;
+  if (!current || !id || restartPending.value) return;
+  restartPending.value = true;
+  restartError.value = "";
+  try {
+    const { sessionId, agentId, generation } = current;
+    const request = props.runtime.startCommand({ op: "chat.restart", args: { sessionId, agentId, generation, id, action } });
+    let receipt = await request.receipt;
+    while (receipt.status === "accepted") {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      receipt = await props.runtime.commandStatus(request.id);
+    }
+    if (receipt.status === "rejected") restartError.value = receipt.detail ??
+      (receipt.code === "CAPACITY" ? "All chat slots are in use. Try again when one is free." : "This action could not finish. Check the chat and try again.");
+  } catch {
+    restartError.value = "Could not confirm the action. Check the chat and try again.";
+  } finally { restartPending.value = false; }
+}
+
 async function resumeQueue() {
   const current = view.value;
   const head = current?.queue?.items[0];
@@ -1404,6 +1427,15 @@ const commandStatus = computed(() => {
         Passed by the lead. {{ pass?.reason }} Suggested answer: {{ pass?.suggestion }}
       </p>
     </template>
+    <div v-if="view?.restart" class="conversation-question question-notice" role="status">
+      <p v-if="view.restart.cut">Cut off by a restart. Any helpers and commands it had running have ended.</p>
+      <p v-if="view.restart.reports">Lane report waiting since restart.</p>
+      <button v-if="!pendingQuestion" class="chats-ghost" type="button" :disabled="!live || readOnly || view.state === 'loading' || running || restartPending"
+        @click="restartChat('continue')">Continue</button>
+      <button v-if="view.restart.cut" class="chats-ghost" type="button" :disabled="!live || readOnly || restartPending"
+        @click="restartChat('dismiss')">Dismiss</button>
+      <p v-if="restartError">{{ restartError }}</p>
+    </div>
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
       :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
       @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />

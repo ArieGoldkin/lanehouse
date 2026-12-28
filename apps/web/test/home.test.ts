@@ -529,3 +529,16 @@ test("helpers move a finished lane to Working while commands preserve unread sta
   expect(model.chatStatus(roster.chats.get(blocked.id)!).group).toBe("needs");
   expect(model.chatStatus(roster.chats.get(question.id)!).group).toBe("needs");
 });
+
+test("Home puts a cut chat and a report-only recipient in Needs you", async () => {
+  const cut = lane("Interrupted lane", "stopped");
+  const lead = chat("Idle recipient", "ready");
+  const host = await open("#/", [cut, lead], (runtime) => {
+    runtime.state.marks = { restartCuts: [cut.agentId], restartReports: [lead.agentId] };
+  });
+  const needs = host.querySelector('[data-home-group="needs"]');
+  expect(needs?.textContent).toContain("Interrupted lane");
+  expect(needs?.textContent).toContain("Cut off by a restart");
+  expect(needs?.textContent).toContain("Idle recipient");
+  expect(needs?.textContent).toContain("Lane report waiting since restart");
+});
