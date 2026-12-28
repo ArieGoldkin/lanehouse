@@ -196,6 +196,41 @@ test("the tray and panel explain counted commands that have no row", () => withT
   expect(await list(page).getByRole("listitem").allTextContents()).toEqual([note]);
 }), 30_000);
 
+test("the tray and panel update the helper command count between row reads", async () => {
+  let holdReads = false;
+  await withTray(async (page, _world, query) => {
+    start(query, 1);
+    const own = { ...task(2), task_type: "local_bash", description: "Watch the garden" };
+    const hidden = [3, 4].map((id) => ({ ...task(id), task_type: "local_bash", parent_task_id: task(1).task_id }));
+    for (const item of [own, ...hidden]) query.emit({ type: "system", subtype: "task_started", ...item });
+    finish(query, 1);
+    await page.getByRole("button", { name: "3 commands running", exact: true }).press("Enter");
+    const note = "and 2 more, started by helpers";
+    await list(page).getByText(note, { exact: true }).waitFor();
+    await showHistory(page);
+    await panel(page).getByText(note, { exact: true }).waitFor();
+    holdReads = true;
+
+    query.emit({ type: "system", subtype: "task_notification", ...hidden[0]!, status: "completed" });
+    await page.getByRole("button", { name: "2 commands running", exact: true }).waitFor();
+    for (const surface of [list(page), panel(page)]) {
+      expect(await surface.getByText("and 1 more, started by helpers", { exact: true }).count()).toBe(1);
+      expect(await surface.getByText(note, { exact: true }).count()).toBe(0);
+    }
+    query.emit({ type: "system", subtype: "task_notification", ...hidden[1]!, status: "completed" });
+    await page.getByRole("button", { name: "1 command running", exact: true }).waitFor();
+    expect(await list(page).getByText(/started by helpers/u).count()).toBe(0);
+    expect(await panel(page).getByText(/started by helpers/u).count()).toBe(0);
+    expect(await row(page, "Watch the garden").count()).toBe(1);
+  }, (page) => page.routeWebSocket(/.*/, (socket) => {
+    const upstream = socket.connectToServer();
+    upstream.onMessage((payload) => {
+      if (holdReads && typeof payload === "string" && JSON.parse(payload).type === "chat.helpers.result") return;
+      socket.send(payload);
+    });
+  }));
+}, 30_000);
+
 test("a count-only tray waits for a successful empty read before explaining the count", async () => {
   const reply = Promise.withResolvers<void>();
   try {

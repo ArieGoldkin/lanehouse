@@ -332,7 +332,9 @@ async function readHelpers(id?: string, version?: number, stop?: boolean) {
   if (watchId !== chatWatchId.value) return;
   helperRead = props.runtime.readHelpers(watchId, id, version, stop).finally(() => { helperRead = undefined; });
   const result = await helperRead;
-  if (watchId === chatWatchId.value) helperRows.value = result?.more === undefined ? null : { ...result, hiddenCommands: result.more ? 0 : Math.max(0, (props.chat?.tasks?.commands ?? 0) - result.rows.filter(({ kind, state }) => kind === "command" && ["Running", "Stopping"].includes(state)).length) };
+  const listedCommands = result?.rows.filter(({ kind, state }) => kind === "command" && ["Running", "Stopping"].includes(state)).length ?? 0;
+  const commandsAtRead = result?.more ? 0 : props.chat?.tasks?.commands ?? 0;
+  if (watchId === chatWatchId.value) helperRows.value = result?.more === undefined ? null : { ...result, get hiddenCommands() { return Math.max(0, Math.min(commandsAtRead, props.chat?.tasks?.commands ?? 0) - listedCommands); } };
   return watchId === chatWatchId.value ? helperRows.value ?? undefined : undefined;
 }
 function readTray() {

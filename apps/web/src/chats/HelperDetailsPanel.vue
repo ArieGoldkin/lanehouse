@@ -12,7 +12,8 @@ const close = ref<HTMLButtonElement>();
 const rows = ref<ChatHelpers["rows"]>([]);
 const detail = ref<ChatHelpers["detail"]>();
 const selected = ref(props.selection.entryId);
-const more = ref<true | number>(0);
+const listing = ref<ChatHelpers & { hiddenCommands?: number }>();
+const more = computed(() => listing.value?.more || listing.value?.hiddenCommands || 0);
 const error = ref("");
 const busy = ref(false);
 type Row = ChatHelpers["rows"][number];
@@ -90,7 +91,7 @@ async function refresh(stop = false) {
   if (id !== selected.value) { void refresh(); return; }
   if (!result) { error.value = stop ? "Could not stop this activity." : "Details are not available."; return; }
   rows.value = result.rows;
-  more.value = result.more || ("hiddenCommands" in result && typeof result.hiddenCommands === "number" ? result.hiddenCommands : 0);
+  listing.value = result;
   error.value = result.stopFailed ? "Could not stop this activity." : "";
   if (result.detail) {
     const keep = prior?.id === result.detail.id && (stop || prior?.version === result.detail.version);
