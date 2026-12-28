@@ -122,7 +122,7 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
     const shell = preferredTerminal(chatTerminals.filter(({ agentId }) => !agentId));
     const status = owner?.status.value ?? (shell ? terminalStatus(shell) : "unknown");
     const lane = lanes.get(session.id);
-    const liveTasks = protocol?.profile === "conversation" ? tasksOf.get(protocol.id) : undefined;
+    const liveTasks = protocol && tasksOf.get(protocol.id);
     const asks = lane ? leadAsks.filter(({ agentId }) => agentId === lane.id) : [];
     const leadPasses = asks.filter(({ pass }) => pass);
     const questions = lane && questionsWaiting.get(lane.id);

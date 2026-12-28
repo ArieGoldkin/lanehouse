@@ -515,7 +515,7 @@ const collapsed = ref(readPreference("rail") === "true");
 const tower = ref(false);
 // The work panel, for the chat that has the focus. It stays open from lane to lane on a wide screen.
 const panel = ref(false);
-const helpers = shallowRef<{ chatId: string; origin: HTMLElement; entryId?: string }>();
+const helpers = shallowRef<{ chatId: string; origin: HTMLElement; entryId?: string; codex?: boolean }>();
 const changes = createChanges(props.runtime);
 const workPanel = ref<InstanceType<typeof WorkPanel>>();
 const expanded = ref(false);
@@ -981,11 +981,11 @@ function closePanel() {
   if (held) void nextTick(() => roomForChat(held)?.focusChanges());
 }
 
-function openHelpers(chatId: string | undefined, origin?: HTMLElement, entryId?: string) {
+function openHelpers(chatId: string | undefined, origin?: HTMLElement, entryId?: string, codex?: boolean) {
   if (!origin || !chatId) { helpers.value = undefined; return; }
   closePeek(false);
   panel.value = tower.value = expanded.value = false;
-  helpers.value = { chatId, origin, entryId };
+  helpers.value = { chatId, origin, entryId, codex };
 }
 function closeHelpers() {
   const origin = helpers.value?.origin;
@@ -1530,7 +1530,7 @@ onUnmounted(() => {
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
               :push-label="pushLabel" @push="openPush"
               :details-docked="detailsDocked" :helper-open="!!helpers" @update:details-docked="setDetailsDocked"
-              @helpers="(origin, id) => openHelpers(pane.chat?.id, origin, id)"
+              @helpers="(origin, id) => openHelpers(pane.chat?.id, origin, id, pane.agent?.profile === 'codex-chat')"
               @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"
               @review-back="(path, ordinal) => backFromReview(pane.chat?.id, path, ordinal)"

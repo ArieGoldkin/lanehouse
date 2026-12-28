@@ -6,7 +6,7 @@ import { LEAD_ANSWER, type ChatEntry } from "@lanehouse/contracts";
 const props = defineProps<{ entry: ChatEntry; timeLabel?: string; open?: boolean; subagent?: boolean }>();
 const emit = defineEmits<{ toggle: []; output: [entry: ChatEntry, origin: HTMLElement] }>();
 const approvalStatus = { pending: "Waiting for approval", allowed: "Allowed", denied: "Denied", cancelled: "Cancelled", ended: "Ended" };
-const toolStatus = { running: "Running", succeeded: "Succeeded", failed: "Failed", unknown: "Outcome unavailable" };
+const toolStatus = { running: "Running", succeeded: "Succeeded", failed: "Failed", unknown: "Outcome unavailable", ended: "Ended" };
 const questionStatus = { pending: "Waiting for answer", answered: "Answered", declined: "Declined", cancelled: "Cancelled", ended: "Ended" };
 const toolIcons = new Map([
   ["file", FileText], ["read", FileText], ["fileread", FileText], ["readfile", FileText],
@@ -79,7 +79,7 @@ function toggle(event: MouseEvent) {
       </span>
       <span v-if="approvalState" class="tool-status" :data-approval-state="approvalState">{{ approvalStatus[approvalState] }}{{ entry.approval?.automatic ? " · reviewed automatically" : "" }}</span>
       <span v-if="entry.tool && !inputDecision && (running || entry.tool.status !== 'running') && !(describedFailure && entry.tool.status === 'failed')" class="tool-status"
-        :class="{ 'sr-only': !entry.approval && !isAgentTool && !subagent }"
+        :class="{ 'sr-only': !entry.approval && !isAgentTool && !subagent && entry.tool.status !== 'ended' }"
         :data-tool-status="entry.tool.status">{{ toolStatus[entry.tool.status] }}</span>
       <time v-if="entry.at" :datetime="entry.at" :title="timeLabel"
         :class="{ 'sr-only': !entry.approval && !isAgentTool && !subagent }">{{ timeLabel }}</time>
