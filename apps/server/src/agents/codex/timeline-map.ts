@@ -105,6 +105,7 @@ export class CodexTimeline {
         return;
       }
       case "commandExecution": {
+        if (tracked && !this.timeline.hasRow(toolEntryId(id))) return;
         const command = commandText(item);
         const output = (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) || tracked?.output;
         const failure = tracked?.state === "Stopped" ? stepFailure("stopped", "You stopped this step.") : itemFailure(item, stopped, output);

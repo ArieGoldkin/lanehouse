@@ -311,6 +311,7 @@ export class Timeline {
     private readonly cwd?: string) {}
 
   get rows() { return [...this.entries.values()]; }
+  hasRow(id: string) { return this.entries.has(id); }
   origin(id: string) { return this.sources.get(id); }
 
   runningToolLabel(turnId: string) {

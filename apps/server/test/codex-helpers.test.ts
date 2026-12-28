@@ -227,6 +227,47 @@ test("an app-server exit ends the background command in the step and the panel",
   }, true);
 });
 
+test.each(["app-server exit", "turn end", "Stop", "completion"] as const)(
+  "an evicted background step stays out of the live chat after %s", async (outcome) => {
+    const chat = await openCodex();
+    if (outcome === "Stop") await marker("terminal-no-completion");
+    await world.wire(async (peer, launch) => {
+      const first = await run(peer, launch, chat, "Helper fixture terminal");
+      expect((await read(peer, first.watchId)).detail?.state).toBe("Running");
+      await events(1, ...Array.from({ length: 120 }, (_, index) => ({
+        method: "item/completed", params: { item: { type: "commandExecution", id: `later-${index}`, command: "true", status: "completed", exitCode: 0 } },
+      })));
+      const offscreen = await nextView(peer, first.watchId, first.revision, (view) => view.entries.some(({ id }) => id === "tool:later-119"));
+      expect(offscreen.entries).toHaveLength(100);
+      expect(background(offscreen)).toBeUndefined();
+
+      let watchId = offscreen.watchId;
+      if (outcome === "app-server exit") {
+        await marker("app-exit");
+        await nextView(peer, watchId, offscreen.revision, (view) => view.generation !== offscreen.generation);
+      } else if (outcome === "turn end") {
+        const checks = calls("helper-list").length;
+        await marker("terminal-missing");
+        ({ watchId } = await run(peer, launch, chat, "Check the existing command"));
+        for (let i = 0; i < 40 && calls("helper-list").length === checks; i++) await Bun.sleep(15);
+        expect(calls("helper-list")).toHaveLength(checks + 1);
+      } else if (outcome === "Stop") {
+        expect((await read(peer, watchId, "command:background", true)).stopFailed).toBe(false);
+      } else {
+        await marker("terminal-exit");
+        await nextView(peer, watchId, offscreen.revision);
+      }
+
+      const panel = await read(peer, watchId, "command:background");
+      expect(panel.detail).toMatchObject({
+        state: outcome === "Stop" ? "Stopped" : outcome === "completion" ? "Failed" : "Ended",
+        canStop: false,
+      });
+      expect(background(await world.view(peer, chat))).toBeUndefined();
+    }, true);
+  },
+);
+
 test("a follow-up interaction leaves the helper finished until the child starts a new turn", async () => {
   const chat = await openCodex();
   await world.wire(async (peer, launch) => {

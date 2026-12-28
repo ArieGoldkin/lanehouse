@@ -37,7 +37,8 @@ export class CodexHelpers {
     if (state !== "Running") this.lastEnd = entry.at;
     if (detail.kind === "command") {
       if (state === "Stopped") delete detail.exitCode;
-      timeline?.toolRow(toolEntryId(detail.id.slice(8)), "Shell", undefined, state === "Running" ? "running" : state === "Ended" ? "ended" : "failed",
+      const step = toolEntryId(detail.id.slice(8));
+      if (timeline?.hasRow(step)) timeline.toolRow(step, "Shell", undefined, state === "Running" ? "running" : state === "Ended" ? "ended" : "failed",
         detail.output, undefined, undefined, { failure: state === "Stopped" ? stepFailure("stopped", "You stopped this step.") : undefined });
     } else if (state !== "Running") {
       this.lastHelperEnd = entry.at;
