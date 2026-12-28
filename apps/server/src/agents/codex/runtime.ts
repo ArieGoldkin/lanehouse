@@ -824,7 +824,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (event.threadId !== undefined && event.threadId !== runtime.threadId) {
       const child = room.helpers?.child(event.threadId), { status } = record(event.turn);
       const state = method === "turn/started" ? "Running" : method !== "turn/completed" ? undefined :
-        status === "failed" ? "Failed" : status === "interrupted" ? "Stopped" : undefined;
+        status === "failed" ? "Failed" : status === "interrupted" ? "Stopped" : status === "completed" && child?.detail.state === "Running" ? "Finished" : undefined;
       if (child && state && child.detail.state !== state) {
         room.helpers?.update(room.timeline, child, state);
         room.revision++;
@@ -854,7 +854,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "item/started":
       case "item/completed":
         const item = record(event.item);
-        if (item.type === "subAgentActivity" && !event.threadId) return;
+        if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {
           if (method === "item/completed") runtime.programs.delete(item.id);
           else if (typeof item.command === "string") {

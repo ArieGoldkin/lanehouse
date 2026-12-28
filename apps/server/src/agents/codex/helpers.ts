@@ -5,7 +5,7 @@ import { CodexTimeline, commandText, toolEntryId } from "./timeline-map.ts";
 
 type Detail = NonNullable<ChatHelpers["detail"]>;
 type Activity = { detail: Detail; turn?: string; processId?: string; terminated?: boolean; present?: boolean;
-  interaction?: unknown; completion?: unknown; at: number };
+  completion?: unknown; at: number };
 const active = ({ state }: Detail) => state === "Running" || state === "Stopping";
 const id = (value: unknown) => typeof value === "string" && /^[\w-]{1,160}$/u.test(value) ? value : undefined;
 
@@ -37,7 +37,7 @@ export class CodexHelpers {
     if (state !== "Running") this.lastEnd = entry.at;
     if (detail.kind === "command") {
       if (state === "Stopped") delete detail.exitCode;
-      timeline?.toolRow(toolEntryId(detail.id.slice(8)), "Shell", undefined, state === "Running" ? "running" : state === "Ended" ? "unknown" : "failed",
+      timeline?.toolRow(toolEntryId(detail.id.slice(8)), "Shell", undefined, state === "Running" ? "running" : state === "Ended" ? "ended" : "failed",
         detail.output, undefined, undefined, { failure: state === "Stopped" ? stepFailure("stopped", "You stopped this step.") : undefined });
     } else if (state !== "Running") {
       this.lastHelperEnd = entry.at;
@@ -55,16 +55,14 @@ export class CodexHelpers {
   item(item: Record<string, unknown>, timeline: Timeline, turn?: string, replay = false, at?: string) {
     if (item.type === "subAgentActivity") {
       const child = id(item.agentThreadId);
-      if (!child || !["started", "interacted", "completed", "interrupted"].includes(String(item.kind))) return;
+      if (!child || !["started", "completed", "interrupted"].includes(String(item.kind)) || replay && item.kind === "started") return;
       const key = `helper:${child}`;
       const state = item.kind === "completed" ? "Finished" : item.kind === "interrupted" ? "Stopped" : "Running";
       let entry = this.items.get(key);
-      if (replay && state === "Running" || !entry && item.kind === "interacted") return;
       if (entry && !replay) {
-        const field = item.kind === "interacted" ? "interaction" : "completion";
-        if (item.kind === "started" || entry[field] === item.id) return;
-        entry[field] = item.id;
-        if (active(entry.detail) !== (state === "Running") || state === "Stopped" && entry.detail.state === "Finished")
+        if (item.kind === "started" || entry.completion === item.id) return;
+        entry.completion = item.id;
+        if (active(entry.detail) || state === "Stopped" && entry.detail.state === "Finished")
           this.update(timeline, entry, state, turn, at);
         return;
       }
@@ -113,7 +111,7 @@ export class CodexHelpers {
   release(timeline: Timeline) {
     for (const [key, item] of this.items) if (active(item.detail)) {
       if (item.turn) this.items.delete(key);
-      else this.update(item.detail.kind === "helper" ? timeline : undefined, item, "Stopped");
+      else this.update(timeline, item, item.detail.kind === "helper" ? "Stopped" : "Ended");
     }
   }
 }

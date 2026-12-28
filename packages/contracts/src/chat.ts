@@ -199,7 +199,7 @@ export const ChatEntrySchema = v.pipe(v.strictObject({
   helper: v.optional(v.literal(true)),
   tool: v.optional(v.strictObject({
     name: LabelSchema,
-    status: v.picklist(["running", "succeeded", "failed", "unknown"]),
+    status: v.picklist(["running", "succeeded", "failed", "unknown", "ended"]),
     inputSummary: v.optional(v.pipe(v.string(), v.maxLength(400))),
     output: v.optional(toolPreview),
     description: v.optional(filled(400)),

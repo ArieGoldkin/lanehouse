@@ -25,6 +25,7 @@ const nextView = (peer: WireClient, watchId: string, after: number, match = (_vi
     frame.watchId === watchId && frame.revision > after && match(frame));
 type View = Extract<ServerMessage, { type: "chat.view" }>;
 const background = (view: View) => view.entries.find(({ id }) => id === "tool:background")?.tool;
+const interaction = () => [childItem("interacted"), childItem("interacted", "item/completed")];
 
 async function openCodex(title = "Garden") {
   return world.wire(async (peer): Promise<Chat> => {
@@ -209,24 +210,59 @@ test("output from before turn completion survives an empty final aggregate", asy
   }, true);
 });
 
-test.each(["interacted", "turn/started"] as const)("an ended child starts another run through %s", async (signal) => {
+test("an app-server exit ends the background command in the step and the panel", async () => {
+  const chat = await openCodex();
+  await world.wire(async (peer, launch) => {
+    const first = await run(peer, launch, chat, "Helper fixture terminal");
+    expect((await read(peer, first.watchId)).detail).toMatchObject({ state: "Running", canStop: true });
+    const running = await world.view(peer, chat);
+    expect(background(running)?.status).toBe("running");
+    await marker("app-exit");
+    const ended = await nextView(peer, running.watchId, running.revision, (view) => view.generation !== running.generation);
+    expect(background(ended)).toMatchObject({ status: "ended", output: "fixture started\n" });
+    expect(background(ended)?.failure).toBeUndefined();
+    const panel = await read(peer, running.watchId, "command:background");
+    expect(panel.detail).toMatchObject({ state: "Ended", output: "fixture started\n", canStop: false });
+    expect(panel.detail?.exitCode).toBeUndefined();
+  }, true);
+});
+
+test("a follow-up interaction leaves the helper finished until the child starts a new turn", async () => {
   const chat = await openCodex();
   await world.wire(async (peer, launch) => {
     const { watchId, revision } = await run(peer, launch, chat, "Helper fixture WORKING");
     await marker("helper-end");
     const ended = await nextView(peer, watchId, revision, (view) => view.entries.some(({ helper }) => helper));
     const id = (await read(peer, watchId)).rows[0]!.id;
-    await events(1, signal === "interacted" ? childItem("interacted") : childTurn("turn/started"));
+    await events(1, ...interaction());
+    await Bun.sleep(60);
+    expect((await read(peer, watchId, id)).rows).toEqual([expect.objectContaining({ id, state: "Finished" })]);
+    await events(2, childTurn("turn/started"));
     await Bun.sleep(60);
     expect((await read(peer, watchId, id)).rows).toEqual([expect.objectContaining({ id, state: "Running" })]);
-    await events(2, childItem("interacted", "item/completed"));
+    await events(3, ...interaction());
     await Bun.sleep(60);
     expect((await read(peer, watchId, id)).rows).toEqual([expect.objectContaining({ id, state: "Running" })]);
     await marker("child-more");
-    await events(3, childItem("completed"));
+    await events(4, childItem("completed"), childTurn("turn/completed", "completed"), childItem("completed", "item/completed"));
     await Bun.sleep(60);
     expect((await read(peer, watchId, id)).detail).toMatchObject({ state: "Finished", result: "There are 10 rakes.", moreSteps: true });
     expect(ended.entries.filter(({ helper }) => helper)).toHaveLength(1);
+  }, true);
+});
+
+test("a completed child turn writes one finished card before its parent item", async () => {
+  const chat = await openCodex();
+  await world.wire(async (peer, launch) => {
+    const { watchId, revision } = await run(peer, launch, chat, "Helper fixture WORKING");
+    await events(1, childTurn("turn/completed", "completed"));
+    const finished = await nextView(peer, watchId, revision, (view) => view.entries.some(({ helper }) => helper));
+    const cards = finished.entries.filter(({ helper }) => helper);
+    expect(cards.map(({ text }) => text)).toEqual(["Shed note · Finished"]);
+    expect((await read(peer, watchId)).detail?.state).toBe("Finished");
+    await events(2, childItem("completed"), childItem("completed", "item/completed"));
+    await Bun.sleep(60);
+    expect((await world.view(peer, chat)).entries.filter(({ helper }) => helper)).toEqual(cards);
   }, true);
 });
 
@@ -296,5 +332,38 @@ test("an unverified terminal cannot hold a WORKING report beyond the normal grac
     await marker("terminal-error");
     expect((await read(peer, initial.watchId)).detail).toMatchObject({ state: "Running", canStop: false });
     expect(JSON.stringify((await report)?.message.content)).toContain("STATUS: WORKING");
+  }, true);
+}, 12_000);
+
+test.each(["message only", "follow-up turn"] as const)("the recorded %s controls the WORKING hold", async (signal) => {
+  const lead = await world.openChat("Lead");
+  const query = await world.say(lead, "Plan the work");
+  await world.setLead(lead, null);
+  expect(await runAgentCli(["lane", "start", "--role", "build", "--here", "--agent", "codex",
+    "--message", "Helper fixture WORKING"], world.io(lead))).toBe(0);
+  await world.wire(async (peer, _launch, rows) => {
+    const link = rows.find((row) => row.entity === "lane");
+    if (link?.entity !== "lane") throw new Error("Lane missing");
+    const initial = await world.view(peer, { sessionId: link.value.sessionId, agentId: link.value.id });
+    const { watchId, revision } = initial.turn?.outcome === "completed" ? initial :
+      await nextView(peer, initial.watchId, initial.revision, (view) => view.turn?.outcome === "completed");
+    await marker("helper-end");
+    const finished = await nextView(peer, watchId, revision, (view) => view.entries.some(({ helper }) => helper));
+    await events(1, ...interaction(), ...(signal === "follow-up turn" ? [childTurn("turn/started")] : []));
+    await Bun.sleep(60);
+    expect((await read(peer, watchId)).rows).toEqual([expect.objectContaining({ state: signal === "message only" ? "Finished" : "Running" })]);
+    const report = query.nextPrompt();
+    world.clock.advance(29_000);
+    expect(await Promise.race([report, Bun.sleep(100).then(() => "held")])).toBe("held");
+    world.clock.advance(1000);
+    if (signal === "follow-up turn") {
+      expect(await Promise.race([report, Bun.sleep(100).then(() => "held")])).toBe("held");
+      await events(2, childItem("completed"));
+      await Bun.sleep(60);
+      expect((await read(peer, watchId)).detail?.state).toBe("Finished");
+      world.clock.advance(30_000);
+    }
+    expect(JSON.stringify((await report)?.message.content)).toContain("STATUS: WORKING");
+    expect(finished.entries.filter(({ helper }) => helper)).toHaveLength(1);
   }, true);
 }, 12_000);
