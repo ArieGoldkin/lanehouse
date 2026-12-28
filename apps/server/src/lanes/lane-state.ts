@@ -247,7 +247,7 @@ function readLink(row: LaneLink): LaneLink {
       ...(item.cut === true || typeof item.text === "string" && (line === null || item.id !== row.reportTurnId) ? { cut: true as const } : {}),
       ...(item.heard === true && { heard: true as const }), ...(is(IdSchema, item.commandId) && { commandId: item.commandId }),
     }] : []) : undefined;
-    return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose, restartReports };
+    return { ...row, reportLine: typeof line === "string" ? line : null, reportAccess: access, finished, userStop, reply, deliverAfterClose, restartReports };
   } catch {
     return { ...row, reportLine: null };
   }

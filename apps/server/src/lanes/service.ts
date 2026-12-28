@@ -1266,8 +1266,9 @@ export class LaneService implements AgentVerbs {
     for (const link of this.store.lanes.restartLinks()) {
       const to = (typeof link.deliverAfterClose === "string" || this.stillOpen(link.agentId)) && this.hears(link);
       const working = this.store.conversations.get(link.agentId)?.outcome === "running";
+      const renderable = link.reportLine !== null || this.cuts.get(link.agentId)?.turnId === link.reportTurnId;
       const pending = link.restartReports?.filter(({ id, commandId, heard, cut }) =>
-        (includeClaims || !commandId) && !heard && (cut ? !working : id === link.reportTurnId));
+        (includeClaims || !commandId) && !heard && (cut ? !working : renderable && id === link.reportTurnId));
       if (to && pending?.length) batches.set(to, [...batches.get(to) ?? [],
         ...pending.map((report) => ({ ...report, laneId: link.agentId }))].sort((a, b) => a.at.localeCompare(b.at)));
     }
@@ -1279,9 +1280,11 @@ export class LaneService implements AgentVerbs {
     const first = [];
     for (const report of batch.slice(0, 8)) {
       const link = this.store.lanes.link(report.laneId);
-      if (!link || this.commits.has(report.laneId)) break;
+      if (this.commits.has(report.laneId)) break;
+      if (!link) continue;
       const part = this.wakeText(link, 0, report.cut ? "restart" : undefined);
-      if (!part || text.length + part.length + 2 > 16_000) break;
+      if (!part) continue;
+      if (text.length + part.length + 2 > 16_000) break;
       first.push(report);
       text = text ? text + "\n\n" + part : part;
     }
@@ -1379,8 +1382,9 @@ export class LaneService implements AgentVerbs {
       const facts = this.store.lanes.facts(laneId);
       // A closed lane's report requires a recipient saved at closure.
       const cut = this.cuts.get(laneId);
-      // A report with no STATUS line is passed on only for its known failure or restart cut.
+      // A restart cut goes through its held report, even while the lane has started again.
       if (!link || link.heardTurnId === link.reportTurnId || !facts || (facts.closed && typeof link.deliverAfterClose !== "string")
+        || (cut?.cause === "restart" && cut.turnId === link.reportTurnId)
         || (link.reportLine === null && cut?.turnId !== link.reportTurnId)) {
         this.unheard.delete(laneId);
         continue;

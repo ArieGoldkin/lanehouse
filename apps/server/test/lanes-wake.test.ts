@@ -7,7 +7,7 @@ import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { reportOf, reportPromptId } from "../src/lanes/report-prompt.ts";
-import { WAKE_LIMIT } from "../src/lanes/service.ts";
+import { LaneService, WAKE_LIMIT } from "../src/lanes/service.ts";
 import { renderLane, renderLead, renderWake } from "../src/roles/notices.ts";
 import type { FakeQuery } from "./fake-claude.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -2022,6 +2022,108 @@ test("a continued lane supersedes its old cut report before the lead continues",
   expect(text).not.toContain("did not finish its turn");
   expect((await view(lead)).restart?.reports).toBeUndefined();
   expect((await lanehouse(lead, "lane", "read", id)).out).toContain("Finished the remaining work");
+});
+
+test.each(["Continue", "Send"] as const)("%s in the only cut lane does not wake its idle lead with the old cut", async (action) => {
+  const { lead, lane, id } = await restartWaitingLead();
+  expect((await view(lead)).restart?.cut).toBeUndefined();
+  const before = world.fake.queries.length;
+  if (action === "Continue") await continueChat(lane);
+  else await send(lane, "Finish counting");
+  const query = await world.fake.liveQuery(before);
+  await until(() => view(lane), ({ turn }) => turn?.outcome === "running");
+  await Bun.sleep(200);
+  expect((await view(lead)).turn?.outcome).toBe("completed");
+  expect(await wakesAbout(lead, id)).toEqual([]);
+  expect(world.fake.queries).toHaveLength(before + 1);
+  world.queries.set(lane.agentId, query);
+  query.init();
+  query.echo((await query.nextPrompt())!);
+  query.final("new-report", { type: "text", text: "STATUS: DONE Counted the remaining menus" });
+  query.result();
+  await world.reply(lead, "Seen", before + 1);
+  expect(await wakesAbout(lead, id)).toEqual([expect.stringContaining("Counted the remaining menus")]);
+});
+
+test("an idle lead's Continue hears only the other cut lane when one of two lanes is continued", async () => {
+  const lead = await leadChat();
+  const one = await startLane(lead, undefined, "Count plums");
+  const two = await startLane(lead, undefined, "Count pears");
+  await running(one.lane, one.before);
+  await running(two.lane, two.before);
+  for (const chat of [lead, one.lane, two.lane]) save(chat);
+  await world.launch.stop();
+  await world.start();
+  expect((await view(lead)).restart?.cut).toBeUndefined();
+  const before = world.fake.queries.length;
+  await continueChat(one.lane);
+  await world.fake.liveQuery(before);
+  await continueChat(lead);
+  await world.reply(lead, "Seen", before + 1);
+  await Bun.sleep(200);
+  expect((await view(lead)).turn?.outcome).toBe("completed");
+  expect(await wakesAbout(lead, one.id)).toEqual([]);
+  expect(await wakesAbout(lead, two.id)).toEqual([expect.stringContaining("a Lanehouse restart stopped it")]);
+});
+
+test.each([null, undefined, 17])("Continue skips a damaged held report with line %s and delivers the next one", async (line) => {
+  const lead = await leadChat();
+  const broken = await startLane(lead, "No status line", "Damaged report");
+  await settled(broken.lane, "ended_without_status");
+  const cut = await startLane(lead);
+  await running(cut.lane, cut.before);
+  for (const chat of [lead, broken.lane, cut.lane]) save(chat);
+  await world.launch.stop();
+  {
+    using db = new Database(join(world.dir, "lanehouse.sqlite"));
+    db.run(`UPDATE agent_links SET report_line = json_set(?, '$.restartReports',
+      json_array(json_object('id', report_turn_id, 'at', '2000-01-01T00:00:00Z'))) WHERE agent_id = ?`,
+    [JSON.stringify({ line }), broken.lane.agentId]);
+  }
+  await world.start();
+  const before = world.fake.queries.length;
+  await continueChat(lead);
+  await world.reply(lead, "Seen", before);
+  expect(await wakesAbout(lead, broken.id)).toEqual([]);
+  expect(await wakesAbout(lead, cut.id)).toEqual([expect.stringContaining("a Lanehouse restart stopped it")]);
+  expect((await view(lead)).restart?.reports).toBeUndefined();
+});
+
+test("a stopped release cannot send its report after a later turn an agent starts", async () => {
+  const lead = await leadChat();
+  const parent = await startLane(lead, "Ready", "Parent lane");
+  const child = await startLane(parent.lane);
+  await running(child.lane, child.before);
+  for (const chat of [lead, parent.lane, child.lane]) save(chat);
+  await world.launch.stop();
+  await world.start();
+  await afterRestartTurn(lead, "Manage the work.");
+  await afterRestartTurn(parent.lane, "Go on.");
+  await stop(parent.lane);
+  expect((await view(parent.lane)).restart?.reports).toBeTruthy();
+  const before = world.fake.queries.length;
+  expect((await lanehouse(lead, "lane", "send", parent.id, "Check your state.")).code).toBe(EXIT.ok);
+  await world.reply(parent.lane, "Ready.", before);
+  await Bun.sleep(200);
+  expect((await view(parent.lane)).restart?.reports).toBeTruthy();
+  expect(await wakesAbout(parent.lane, child.id)).toEqual([]);
+});
+
+test("a release is cleared when its whole batch disappears", async () => {
+  const { lead, lane } = await restartWaitingLead();
+  const userWrote = LaneService.prototype.userWrote;
+  let service: LaneService | undefined;
+  LaneService.prototype.userWrote = function (...args) {
+    service = this;
+    return userWrote.apply(this, args);
+  };
+  try {
+    await afterRestartTurn(lead, "Go on.");
+    expect(service!["restartReleased"].has(lead.agentId)).toBe(true);
+    await continueChat(lane);
+    await until(() => view(lead), ({ restart }) => !restart?.reports);
+    expect(service!["restartReleased"].has(lead.agentId)).toBe(false);
+  } finally { LaneService.prototype.userWrote = userWrote; }
 });
 
 test("Resume queue authorizes the held reports after the queued turn completes", async () => {

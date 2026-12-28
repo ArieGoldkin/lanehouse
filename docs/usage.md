@@ -181,6 +181,7 @@ They go out with **Continue**, after the next message you send there, or a queue
 Continue takes up to eight reports at a time. Lanehouse never resumes the lane itself. Its lead can resume it once
 you let the lead go on.
 After a server start, an agent can look up its lanes and draft work, and can act on lanes once its chat has had a turn.
+When you continue the only cut lane of an idle lead, its next question or report reaches the lead as usual.
 Helpers and commands from cut chats have ended. On a clean stop, a chat with only helpers or commands still running
 also gets the mark. After a hard kill, such a chat may have no mark. If the terminal holder also restarts, a former
 plain shell says “The shell ended when the terminal service restarted.”

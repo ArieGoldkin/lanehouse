@@ -98,7 +98,24 @@ test("a completed sandboxed Codex lane commits after restart even though its pro
   } finally {
     CommandService.prototype.chatLastReply = original;
   }
+  const committing = Promise.withResolvers<void>();
+  const releaseCommit = Promise.withResolvers<void>();
+  gitHooksForTests.around = async (args, when) => {
+    if (when !== "before" || !args.includes("update-ref")) return;
+    committing.resolve();
+    await releaseCommit.promise;
+  };
   await world.start();
+  try {
+    await committing.promise;
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation, restart } = await world.view(peer, lead);
+      const sent = await peer.command({ ...command("chat.restart", {
+        ...lead, generation, id: restart!.reports!, action: "continue",
+      }), serverLaunchId });
+      expect(sent).toMatchObject({ status: "rejected", code: "SESSION_BUSY", detail: "A lane report is still being prepared." });
+    });
+  } finally { releaseCommit.resolve(); }
   await until(() => tip(branch), (now) => now !== base);
   await until(() => world.wire((peer) => peer.take("chat.activity")),
     ({ commits }) => !!commits?.some(({ agentId }) => agentId.startsWith(id)));
