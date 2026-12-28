@@ -372,6 +372,10 @@ export class CommandService {
     return this.chats(args[0].agentId)?.stepOutput(...args);
   }
 
+  chatHelpers(...args: Parameters<ClaudeChats["helperDetails"]>) {
+    return this.claudeChats(args[0].agentId)?.helperDetails(...args);
+  }
+
   chatPeek(target: { sessionId: string; agentId: string }) {
     return this.chats(target.agentId)?.peek(target);
   }

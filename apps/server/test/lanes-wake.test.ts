@@ -1801,3 +1801,34 @@ test.each(["WORKING", "IN_PROGRESS"])("S2 failure goes out while a helper still 
   await world.finishLaneWake(lead, "did not finish its turn: the turn failed.");
   expect(await wakesAbout(lead, id)).toHaveLength(1);
 });
+
+test("stopping the last helper from its lane page lets the wake replace a held WORKING report", async () => {
+  const lead = await leadChat();
+  const { lane, query } = await deferredLane(lead, "WORKING");
+  const stopped: string[] = [];
+  Object.assign(query, { stopTask: async (id: string) => {
+    stopped.push(id);
+    frame(query, "task_notification", { ...helper, status: "stopped" });
+  } });
+  await world.wire(async (peer) => {
+    const { watchId } = await world.view(peer, lane);
+    const read = (id?: string, stop?: boolean) => {
+      peer.send({ type: "chat.helpers", requestId: crypto.randomUUID(), watchId, id, stop });
+      return peer.take("chat.helpers.result");
+    };
+    const { rows } = await read();
+    expect(rows).toHaveLength(1);
+    await read(rows[0]!.id, true);
+  }, true);
+  expect(stopped).toEqual([helper.task_id]);
+  await until(() => view(lane), (chat) => chat.entries.some(({ text }) => text === "Check receipts · Stopped"));
+  frame(query, "session_state_changed", { state: "running" });
+  query.init();
+  query.final("msg_stop_wake", { type: "text", text: "STATUS: DONE Receipts checked" });
+  query.result();
+  frame(query, "session_state_changed", { state: "idle" });
+  await world.finishLaneWake(lead, "STATUS: DONE Receipts checked");
+  const heard = (await prompts(lead)).filter((text) => text.includes("STATUS:"));
+  expect(heard).toHaveLength(1);
+  expect(heard[0]).toContain("STATUS: DONE Receipts checked");
+});

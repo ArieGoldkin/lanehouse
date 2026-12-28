@@ -17,8 +17,9 @@ const unavailable: AuthStatus = { state: "unavailable", label: "Sign-in status u
 export const CLAUDE_UNAVAILABLE = "Claude chat unavailable.";
 
 // Shell and pairing commands do not load the SDK runtime.
-type SdkQuery = QueryHandle & { return?(): Promise<IteratorResult<unknown>> };
-type InstalledSdk = Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "getSessionInfo" | "getSessionMessages"> & {
+type SdkQuery = QueryHandle & { getTaskOutput?: QueryHandle["taskOutput"]; return?(): Promise<IteratorResult<unknown>> };
+type InstalledSdk = Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "getSessionInfo" | "getSessionMessages"> &
+  Partial<Pick<typeof import("@anthropic-ai/claude-agent-sdk"), "getSubagentMessages">> & {
   query(input: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): SdkQuery;
 };
 const sdkModule = () => require("@anthropic-ai/claude-agent-sdk") as InstalledSdk;
@@ -30,6 +31,7 @@ export class InstalledClaude implements ClaudePort {
   readonly history: ClaudePort["history"] = {
     info: (id, dir) => this.requireSdk().getSessionInfo(id, { dir }),
     messages: (id, dir, range) => this.requireSdk().getSessionMessages(id, { dir, ...range }),
+    subagentMessages: async (id, agent, dir) => await this.requireSdk().getSubagentMessages?.(id, agent, { dir }) ?? [],
     compacted: async (id, dir) => {
       const config = claudeHome(this.environment);
       if (config) return this.compactHistory.read(config, dir, id, this.requireSdk().getSessionMessages);
@@ -130,6 +132,8 @@ export class InstalledClaude implements ClaudePort {
       initializationResult: query.initializationResult && (() => query.initializationResult!()),
       supportedModels: query.supportedModels?.bind(query),
       getSettings: query.getSettings?.bind(query),
+      stopTask: query.stopTask?.bind(query),
+      taskOutput: query.getTaskOutput?.bind(query),
       setModel: (model) => query.setModel(model),
       setPermissionMode: (mode) => query.setPermissionMode(mode),
       applyFlagSettings: (settings) => query.applyFlagSettings(settings),

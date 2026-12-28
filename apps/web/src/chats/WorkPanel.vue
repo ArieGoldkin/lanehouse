@@ -128,18 +128,18 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
 </template>
 
 <style scoped>
-.work-panel {
+:global(.work-panel) {
   display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0;
   border-inline-start: 1px solid var(--line); background: var(--panel); font: var(--chats-text-label)/1.45 var(--sans);
 }
-header {
+:global(.work-panel > header) {
   display: flex; flex: none; align-items: center; justify-content: space-between; min-height: var(--chats-room-header-height);
   padding: 0 var(--chats-space-8) 0 var(--chats-space-16); border-block-end: 1px solid var(--line);
 }
-h2 { min-width: 0; overflow: hidden; font-size: var(--chats-text-label); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+:global(.work-panel > header > h2) { min-width: 0; overflow: hidden; font-size: var(--chats-text-label); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 h2 span { color: var(--muted); }
-header .icon-button { display: grid; place-items: center; }
-.work-body { flex: 1; min-height: 0; padding: 14px var(--chats-space-16) var(--chats-space-24); overflow: hidden auto; }
+:global(.work-panel > header > .icon-button) { display: grid; place-items: center; }
+:global(.work-panel > .work-body) { flex: 1; min-height: 0; padding: 14px var(--chats-space-16) var(--chats-space-24); overflow: hidden auto; }
 h3 { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.35; }
 .quiet { margin-block-start: 3px; color: var(--muted); overflow-wrap: anywhere; }
 .notice { margin-block-start: 6px; color: var(--amber); overflow-wrap: anywhere; }
@@ -156,11 +156,11 @@ li { display: flex; align-items: baseline; gap: var(--chats-space-8); min-width:
 .added { color: var(--green); }
 .deleted { color: var(--red); }
 @media (max-width: 900px) {
-  .work-panel { border: 0; }
+  :global(.work-panel) { border: 0; }
   /* A touch screen has no tooltip, so a name shows in full. */
   .path { overflow-wrap: anywhere; white-space: normal; }
 }
 @media (max-width: 700px) {
-  .chats-view .work-panel button { min-width: 40px; min-height: 40px; }
+  :global(.chats-view .work-panel button) { min-width: 40px; min-height: 40px; }
 }
 </style>

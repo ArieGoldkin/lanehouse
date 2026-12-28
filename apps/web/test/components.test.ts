@@ -1928,6 +1928,50 @@ test("the command menu explains when a restart is required and offers refresh fo
   expect(runtime.requestChatCommands).toHaveBeenLastCalledWith(true);
 });
 
+test.each([undefined, "saved"] as const)("a quiet command menu announces match counts with source %s", async (source) => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const draft = reactive<Draft>({ text: "" });
+  const view: ChatView = {
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: "ready", status: chatAgent("ready").value.status,
+    entries: [], truncated: false,
+  };
+  const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false, commandCatalog: {
+    state: "ready", source, rows: [{ name: "review" }, { name: "format" }], overflow: false,
+  } }));
+  const input = composer(host);
+  input.focus();
+  typeSlash(input);
+  await nextTick();
+  const status = host.querySelector('.command-menu [role="status"]');
+  expect(status?.textContent).toBe("4 matches");
+  expect(status?.nextElementSibling?.textContent).toContain("Commands from plugins and this project");
+  input.value = "/revi";
+  input.setSelectionRange(5, 5);
+  input.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "i" }));
+  await nextTick();
+  expect(status?.textContent).toBe("1 match");
+});
+
+test("a cold command menu in a chat with messages says after the next message", async () => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const draft = reactive<Draft>({ text: "" });
+  const view: ChatView = {
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: "ready", status: chatAgent("ready").value.status,
+    entries: [{ id, role: "user", text: "Earlier message", streaming: false }], truncated: false,
+  };
+  const host = mount(() => h(ConversationPanel, { view, runtime, draft, live: true, readOnly: false,
+    commandCatalog: { state: "ready", rows: [{ name: "review" }], overflow: false } }));
+  composer(host).focus();
+  typeSlash(composer(host));
+  await nextTick();
+  expect(host.querySelector(".command-menu")?.textContent)
+    .toContain("Commands from plugins and this project show after the next message.");
+});
+
 test("a deck action cannot race an interrupt before the buttons update", async () => {
   const { host, runtime, update } = protocolRoom();
   const request = questionRequest();

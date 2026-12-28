@@ -203,6 +203,10 @@ agent decides whether it can run. If a limit and a retry overlap, the limit noti
 Neither notice by itself puts a chat in **Needs you**.
 
 In Claude chats, the line above the message box counts and names running helpers and background commands.
+Use **Details** beside that line or open a helper's result in the conversation to see its prompt, steps, duration
+and result where Claude provides them. Command details show the command and any output Claude sent. **Stop** ends
+only the selected running helper or command. After reopening Lanehouse, you can read ended helpers from their
+saved result lines when Claude retained the details.
 Helpers keep the chat in **Working**. Commands are listed beside the chat's current state. When a helper finishes,
 fails or stops, its result appears in the conversation. After a restart, saved helper results are shown where Claude
 recorded them.
@@ -310,6 +314,8 @@ the message or lane form keeps what you typed and asks you to try again after a 
 
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
 it would open the keyboard. Type **/** at the start of the message or after a space or line break for commands.
+Lanehouse learns Claude’s plugin and project commands when a chat runs and keeps them when it goes quiet.
+In a quiet chat, **Refresh commands** keeps those entries until Claude reports its list again.
 A command in the middle goes to Claude as text, and Claude decides whether to use it. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 Choose **Dictate** to see English speech appear at the caret as you speak. Corrected words update in the message box, and your typing stays. Dictation uses the on-device speech helper when available and the browser’s on-device recognizer otherwise.
