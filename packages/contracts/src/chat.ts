@@ -173,6 +173,16 @@ export const ChatStepOutputPageSchema = v.variant("state", [
     totalBytes: v.optional(CursorNumberSchema) }),
   v.strictObject({ ...stepOutputPageFields, state: v.literal("unavailable") }),
 ]);
+export const ChatHelperFields = { watchId: IdSchema, requestId: IdSchema, id: v.optional(EntryIdSchema),
+  version: v.optional(CursorNumberSchema), stop: v.optional(v.boolean()) };
+const helperRow = { id: EntryIdSchema, name: bounded(128), kind: v.picklist(["helper", "command"]), parent: v.optional(EntryIdSchema),
+  state: v.picklist(["Running", "Stopping", "Finished", "Failed", "Stopped"]), elapsed: v.optional(CursorNumberSchema) };
+export const ChatHelpersSchema = v.strictObject({ type: v.literal("chat.helpers.result"), ...ChatWatchFields,
+  requestId: IdSchema, rows: v.pipe(v.array(v.strictObject(helperRow)), v.maxLength(40)), more: v.optional(v.boolean()),
+  stopFailed: v.optional(v.boolean()), detail: v.optional(v.strictObject({ ...helperRow, version: v.optional(CursorNumberSchema), resumed: v.optional(v.boolean()),
+    prompt: v.optional(bounded(2000)), result: v.optional(bounded(2000)), output: v.optional(bounded(8192)),
+    steps: v.optional(v.pipe(v.array(bounded(2000)), v.maxLength(40))), earlier: v.optional(CursorNumberSchema) })) });
+export type ChatHelpers = v.InferOutput<typeof ChatHelpersSchema>;
 const ChatCompactionSchema = v.strictObject({
   beforeTokens: v.optional(CursorNumberSchema),
   afterTokens: v.optional(CursorNumberSchema),
@@ -185,6 +195,7 @@ export const ChatEntrySchema = v.pipe(v.strictObject({
   at: v.optional(TimestampSchema),
   streaming: v.boolean(),
   turnId: v.optional(IdSchema),
+  helper: v.optional(v.literal(true)),
   tool: v.optional(v.strictObject({
     name: LabelSchema,
     status: v.picklist(["running", "succeeded", "failed", "unknown"]),
@@ -281,6 +292,7 @@ export const ChatViewSchema = v.strictObject({
   state: v.picklist(["loading", "ready", "error"]),
   status: StatusSchema,
   auth: v.optional(ChatAuthSchema),
+  helperDetails: v.optional(v.literal(true)),
   entries: v.pipe(v.array(ChatEntrySchema), v.maxLength(100)),
   truncated: v.boolean(),
   // `delivered`: Claude has this running turn's prompt (echo, stream or reply), so a message can wait behind it.

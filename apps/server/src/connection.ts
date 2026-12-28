@@ -150,6 +150,8 @@ class Peer {
   private stepOutputPending = false;
   private stepOutputRevision?: string;
   private readonly stepOutputs = new Map<string, NonNullable<ChatEntry["tool"]>>();
+  private readonly helperResults = new Set<string>();
+  private helperReadPending = false;
   private page?: ChatPage;
   private peek?: PeekSlot;
   private probing = false;
@@ -292,6 +294,7 @@ class Peer {
         return this.readApprovalPage(frame);
       case "chat.step.output":
         return this.readStepOutput(frame);
+      case "chat.helpers": return this.readHelpers(frame);
       case "git.probe":
         if (!this.state.ready) return this.error("NOT_READY");
         return this.probeFolder(frame);
@@ -402,6 +405,7 @@ class Peer {
     this.chat = undefined;
     this.lastChat = undefined;
     this.stepOutputs.clear();
+    this.helperResults.clear();
     this.stepOutputRevision = undefined;
     this.page = undefined;
     this.catalog = undefined;
@@ -579,13 +583,32 @@ class Peer {
     if (!this.session) return;
     if (this.stepOutputRevision !== frame.history?.revision) {
       this.stepOutputs.clear();
+      this.helperResults.clear();
       this.stepOutputRevision = frame.history?.revision;
     }
-    for (const { id, role, tool } of frame.entries) {
+    for (const { id, role, tool, helper } of frame.entries) {
+      if (helper) this.helperResults.add(id);
+      if (this.helperResults.size > 512) this.helperResults.delete(this.helperResults.values().next().value!);
       if (role !== "tool" || !tool || (!tool.omittedLines && !tool.partial)) continue;
       this.stepOutputs.set(id, tool);
       if (this.stepOutputs.size > 512) this.stepOutputs.delete(this.stepOutputs.keys().next().value!);
     }
+  }
+
+  private async readHelpers({ watchId, requestId, id, version, stop }: Extract<ClientMessage, { type: "chat.helpers" }>) {
+    if (!this.session) return this.error("FORBIDDEN");
+    const watch = this.chat;
+    if (!this.state.ready || watch?.watchId !== watchId) return this.error("NOT_READY");
+    const base = { type: "chat.helpers.result" as const, watchId, requestId, agentId: watch.agentId, sessionId: watch.sessionId };
+    const unavailable = { ...base, rows: [], stopFailed: stop };
+    if (this.helperReadPending && !stop) return this.required(unavailable);
+    if (!stop) this.helperReadPending = true;
+    try {
+      const data = await this.commands.chatHelpers(base, id, version, stop, !!id && this.helperResults.has(id));
+      if (this.authorized() && this.chat === watch) this.required(data ? { ...base, ...data } : unavailable);
+    } catch {
+      if (this.authorized() && this.chat === watch) this.required(unavailable);
+    } finally { if (!stop) this.helperReadPending = false; }
   }
 
   private readStepOutput(frame: Extract<ClientMessage, { type: "chat.step.output" }>) {

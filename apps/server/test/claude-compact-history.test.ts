@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
-import { projectHistory, readHistory, readPeekHistory } from "../src/agents/claude/timeline.ts";
+import { projectHistory, readHistory, readPeekHistory, readSavedHelper } from "../src/agents/claude/timeline.ts";
 import { FakeClaude } from "./fake-claude.ts";
 
 function transcript(partial = true) {
@@ -71,6 +71,28 @@ async function withTranscript(id: string, records: SessionStoreEntry[],
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+test("a saved foreground helper has the same details identity when opened after compaction", async () => {
+  const { sessionId, start, reply, kept } = transcript();
+  const call = { ...reply, message: { id: reply.uuid, role: "assistant", content: [
+    { type: "tool_use", id: "toolu_shelf", name: "Agent", input: { description: "Check shelves" } },
+  ] } };
+  const result = { ...kept, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_shelf", content: "Done" }] },
+    toolUseResult: { status: "completed", agentId: "a123abc", prompt: "Check all the shelves", totalDurationMs: 1200,
+      content: [{ type: "text", text: "Checked shelves" }] } };
+  await withTranscript(sessionId, [start, call, result], async (installed, cwd) => {
+    const port = new FakeClaude();
+    port.save(sessionId, cwd, []);
+    port.history.compacted = async (id) => installed.history.compacted?.(id, cwd) as ReturnType<typeof port.history.compacted>;
+    const binding = { agentId: crypto.randomUUID(), nativeId: sessionId, commandId: null, turnId: null,
+      outcome: "completed" as const, delivered: 1, stopped: 0, stopReason: null };
+    const saved = await readSavedHelper(port, binding, cwd, "helper:toolu_shelf");
+    expect(saved).toMatchObject({
+      id: "a123abc", prompt: "Check all the shelves", result: "Checked shelves",
+    });
+    expect(saved).not.toHaveProperty("elapsed");
+  });
+});
 
 test.each([true, false])("cold history restores order and counts across a compaction (preserved segment %s)", async (partial) => {
   const { sessionId, start, reply, kept, before, boundary, attachment, after, end, records } = transcript(partial);

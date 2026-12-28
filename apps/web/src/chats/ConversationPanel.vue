@@ -56,7 +56,7 @@ const props = defineProps<{
   lane?: boolean;
   projectRoot?: string;
 }>();
-const emit = defineEmits<{ openLane: [sessionId: string] }>();
+const emit = defineEmits<{ openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
 const leadHintNow = computed(() => leadHint(view.value?.sessionId));
 // A lane's report can be the message that tells Claude, so nothing was sent from here.
@@ -844,6 +844,7 @@ const stepOutput = ref<{ entryId: string; title: string; watchId: string; origin
 function openStepOutput(entry: ChatEntry, origin: HTMLElement) {
   const watchId = props.watchId;
   if (!watchId || !props.live) return;
+  emit("helpers");
   stepOutput.value = { entryId: entry.id, title: entry.tool?.description ?? entry.tool?.inputSummary ?? entry.tool?.name ?? "Step output",
     watchId, origin };
 }
@@ -859,6 +860,8 @@ async function closeStepOutput() {
   (origin?.isConnected ? origin : conversation.value)?.focus({ preventScroll: true });
 }
 watch(() => props.watchId, () => { if (stepOutput.value) void closeStepOutput(); });
+
+function showHelpers(origin: HTMLElement, id?: string) { stepOutput.value = undefined; emit("helpers", origin, id); }
 
 async function copy(entry: ChatEntry) {
   try {
@@ -1352,6 +1355,8 @@ const commandStatus = computed(() => {
               @toggle="toggleReport(row.id, $event)"
               @open="emit('openLane', reportLane(row.entry.report!.lane)!.sessionId)" />
             <ChatCompactionLine v-else-if="row.entry.compaction" :entry="row.entry" />
+            <button v-else-if="row.entry.helper" class="conversation-banner helper-result" type="button" title="Open helper details" :disabled="!live || readOnly"
+              @click="showHelpers($event.currentTarget as HTMLElement, row.entry.id)"><span>{{ row.entry.text }}</span><ChevronRight :size="14" aria-hidden="true" /></button>
             <component v-else-if="row.entry.role !== 'notice'" :is="row.entry.role === 'user' ? UserMessage : AssistantMessage"
               :entry="row.entry" :time-label="timeLabel(row.entry.at)"
               v-bind="row.entry.role === 'assistant' ? { html: rendered.get(row.entry.id), copied: copied === row.entry.id } : {}"
@@ -1416,7 +1421,8 @@ const commandStatus = computed(() => {
       </Transition>
     </div>
     <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
-    <ChatHelperActivity v-if="tasks" :tasks="tasks" />
+    <ChatHelperActivity v-if="tasks || view?.helperDetails" :tasks="tasks"
+      :details="!codex && live && !readOnly" @details="showHelpers" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
@@ -1589,6 +1595,8 @@ const commandStatus = computed(() => {
   color: var(--muted);
 }
 .conversation-banner[data-turn="failed"], .conversation-error { color: var(--red); }
+.helper-result { text-align: start; cursor: pointer; justify-content: space-between; }
+.helper-result:is(:hover, :focus-visible) { background: var(--hover); color: var(--text); }
 .conversation-banner svg { flex: none; }
 .sign-in-banner, .conversation-error { width: min(calc(100% - 32px), var(--chat-column)); font-size: var(--chats-text-small); }
 .conversation-session-boundary {

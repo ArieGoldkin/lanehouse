@@ -17,6 +17,8 @@ export type QueryHandle = AsyncIterable<unknown> & {
   setModel: Query["setModel"];
   setPermissionMode: Query["setPermissionMode"];
   getSettings?(): Promise<unknown>;
+  stopTask?: Query["stopTask"];
+  taskOutput?(id: string): Promise<{ output: string; truncated: boolean }>;
   applyFlagSettings: Query["applyFlagSettings"];
   accountInfo(): Promise<{ subscriptionType?: string }>;
   getContextUsage(options: Parameters<Query["getContextUsage"]>[0]):
@@ -41,6 +43,7 @@ export interface ClaudePort {
   history: {
     info(id: string, dir: string): Promise<SDKSessionInfo | undefined>;
     messages(id: string, dir: string, range?: HistoryRange): Promise<SessionMessage[]>;
+    subagentMessages?(id: string, agent: string, dir: string): Promise<SessionMessage[]>;
     compacted?(id: string, dir: string): Promise<DisplayMessage[] | undefined>;
     spilledStep?(identity: { sessionId: string; cwd: string; messageId: string; toolUseId: string }): Promise<SavedStepOutput | undefined>;
   };

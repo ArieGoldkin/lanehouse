@@ -24,6 +24,7 @@ import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
 import type { NewChatChoice } from "./chats/NewChatMenu.vue";
 import PanelGrip from "./chats/PanelGrip.vue";
 import WorkPanel from "./chats/WorkPanel.vue";
+import HelperDetailsPanel from "./chats/HelperDetailsPanel.vue";
 import PushDialog from "./chats/PushDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
@@ -461,11 +462,12 @@ const collapsed = ref(readPreference("rail") === "true");
 const tower = ref(false);
 // The work panel, for the chat that has the focus. It stays open from lane to lane on a wide screen.
 const panel = ref(false);
+const helpers = shallowRef<{ chatId: string; origin: HTMLElement; entryId?: string }>();
 const changes = createChanges(props.runtime);
 const workPanel = ref<InstanceType<typeof WorkPanel>>();
 const expanded = ref(false);
 const flyer = ref(false);
-const autoFolded = computed(() => !phone.value && narrow.value && !!project.value && (showTower.value || !!panelChat.value));
+const autoFolded = computed(() => !phone.value && narrow.value && !!project.value && (showTower.value || !!panelChat.value || !!helpers.value));
 const showRail = computed(() => !expanded.value && !phone.value && (collapsed.value || autoFolded.value));
 const selectedAgents = reactive(new Map<string, string>());
 const terminalId = ref<string>();
@@ -510,7 +512,7 @@ watch([roster, live], ([current, ready]) => {
 }, { immediate: true });
 const phoneTower = computed(() => phone.value && tower.value);
 // On a phone, Sessions or Changes has the chat's place; the chat stays loaded behind it.
-const phoneCover = computed(() => phoneTower.value || (phone.value && !!panelChat.value));
+const phoneCover = computed(() => phoneTower.value || (phone.value && !!(panelChat.value || helpers.value)));
 const listWidth = ref(Math.min(360, Math.max(200, storedWidth("projects-width", 272))));
 const sideWidth = ref(Math.min(440, Math.max(192, storedWidth("sessions-width", 248))));
 const showPalette = ref(false);
@@ -531,6 +533,7 @@ const besideProject = computed(() => beside.value && roster.value.projects.get(b
 const split = computed(() => !phone.value && !!selected.value && !!besideProject.value && selected.value.id !== besideId.value);
 const roomElement = ref<HTMLElement>();
 const roomWidth = ref(splitMinimum);
+const frameWidth = ref(window.innerWidth);
 const actionErrorElement = ref<HTMLElement>();
 const actionErrorHeight = ref(0);
 watch(actionErrorElement, (element, _, cleanup) => {
@@ -550,10 +553,11 @@ const firstWidth = computed(() => Math.min(maxFirstWidth.value,
   Math.max(firstChatMinimum, Math.round((roomWidth.value - splitDividerWidth) * splitRatio.value))));
 watch(roomElement, (element, _, cleanup) => {
   if (!element) return;
-  const measure = () => { if (element.clientWidth) roomWidth.value = element.clientWidth; };
+  const measure = () => { if (element.clientWidth) roomWidth.value = element.clientWidth; frameWidth.value = element.parentElement!.clientWidth; };
   measure();
   const observer = new ResizeObserver(measure);
   observer.observe(element);
+  observer.observe(element.parentElement!);
   cleanup(() => observer.disconnect());
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
@@ -720,12 +724,14 @@ watch([peekId, peekAgentId], ([sessionId, targetAgent], _, onCleanup) => {
   }
 }, { flush: "sync" });
 const panelWidth = ref(Math.min(640, Math.max(300, storedWidth("panel-width", 430))));
+const sideRoomMinimum = computed(() => split.value && !splitExpanded.value ? splitMinimum : firstChatMinimum);
+const listColumn = computed(() => showRail.value ? 52 : listWidth.value + 8);
+const helperCover = computed(() => phone.value || frameWidth.value - listColumn.value < sideRoomMinimum.value + 300);
 // The panel narrows, down to 300 px, to leave the chat its width, and a split both of its chats.
 const sideColumn = computed(() => {
   if (phone.value) return "0px";
-  if (!panelChat.value) return showTower.value ? `${sideWidth.value}px` : "0px";
-  const chats = split.value && !splitExpanded.value ? splitMinimum : firstChatMinimum;
-  return `clamp(300px, 100vw - ${(showRail.value ? 52 : listWidth.value + 8) + chats}px, ${panelWidth.value}px)`;
+  if (!panelChat.value && (!helpers.value || helperCover.value)) return showTower.value ? `${sideWidth.value}px` : "0px";
+  return `clamp(300px, 100vw - ${listColumn.value + sideRoomMinimum.value}px, ${panelWidth.value}px)`;
 });
 const entries = computed(() => paletteEntries(projects.value, hues.value, actionsForChat,
   state.value.chatProfiles, focusedProject.value,
@@ -921,6 +927,24 @@ function closePanel() {
   panel.value = false;
   if (held) void nextTick(() => roomForChat(held)?.focusChanges());
 }
+
+function openHelpers(chatId: string | undefined, origin?: HTMLElement, entryId?: string) {
+  if (!origin || !chatId) { helpers.value = undefined; return; }
+  closePeek(false);
+  panel.value = tower.value = expanded.value = false;
+  helpers.value = { chatId, origin, entryId };
+}
+function closeHelpers() {
+  const origin = helpers.value?.origin;
+  helpers.value = undefined;
+  void nextTick(() => origin?.focus({ preventScroll: true }));
+}
+function readHelpers(id?: string, version?: number, stop?: boolean) {
+  return roomForChat(helpers.value?.chatId)?.readHelpers(id, version, stop) ?? Promise.resolve(undefined);
+}
+watch([panel, tower, peekId, expanded, form], (panels) => { if (panels.some(Boolean)) helpers.value = undefined; });
+watch([route, phone], () => { helpers.value = undefined; });
+watch(openedChats, (ids) => { if (helpers.value && !ids.includes(helpers.value.chatId)) helpers.value = undefined; });
 
 function openReview(path?: string, index?: number, pathKey?: string) {
   const room = roomForChat(panelChat.value?.id);
@@ -1297,6 +1321,7 @@ function onKey(event: KeyboardEvent) {
   else if (pressed === "Escape" && shortcutAvailable(event)) {
     if (peek.value) closePeek();
     else if (flyer.value) { flyer.value = false; }
+    else if (helpers.value && !showPalette.value && !(event.target as Element | null)?.closest?.("dialog, [role=dialog], [role=alertdialog]")) closeHelpers();
   }
 }
 
@@ -1443,7 +1468,7 @@ onUnmounted(() => {
               :write-to="writeTo" @handled-write-to="writeTo = undefined"
               :activity="index === primarySlot ? agentActivity : state.activity?.find(({ agentId }) => agentId === pane.agent?.id)"
               :busy="busy" :hue="hues.get(pane.project.id)" :tower="tower && (!split || focusedSlot === index)"
-              :expanded="expanded" :phone-tower="phoneCover" :phone="phone" :changes="changes" :panel="!!panelChat && panelChat.id === pane.chat?.id" :phone-back-chat="phoneBackChat"
+              :expanded="expanded" :phone-tower="phoneCover || (helperCover && !!helpers && helpers.chatId === pane.chat?.id)" :phone="phone" :changes="changes" :panel="!!panelChat && panelChat.id === pane.chat?.id" :phone-back-chat="phoneBackChat"
               :visible="!form && (!onePane || focusedSlot === index)" :viewing="focused && !!pane.chat && shownChats.includes(pane.chat.id)"
               :visit="index === primarySlot ? visit : besideVisit" :pane-focused="!split || focusedSlot === index"
               :split="split" :pane-index="index" :id-suffix="split && index === 1 ? '-beside' : undefined"
@@ -1451,7 +1476,8 @@ onUnmounted(() => {
               :split-expand="split && (!narrowSplit || splitExpanded) ? (splitExpanded ? 'restore' : 'expand') : undefined"
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
               :push-label="pushLabel" @push="openPush"
-              :details-docked="detailsDocked" @update:details-docked="setDetailsDocked"
+              :details-docked="detailsDocked" :helper-open="!!helpers" @update:details-docked="setDetailsDocked"
+              @helpers="(origin, id) => openHelpers(pane.chat?.id, origin, id)"
               @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"
               @review-back="(path, ordinal) => backFromReview(pane.chat?.id, path, ordinal)"
@@ -1466,6 +1492,8 @@ onUnmounted(() => {
                   @click="newChat($event.currentTarget as HTMLElement)">New chat</button>
               </template>
             </ChatRoom>
+            <HelperDetailsPanel v-if="helperCover && helpers && helpers.chatId === pane?.chat?.id && (!onePane || focusedSlot === index)"
+              class="helper-cover" :data-chat-pane="split ? index : undefined" :selection="helpers" :read="readHelpers" @close="closeHelpers" />
           </template>
         </SplitChatLayout>
         <div v-else-if="!form && !onHome" class="room-empty">
@@ -1502,10 +1530,11 @@ onUnmounted(() => {
         @close="closePeek()" @leave="phone || closePeek(false)" @open="openPeekChat(peek.id)"
         @open-question="openRequest(peek.id, $event, 'question')"
         @open-approval="openRequest(peek.id, $event, 'approval')" />
-      <div v-if="panelChat && !phone" class="side-surface">
-        <PanelGrip class="side-grip" label="Resize changes" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
+      <div v-if="(panelChat || (helpers && !helperCover)) && !phone" class="side-surface">
+        <PanelGrip class="side-grip" :label="helpers ? 'Resize helper details' : 'Resize changes'" :value="panelWidth" :min="300" :max="640" :initial="430" reverse
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
-        <WorkPanel ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live"
+        <HelperDetailsPanel v-if="helpers" :key="helpers.chatId" :selection="helpers" :read="readHelpers" @close="closeHelpers" />
+        <WorkPanel v-else-if="panelChat" ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live"
           :push-label="pushLabel(panelChat)" @push="openPush" @close="closePanel" @review="openReview" />
       </div>
       <div v-else-if="showTower && focusedProject" class="side-surface">
