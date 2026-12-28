@@ -92,11 +92,30 @@ test("a completed sandboxed Codex lane commits after restart even though its pro
     await writeFile(join(worktree, "finished.txt"), "Finished work.\n");
     expect((await lanehouse(lead, "lane", "send", id, "finish")).code).toBe(EXIT.ok);
     await waitForUnreportedTurn(id);
+    const current = world.queries.get(lead.agentId)!;
+    world.fake.save(current.options.sessionId ?? current.options.resume!, world.root, []);
     await world.launch.stop();
   } finally {
     CommandService.prototype.chatLastReply = original;
   }
   await world.start();
+  await until(() => tip(branch), (now) => now !== base);
+  await until(() => world.wire((peer) => peer.take("chat.activity")),
+    ({ commits }) => !!commits?.some(({ agentId }) => agentId.startsWith(id)));
+  const before = world.fake.queries.length;
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart } = await world.view(peer, lead);
+    const sent = await peer.command({ ...command("chat.restart", {
+      ...lead, generation, id: (restart?.cut ?? restart?.reports)!, action: "continue",
+    }), serverLaunchId });
+    expect(sent).toMatchObject({ status: "accepted" });
+  });
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  const prompt = (await query.nextPrompt())!;
+  expect(String(prompt.message.content)).toContain("Lanehouse committed");
+  query.echo(prompt);
+  query.result();
   const report = await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   expect(report.out).toContain("Lanehouse committed");
   expect(await tip(branch)).not.toBe(base);

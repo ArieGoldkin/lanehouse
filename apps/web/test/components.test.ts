@@ -8759,3 +8759,16 @@ test("Continue leaves the draft and the separate paused queue intact", async () 
   expect(composer(host).value).toBe("My unsent draft");
   expect(host.textContent).toContain("Queued text");
 });
+
+test("an armed fresh context hides Continue while keeping the cut notice", () => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const view: ChatView = {
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id, freshIntentId: id,
+    revision: 1, state: "ready", status: chatAgent("ready").value.status,
+    entries: [], truncated: false, restart: { cut: id },
+  };
+  const host = mount(() => h(ConversationPanel, { view, runtime, draft: reactive<Draft>({ text: "" }), live: true, readOnly: false }));
+  expect(host.textContent).toContain("Cut off by a restart");
+  expect([...host.querySelectorAll("button")].some(({ textContent }) => textContent?.trim() === "Continue")).toBe(false);
+});

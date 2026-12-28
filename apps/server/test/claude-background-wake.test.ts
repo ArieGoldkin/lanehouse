@@ -332,10 +332,10 @@ test.each(["no STATUS", "failed", "stopped", "restart", "new STATUS"] as const)(
         await restored.recover();
         expect(report().reportTurnId).toBe(originalId);
         expect(store.lanes.unheard()).toContain(lane.target.agentId);
-        expect(restored.restartBatches().get(lead.target.agentId)).toEqual([
-          expect.objectContaining({ id: originalId, text: expect.stringContaining("STATUS: DONE original report") }),
-          expect.objectContaining({ text: expect.stringContaining("a Lanehouse restart stopped it") }),
-        ]);
+        const batch = restored.restartBatches().get(lead.target.agentId)!;
+        expect(batch).toEqual([expect.objectContaining({ id: originalId }), expect.objectContaining({ cut: true })]);
+        expect(restored.restartPrompt(batch, "").text).toContain("STATUS: DONE original report");
+        expect(restored.restartPrompt(batch, "").text).toContain("a Lanehouse restart stopped it");
         expect(laneState(store.lanes.facts(lane.target.agentId)!)).toBe("reported");
       } finally { restored.stop(); }
       return;

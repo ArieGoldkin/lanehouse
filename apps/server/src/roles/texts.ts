@@ -95,3 +95,7 @@ export const WORKING_AGAIN_TEXT = "It is working again now.";
 // The last wake before the user writes in this chat.
 export const LAST_WAKE_TEXT = `This is the last automatic report from this lane until the user writes in this chat. \`{lanehouse} lane list\` shows its
 later ones.`;
+
+export const AUTOMATIC_PROMPT = "Automatic message from Lanehouse.";
+export const CONTINUE_CUT = AUTOMATIC_PROMPT + " Lanehouse restarted and cut off your last reply. First check what was already done. Do not repeat finished steps. Then continue.";
+export const CONTINUE_REPORTS = AUTOMATIC_PROMPT + " Lane reports waited through a restart. Review the reports before going on.";

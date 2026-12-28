@@ -1,3 +1,4 @@
+import { CONTINUE_CUT, CONTINUE_REPORTS } from "./roles/texts.ts";
 import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { relative } from "node:path";
@@ -277,7 +278,7 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat" | "restartBatches" | "claimRestart">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat" | "restartBatches" | "restartPrompt" | "claimRestart">;
 
   chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
     return this.chats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
@@ -972,13 +973,12 @@ export class CommandService {
           this.store.conversations.markRestart(args.agentId, null);
           return { receipt: applied() };
         }
-        const prompt = cut
-          ? "Automatic message from Lanehouse. Lanehouse restarted and cut off your last reply. First check what was already done. Do not repeat finished steps. Then continue."
-          : "Automatic message from Lanehouse. Lane reports waited through a restart. Review the reports before going on.";
-        const text = [prompt, ...batch.map((report) => report.text)].join("\n\n");
+        const prompt = cut ? CONTINUE_CUT : CONTINUE_REPORTS;
+        const { first, text } = this.laneCards?.restartPrompt(batch, prompt) ?? { first: [], text: prompt };
+        if (batch.length && !first.length) return { receipt: { ...reject("SESSION_BUSY"), detail: "A lane report is still being prepared." } };
         const effort = this.store.get("session", args.sessionId)?.chatSettings?.effort ?? "default";
         const attempt = chat.reserve({ ...args, text, effort, approvals: true, automatic: true }, commandId.toLowerCase());
-        if (attempt.receipt.status === "accepted") this.laneCards?.claimRestart(batch, commandId.toLowerCase());
+        if (attempt.receipt.status === "accepted") this.laneCards?.claimRestart(first, commandId.toLowerCase());
         return attempt;
       }
       case "chat.send":
@@ -1359,7 +1359,7 @@ export class CommandService {
       return this.chats(command.args.agentId)?.removeQueued(command.args) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "chat.queue_resume") {
-      return this.chats(command.args.agentId)?.resumeQueue(command.args) ?? reject("UNSUPPORTED_OPERATION");
+      return this.chats(command.args.agentId)?.resumeQueue(command.args, context.chatSent) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "question.answer") {
       return this.chats(command.args.agentId)?.answer(command.args) ?? reject("UNSUPPORTED_OPERATION");

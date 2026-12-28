@@ -390,8 +390,8 @@ class Peer {
       chatSent: () => { sent = true; },
     }).then((receipt) => {
       // Only the user writes through a browser; a lane's wake never comes this way.
-      if ((frame.op === "chat.send" || frame.op === "chat.queue" || frame.op === "question.answer") && receipt.status !== "rejected") {
-        this.commands.laneCards?.userWrote(frame.args.agentId, sent ? frame.commandId : undefined);
+      if ((sent || frame.op === "chat.queue") && receipt.status !== "rejected" && "agentId" in frame.args) {
+        this.commands.laneCards?.userWrote(frame.args.agentId, !sent ? undefined : frame.op === "chat.queue_resume" ? "queue" : frame.commandId);
       }
       // A chat can become free for a lane's report with no store change: its last queued message is removed, or its
       // fresh context is cancelled.

@@ -957,7 +957,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   }
 
   // Resume after Stop or a failure: start the head now, or after the turn in progress if there is one.
-  resumeQueue(target: QueueResume): Receipt {
+  resumeQueue(target: QueueResume, resumed?: () => void): Receipt {
     const space = this.workspace(target);
     const room = space && this.rooms.get(space.agent.id);
     if (this.closed || !room?.queue) return reject("NOT_FOUND");
@@ -972,9 +972,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (room.turn) {
       delete room.queue.paused;
       room.revision++;
+      resumed?.();
       return { status: "applied" };
     }
-    return this.admitHead(room, true);
+    const result = this.admitHead(room, true);
+    if (result.status === "applied") resumed?.();
+    return result;
   }
 
   // The next queued message becomes a turn through the same reservation as a send, so every check a send gets
@@ -1297,6 +1300,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       this.confirmDelivery(room.binding, turn.title);
       this.store.recordNativeMode(room.binding.agentId);
       this.updateReceipt(turn.commandId, { status: "applied" });
+      const reports = turn.restartCut && this.store.lanes.link(room.binding.agentId)?.restartReports;
+      if (reports && reports.length) this.store.lanes.saveRestartReports(room.binding.agentId, reports.filter(({ cut }) => !cut));
       if (turn.recovered) this.store.conversations.removeRequest(turn.recovered.id);
       this.store.conversations.dropDelivered(turn.id);
     });
@@ -1385,7 +1390,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const returned = room.queue?.items.some(({ turnId }) => turnId === turn.id)
       ? room.queue.items.map((item) => item.turnId === turn.id ? putBack(item, fallback.status === "outcome_unknown") : item) : undefined;
     this.store.write(() => {
-      if (turn.restartCut && !turn.delivered && fallback.status === "rejected")
+      if (turn.restartCut && !turn.delivered && fallback.status !== "applied")
         this.store.conversations.markRestart(room.binding.agentId, turn.restartCut);
       if (returned) this.store.conversations.saveQueue(room.binding.agentId, returned);
       if (turn.preparingFresh) this.store.conversations.dropFreshReservation(room.binding.agentId, turn.id);

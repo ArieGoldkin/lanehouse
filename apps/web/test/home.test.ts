@@ -542,3 +542,11 @@ test("Home puts a cut chat and a report-only recipient in Needs you", async () =
   expect(needs?.textContent).toContain("Idle recipient");
   expect(needs?.textContent).toContain("Lane report waiting since restart");
 });
+
+test.each([["working", "Working"], ["waiting_approval", "Asks for your approval"], ["waiting_question", "Asks you a question"]] as const)(
+  "a waiting report leaves a %s chat's row status visible", (status, text) => {
+    const lead = chat("Recipient", status);
+    const row = model.projectChats([...base, ...lead.rows], { restartReports: [lead.agentId] }).chats.get(lead.id)!;
+    expect(model.lanePhrase(row)).toBe(text);
+  },
+);

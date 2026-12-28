@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import type { Lane } from "../../../../packages/contracts/src/index.ts";
+import { is } from "valibot";
+import { IdSchema, type Lane } from "../../../../packages/contracts/src/index.ts";
 import { LINE_UNITS, laneState, reportKind, statusToken, type LaneFacts } from "./report.ts";
 
 // A closed lane stays in the browser feed only while Lanehouse could remove its worktree, newest first.
@@ -209,7 +210,7 @@ export class LaneState {
     const userStop = report.report === "STOPPED" && link?.userStop === report.turnId ? report.turnId : undefined;
     const deliverAfterClose = report.report === "CHECKPOINT" && link
       ? link.deliverAfterClose === undefined ? link.finished?.held : link.deliverAfterClose : undefined;
-    const restartReports = link?.restartReports;
+    const restartReports = link?.restartReports?.filter(({ id }) => id === report.turnId);
     const line = access || userStop || report.reply || deliverAfterClose || restartReports?.length
       ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose, restartReports }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
@@ -223,7 +224,7 @@ type ReportReply = { messageId?: string; text: string };
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null; reply?: ReportReply };
 type LaneAccess = "full" | "sandboxed";
 type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true; held?: 1 };
-type RestartReport = { id: string; text: string; commandId?: string; heard?: true };
+type RestartReport = { id: string; at: string; cut?: true; commandId?: string; heard?: true };
 export type LaneLink = {
   restartReports?: RestartReport[];
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
@@ -239,8 +240,13 @@ export type LaneLink = {
 function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
-    const { line, access, finished, userStop, reply, deliverAfterClose, restartReports } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null; restartReports?: RestartReport[] };
+    const { line, access, finished, userStop, reply, deliverAfterClose, restartReports: saved } = JSON.parse(row.reportLine) as
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null; restartReports?: (Partial<RestartReport> & { text?: string })[] };
+    const restartReports = Array.isArray(saved) ? saved.flatMap((item) => item && is(IdSchema, item.id) ? [{
+      id: item.id, at: typeof item.at === "string" ? item.at : row.startedAt,
+      ...(item.cut === true || typeof item.text === "string" && (line === null || item.id !== row.reportTurnId) ? { cut: true as const } : {}),
+      ...(item.heard === true && { heard: true as const }), ...(is(IdSchema, item.commandId) && { commandId: item.commandId }),
+    }] : []) : undefined;
     return { ...row, reportLine: line, reportAccess: access, finished, userStop, reply, deliverAfterClose, restartReports };
   } catch {
     return { ...row, reportLine: null };

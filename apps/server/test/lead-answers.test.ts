@@ -391,6 +391,14 @@ test("a recovered pending question is immediately the user's even if the lead ha
   expect(read).toContain(`The user answers this question in the lane's chat.`);
   expect(read).not.toMatch(/lane (answer|pass)/u);
   expect((await cli(parent, "wait", child.id, "--timeout", "1")).out).not.toContain(request.id);
+  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err)
+    .toContain("waiting for the user after a restart");
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, parent);
+    expect((await peer.command({ ...command("chat.restart", {
+      agentId: parent.agentId, sessionId: parent.sessionId, generation: view.generation, id: view.restart!.cut!, action: "dismiss",
+    }), serverLaunchId })).status).toBe("applied");
+  });
   expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err).toContain("lane's chat");
 });
 

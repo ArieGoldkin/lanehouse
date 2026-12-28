@@ -1430,7 +1430,7 @@ const commandStatus = computed(() => {
     <div v-if="view?.restart" class="conversation-question question-notice" role="status">
       <p v-if="view.restart.cut">Cut off by a restart. Any helpers and commands it had running have ended.</p>
       <p v-if="view.restart.reports">Lane report waiting since restart.</p>
-      <button v-if="!pendingQuestion" class="chats-ghost" type="button" :disabled="!live || readOnly || view.state === 'loading' || running || restartPending"
+      <button v-if="!pendingQuestion && !view.freshIntentId" class="chats-ghost" type="button" :disabled="!live || readOnly || view.state === 'loading' || running || restartPending"
         @click="restartChat('continue')">Continue</button>
       <button v-if="view.restart.cut" class="chats-ghost" type="button" :disabled="!live || readOnly || restartPending"
         @click="restartChat('dismiss')">Dismiss</button>
