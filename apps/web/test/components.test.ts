@@ -1902,6 +1902,17 @@ test("a deck action cannot send when the composer changes before the buttons upd
   expect(runtime.command).not.toHaveBeenCalled();
 });
 
+test("the helper tray defaults to ready and honors an explicit not-ready state", () => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const draw = (tasksReady?: boolean) => mount(() => h(ConversationPanel, {
+    runtime, draft: { text: "" }, live: true, readOnly: false, tasks: { agentId: id, helpers: 1, commands: 0, names: ["Check the shed"] },
+    tray: { read: async () => undefined }, ...(tasksReady === undefined ? {} : { tasksReady }),
+  }));
+  expect(draw().querySelector(".helper-head")?.getAttribute("aria-label")).toBe("1 helper running");
+  expect(draw(false).querySelector(".helper-head")?.getAttribute("aria-label")).toBe("1 helper");
+});
+
 test("the command menu explains when a restart is required and offers refresh for retryable failures", async () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });
@@ -4318,7 +4329,7 @@ test("the thread and composer render streamed roles, tool details and turn state
   expect(named(host, "Copy Markdown").querySelector('svg[aria-hidden="true"]')).not.toBeNull();
   const tool = host.querySelector('[data-role="tool"] .conversation-tool')!;
   expect(tool.textContent).toContain("src/routes.ts");
-  expect(tool.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  expect(tool.querySelector('.tool-icon[data-lamp-status="working"][aria-hidden="true"]')).not.toBeNull();
   expect(tool.querySelector("time")?.dateTime).toBe(stamp);
   expect(host.querySelector(".turn-status [role=status]")?.textContent).toBe("Sending…");
   const stop = named(host, "Stop") as HTMLButtonElement;
@@ -4679,7 +4690,7 @@ test("a tool that waits for approval does not say it is running", async () => {
   const words = (state: string) => {
     const host = mount(() => h(ToolRow, { entry: { id: "1", role: "tool", text: "", streaming: false, tool: { name: "Write", status: "running" },
       approval: { tool: "Write", summary: "note.txt", state } } as never }));
-    return [[...host.querySelectorAll(".tool-status")].map((part) => part.textContent), !!host.querySelector(".tool-running")];
+    return [[...host.querySelectorAll(".tool-status")].map((part) => part.textContent), !!host.querySelector('.tool-icon[data-lamp-status="working"]')];
   };
   expect(words("pending")).toEqual([["Waiting for approval"], false]);
   expect(words("allowed")).toEqual([["Allowed", "Running"], true]);

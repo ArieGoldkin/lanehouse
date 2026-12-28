@@ -160,6 +160,17 @@ test("standalone activity follows delivery, elapsed time, streaming, completion 
     query.final("work", { type: "tool_use", id: "tool-activity", name: "Read", input: { file_path: "fixture.txt" } });
     await activity.getByText("Running Read…", { exact: true }).waitFor();
     expect(await activity.getByRole("status").textContent()).toBe("Running a tool");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const readStep = page.locator('.conversation-tool').filter({ hasText: "fixture.txt" }).first();
+    const icon = readStep.locator(".tool-icon");
+    expect(await icon.getAttribute("data-lamp-status")).toBe("working");
+    expect(await icon.evaluate((node) => getComputedStyle(node).animationName)).toBe("none");
+    const iconPosition = () => icon.evaluate((node) => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      const parent = node.parentElement!.getBoundingClientRect();
+      return { x: x - parent.x, y: y - parent.y, width, height };
+    });
+    const runningIcon = await iconPosition();
     query.final("next-work", { type: "tool_use", id: "tool-next", name: "Glob", input: { pattern: "*.txt" } });
     await activity.getByText("Running Glob…", { exact: true }).waitFor();
     expect(await activity.getByRole("status").textContent()).toBe("Running a tool");
@@ -167,6 +178,9 @@ test("standalone activity follows delivery, elapsed time, streaming, completion 
       { type: "tool_result", tool_use_id: "tool-activity", content: "Fixture" },
       { type: "tool_result", tool_use_id: "tool-next", content: "fixture.txt" },
     ] } });
+    await readStep.locator(".tool-icon.lucide-file-text").waitFor();
+    expect(await iconPosition()).toEqual(runningIcon);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     query.partial({ type: "message_start", message: { id: "draft-reply" } });
     query.partial({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
     query.partial({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "First reply" } });
