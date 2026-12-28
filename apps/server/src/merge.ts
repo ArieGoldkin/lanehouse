@@ -6,11 +6,12 @@ import { parseRequest, requestCli, type Answer, type Call } from "./request-host
 type Checkout = NonNullable<Awaited<ReturnType<typeof mergeCheckout>>>;
 type Preview = Extract<MergeResponse, { state: "preview" }>;
 type Lane = { worktree: Worktree; root: string; turn: string };
-type Context = { session: string; lane: () => Lane | undefined; gone: AbortSignal; stopping: AbortSignal; refresh: () => void };
+type Context = { session: string; lane: () => Lane | undefined; gone: AbortSignal; stopping: AbortSignal; refresh: (web?: string) => void };
 type Slot = { session: string; laneId: string; worktreeId: string; turn: string; shown: Preview; expires: number;
   address: string; branch: string; version: string; credential?: string };
 type Operation = { lane: Lane; slot?: Slot; credential?: string; stop: AbortSignal };
 const again = "Open the window again to confirm.";
+const newHead = "The request has a new commit. Nothing was merged. " + again;
 const refused = (detail: string, url?: string): MergeResponse => ({ state: "refused", detail, ...(url && { url }) });
 const alreadyMerged = (oid: unknown, url: string) => refused(commitId(oid) ? "Already merged as " + oid.slice(0, 8) + "." : "Already merged.", url);
 const unknown: MergeResponse = { state: "unknown" };
@@ -61,11 +62,12 @@ async function submit(endpoint: string, shown: Preview, call: Call, credential: 
   if (gate.status === 404) return refused("GitHub merge-async is unavailable. Open the request on GitHub.", shown.url);
   if (gate.problem === "limited") return refused("GitHub is limiting requests. Try again later.", shown.url);
   if (gate.problem === "login") return refused("Sign in to GitHub with gh auth login.", shown.url);
+  const body = record(gate.body);
   if (gate.status >= 400 && gate.status < 500 && gate.status !== 409) {
-    const reason = clean(record(gate.body)?.message, credential);
+    const reason = clean(record(body?.details)?.message, credential) || clean(body?.message, credential);
+    if (gate.status === 400 && reason === "Pull request head branch was modified.") return refused(newHead, shown.url);
     return refused("GitHub blocks this merge" + (reason ? ": " + reason : "."), shown.url);
   }
-  const body = record(gate.body);
   const details = record(body?.details);
   if (gate.status === 200 && body?.status === "merged") return alreadyMerged(details?.sha, shown.url);
   if (gate.status === 200 && body?.status === "enqueued") return refused("Check the merge queue on GitHub.", shown.url);
@@ -111,15 +113,17 @@ export class RequestMerges {
     if (slot && frame.action === "confirm") delete slot.credential;
     const stop = AbortSignal.any([context.gone, context.stopping, AbortSignal.timeout(45_000)]);
     if (key) this.merging.add(key);
+    let result: MergeResponse | undefined;
     try {
-      return await this.resolve(frame, context, { lane, slot, credential, stop }, directory, env);
+      result = await this.resolve(frame, context, { lane, slot, credential, stop }, directory, env);
+      return result;
     } catch (error) {
       if (frame.action === "check") return unknown;
       const detail = error instanceof PushRefusal ? error.message : "Could not safely verify the request or its Git login.";
       return refused(credential ? clean(detail, credential, 512) : detail.slice(0, 512));
     }
     finally {
-      if (key) { this.merging.delete(key); context.refresh(); }
+      if (key) { this.merging.delete(key); context.refresh(result?.state === "merged" && slot ? "https://" + slot.shown.repository : undefined); }
     }
   }
 
@@ -155,7 +159,7 @@ export class RequestMerges {
     if (answer.problem || !raw || !row) return unreadable("Could not read the request on GitHub.");
     if (answer.repositoryMoved) return unreadable("Could not verify the GitHub repository address.");
     if (row.state === "Merged" || row.state === "Closed") {
-      if (frame.action === "check") context.refresh();
+      if (frame.action === "check") context.refresh(row.state === "Merged" ? local.web : undefined);
       if (row.state === "Closed") return refused("This request is closed.", url);
       const oid = record(raw.mergeCommit)?.oid;
       if (frame.action === "check" && slot && row.sha === slot.shown.commit &&
@@ -163,7 +167,7 @@ export class RequestMerges {
       return alreadyMerged(oid, url);
     }
     if (slot && frame.action === "confirm" && slot.shown.commit !== local.commit) return refused("The lane's commit is not the request's commit. Push it first.", url);
-    if (slot && slot.shown.commit !== row.sha) return refused("The request has a new commit. Nothing was merged. " + again, url);
+    if (slot && slot.shown.commit !== row.sha) return refused(newHead, url);
     if (frame.action === "check") return row.state === "Open" ? { state: "open" } : unknown;
     return this.ready(frame, context, operation, { local, answer, call, checkout, value, identity, cli });
   }

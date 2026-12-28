@@ -795,7 +795,7 @@ export class CommandService {
           !workspace || !this.workspaceAllowed(workspace) || this.removingFolder(workspace)) return;
       return { worktree, root: workspace.projectRoot, turn: facts.turnId };
     };
-    return this.merges.run(frame, { session, gone, lane, stopping: this.mergeStop.signal, refresh: () => this.requests.refresh(laneId) },
+    return this.merges.run(frame, { session, gone, lane, stopping: this.mergeStop.signal, refresh: (web) => this.requests.refresh(laneId, false, web) },
       this.store.directory, this.options.requestEnvironment ?? this.options.pushEnvironment ?? process.env)
       .catch(() => frame.action === "preview" ? { state: "refused", detail: "Could not safely verify the request or its Git login." } as const
         : { state: "unknown" } as const);

@@ -104,7 +104,8 @@ test("confirmation sends one exact guarded PUT, polls the UUID and refreshes", a
     "-f", "sha=" + sha, "-f", "merge_method=squash", "-f", "merge_action=direct_merge", "-F", "bypass_rules=false",
     "-H", "X-GitHub-Api-Version: 2026-03-10"]);
   expect((await tools.calls()).some(({ argv }) => argv.includes("repos/example/repository/pulls/42/merge-async/" + uuid))).toBe(true);
-  expect(refresh).toHaveBeenCalledWith(laneId);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledWith(laneId, false, remote);
   expect(await run(open)).toMatchObject({ state: "refused" });
   expect(await writes()).toHaveLength(1);
 });
@@ -213,6 +214,19 @@ test("an unavailable endpoint refuses with no fallback and no token output", asy
   expect(JSON.stringify([open, result, await tools.calls(), store.snapshot()])).not.toContain(token);
 });
 
+test.each([
+  ["stale head", "Pull request head branch was modified.", "The request has a new commit. Nothing was merged. Open the window again to confirm."],
+  ["branch rule", "A branch rule refused " + token, "GitHub blocks this merge: A branch rule refused [redacted]"],
+])("HTTP 400 with a nested merge failure gives the expected refusal for %s", async (_kind, message, detail) => {
+  const open = await shown();
+  const refresh = spyOn(service.requests, "refresh");
+  await respond({ put: { status: 400, code: 1, body: { status: "failed", details: { message } } } });
+  expect(await run(open)).toEqual({ state: "refused", detail, url: open.url });
+  expect(refresh.mock.calls).toEqual([[laneId, false, undefined]]);
+  expect(await writes()).toHaveLength(1);
+  expect((await tools.calls()).some(({ argv }) => argv.includes("repos/example/repository/pulls/42/merge-async/" + uuid))).toBe(false);
+});
+
 test("failed async merge reports host reason as text and strips the reflected token and bidi controls", async () => {
   const open = await shown();
   await respond({ poll: { body: { status: "failed", details: { message: "<img onerror=alert(1)> " + token + "\u202e" } } } });
@@ -225,11 +239,13 @@ test("failed async merge reports host reason as text and strips the reflected to
 
 test("a lost reply is unknown and Check only reads the exact request", async () => {
   const open = await shown();
+  const refresh = spyOn(service.requests, "refresh");
   await respond({ put: { output: "", error: "network timed out", code: 1 } });
   expect(await run(open)).toEqual({ state: "unknown" });
   expect(await run(open, "check")).toEqual({ state: "open" });
   await respond({ gh: host(fields({ state: "MERGED", mergeCommit: { oid: mergedSha } })) });
   expect(await run(open, "check")).toEqual({ state: "merged", commit: mergedSha });
+  expect(refresh.mock.calls).toEqual([[laneId, false, undefined], [laneId, false, remote]]);
   expect(await writes()).toHaveLength(1);
 });
 
@@ -301,7 +317,7 @@ for (const action of ["confirm", "check"] as const) {
       await respond({ gh: host(fields({ state, headRefOid: "c".repeat(40), mergeCommit: { oid: mergedSha } })) });
       expect(await run(open, action)).toMatchObject({ state: "refused", url: open.url,
         detail: state === "MERGED" ? "Already merged as bbbbbbbb." : "This request is closed." });
-      expect(refresh).toHaveBeenCalledWith(laneId);
+      expect(refresh).toHaveBeenCalledWith(laneId, false, action === "check" && state === "MERGED" ? remote : undefined);
       expect(await writes()).toHaveLength(action === "check" ? 1 : 0);
     });
   }
