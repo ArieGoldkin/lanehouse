@@ -140,6 +140,13 @@ const states = [
   { name: "question", cut: true, question: true, heading: "Cut off by a restart", line: "Answer the question to go on." },
 ];
 
+test("two held reports from one lane name that lane once", async () => {
+  const { page } = await open({ reports: 1, held: [0, 0] });
+  try {
+    expect(await notice(page).locator('[role="status"] p').textContent()).toBe("A report of Count plums");
+  } finally { await page.close(); }
+}, 20_000);
+
 for (const theme of ["light", "dark"] as const) {
   for (const state of states) {
     test(`${theme}: ${state.name} appears in the restart surface`, async () => {

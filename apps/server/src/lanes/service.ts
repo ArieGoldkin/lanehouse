@@ -527,7 +527,7 @@ export class LaneService implements AgentVerbs {
       const stale = this.recheck(agentId, lane);
       if (stale) return stale;
       const state = this.state(lane);
-      const ask = !signal?.aborted && this.waitQuestion(agentId);
+      const ask = !signal?.aborted && !this.laneChangeWaiting(agentId) && this.waitQuestion(agentId);
       if (ask) return this.waitQuestionReply(ask, agentId, lane, state);
       if (this.closed) return fail("UNAVAILABLE", "Lanehouse is stopping: run lanehouse lane wait again");
       if (signal?.aborted) return fail("TIMEOUT", "the waiting command is gone");
@@ -539,11 +539,11 @@ export class LaneService implements AgentVerbs {
         const commit = this.commits.get(lane.link.agentId);
         if (commit && !(await Promise.race([commit.then(() => true), changed()]))) {
           if (Date.now() < deadline) continue;
-          const ask = !signal?.aborted && this.waitQuestion(agentId);
+          const ask = !signal?.aborted && !this.laneChangeWaiting(agentId) && this.waitQuestion(agentId);
           if (ask) return this.waitQuestionReply(ask, agentId, lane, state);
           return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is ${state}; Lanehouse is still committing its work`);
         }
-        if (!signal?.aborted && !this.restartWaiting(agentId)) {
+        if (!signal?.aborted && !this.laneChangeWaiting(agentId)) {
           const request = this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "");
           if (request?.lead === agentId) this.received(request);
           this.heard(lane.link.agentId, agentId);
@@ -625,7 +625,7 @@ export class LaneService implements AgentVerbs {
     else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
     else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
-    if (!this.commits.has(link.agentId) && !this.restartWaiting(agentId)) {
+    if (!this.commits.has(link.agentId) && !this.laneChangeWaiting(agentId)) {
       const ask = this.asks.get(current?.reportTurnId ?? "");
       if (ask?.lead === agentId) this.received(ask);
       this.heard(link.agentId, agentId, current);

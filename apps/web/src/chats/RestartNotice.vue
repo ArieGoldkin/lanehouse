@@ -16,7 +16,7 @@ const detail = computed(() => {
   const [first, second] = [...new Set(props.reports)]
     .map((id) => props.lanes?.find((lane) => lane.id === id)?.title).filter(Boolean);
   if (!first) return "A lane's report";
-  const more = props.reports.length - (second ? 2 : 1);
+  const more = new Set(props.reports).size - (second ? 2 : 1);
   const names = second ? `${first}${more ? ", " : " and "}${second}` : first;
   return `${second ? "Reports" : "A report"} of ${names}${more ? ` and ${more} more` : ""}`;
 });

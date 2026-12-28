@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
+import { LaneService } from "../src/lanes/service.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command, settle } from "./wire-client.ts";
 
@@ -67,6 +68,50 @@ const restartWait = "This chat is waiting for the user after a restart.";
 const laneTask = ["--role", "build", "--here", "--message", "Count plums"];
 const view = (chat: Chat) => world.wire((peer) => world.view(peer, chat));
 
+type View = Awaited<ReturnType<LaneWorld["view"]>>;
+
+async function waitForView(chat: Chat, ready: (view: View) => boolean) {
+  return world.wire(async (peer) => {
+    const initial = await world.view(peer, chat);
+    if (ready(initial)) return initial;
+    return peer.find((frame): frame is View => !(frame instanceof Uint8Array) && frame.type === "chat.view"
+      && frame.watchId === initial.watchId && ready(frame));
+  });
+}
+
+async function continueChat(chat: Chat) {
+  const before = world.fake.queries.length;
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart } = await world.view(peer, chat);
+    expect(restart?.cut).toBeTruthy();
+    expect((await peer.command({ ...command("chat.restart", {
+      ...chat, generation, id: restart!.cut!, action: "continue",
+    }), serverLaunchId })).status).toBe("accepted");
+  }, true);
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  return { query, prompt: (await query.nextPrompt())! };
+}
+
+// Play the lane event after the CLI wait has registered with the server.
+async function waitDuring(lead: Chat, id: string, event: () => void) {
+  const entered = Promise.withResolvers<void>();
+  const wait = LaneService.prototype.wait;
+  LaneService.prototype.wait = function (...args) {
+    const result = wait.apply(this, args);
+    entered.resolve();
+    return result;
+  };
+  try {
+    const result = lanehouse(lead, "lane", "wait", id, "--timeout", "1");
+    await Promise.race([entered.promise, result]);
+    event();
+    return await result;
+  } finally {
+    LaneService.prototype.wait = wait;
+  }
+}
+
 test.each(["start", "send", "answer", "pass", "close"] as const)("agent lane %s requires a confirmed turn in this launch", async (verb) => {
   const { lead, id, query } = await leadAndLane();
   query.final("msg_no_status", { type: "text", text: "There is no report yet." });
@@ -89,6 +134,60 @@ test.each(["read", "wait"] as const)("lane %s returns the state and leaves the h
   expect(held?.reports).toBeTruthy();
   expect(await lanehouse(lead, "lane", verb, id)).toMatchObject({ code: EXIT.ok, out: expect.stringContaining("stopped") });
   expect((await view(lead)).restart).toEqual(held);
+});
+
+test("C4 a leftover wait returns DONE and the report still wakes the lead", async () => {
+  const { lead, lane, id } = await leadAndLane();
+  await restart();
+  const { query, prompt } = await continueChat(lane);
+  query.echo(prompt);
+  await waitForView(lane, ({ turn }) => !!turn?.delivered);
+  expect((await view(lead)).restart).toBeUndefined();
+
+  const status = "STATUS: DONE Counted the plums";
+  expect(await waitDuring(lead, id, () => {
+    query.final("msg_done", { type: "text", text: status });
+    query.result();
+  })).toMatchObject({ code: EXIT.ok, out: `${id} reported\n${status}` });
+  await waitForView(lead, ({ turn, entries }) => turn?.outcome === "running" && entries.some(({ text }) => text?.includes(status)));
+});
+
+test("C5 a read before Continue is delivered leaves the report held if the agent exits", async () => {
+  const { lead, id } = await leadAndLane();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect((await peer.command({ ...command("chat.send", {
+      ...lead, generation, text: "Keep working", effort: "default",
+    }), serverLaunchId })).status).toBe("accepted");
+  });
+  const leadQuery = world.queries.get(lead.agentId)!;
+  leadQuery.echo((await leadQuery.nextPrompt())!);
+  await waitForView(lead, ({ turn }) => turn?.outcome === "running" && !!turn.delivered);
+  await restart();
+  const held = (await view(lead)).restart;
+  expect(held?.reports).toBeTruthy();
+  const { query } = await continueChat(lead);
+  expect(await lanehouse(lead, "lane", "read", id)).toMatchObject({ code: EXIT.ok, out: expect.stringContaining("state: stopped") });
+
+  query.exit();
+  const restored = await waitForView(lead, ({ turn }) => turn?.outcome !== "running");
+  expect(restored.restart).toEqual(held);
+});
+
+test("C6 a leftover wait leaves a continued lane's question to wake the lead", async () => {
+  const { lead, lane, id } = await leadAndLane();
+  await restart();
+  const { query, prompt } = await continueChat(lane);
+  query.echo(prompt);
+  await waitForView(lane, ({ turn }) => !!turn?.delivered);
+  expect((await view(lead)).restart).toBeUndefined();
+
+  const question = "Which shelf?";
+  expect(await waitDuring(lead, id, () => {
+    void query.ask([{ question, header: "Shelf", multiSelect: false,
+      options: [{ label: "Upper", description: "Above" }, { label: "Lower", description: "Below" }] }]);
+  })).toMatchObject({ code: EXIT.ok, out: `${id} waiting_on_you` });
+  await waitForView(lead, ({ turn, entries }) => turn?.outcome === "running" && entries.some(({ text }) => text?.includes(question)));
 });
 
 test("read-only lane verbs and a user's page action are available before a confirmed turn", async () => {
