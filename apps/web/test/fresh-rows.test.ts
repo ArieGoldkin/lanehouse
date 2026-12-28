@@ -154,6 +154,69 @@ function fakeThread(distance: number) {
   return list;
 }
 
+test("a view that changes only an unshown field makes no scroll write", async () => {
+  const { current, history, scope } = setup(view([entry("a")]));
+  const list = fakeThread(100);
+  let writes = 0;
+  let top = 0;
+  Object.defineProperty(list, "scrollTop", { get: () => top, set: (next: number) => {
+    writes++;
+    top = Math.min(next, 100);
+  } });
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  list.scrollTop = 90;
+  history.scroll();
+  list.scrollTop = 98;
+  history.scroll();
+  expect(history.following.value).toBe(true);
+  writes = 0;
+  current.value = { ...view([{ ...entry("a"), turnId: "another-turn" }]), revision: 2 };
+  await nextTick();
+  await nextTick();
+  expect(writes).toBe(0);
+  scope.stop();
+});
+
+test("following catches up after a held resize even when the next view has the same height", async () => {
+  const held = ref(false);
+  const { current, history, scope } = setup(view([entry("a")]), [], () => held.value);
+  const list = fakeThread(100);
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  held.value = true;
+  list.clientHeight -= 150;
+  resizeCallbacks.get(history.thread.value!)?.();
+  expect(list.scrollTop).toBe(100);
+  expect(history.following.value).toBe(true);
+
+  held.value = false;
+  current.value = { ...view([entry("a")]), revision: 2 };
+  await nextTick();
+  await nextTick();
+  expect(list.scrollTop).toBe(250);
+  scope.stop();
+});
+
+test("layout anchoring keeps follow while a one pixel upward move leaves it", async () => {
+  const { history, scope } = setup(view([entry("a")]));
+  const list = fakeThread(100);
+  history.thread.value = list as unknown as HTMLElement;
+  await nextTick();
+  list.scrollHeight = 1200;
+  list.scrollTop = 130;
+  history.scroll();
+  expect(history.following.value).toBe(true);
+  list.scrollHeight = 1201;
+  list.scrollTop--;
+  history.scroll();
+  expect(history.following.value).toBe(false);
+  list.scrollTop = 199;
+  history.scroll();
+  expect(history.following.value).toBe(true);
+  scope.stop();
+});
+
 test("a glide that never reports its end stops holding follow after a second without scroll events", async () => {
   const { history, scope } = setup(view([entry("a")]));
   const list = fakeThread(2000);
@@ -199,7 +262,7 @@ test("Jump at the end does not start a glide", async () => {
   expect(list.glides).toBe(0);
   list.scrollHeight = 3000;
   history.scroll();
-  expect(history.following.value).toBe(false);
+  expect(history.following.value).toBe(true);
   scope.stop();
 });
 
