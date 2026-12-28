@@ -139,6 +139,7 @@ export async function gitlabChecks(call: Call, project: string, request: Request
   const checks = summarize(rows, request.url, false, status === "manual" || status === "blocked");
   const word = status.toUpperCase();
   const state = Object.hasOwn(states, word) ? states[word as keyof typeof states] : undefined;
+  if (pipeline?.source === "external" && status === "success" && rows.length === 0) checks.passed = 1;
   if (state === "failed" && !checks.failed) {
     const link = pipeline?.web_url;
     checks.failed = 1;

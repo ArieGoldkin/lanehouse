@@ -12,7 +12,11 @@ import { launchHeadlessBrowser } from "./headless-browser.ts";
 let closeFixture: (() => Promise<void>) | undefined;
 afterEach(() => closeFixture?.());
 
-test("GitLab uses the existing Changes merge window and shows the checked squash method and login", async () => {
+test.each([
+  ["GitLab uses the existing Changes merge window and shows the checked squash method and login", "push", true],
+  ["GitLab shows one passed check and Merge for a successful external pipeline with no jobs", "external", false],
+  ["GitLab shows no checks or Merge for another successful pipeline with no jobs", "web", false],
+] as const)("%s", async (_title, source, hasJobs) => {
   const dir = await mkdtemp(join(tmpdir(), "lanehouse-gitlab-page-"));
   const world = new LaneWorld();
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
@@ -63,9 +67,9 @@ test("GitLab uses the existing Changes merge window and shows the checked squash
     const branch = run(path, "branch", "--show-current");
     const row = { iid: 42, project_id: 17, source_project_id: 17, target_project_id: 17, state: "opened", draft: false, sha, title: "Fixture request",
       web_url: url, detailed_merge_status: "mergeable", source_branch: branch, target_branch: "main", squash_on_merge: true,
-      user: { can_merge: true }, head_pipeline: { id: 5, status: "success", sha } };
+      user: { can_merge: true }, head_pipeline: { id: 5, source, status: "success", sha } };
     const list = "GET " + project + "/merge_requests?scope=all&source_branch=" + encodeURIComponent(branch) + "&order_by=created_at&sort=desc&per_page=30&page=1";
-    const jobs = { body: [{ id: 9, name: "unit", stage: "test", status: "success" }] };
+    const jobs = { body: hasJobs ? [{ id: 9, name: "unit", stage: "test", status: "success" }] : [] };
     const jobPath = "/pipelines/5/jobs?per_page=100&page=1";
     const done = { ...row, state: "merged", detailed_merge_status: "not_open", squash_commit_sha: "b".repeat(40) };
     await tools.reply({ gitlabMerge: {
@@ -84,6 +88,14 @@ test("GitLab uses the existing Changes merge window and shows the checked squash
     expect(await launch.count()).toBe(0);
     await sidebar(page).getByRole("link", { name: "Fixture lane", exact: true }).click();
     await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
+    const changes = page.getByRole("complementary", { name: "Changes", exact: true });
+    await changes.getByRole("link", { name: /#42.*Open/u }).waitFor();
+    if (!hasJobs && source !== "external") {
+      expect(await changes.locator("[data-request-checks]").count()).toBe(0);
+      expect(await launch.count()).toBe(0);
+      return;
+    }
+    expect(await changes.getByText("1 of 1 passed", { exact: true }).count()).toBe(1);
     await launch.waitFor({ timeout: 8_000 });
     await launch.click();
     const dialog = page.getByRole("dialog", { name: "Merge request", exact: true });
@@ -91,6 +103,7 @@ test("GitLab uses the existing Changes merge window and shows the checked squash
     expect(await dialog.getByRole("link", { name: /Fixture request/u }).getAttribute("href")).toBe(url);
     expect(await dialog.innerText()).toMatch(/squash.*fast-forward/iu);
     expect(await dialog.innerText()).toContain("fixture-operator, from glab");
+    expect(await dialog.getByText("1 passed", { exact: true }).isVisible()).toBe(true);
     await page.keyboard.press("Enter");
     expect((await tools.calls()).filter(({ argv }) => argv.includes("PUT"))).toHaveLength(0);
     await Bun.sleep(550);
