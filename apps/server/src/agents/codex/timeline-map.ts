@@ -1,5 +1,5 @@
 import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
-import { exitFailure, label, stepCommand, stepFailure, stepPath, stepTitle, type Timeline } from "../claude/timeline.ts";
+import { exitFailure, label, stepCommand, stepFailure, stepPath, stepText, stepTitle, type Timeline } from "../claude/timeline.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -162,7 +162,11 @@ export class CodexTimeline {
     }
   }
 
-  error(params: unknown, turnId?: string) {
-    if (record(params).willRetry !== true) this.timeline.notice("Codex reported an error while replying.", turnId);
+  error(params: unknown, turnId?: string, unauthorized = false) {
+    const { error, willRetry } = record(params);
+    if (willRetry === true) return;
+    if (unauthorized) return this.timeline.notice("Codex reported an authentication error while replying.", turnId);
+    const message = stepText(text(record(error).message)).replace(/\s+/gu, " ").trim().slice(0, 500).toWellFormed();
+    if (message) this.timeline.notice(`Codex reported an error: ${message}`, turnId);
   }
 }

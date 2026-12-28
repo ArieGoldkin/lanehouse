@@ -342,7 +342,7 @@ export class LaneService implements AgentVerbs {
     }
     const lane = this.lane(laneId)!;
     const signedOut = codex && await this.commands.codexLaneSignedOut({ agentId: laneId, sessionId });
-    const sent: Receipt = signedOut ? { status: "rejected", code: "SIGN_IN_REQUIRED", detail: "Run codex login in a terminal, then start the lane again." }
+    const sent: Receipt = signedOut ? { status: "rejected", code: "SIGN_IN_REQUIRED", detail: "Run codex login in the shell, then start the lane again." }
       : await this.send_(lane, first, page?.mode !== undefined ? page.isActive
         : () => page?.isActive?.() !== false && isCurrent?.() !== false && modeForStart() === mode);
     const where = `worktree: ${lane.worktreeRoot}`;

@@ -10,10 +10,10 @@ import { join } from "node:path";
 // What a Codex chat needs; without any of these Codex is offered as "not supported yet".
 const CHAT = {
   methods: ["initialize", "thread/start", "thread/resume", "thread/turns/list", "thread/items/list", "turn/start",
-    "turn/steer", "turn/interrupt", "model/list", "account/read"],
+    "turn/steer", "turn/interrupt", "model/list"],
   requests: ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"],
   notifications: ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
-    "serverRequest/resolved", "thread/tokenUsage/updated", "account/updated"],
+    "serverRequest/resolved", "thread/tokenUsage/updated"],
   fields: {
     ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions"],
     ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],

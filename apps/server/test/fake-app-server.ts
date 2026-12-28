@@ -94,9 +94,16 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     if (process.env.FAKE_INIT_FAIL && existsSync(process.env.FAKE_INIT_FAIL)) {
       return send({ id, error: { code: -32000, message: "initialize failed" } });
     }
-    initialized = true;
-    record("launch", process.argv.slice(2));
-    return send({ id, result: {} });
+    const ready = () => {
+      initialized = true;
+      record("launch", process.argv.slice(2));
+      send({ id, result: {} });
+    };
+    if (process.env.FAKE_INIT_DELAY && existsSync(process.env.FAKE_INIT_DELAY)) {
+      setTimeout(ready, 300);
+      return;
+    }
+    return ready();
   }
   if (!initialized) return send({ id, error: { code: -32600, message: "Not initialized" } });
   if (method === "account/read") {
@@ -113,10 +120,14 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       finishAuthFailure(deferredAuthFailure);
       deferredAuthFailure = undefined;
     }
+    if (reply.finishTurn && running) complete(running, "Finished", load());
     if (reply.silent) return;
     delete reply.failTurn;
     delete reply.deferFinish;
     delete reply.finishFailure;
+    delete reply.finishTurn;
+    const { delay, ...response } = reply;
+    if (delay) return void setTimeout(() => send({ id, ...response }), delay);
     return send({ id, ...reply });
   }
   if (method === "model/list") {
@@ -228,6 +239,19 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   if (text === "login expired") {
     authFailure(turnId);
+    save(saved);
+    return;
+  }
+  if (text === "login expired at completion" || text === "account changed" || text === "refused model") {
+    if (text === "login expired at completion") finishAuthFailure(turnId);
+    else if (text === "account changed") {
+      running = turnId;
+      setTimeout(() => send({ method: "account/updated", params: { authMode: "chatgpt" } }), 500);
+    } else {
+      const error = { message: "This model is unavailable", codexErrorInfo: "badRequest" };
+      send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    }
     save(saved);
     return;
   }

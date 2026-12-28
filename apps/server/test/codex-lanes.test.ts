@@ -40,6 +40,27 @@ test("a signed-out Codex lane tells its lead how to sign in before it starts", a
   expect(fakeRecords(state, "start")).toHaveLength(0);
 });
 
+test("a Codex lane starts when its account check does not answer", async () => {
+  const lead = await leadChat();
+  const state = join(world.dir, "fake-codex-state.json");
+  await writeFile(`${state}.account`, JSON.stringify({ silent: true }));
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "work");
+  expect(started).toMatchObject({ code: EXIT.ok, err: "" });
+  const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+  expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "10")).out).toContain("DONE");
+}, 12_000);
+
+test("sign-out removes only the new worktree for a refused Codex lane", async () => {
+  await Bun.$`git -C ${world.root} init -q -b main && git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init`;
+  const lead = await leadChat();
+  const worktrees = () => Bun.$`git -C ${world.root} worktree list --porcelain`.text();
+  const before = await worktrees();
+  await writeFile(join(world.dir, "fake-codex-state.json.account"), JSON.stringify({ result: { account: null, requiresOpenaiAuth: true } }));
+  const refused = await lanehouse(lead, "lane", "start", "--role", "build", "--agent", "codex", "--message", "work");
+  expect(refused.err).toContain("codex login");
+  expect(await worktrees()).toBe(before);
+}, 15_000);
+
 test("lane start --agent codex starts a Codex chat lane, and its turn end reports the STATUS word", async () => {
   const lead = await leadChat();
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "do it");

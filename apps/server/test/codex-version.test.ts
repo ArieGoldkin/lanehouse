@@ -76,10 +76,10 @@ test("a schema without a chat method or field is not supported, and names what i
     .toEqual({ state: "unsupported", version: "0.177.4", missing: ["turn/steer", "TurnStartParams.effort"] });
 });
 
-test("a schema needs the account method and notification used by Codex chat", async () => {
+test("a schema without account methods can still run Codex chat", async () => {
   const { exec } = fakeCodex(["account/read", "account/updated"]);
   expect(await codexSupport("codex", await stateDir(), exec)).toMatchObject({
-    state: "unsupported", missing: ["account/read", "account/updated"],
+    state: "supported",
   });
 });
 

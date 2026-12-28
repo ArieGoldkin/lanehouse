@@ -31,8 +31,9 @@ const RESUME_TRIES = 10;
 const RESUME_WAIT_MS = 500;
 const MAX_ASKS = 4;
 const ACTIVE = "Codex chat";
+const AUTH_MS = 4_000;
 const AUTH_POLL_MS = 10_000;
-const SIGNED_OUT = { state: "signed_out", label: "Codex signed out", hint: "Run codex login in a terminal, then retry." } as const;
+const SIGNED_OUT = { state: "signed_out", label: "Codex signed out", hint: "Run codex login in the shell, then retry." } as const;
 const SIGNED_IN = { state: "signed_in", label: "Codex signed in" } as const;
 
 // A chat's app server, one per Codex chat that has run a turn. Unlike a Claude chat's runtime it is not evicted
@@ -54,6 +55,11 @@ export type CodexRuntime = CoreRuntime & {
   // Codex's own id for the running turn.
   codexTurn?: string;
   authFailedTurn?: string;
+  ready?: Promise<CodexRuntime>;
+  authRead?: Promise<boolean>;
+  accountUnsupported?: true;
+  signedOutTurn?: string;
+  provenTurn?: string;
   // Held asks by the app server's request id, so Codex can withdraw one (serverRequest/resolved).
   requests: Map<string, string>;
   // File changes by item id, from their item events, for their approval cards.
@@ -65,7 +71,7 @@ export type CodexRuntime = CoreRuntime & {
 // What an ask is answered with: an approval decision, or the text that answers a question.
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
 type Room = CoreRoom<CodexRuntime, CodexAnswer> & {
-  limitId?: string; authRead?: Promise<boolean>; authChecked?: number; authRefused?: true; authQueue?: true;
+  limitId?: string; authChecked?: number; authRefused?: true; authQueue?: true; needsLogin?: boolean;
 };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
@@ -187,14 +193,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   protected async load(room: Room, cwd: string) {
     const history = room.history;
     try {
-      if (!this.available() || !await this.verifyWorkspace(cwd)) throw new Error("Codex or its workspace is unavailable");
+      if ((!room.binding.delivered && !this.available()) || !await this.verifyWorkspace(cwd)) throw new Error("Codex or its workspace is unavailable");
       if (this.closed || this.rooms.get(room.binding.agentId) !== room) return;
       const timeline = new Timeline(this.clock.now);
-      const runtime = await this.runtime(room, cwd).catch((error: unknown) => {
-        if (room.binding.delivered) throw error;
-      });
-      await this.checkAuth(room, runtime?.server);
-      if (room.binding.delivered && runtime) {
+      const opening = this.runtime(room, cwd);
+      void opening.then((runtime) => this.checkAuth(room, runtime)).catch(() => {});
+      if (room.binding.delivered) {
+        const runtime = await opening;
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
@@ -281,7 +286,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   protected async verifiedPeekHistory(binding: Binding, cwd: string): Promise<ChatPeekSummary> {
     const unavailable = { state: "unavailable" as const, reason: "HISTORY_UNAVAILABLE" as const };
     try {
-      if (!binding.delivered || !this.available() || !await this.verifyWorkspace(cwd)) return unavailable;
+      if (!binding.delivered || !await this.verifyWorkspace(cwd)) return unavailable;
       const server = await this.peekReader(cwd);
       const listed = record(await server.request("thread/items/list",
         { threadId: binding.nativeId, sortDirection: "desc", limit: PEEK_ITEMS }, REQUEST_MS));
@@ -335,18 +340,27 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const room = space && !this.closed && this.room(space.agent);
     if (!room || !space) return false;
     await (room.loading ?? this.startLoad(room, space.cwd));
-    return room.auth?.state === "signed_out";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const check = room.runtime?.ready?.then((runtime) => this.checkAuth(room, runtime)).catch(() => true);
+      if (!check) return false;
+      return !await Promise.race([check, new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), AUTH_MS); })]);
+    } finally { clearTimeout(timer); }
   }
 
-  private checkAuth(room: Room, server?: AppServer) {
-    if (room.authRead) return room.authRead;
+  private checkAuth(room: Room, runtime: CodexRuntime, fresh = false): Promise<boolean> {
+    if (runtime.accountUnsupported) return Promise.resolve(true);
+    if (runtime.authRead && !fresh) return runtime.authRead;
     room.authChecked = this.clock.monotonicNow();
-    return room.authRead = (async () => {
-      const result = await server?.request("account/read", {}, 4_000).catch((error: unknown) => error);
-      if (this.closed || (server && room.runtime?.server !== server)) return true;
+    const read = runtime.server.request("account/read", {}, AUTH_MS).catch((error: unknown) => error).then((result) => {
+      if (this.closed || room.runtime !== runtime || runtime.closing || runtime.authRead !== read) return true;
+      if (result instanceof AppServerError && result.code === -32601) { runtime.accountUnsupported = true; return true; }
       const { account, requiresOpenaiAuth } = record(result);
+      if (typeof requiresOpenaiAuth === "boolean") room.needsLogin = requiresOpenaiAuth;
       if (account === null && requiresOpenaiAuth === true) {
         delete room.account;
+        delete room.authRefused;
+        runtime.signedOutTurn = room.turn?.id;
         if (room.auth !== SIGNED_OUT) { room.auth = SIGNED_OUT; room.revision++; }
         return false;
       }
@@ -354,7 +368,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       const mode = word(type) ?? (requiresOpenaiAuth === false ? "none" : undefined);
       if (mode) {
         const identity = typeof email === "string" ? createHash("sha256").update(JSON.stringify([mode, email])).digest("hex") : mode;
-        if (!room.authRefused || identity !== room.account) this.signedIn(room);
+        if (!room.authRefused || room.needsLogin === false || (room.account && identity !== room.account)) this.signedIn(room);
         room.account = identity;
       } else if (room.auth?.state !== "signed_out") {
         const routingTimeout = result instanceof AppServerError && result.code === -32603 && result.message.includes("workspace routing discovery timed out");
@@ -364,18 +378,20 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         room.revision++;
       }
       return true;
-    })().finally(() => { delete room.authRead; });
+    }).finally(() => { if (runtime.authRead === read) delete runtime.authRead; });
+    return runtime.authRead = read;
   }
 
-  private signedIn(room: Room) {
+  private signedIn(room: Room, answered = false) {
     delete room.authRefused;
     if (room.auth !== SIGNED_IN) { room.auth = SIGNED_IN; room.revision++; }
-    this.resumeAuthQueue(room);
+    this.resumeAuthQueue(room, answered);
   }
 
-  private resumeAuthQueue(room: Room) {
-    if (!room.authQueue || room.turn || room.auth !== SIGNED_IN) return;
+  private resumeAuthQueue(room: Room, answered = false) {
+    if (!room.authQueue || (room.turn && !answered) || room.auth !== SIGNED_IN) return;
     delete room.authQueue;
+    if (room.stopsPending || room.turn?.interrupt) return;
     if (room.queue) delete room.queue.paused;
     this.advance(room);
   }
@@ -389,12 +405,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
     if (!this.active(room, turn) || turn.interrupt) return;
     const runtime = await this.runtime(room, cwd);
-    const canSend = await this.checkAuth(room, runtime.server);
-    if (!this.active(room, turn) || turn.interrupt) return;
-    if (!canSend) {
-      if (room.queue && !room.queue.paused) room.authQueue = true;
+    if (room.auth?.state !== "signed_out") void this.checkAuth(room, runtime);
+    else if (!await this.checkAuth(room, runtime, true) && this.active(room, turn) && !turn.interrupt) {
+      if (room.queue && !room.queue.paused && !room.stopsPending) room.authQueue = true;
       return this.finish(room, "failed", { ...reject("SIGN_IN_REQUIRED"), detail: SIGNED_OUT.hint });
     }
+    if (!this.active(room, turn) || turn.interrupt) return;
     await this.thread(room, runtime, cwd, turn);
     if (!this.active(room, turn) || turn.interrupt) return;
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
@@ -496,7 +512,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
-      : !room?.runtime || (!room.runtime.closing && room.runtime.fullAccess === true);
+      : !room?.runtime || (!room.runtime.closing && (!room.runtime.threadId || room.runtime.fullAccess === true));
   }
 
   // A request from the app server: an approval becomes a card; anything else is declined.
@@ -601,13 +617,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   protected viewSettings(room: Room, cwd: string, sessionId: string, newWatch?: boolean) {
-    const server = room.runtime?.initialized && room.runtime.server;
-    if (room.state === "ready" && newWatch && !server && this.available()) void this.startLoad(room, cwd);
-    if (newWatch !== undefined && server && server.running && !room.runtime?.closing && room.state !== "loading" && (newWatch ||
+    const runtime = room.runtime;
+    if (room.state === "ready" && newWatch && !runtime && !room.turn) { room.state = "loading"; void this.startLoad(room, cwd); }
+    if (newWatch !== undefined && runtime?.initialized && runtime.server.running && !runtime.closing && (newWatch ||
         (room.auth?.state === "signed_out" && this.clock.monotonicNow() - (room.authChecked ?? 0) >= AUTH_POLL_MS))) {
-      void this.checkAuth(room, server);
+      void this.checkAuth(room, runtime);
     }
-    this.listModels(room, cwd);
+    if (!room.binding.delivered) this.listModels(room, cwd);
     const settings: ChatView["settings"] = this.store.get("session", sessionId)?.chatSettings;
     const selectedModel = this.models?.find(({ id }) => id === (settings?.model ?? "default"));
     // A chat not resumed yet learns its thread's model before its next turn goes out.
@@ -738,8 +754,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   // The room's app server, started on first use.
-  private async runtime(room: Room, cwd: string) {
-    if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime;
+  private runtime(room: Room, cwd: string) {
+    if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime.ready!;
     const timeline = room.timeline;
     const runtime: CodexRuntime = {
       initialized: false, map: new CodexTimeline(timeline, cwd), requests: new Map(), changes: new Map(), programs: new Map(),
@@ -753,6 +769,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       }),
     };
     room.runtime = runtime;
+    return runtime.ready = this.initialize(room, runtime);
+  }
+
+  private async initialize(room: Room, runtime: CodexRuntime) {
     try {
       await runtime.server.request("initialize", {
         clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
@@ -765,7 +785,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
     runtime.initialized = true;
     // Best effort: without it Codex's list gives the defaults.
-    const { config } = record(await runtime.server.request("config/read", { cwd }, REQUEST_MS).catch(() => undefined));
+    const { config } = record(await runtime.server.request("config/read", { cwd: runtime.cwd }, REQUEST_MS).catch(() => undefined));
     runtime.config = { model: word(record(config).model), effort: word(record(config).model_reasoning_effort) };
     void this.readModels(runtime.server).then(() => { room.revision++; });
     return runtime;
@@ -828,7 +848,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         }
         break;
       case "item/agentMessage/delta":
-        if (current && typeof event.delta === "string" && event.delta.length) delete turn.retry;
+        if (current && typeof event.delta === "string" && event.delta.length) this.modelProof(room, runtime, turn);
         runtime.map.delta(event.itemId, event.delta, turnId);
         break;
       case "item/started":
@@ -841,7 +861,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           }
         }
         if (current && ["agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"]
-          .includes(String(record(event.item).type))) delete turn.retry;
+          .includes(String(item.type))) this.modelProof(room, runtime, turn);
         // A file change's patch, kept for its approval card.
         if (record(event.item).type === "fileChange" && typeof record(event.item).id === "string") {
           const changes = Array.isArray(record(event.item).changes) ? (record(event.item).changes as unknown[]).map(record) : [];
@@ -873,7 +893,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         this.codexError(room, runtime, event, current ? turn : undefined);
         break;
       case "account/updated":
-        if (runtime.initialized) void this.checkAuth(room, runtime.server);
+        if (runtime.initialized) void this.checkAuth(room, runtime, true);
         break;
       case "account/rateLimits/updated":
         this.rateLimits(room, record(event.rateLimits));
@@ -884,8 +904,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "turn/completed": {
         const { status: ended, id, error } = record(event.turn);
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
-        if (turn && ended === "failed" && runtime.authFailedTurn !== turn.id && isAuthFailure(error)) this.refusedAuth(room);
-        if (turn && ended === "completed" && room.auth?.state === "signed_out") this.signedIn(room);
+        const completed = turn && ended === "completed";
+        const recheck = completed && runtime.signedOutTurn === turn.id;
+        if (completed) { delete runtime.authRead; this.signedIn(room); }
+        if (turn && ended === "failed" && runtime.authFailedTurn !== turn.id && isAuthFailure(error)) this.refusedAuth(room, runtime, turn);
         if (turn && ended === "failed") this.observeQuotaError(room, record(error).codexErrorInfo);
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
           ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
@@ -895,6 +917,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           uncertain(), "result", undefined, stopped);
         this.resumeAuthQueue(room);
         this.advance(room);
+        if (recheck) void this.checkAuth(room, runtime);
         break;
       }
       default:
@@ -914,18 +937,27 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return;
     }
     if (turn) delete turn.retry;
-    if (turn && isAuthFailure(event.error)) {
-      runtime.authFailedTurn = turn.id;
-      return this.refusedAuth(room);
-    }
-    if (info !== "usageLimitExceeded") runtime.map.error(event, turn?.id ?? room.turn?.id);
+    const unauthorized = isAuthFailure(event.error);
+    if (turn && unauthorized) return this.refusedAuth(room, runtime, turn);
+    if (info !== "usageLimitExceeded") runtime.map.error(event, turn?.id ?? room.turn?.id, unauthorized);
   }
 
-  private refusedAuth(room: Room) {
+  private modelProof(room: Room, runtime: CodexRuntime, turn: Turn) {
+    delete turn.retry;
+    if (runtime.provenTurn === turn.id) return;
+    runtime.provenTurn = turn.id;
+    delete runtime.authRead;
+    this.signedIn(room, true);
+  }
+
+  private refusedAuth(room: Room, runtime: CodexRuntime, turn: Turn) {
+    runtime.authFailedTurn = turn.id;
+    if (room.needsLogin === false) return runtime.map.error({}, turn.id, true);
+    delete runtime.authRead;
     room.authChecked = this.clock.monotonicNow();
     room.authRefused = true;
     room.auth = SIGNED_OUT;
-    if (room.queue && !room.queue.paused && !room.turn?.interrupt) room.authQueue = true;
+    if (room.queue && !room.queue.paused && !turn.interrupt && !room.stopsPending) room.authQueue = true;
   }
 
   private observeQuotaError(room: Room, info: unknown) {
