@@ -33,7 +33,7 @@ const props = defineProps<{
   // The chat you just made: its message box takes the cursor.
   writeTo?: string;
   // `panel` is true while the work panel shows this chat's changes.
-  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperChatId?: string;
+  changes?: Changes; panel?: boolean; phone?: boolean; detailsDocked?: boolean; helperChatId?: string; tasksReady?: boolean;
   actions: ActionsForChat;
   profiles?: readonly ChatProfile[];
   // Every chat's running turn, for the Lanes view.
@@ -322,21 +322,21 @@ async function leaveReview(target: "back" | "draft" | "pending") {
 }
 
 const helperRows = shallowRef<ChatHelpers["rows"]>();
-watch(chatWatchId, () => { helperRows.value = undefined; }, { flush: "sync" });
+watch(() => props.agent?.id, () => { helperRows.value = undefined; }, { flush: "sync" });
 const helperHere = computed(() => !!props.helperChatId && props.helperChatId === props.chat?.id);
-let trayRead: Promise<ChatHelpers | undefined> | undefined;
+let helperRead: Promise<ChatHelpers | undefined> | undefined;
 async function readHelpers(id?: string, version?: number, stop?: boolean) {
   const watchId = chatWatchId.value;
   if (!watchId) return;
-  await trayRead;
+  while (helperRead) await helperRead;
   if (watchId !== chatWatchId.value) return;
-  const result = await props.runtime.readHelpers(watchId, id, version, stop);
+  helperRead = props.runtime.readHelpers(watchId, id, version, stop).finally(() => { helperRead = undefined; });
+  const result = await helperRead;
   if (watchId === chatWatchId.value) helperRows.value = result?.rows ?? [];
   return result;
 }
 function readTray() {
-  if (helperHere.value) return Promise.resolve(undefined);
-  return trayRead ??= readHelpers().finally(() => { trayRead = undefined; });
+  return helperRead ?? readHelpers("rows");
 }
 defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.value?.focus({ preventScroll: true }), openReview, showLeadConversation, chatView, signedOutChat, readHelpers });
 </script>
@@ -451,7 +451,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
       <p v-if="shellFailed" class="shell-error" role="status">{{ shellStartFailureMessage }}</p>
       <ConversationPanel v-if="showConversation && agent && draft" ref="conversationPanel" :key="agent.id"
         :view="chatView" :rejected-view="rejectedView" :agent-turn-id="agent.activeTurnId"
-        :runtime="runtime" :draft="draft" :activity="activity" :tasks="chat.tasks"
+        :runtime="runtime" :draft="draft" :activity="activity" :tasks="chat.tasks" :tasks-ready="tasksReady"
         :tray="{ rows: helperRows, read: readTray, panelOpen: helperHere }" :lead-passes="chat.leadPasses" :live="live" :read-only="!showChatBody"
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"

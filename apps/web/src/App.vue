@@ -1529,7 +1529,7 @@ onUnmounted(() => {
               :split-expand="split && (!narrowSplit || splitExpanded) ? (splitExpanded ? 'restore' : 'expand') : undefined"
               :actions="actionsForChat" :profiles="state.chatProfiles ?? noProfiles" :activities="activity" :read-activity-now="readActivityNow"
               :push-label="pushLabel" @push="openPush"
-              :details-docked="detailsDocked" :helper-chat-id="helpers?.chatId" @update:details-docked="setDetailsDocked"
+              :details-docked="detailsDocked" :helper-chat-id="helpers?.chatId" :tasks-ready="!!state.marks" @update:details-docked="setDetailsDocked"
               @helpers="(origin, id) => openHelpers(pane.chat?.id, origin, id, pane.agent?.profile === 'codex-chat')"
               @navigate="navigateFromRoom" @open-chat="openChat" @answer="answer" @open-agent="openAgent" @peek="openPeek" @select-terminal="selectTerminal($event, pane.chat?.id)"
               @toggle-tower="toggleTower" @toggle-panel="pressChanges" @close-pane="closeSplitRoom(index)"

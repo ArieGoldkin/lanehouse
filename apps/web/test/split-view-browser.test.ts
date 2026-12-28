@@ -819,7 +819,7 @@ test("long helper names stay on one line and belong to their own chat after relo
       const names = row.querySelector(".helper-names")!;
       return row.getBoundingClientRect().right <= innerWidth &&
         getComputedStyle(names).whiteSpace === "nowrap" && names.scrollWidth > names.clientWidth &&
-        names.textContent?.includes("<Check 0>");
+        names.textContent?.startsWith("<Check 7>");
     });
     expect(fits).toBe(true);
     await page.setViewportSize({ width: 1440, height: 900 });

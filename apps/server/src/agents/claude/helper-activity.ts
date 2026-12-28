@@ -68,11 +68,18 @@ export class HelperActivity {
   get summary() {
     if (!this.active.size) return;
     let helpers = 0;
-    const names: string[] = [];
-    for (const task of this.active.values()) {
-      if (task.kind === "helper") helpers++;
-      if (names.length < 4) names.push(task.name ?? (task.kind === "helper" ? "Helper" : "Command"));
+    for (const task of this.active.values()) if (task.kind === "helper") helpers++;
+    const listed = [...this.active.values()].reverse().filter(({ kind, parent }) => kind === "helper" || !parent)
+      .sort((a, b) => b.started - a.started);
+    const preview = new Set<Task>();
+    function add(task: Task) {
+      if (preview.size === 4 || preview.has(task)) return;
+      preview.add(task);
+      listed.filter(({ parent }) => parent === task.id).forEach(add);
     }
+    listed.filter(({ parent }) => !listed.some(({ id }) => id === parent)).forEach(add);
+    listed.forEach(add);
+    const names = [...preview].map(({ name, kind }) => name ?? (kind === "helper" ? "Helper" : "Command"));
     return { helpers, commands: this.active.size - helpers, names };
   }
 

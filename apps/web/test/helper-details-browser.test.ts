@@ -350,6 +350,9 @@ test("selection reads immediately, and Escape closes outside the pane without st
     query.emit({ type: "system", subtype: "task_progress", task_id: "second", run_id: "second-2" });
     await panel.getByRole("button", { name: "Stop Second helper" }).click();
     await panel.getByText("Stopping", { exact: true }).first().waitFor();
+    await page.getByRole("button", { name: "2 helpers running", exact: true }).press("Enter");
+    const tray = page.getByRole("list", { name: "Running helpers and commands" });
+    await tray.getByRole("button", { name: "Second helper Stopping", exact: true }).waitFor();
     expect(await panel.getByText("Second helper instructions", { exact: true }).isVisible()).toBe(true);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("dialog", { name: "Settings", exact: true }).waitFor();
@@ -370,7 +373,7 @@ test("selection reads immediately, and Escape closes outside the pane without st
 test("the helpers tray preserves the draft and reading position when it opens and closes", async () => {
   const world = new LaneWorld();
   const browser = await launchHeadlessBrowser();
-  const firstRead = Promise.withResolvers<[]>();
+  const firstRead = Promise.withResolvers<void>();
   try {
     if (!browser) throw new Error("An installed headless browser is required.");
     world.webRoot = web;
@@ -378,7 +381,6 @@ test("the helpers tray preserves the draft and reading position when it opens an
     const chat = await world.openChat("Garden checks");
     for (let i = 0; i < 12; i++) await world.say(chat, `Check row ${i}`, `Row ${i} is ready to plant.`);
     const query = await world.say(chat, "Check the shelves");
-    Object.assign(world.fake.history, { subagentMessages: () => firstRead.promise });
     const tasks = Array.from({ length: 7 }, (_, i) => ({
       task_id: `shelf-${i}`, run_id: `run-${i}`, task_type: "local_agent",
       description: `Shelf helper ${i}`, is_backgrounded: true,
@@ -386,6 +388,13 @@ test("the helpers tray preserves the draft and reading position when it opens an
     for (const task of tasks) query.emit({ type: "system", subtype: "task_started", ...task });
     const page = await browser.newPage({ viewport: { width: 1280, height: 780 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(2500);
+    await page.routeWebSocket(/.*/, (socket) => {
+      socket.connectToServer().onMessage((payload) => {
+        if (typeof payload === "string" && JSON.parse(payload).type === "chat.helpers.result") {
+          void firstRead.promise.then(() => socket.send(payload));
+        } else socket.send(payload);
+      });
+    });
     const reads: number[] = [];
     page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string" && JSON.parse(payload).type === "chat.helpers") reads.push(performance.now());
@@ -421,7 +430,7 @@ test("the helpers tray preserves the draft and reading position when it opens an
         await list.getByText(/^Shelf helper/u).first().waitFor();
         expect(await list.getByRole("button").count()).toBe(0);
         expect(await list.getByText(/loading/iu).count()).toBe(0);
-        firstRead.resolve([]);
+        firstRead.resolve();
       }
       await list.getByRole("button", { name: /^Shelf helper/u }).last().waitFor();
       expect(await composerState()).toEqual(draft);
@@ -463,7 +472,7 @@ test("the helpers tray preserves the draft and reading position when it opens an
     await list.waitFor({ state: "detached" });
     expect(await composer.evaluate((node) => node === document.activeElement)).toBe(true);
   } finally {
-    firstRead.resolve([]);
+    firstRead.resolve();
     await browser?.close();
     await world.tearDown();
   }

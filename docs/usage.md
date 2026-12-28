@@ -203,9 +203,11 @@ agent decides whether it can run. If a limit and a retry overlap, the limit noti
 Neither notice by itself puts a chat in **Needs you**.
 
 In Claude and Codex chats, the tray attached to the top of the message box counts running helpers and background
-commands. Open the tray to see their names and times, then choose a row for details. The tray disappears when
-everything ends. Open a result in the conversation or choose **Helpers and commands** from the chat's **⋯** menu
-to see available history. Saved results can still open after a restart where the provider retained their details.
+commands. Helpers keep the chat in **Working**. Open the tray to see names and times where available, then choose
+a row for details. A command started by a helper counts toward the total and has no separate row. The tray disappears
+when everything ends. A helper's result appears in the conversation when it ends. Open a result there or choose
+**Helpers and commands** from the chat's **⋯** menu to see available history. Saved results can still open after
+a restart where the provider retained their details.
 The panel shows prompts, steps, results and command output where available. **Stop** ends the selected activity
 when the provider allows it.
 

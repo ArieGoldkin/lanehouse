@@ -1,20 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { ChevronUp, LoaderCircle } from "lucide-vue-next";
 import type { ChatHelpers, ChatTasks } from "@lanehouse/contracts";
 import { guardClick, rowGuard } from "./row-moves.ts";
 
 const props = defineProps<{ tasks: ChatTasks; enabled: boolean; panelOpen?: boolean;
   rows?: ChatHelpers["rows"]; read: () => Promise<ChatHelpers | undefined> }>();
-const emit = defineEmits<{ details: [origin: HTMLElement, id: string]; focusComposer: [] }>();
+const emit = defineEmits<{ details: [origin: HTMLElement, id?: string]; focusComposer: [] }>();
 const head = ref<HTMLButtonElement>();
 const list = ref<HTMLUListElement>();
 const open = ref(false);
 const loaded = ref(false);
-const unavailable = ref(false);
 const guard = rowGuard();
 const count = computed(() => [[props.tasks.helpers, "helper"], [props.tasks.commands, "command"]]
   .flatMap(([n, kind]) => n ? [`${n} ${kind}${n === 1 ? "" : "s"}`] : []).join(" and "));
+const extra = computed(() => props.tasks.helpers + props.tasks.commands - props.tasks.names.length);
 const active = computed(() => {
   const rows = (loaded.value || props.panelOpen ? props.rows : undefined)
     ?.filter(({ state }) => state === "Running" || state === "Stopping") ?? [];
@@ -32,6 +32,7 @@ watch(() => active.value.map(({ id }) => id), (ids, before) => {
   const focused = list.value?.contains(document.activeElement) && (document.activeElement as HTMLElement).dataset.place;
   if (focused && !ids.includes(focused)) head.value?.focus({ preventScroll: true });
   const deck = list.value;
+  if (deck && ids.length > before.length) deck.removeAttribute("style");
   if (deck && ids.length && ids.length < before.length) {
     deck.style.height = `${deck.clientHeight}px`;
     deck.style.setProperty("--tray-tail", `${Math.max(0, deck.scrollTop + deck.clientHeight - 40 * ids.length)}px`);
@@ -40,9 +41,17 @@ watch(() => active.value.map(({ id }) => id), (ids, before) => {
 onBeforeUnmount(() => {
   if (head.value === document.activeElement || list.value?.contains(document.activeElement)) emit("focusComposer");
 });
-watch(open, (expanded, _, cleanup) => {
+watch(() => props.panelOpen && props.rows !== undefined, (available) => { if (open.value && available) loaded.value = true; });
+watch(open, async (expanded, _, cleanup) => {
   if (!expanded) return;
-  loaded.value = unavailable.value = false;
+  loaded.value = !!props.panelOpen && props.rows !== undefined;
+  await nextTick();
+  if (!open.value || !list.value) return;
+  if (list.value.clientHeight < 40) {
+    open.value = false;
+    if (head.value && props.enabled && !props.panelOpen) emit("details", head.value);
+    return;
+  }
   let current = true;
   let readAt = -Infinity;
   async function refresh() {
@@ -50,11 +59,9 @@ watch(open, (expanded, _, cleanup) => {
     if (!props.enabled || props.panelOpen || document.visibilityState !== "visible" ||
         !list.value?.getClientRects().length || now - readAt < 3000) return;
     readAt = Infinity;
-    const result = await props.read();
+    await props.read();
     readAt = now;
-    if (!current || props.panelOpen) return;
-    unavailable.value = !result?.rows.length;
-    if (result) loaded.value = true;
+    if (current && !props.panelOpen) loaded.value = true;
   }
   void refresh();
   const timer = setInterval(refresh, 3100);
@@ -71,10 +78,10 @@ function elapsed(ms: number) {
 <template>
   <div class="helper-tray">
     <span class="sr-only" role="status">{{ count }} running</span>
-    <button ref="head" class="chats-ghost helper-head" type="button" :aria-label="`${count} running`"
+    <button ref="head" class="chats-ghost helper-head" type="button" :aria-label="enabled ? `${count} running` : count"
       :aria-expanded="open" @click="open = !open">
-      <LoaderCircle class="helper-spinner motion-safe:animate-spin" :size="16" aria-hidden="true" />
-      <strong>{{ count }}</strong><span class="helper-names">{{ open ? '' : tasks.names.join(', ') }}</span>
+      <LoaderCircle class="helper-spinner" :class="{ 'motion-safe:animate-spin': enabled }" :size="16" aria-hidden="true" />
+      <strong>{{ count }}</strong><span class="helper-names">{{ open ? '' : tasks.names.join(', ') }}</span><small v-if="!open && extra > 0">and {{ extra }} more</small>
       <ChevronUp :size="16" aria-hidden="true" />
     </button>
     <ul v-if="open" ref="list" class="helper-tray-list" aria-label="Running helpers and commands"
@@ -83,11 +90,13 @@ function elapsed(ms: number) {
         <li v-for="row in active" :key="row.id"><button class="chats-ghost" type="button" :data-place="row.id"
           :disabled="!enabled" @click="emit('details', $event.currentTarget as HTMLElement, row.id)">
           <span class="helper-names" :title="row.name">{{ row.name }}</span>
+          <small v-if="row.state === 'Stopping'">Stopping</small>
           <small v-if="row.elapsed !== undefined" aria-hidden="true">{{ elapsed(row.elapsed) }}</small>
         </button></li>
       </template>
-      <template v-else><li v-for="(name, index) in tasks.names" :key="index" class="helper-preview" :title="name">{{ name }}</li></template>
-      <li v-if="panelOpen ? rows?.length === 0 : unavailable" class="helper-preview" role="status">Details are not available.</li>
+      <template v-else><li v-for="(name, index) in tasks.names" :key="index" class="helper-preview" :title="name">{{ name }}</li>
+        <li v-if="extra > 0" class="helper-preview">and {{ extra }} more</li></template>
+      <li v-if="(panelOpen || loaded) && rows?.length === 0" class="helper-preview"><span role="status">Details are not available.</span></li>
     </ul>
   </div>
 </template>
