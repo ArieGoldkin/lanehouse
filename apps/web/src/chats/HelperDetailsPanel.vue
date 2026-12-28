@@ -36,8 +36,9 @@ const selectedEnded = computed(() => groups.value.ended.some(({ row }) => row.id
 const showEnded = computed(() => selectedEnded.value || (fold.value ?? !groups.value.active.length));
 const foldLabel = computed(() => {
   const failed = groups.value.ended.filter(({ row }) => row.state === "Failed").length;
-  const finished = groups.value.ended.length - failed;
-  return [finished && `${finished} finished`, failed && `${failed} failed`].filter(Boolean).join(", ");
+  const stopped = groups.value.ended.filter(({ row }) => row.state === "Stopped").length;
+  const finished = groups.value.ended.length - failed - stopped;
+  return [finished && `${finished} finished`, failed && `${failed} failed`, stopped && `${stopped} stopped`].filter(Boolean).join(", ");
 });
 function toggleEnded() {
   fold.value = !showEnded.value;
@@ -48,7 +49,7 @@ const full = ref(false);
 const clipped = ref(false);
 watch([prompt, () => detail.value?.prompt], ([box], _, cleanup) => {
   if (!box) return;
-  const measure = new ResizeObserver(() => { clipped.value = box.scrollHeight > box.clientHeight; });
+  const measure = new ResizeObserver(() => { if (!full.value) clipped.value = box.scrollHeight > box.clientHeight; });
   measure.observe(box);
   cleanup(() => measure.disconnect());
 }, { flush: "post" });
@@ -83,7 +84,7 @@ async function refresh(stop = false) {
   const id = selected.value;
   const prior = detail.value;
   busy.value = true;
-  const result = await props.read(id ?? (fold.value === false ? "rows" : undefined), prior?.id === id ? prior?.version : undefined, stop);
+  const result = await props.read(id ?? (fold.value !== undefined ? "rows" : undefined), prior?.id === id ? prior?.version : undefined, stop);
   busy.value = false;
   if (closed) return;
   if (id !== selected.value) { void refresh(); return; }
@@ -152,8 +153,8 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
         <p v-if="detail.earlier">{{ detail.earlier }} earlier steps not shown</p><p v-if="detail.moreSteps">Earlier steps are not shown</p>
         <ol v-if="detail.steps?.length" class="helper-steps" aria-label="Steps"><li v-for="(step, index) in detail.steps" :key="index">
           <Wrench :size="14" aria-hidden="true" /><span>{{ step }}</span></li></ol></template>
-      <template v-if="detail.result"><h4>Result</h4><p>{{ detail.result }}</p></template>
-      <template v-if="detail.output"><h4>Output</h4><pre :key="detail.id" ref="output" class="helper-output" tabindex="0" aria-label="Output">{{ detail.output }}</pre></template>
+      <template v-if="detail.result"><h4>{{ running(detail) ? 'Last message' : 'Result' }}</h4><p>{{ detail.result }}</p></template>
+      <template v-if="detail.output"><h4>Output</h4><pre :key="detail.id" ref="output" class="helper-output" tabindex="0" role="region" aria-label="Output">{{ detail.output }}</pre></template>
     </section>
     </div>
   </aside>
@@ -164,6 +165,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
 .helper-list button { display: flex; width: 100%; min-width: 0; min-height: 32px; justify-content: start; gap: var(--chats-space-8); text-align: start; }
 .helper-list button[aria-pressed="true"] { background: var(--active); color: var(--text); }
 .helper-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.helper-list [data-lamp-status="working"] { margin-inline: 1.5px; }
 .helper-list small, .helper-list svg, .helper-steps svg { color: var(--muted); flex: none; }
 .helper-list [data-ended] .helper-name { color: var(--muted); }
 .helper-divider { border-block-start: 1px solid var(--line); margin-block-start: var(--chats-space-4); }

@@ -76,7 +76,7 @@ test("the helper panel shares the working ring and folds ended work without hidi
   expect(await fold.getAttribute("aria-expanded")).toBe("false");
   finish(query, live);
   const ended = panel(page).getByRole("button", { name: "2 finished, 1 failed", exact: true });
-  await ended.waitFor();
+  await ended.waitFor({ timeout: 8000 });
   expect(await ended.getAttribute("aria-expanded")).toBe("false");
   await panel(page).getByRole("button", { name: "Close helper details" }).press("Enter");
   await openPanel(page);
@@ -113,6 +113,69 @@ test("stopped and ended helpers use a quiet stop sign while finished and failed 
   });
 })), 35_000);
 
+test("reopening the finished fold keeps the rows unselected after a poll", () => withPanel(async (page, _world, query) => {
+  const done = task("done", "Count the seeds");
+  query.emit({ type: "system", subtype: "task_started", ...done });
+  finish(query, done);
+  await page.getByRole("button", { name: /^Count the seeds · Finished/u }).waitFor();
+  await openPanel(page);
+  await panel(page).getByRole("heading", { name: "Count the seeds", exact: true }).waitFor();
+  const fold = panel(page).getByRole("button", { name: "1 finished", exact: true });
+  await fold.press("Enter");
+  expect(await fold.getAttribute("aria-expanded")).toBe("false");
+  expect(await panel(page).getByRole("heading", { level: 3 }).count()).toBe(0);
+  await fold.press("Enter");
+  expect(await fold.getAttribute("aria-expanded")).toBe("true");
+
+  const next = task("next", "Count the bulbs");
+  query.emit({ type: "system", subtype: "task_started", ...next });
+  finish(query, next);
+  await panel(page).getByRole("button", { name: "Count the bulbs · helper · Finished", exact: true }).waitFor({ timeout: 8000 });
+  expect(await panel(page).getByRole("button", { pressed: true }).count()).toBe(0);
+  expect(await panel(page).getByRole("heading", { level: 3 }).count()).toBe(0);
+}), 35_000);
+
+test("the finished fold counts stopped helpers separately and aligns row names", () => withPanel(async (page, _world, query) => {
+  const live = task("watch", "Watch the gate");
+  query.emit({ type: "system", subtype: "task_started", ...live });
+  for (const [id, name, status] of [
+    ["first", "Check the shed", "completed"], ["second", "Check the fence", "completed"], ["halted", "Check the pump", "stopped"],
+  ] as const) {
+    const item = task(id, name);
+    query.emit({ type: "system", subtype: "task_started", ...item });
+    finish(query, item, status);
+  }
+  await page.getByRole("button", { name: "1 helper running", exact: true }).waitFor();
+  await openPanel(page);
+  await panel(page).getByRole("button", { name: "2 finished, 1 stopped", exact: true }).press("Enter");
+  const nameX = (name: string) => panel(page).getByRole("button", { name, exact: true }).locator(".helper-name")
+    .evaluate((node) => node.getBoundingClientRect().x);
+  expect(await nameX("Check the pump · helper · Stopped")).toBe(await nameX("Watch the gate · helper · Running"));
+}), 35_000);
+
+test("a running helper's latest message is labeled before its final result", () => withPanel(async (page, _world, query) => {
+  const item = task("progress", "Check the gate");
+  query.emit({ type: "system", subtype: "task_started", ...item });
+  await page.getByRole("button", { name: "1 helper running", exact: true }).waitFor();
+  await openPanel(page);
+  await panel(page).getByText("The latch is loose.", { exact: true }).waitFor();
+  expect(await panel(page).getByRole("heading", { name: "Last message", exact: true }).count()).toBe(1);
+  expect(await panel(page).getByRole("heading", { name: "Result", exact: true }).count()).toBe(0);
+  finish(query, item, "completed", "The latch is fixed.");
+  await panel(page).getByText("The latch is fixed.", { exact: true }).waitFor({ timeout: 8000 });
+  expect(await panel(page).getByRole("heading", { name: "Result", exact: true }).count()).toBe(1);
+  expect(await panel(page).getByRole("heading", { name: "Last message", exact: true }).count()).toBe(0);
+}, (page) => page.routeWebSocket(/.*/, (socket) => {
+  const upstream = socket.connectToServer();
+  upstream.onMessage((payload) => {
+    const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
+    if (frame?.type === "chat.helpers.result" && frame.detail?.name === "Check the gate" && frame.detail.state === "Running") {
+      frame.detail.result = "The latch is loose.";
+      socket.send(JSON.stringify(frame));
+    } else socket.send(payload);
+  });
+})), 35_000);
+
 test("command details show a compact clock and a bounded output that follows only at the end", () => withPanel(async (page, world, query) => {
   const command = Array.from({ length: 7 }, (_, i) => `printf 'Command line ${i + 1}\\n'`).join("\n");
   let output = Array.from({ length: 80 }, (_, i) => `Output line ${i + 1}`).join("\n");
@@ -131,7 +194,7 @@ test("command details show a compact clock and a bounded output that follows onl
   await row.waitFor();
   expect(await row.innerText()).toBe("Read the soil report\n1:00:05");
   const prompt = panel(page).locator("pre").filter({ hasText: "Command line 1" });
-  const outputBox = panel(page).locator("pre").filter({ hasText: "Output line 1" });
+  const outputBox = panel(page).getByRole("region", { name: "Output", exact: true });
   await outputBox.waitFor();
   expect(await prompt.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
   await panel(page).getByRole("button", { name: "Show all", exact: true }).press("Enter");
@@ -160,6 +223,11 @@ test("the Asked text can expand, and the selected helper's result stays full", (
   expect(await prompt.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
   await panel(page).getByRole("button", { name: "Show all", exact: true }).press("Enter");
   expect(await prompt.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
+  await prompt.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await panel(page).getByRole("button", { name: "Show less", exact: true }).press("Enter");
+  const showAll = panel(page).getByRole("button", { name: "Show all", exact: true });
+  expect(await showAll.evaluate((node) => node === document.activeElement)).toBe(true);
+  expect(await prompt.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
   const active = panel(page).getByRole("button", { name: "Check the shelf · helper · Running", exact: true });
   await active.focus();
   finish(query, item, "completed", result);
