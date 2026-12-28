@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue";
 import type { PushForm, PushOutcome, PushResponse } from "@lanehouse/contracts";
+import { requestReference } from "./model.ts";
 
 const props = defineProps<{ preview?: Extract<PushResponse, { state: "preview" }>; refusal?: string; live: boolean;
   existing?: { number: number; url: string };
@@ -102,7 +103,7 @@ async function copy() {
             <label>Description <textarea v-model="description" maxlength="16000" rows="3" :disabled="working" /></label>
             <label v-if="!github" class="draft"><input v-model="draft" type="checkbox" :disabled="working"> Draft</label>
           </template>
-          <a v-if="existing" :href="existing.url" target="_blank" rel="noopener noreferrer">Request #{{ existing.number }}</a>
+          <a v-if="existing" :href="existing.url" target="_blank" rel="noopener noreferrer">Request {{ requestReference(existing) }}</a>
           <p v-else-if="github">Opens on GitHub with the account you are signed in to in this browser</p>
         </template>
       </div>

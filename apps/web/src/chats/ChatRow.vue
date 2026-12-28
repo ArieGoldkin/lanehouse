@@ -3,7 +3,7 @@ import { computed, inject, type ComputedRef } from "vue";
 import { Eye, SquareTerminal } from "lucide-vue-next";
 import type { ChatActivity, ChatProfile, RequestState as RequestReading } from "@lanehouse/contracts";
 import { chatRoute, routeHref } from "../routes.ts";
-import { chatAgent, chatStatus, laneDone, laneFromName, laneFromText, lanePhrase, type Chat } from "./model.ts";
+import { chatAgent, chatStatus, laneDone, laneFromName, laneFromText, lanePhrase, requestReference, type Chat } from "./model.ts";
 import AgentIcon from "./AgentIcon.vue";
 import AgentMark from "./AgentMark.vue";
 import ChatActionMenu from "./ChatActionMenu.vue";
@@ -58,7 +58,7 @@ const checks = computed(() => {
   return result?.old || result?.incomplete && !result.failed ? undefined : result;
 });
 const attention = computed(() => checks.value?.failed ? `${checks.value.failed} failed` : checks.value?.running ? "running" : checks.value?.waiting ? "waiting" : "");
-const requestTitle = computed(() => request.value && `#${request.value.number} ${request.value.state}${attention.value ? ` · ${attention.value}` : ""}`);
+const requestTitle = computed(() => request.value && `${requestReference(request.value)} ${request.value.state}${attention.value ? ` · ${attention.value}` : ""}`);
 const description = computed(() => {
   const { chat } = props;
   return [props.leads !== undefined && "Project lead", chat.lane && `Lane ${chat.lane.role} ${chat.lane.id.slice(0, 8)}`,
@@ -89,7 +89,7 @@ function onOpen(event: MouseEvent) {
         <span class="row-line"><AgentIcon v-if="marked" class="row-agent" :agent="agent!" /><SquareTerminal v-else class="row-agent"
           :size="13" :stroke-width="1.75" data-agent-icon="Terminal" aria-hidden="true" /><span v-if="phrase" class="row-phrase">{{ phrase }}</span><span v-if="extra" class="row-extra">{{ extra }}</span><code
           v-if="branch" class="row-extra" data-chat-branch>{{ branch }}</code>
-          <span v-if="request" data-lane-request>#{{ request.number }}<span v-if="attention" :style="{ color: checks?.failed ? 'var(--red)' : undefined }"> · {{ attention }}</span>{{ attention ? "" : ` ${request.state}` }}</span>
+          <span v-if="request" data-lane-request>{{ requestReference(request) }}<span v-if="attention" :style="{ color: checks?.failed ? 'var(--red)' : undefined }"> · {{ attention }}</span>{{ attention ? "" : ` ${request.state}` }}</span>
           <span v-if="answer?.state === 'unavailable'" role="img" aria-label="Request status unavailable" title="Request status unavailable"> ·</span></span>
       </a>
     </ChatActionMenu>

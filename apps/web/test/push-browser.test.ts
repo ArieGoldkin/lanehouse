@@ -240,7 +240,7 @@ test("Home, Lanes and Changes offer the same keyboard-accessible push preview an
     await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
     await page.locator("[data-home-link]:visible").first().click();
     const finishedRow = page.getByRole("region", { name: "Finished" });
-    await finishedRow.getByRole("link", { name: /#17.*Open/u }).waitFor();
+    await finishedRow.getByRole("link", { name: /!17.*Open/u }).waitFor();
     await finishedRow.getByRole("button", { name: "Request 17", exact: true }).waitFor();
   } finally {
     await context.close();

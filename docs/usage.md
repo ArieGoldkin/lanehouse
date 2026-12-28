@@ -435,14 +435,15 @@ sign-in, **Changes** shows the command and keeps the last result and its time. O
 two minutes while a signed-in page is connected, or every 30 seconds while checks are running. Opening Changes, returning to the window, finishing a turn or
 pushing also refreshes request state.
 
-### Merge a finished GitHub pull request
+### Merge a finished pull or merge request
 
-In **Changes**, choose **Merge…** when the lane is done and the open pull request has passed checks for its current commit.
-Review the target, commit, method and account before confirming. If the answer is unknown, **Check request** reads what GitHub reports.
-Use GitHub for merge queues, stacks, or rules that prevent a merge here.
-A Full access lane can use your GitHub login to merge on its own. To restrict those merges, use GitHub rules or an account that cannot merge.
+In **Changes**, choose **Merge…** when a finished lane has an open GitHub or GitLab request with passed checks on its current commit.
+Review the target, commit, method and account before confirming. GitLab uses the project's merge method and the request's effective squash setting.
+If the answer is unknown, **Check request** reads the host without resending the merge. Requests with only a merged-results pipeline on a different commit stay on the host.
+Use GitHub for queues and stacks, or GitLab for trains. Approval rules, discussions, and branch protection stay on the host.
+A Full access lane can use your host login to merge on its own. To restrict those merges, use host rules or an account that cannot merge.
 It can also sign in as a page or drive your signed-in browser. Other modes may allow a host command if you or the mode approve it.
-Green means the branch's own checks passed. The lane can edit those checks, and the target branch can still change just before the merge is sent.
+Green means the branch's own checks passed. The lane can edit those checks, anyone your host lets post a check result can make one green, and the target branch can still change just before the merge is sent.
 Opening the window can run the project's Git login command before you confirm. The window shows the resulting account.
 
 ## Replies
