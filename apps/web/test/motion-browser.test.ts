@@ -290,6 +290,45 @@ test("an upward wheel move interrupts a short Jump to latest glide", async () =>
   });
 }, 60_000);
 
+async function waitForFollowingAtEnd(page: Page) {
+  await page.waitForFunction(() => {
+    const thread = document.querySelector(".conversation-thread")!;
+    return thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1;
+  }, undefined, { timeout: 3_000 });
+  await page.getByRole("button", { name: "Jump to latest", exact: true }).waitFor({ state: "hidden" });
+}
+
+test("Jump to latest reaches the end after Page Up and an immediate click", async () => {
+  await withChat(async (page, fake) => {
+    await firstTurn(page, fake);
+    await page.waitForFunction(() => !document.querySelector(".chats-enter"));
+    await page.locator(".conversation-thread").focus();
+    await page.keyboard.press("PageUp");
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+    await jump.waitFor();
+    const box = (await jump.boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { delay: 40 });
+    await waitForFollowingAtEnd(page);
+  });
+}, 60_000);
+
+test("Jump to latest reaches the end after a downward wheel step during the glide", async () => {
+  await withChat(async (page, fake) => {
+    await firstTurn(page, fake);
+    await page.waitForFunction(() => !document.querySelector(".chats-enter"));
+    await scrollToTop(page);
+    await page.getByRole("button", { name: "Jump to latest", exact: true }).click();
+    await page.waitForFunction(() => {
+      const thread = document.querySelector(".conversation-thread")!;
+      return thread.scrollTop > 20 && thread.scrollHeight - thread.clientHeight - thread.scrollTop > 48;
+    });
+    const box = (await page.locator(".conversation-thread").boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, 20);
+    await waitForFollowingAtEnd(page);
+  });
+}, 60_000);
+
 test("keyboard, touch and the scrollbar can leave follow", async () => {
   await withChat(async (page, fake) => {
     await firstTurn(page, fake);

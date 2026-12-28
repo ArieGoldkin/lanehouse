@@ -298,8 +298,8 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   function glideEnded() {
     if (!gliding) return;
     const list = thread.value;
+    stopGlide();
     if (list && !atEnd(list)) leaveFollow(list);
-    else stopGlide();
   }
 
   function armGlide() {
