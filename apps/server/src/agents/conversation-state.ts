@@ -41,6 +41,7 @@ type ContextUsage = NonNullable<ChatView["context"]>;
 const handoffFields = "agent_id AS agentId, terminal_id AS terminalId, stage";
 
 export class ConversationState {
+  readonly confirmedThisLaunch = new Set<string>();
   constructor(private readonly db: Database) {}
 
   get(agentId: string) {

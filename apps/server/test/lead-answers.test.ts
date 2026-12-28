@@ -399,7 +399,8 @@ test("a recovered pending question is immediately the user's even if the lead ha
       agentId: parent.agentId, sessionId: parent.sessionId, generation: view.generation, id: view.restart!.cut!, action: "dismiss",
     }), serverLaunchId })).status).toBe("applied");
   });
-  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err).toContain("lane's chat");
+  expect((await view(parent)).restart?.reports).toBeTruthy();
+  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err).toContain("waiting for the user after a restart");
 });
 
 test.each(["answer", "pass", "user race"] as const)("a Codex lane's question reaches the lead and supports %s", async (action) => {

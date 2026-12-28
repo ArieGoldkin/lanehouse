@@ -132,6 +132,9 @@ async function waitForUnreportedTurn(id: string) {
 
 test("a Full access Codex lane's own commit leaves no second commit or false failure on DONE", async () => {
   const lead = await leadInGitProject();
+  const query = world.queries.get(lead.agentId)!;
+  world.fake.save(query.options.sessionId!, world.root, []);
+  world.queries.clear();
   await world.launch.stop();
   {
     using db = new Database(join(world.dir, "lanehouse.sqlite"));
@@ -139,6 +142,7 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
       [JSON.stringify({ mode: "bypass" }), lead.sessionId]);
   }
   await world.start();
+  await world.say(lead, "Start the lane.");
   const { id, worktree, branch } = await codexLane(lead);
   await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   await writeFile(join(worktree, "changed.txt"), "A commit the lane made.\n");

@@ -228,8 +228,8 @@ export class LaneService implements AgentVerbs {
   }
 
   async start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply> {
-    if (this.restartWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
-    return (await this.startLane(agentId, args, undefined, () => isCurrent?.() !== false && !this.restartWaiting(agentId))).reply;
+    if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
+    return (await this.startLane(agentId, args, undefined, () => isCurrent?.() !== false && !this.laneChangeWaiting(agentId))).reply;
   }
 
   // Start lane on a card. It is `lane start` by the lead the card belongs to, with the fields as the user left
@@ -427,13 +427,14 @@ export class LaneService implements AgentVerbs {
   }
 
   async send(agentId: string, laneRef: string, text: string, isCurrent?: () => boolean): Promise<AgentReply> {
-    if (this.restartWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
+    if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
     const found = this.find(agentId, laneRef);
     if (!found.ok) return found.reply;
     const { lane } = found;
     await this.reconcile(lane.link.agentId);
     const stale = this.recheck(agentId, lane);
     if (stale) return stale;
+    if (this.laneChangeWaiting(agentId, lane.link.agentId)) return fail("BUSY", RESTART_WAIT);
     const state = this.state(lane);
     if (state === "closed") return fail("NOT_FOUND", `lane ${short(lane.link.agentId)} is closed`);
     if (this.cards(agentId, lane).length) return fail("BUSY", USER_ANSWERS_CARD);
@@ -445,12 +446,13 @@ export class LaneService implements AgentVerbs {
     const passed = () => passLocked(this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "")) && this.hearing(lane.link.agentId) === agentId;
     if (passed()) return fail("FAILED", "This report was already passed to the user.");
     if (lane.link.provider === "terminal") return fail("USAGE", TERMINAL_LANE);
-    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.restartWaiting(agentId) && !this.recheck(agentId, lane) && !passed(), () => {
+    const sent = await this.send_(lane, text, () => isCurrent?.() !== false && !this.laneChangeWaiting(agentId, lane.link.agentId) && !this.recheck(agentId, lane) && !passed(), () => {
       const link = this.store.lanes.link(lane.link.agentId);
       if (link?.finished?.held && this.hears(link) === agentId && !workingReport(link.finished.report?.line)) {
         this.store.lanes.forgetHeldReport(link.agentId);
       }
     });
+    if (sent.code === "FORBIDDEN" && this.laneChangeWaiting(agentId, lane.link.agentId)) return fail("BUSY", RESTART_WAIT);
     if (sent.code === "FORBIDDEN" && passed()) return fail("FAILED", "This report was already passed to the user.");
     if (sent.code === "SESSION_BUSY") return fail("BUSY", `lane ${short(lane.link.agentId)} is busy: run lanehouse lane wait first`);
     if (sent.status !== "accepted" && sent.status !== "applied") return failed("The message was not sent", sent);
@@ -460,11 +462,11 @@ export class LaneService implements AgentVerbs {
   }
 
   async answer(agentId: string, args: LeadAnswer, isCurrent: () => boolean): Promise<AgentReply> {
-    if (this.restartWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
+    if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
     const target = this.find(agentId, args.lane);
     if (!target.ok) return target.reply;
     const { sessionId, link } = target.lane;
-    const authorized = () => isCurrent() && !this.restartWaiting(agentId) && this.hearing(link.agentId) === agentId;
+    const authorized = () => isCurrent() && !this.laneChangeWaiting(agentId) && this.hearing(link.agentId) === agentId;
     if (!authorized()) return this.wrongHearer(link.agentId);
     const passed = () => this.asks.get(args.request)?.agentId === link.agentId && passLocked(this.asks.get(args.request));
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
@@ -478,11 +480,13 @@ export class LaneService implements AgentVerbs {
       ? USER_ANSWERS_CARD : view.requests?.some(({ id }) => id === args.request)
       ? "If the question is still open, answer it in the lane's chat." : "This question is no longer pending.");
     if (passed()) return fail("FAILED", "This question was already passed to the user.");
-    if (!authorized()) return isCurrent() && this.scope(agentId).ok ? this.wrongHearer(link.agentId) : notLead();
+    if (!authorized()) return this.laneChangeWaiting(agentId) ? fail("BUSY", RESTART_WAIT)
+      : isCurrent() && this.scope(agentId).ok ? this.wrongHearer(link.agentId) : notLead();
     return failed("The answer was refused", receipt);
   }
 
   pass(agentId: string, args: LeadPass): AgentReply {
+    if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
     const target = this.find(agentId, args.lane);
     if (!target.ok) return target.reply;
     const { agentId: laneId } = target.lane.link;
@@ -539,7 +543,7 @@ export class LaneService implements AgentVerbs {
           if (ask) return this.waitQuestionReply(ask, agentId, lane, state);
           return fail("TIMEOUT", `lane ${short(lane.link.agentId)} is ${state}; Lanehouse is still committing its work`);
         }
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !this.restartWaiting(agentId)) {
           const request = this.asks.get(this.report(lane.link.agentId)?.reportTurnId ?? "");
           if (request?.lead === agentId) this.received(request);
           this.heard(lane.link.agentId, agentId);
@@ -621,7 +625,7 @@ export class LaneService implements AgentVerbs {
     else if (reply?.text && current) lines.push(`last saved reply (turn unconfirmed):\n${reply.text}`);
     else lines.push("reply: (none)");
     // While Lanehouse still commits the lane's work, this read lacks the commit's note, so the report still comes.
-    if (!this.commits.has(link.agentId)) {
+    if (!this.commits.has(link.agentId) && !this.restartWaiting(agentId)) {
       const ask = this.asks.get(current?.reportTurnId ?? "");
       if (ask?.lead === agentId) this.received(ask);
       this.heard(link.agentId, agentId, current);
@@ -630,9 +634,11 @@ export class LaneService implements AgentVerbs {
   }
 
   async close(agentId: string, laneRef: string, removeWorktree?: true): Promise<AgentReply> {
+    if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
     const found = this.find(agentId, laneRef);
     if (!found.ok) return found.reply;
     const { lane } = found;
+    if (this.laneChangeWaiting(agentId, lane.link.agentId)) return fail("BUSY", RESTART_WAIT);
     const target = { sessionId: lane.sessionId, agentId: lane.link.agentId };
     const id = short(lane.link.agentId);
     const session = removeWorktree && this.store.get("session", lane.sessionId);
@@ -687,6 +693,7 @@ export class LaneService implements AgentVerbs {
 
   private async closeLane(agentId: string, lane: Lane, target: { sessionId: string; agentId: string },
     removing: Worktree | undefined): Promise<AgentReply> {
+    if (this.laneChangeWaiting(agentId, target.agentId)) return fail("BUSY", RESTART_WAIT);
     const id = short(lane.link.agentId);
     const binding = this.store.conversations.get(lane.link.agentId);
     if (binding?.outcome === "running" && binding.turnId) {
@@ -706,7 +713,8 @@ export class LaneService implements AgentVerbs {
     const busy = () => this.commands.chatBusy(lane.sessionId) ||
       this.store.activeTerminals().some((active) => active.sessionId === lane.sessionId);
     while (busy() && Date.now() < deadline) await this.changed(100);
-    const stale = this.recheck(agentId, lane);
+    const stale = this.recheck(agentId, lane) ??
+      (this.laneChangeWaiting(agentId, target.agentId) ? fail("BUSY", RESTART_WAIT) : undefined);
     if (stale) return stale;
     if (removing) {
       const removed = await this.run({ op: "worktree.remove", args: { worktreeId: removing.id, sessionId: lane.sessionId } }, { laneCloser: agentId });
@@ -1245,9 +1253,12 @@ export class LaneService implements AgentVerbs {
     });
   }
 
-  private restartWaiting(agentId: string) {
+  private laneChangeWaiting(agentId: string, laneId?: string) {
+    return (!this.store.conversations.confirmedThisLaunch.has(agentId) && this.scope(agentId).ok) || this.restartWaiting(agentId, laneId);
+  }
+  private restartWaiting(agentId: string, laneId?: string) {
     return this.store.conversations.get(agentId)?.outcome !== "running" &&
-      (this.store.conversations.restartCut(agentId) || this.restartBatches().has(agentId));
+      (this.store.conversations.restartCut(agentId) || this.restartBatches().has(agentId) || laneId && this.store.conversations.restartCut(laneId));
   }
 
   restartBatches(includeClaims = false) {

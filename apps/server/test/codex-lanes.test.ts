@@ -208,15 +208,23 @@ async function laneSettings(out: string) {
   return (session.value as { chatSettings?: { mode?: string } }).chatSettings;
 }
 
-// The lead's saved settings, written while the server is stopped (a chat's saved settings are read from the store).
-async function setLeadMode(lead: Chat, mode: string, model: string) {
+async function restartLead(lead: Chat, update?: () => void) {
+  world.fake.save(world.queries.get(lead.agentId)!.options.sessionId!, world.root, []);
+  world.queries.clear();
   await world.launch.stop();
-  {
+  update?.();
+  await world.start();
+  if (update) await leadModels(lead);
+  await world.say(lead, "Continue with the lanes.");
+}
+
+// The lead's saved settings, written while the server is stopped.
+async function setLeadMode(lead: Chat, mode: string, model: string) {
+  await restartLead(lead, () => {
     using db = new Database(join(world.dir, "lanehouse.sqlite"));
     expect(db.run("UPDATE sessions SET body = json_set(body, '$.chatSettings', json(?)) WHERE id = ?",
       [JSON.stringify({ mode, model }), lead.sessionId]).changes).toBe(1);
-  }
-  await world.start();
+  });
 }
 
 // The fake Claude lists one model that takes Auto and one that does not; the lead's view has the list once watched.
@@ -245,7 +253,6 @@ test("a saved Auto on a lead whose model does not take Auto starts the Codex lan
   offerModels();
   const lead = await leadChat();
   await setLeadMode(lead, "auto", "haiku");
-  await leadModels(lead);
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "hi");
   expect(started.code).toBe(EXIT.ok);
   expect(await laneSettings(started.out)).toMatchObject({ mode: "default" });
@@ -258,7 +265,6 @@ async function laneTurn(mode: string, model: string) {
   offerModels();
   const lead = await leadChat();
   await setLeadMode(lead, mode, model);
-  await leadModels(lead);
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "go");
   const settings = await laneSettings(started.out);
   await lanehouse(lead, "lane", "wait", /lane (\S+) started/u.exec(started.out)![1]!, "--timeout", "20");
@@ -314,8 +320,7 @@ test("a Codex lane retains its saved Full access mode across a server restart", 
     expect(await peer.command({ ...command("chat.configure", { ...lane, generation: shown.generation, mode: "bypass" }),
       serverLaunchId })).toMatchObject({ status: "applied" });
   }, true);
-  await world.launch.stop();
-  await world.start();
+  await restartLead(lead);
   expect(await lanehouse(lead, "lane", "send", id, "two")).toMatchObject({ code: EXIT.ok });
   expect((await world.wire((peer) => world.view(peer, lane))).settings?.mode).toBe("bypass");
   await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
@@ -441,7 +446,6 @@ test.each(["auto", "acceptEdits", "plan"] as const)("a Claude lane inherits %s f
   offerModels();
   const lead = await leadChat();
   await setLeadMode(lead, mode, "opus");
-  await leadModels(lead);
   const before = world.fake.queries.length;
   const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "go", "--model", "opus", "--effort", "default");
   expect(started.code).toBe(EXIT.ok);
@@ -455,8 +459,7 @@ test("lane send reaches a saved Codex lane whose load failed, once Codex is back
   const lane = /lane (\S+) started/u.exec(started.out)![1]!;
   expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "20")).out).toContain("DONE");
   await Bun.write(join(world.dir, "codex-init-fail"), "");
-  await world.launch.stop();
-  await world.start();
+  await restartLead(lead);
   // Codex is down: the saved lane's load fails, so its message's turn stops.
   expect((await lanehouse(lead, "lane", "send", lane, "again")).code).toBe(EXIT.ok);
   expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "20")).out).toContain("stopped");

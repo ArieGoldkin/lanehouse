@@ -1291,6 +1291,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected confirm(room: Room<R, Res>, turn: Turn) {
     this.started(turn);
     turn.delivered = true;
+    this.store.conversations.confirmedThisLaunch.add(room.binding.agentId);
     this.saveRoleTold?.(room, turn);
     // A queued message has no saved receipt (its queue command is live), so the turn records its own delivery.
     const saved = this.store.receipt(turn.commandId);
