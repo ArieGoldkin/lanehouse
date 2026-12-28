@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { ChevronUp, LoaderCircle } from "lucide-vue-next";
+import { ChevronUp } from "lucide-vue-next";
 import type { ChatHelpers, ChatTasks } from "@lanehouse/contracts";
+import Lamp from "./Lamp.vue";
+import { helperTime } from "./helper-time.ts";
 import { guardClick, rowGuard } from "./row-moves.ts";
 
 const props = defineProps<{ tasks: ChatTasks; enabled: boolean; panelOpen?: boolean;
@@ -72,10 +74,6 @@ watch(open, async (expanded, _, cleanup) => {
   cleanup(() => { current = false; clearInterval(timer); document.removeEventListener("visibilitychange", refresh); });
 }, { flush: "post" });
 
-function elapsed(ms: number) {
-  const seconds = Math.floor(ms / 1000);
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
 </script>
 
 <template>
@@ -83,7 +81,7 @@ function elapsed(ms: number) {
     <span class="sr-only" role="status">{{ count }} running</span>
     <button ref="head" class="chats-ghost helper-head" type="button" :aria-label="enabled ? `${count} running` : count"
       :aria-expanded="open" @click="open = !open">
-      <LoaderCircle class="helper-spinner" :class="{ 'motion-safe:animate-spin': enabled }" :size="16" aria-hidden="true" />
+      <Lamp :status="enabled ? 'working' : 'idle'" />
       <strong>{{ count }}</strong><span class="helper-names">{{ open ? '' : tasks.names.join(', ') }}</span><small v-if="!open && extra > 0">and {{ extra }} more</small>
       <ChevronUp :size="16" aria-hidden="true" />
     </button>
@@ -94,7 +92,7 @@ function elapsed(ms: number) {
           :disabled="!enabled" @click="emit('details', $event.currentTarget as HTMLElement, row.id)">
           <span class="helper-names" :title="row.name">{{ row.name }}</span>
           <small v-if="row.state === 'Stopping'">Stopping</small>
-          <small v-if="row.elapsed !== undefined" aria-hidden="true">{{ elapsed(row.elapsed) }}</small>
+          <small v-if="row.elapsed !== undefined" class="helper-time" aria-hidden="true">{{ helperTime(row.elapsed) }}</small>
         </button></li>
       </template>
       <template v-else><li v-for="(name, index) in tasks.names" :key="index" class="helper-preview" :title="name">{{ name }}</li>
@@ -123,5 +121,5 @@ function elapsed(ms: number) {
 .helper-preview { line-height: 40px; }
 .helper-tray-list { overflow: auto; overscroll-behavior: contain; max-height: min(200px, 26dvh); margin: 0; padding: 0; list-style: none; }
 .helper-tray-list::after { content: ""; display: block; height: var(--tray-tail, 0px); }
-.helper-spinner { color: var(--accent); }
+.helper-time { font-variant-numeric: tabular-nums; }
 </style>

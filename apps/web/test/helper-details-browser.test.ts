@@ -55,7 +55,7 @@ test("helper history opens by keyboard, polls only while visible, and reopens af
     const panel = page.getByRole("complementary", { name: "Helper details" });
     await panel.getByText("Show <img src=x onerror=alert(1)>", { exact: true }).waitFor();
     expect(await panel.locator("img").count()).toBe(0);
-    await panel.getByText("No steps yet", { exact: true }).waitFor();
+    expect(await panel.getByRole("heading", { name: "Steps", exact: true }).count()).toBe(0);
     expect(await panel.getByText("Result", { exact: true }).count()).toBe(0);
     const colors: string[] = [];
     for (const colorScheme of ["light", "dark"] as const) {
@@ -82,7 +82,7 @@ test("helper history opens by keyboard, polls only while visible, and reopens af
     await panel.getByRole("button", { name: "Stop Shelf helper" }).click();
     const result = page.getByRole("button", { name: /^Shelf helper · Stopped/u });
     await panel.getByText("Stopped", { exact: true }).first().waitFor();
-    await panel.getByText("Result", { exact: true }).waitFor();
+    expect(await panel.getByRole("heading", { name: "Result", exact: true }).count()).toBe(0);
     await page.keyboard.press("Escape");
     await result.waitFor();
     expect(await result.evaluate((node) => getComputedStyle(node).borderTopWidth !== "0px" && !!node.querySelector("svg"))).toBe(true);
@@ -162,7 +162,8 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     expect(await changes.count()).toBe(0);
     expect(await panel.boundingBox()).toEqual(changesBox);
     await panel.getByRole("button", { name: /^Watch the gate/u }).click();
-    await panel.getByText("Claude did not send the output", { exact: true }).waitFor();
+    await panel.getByRole("heading", { name: "Watch the gate", exact: true }).waitFor();
+    expect(await panel.getByRole("heading", { name: "Output", exact: true }).count()).toBe(0);
     await page.getByRole("button", { name: "Chat details", exact: true }).click();
     await panel.waitFor({ state: "hidden" });
     await page.locator(".chat-details:visible").waitFor();
@@ -187,14 +188,18 @@ test("helper details shares the Changes column, keeps the composer inside its ch
       const steps = panel.getByRole("list", { name: "Steps" });
       await steps.getByText("Read shed.txt", { exact: true }).waitFor();
       expect(await steps.locator("svg").count()).toBe(2);
-      const buttons = panel.getByRole("list", { name: "Helpers and commands" }).getByRole("button");
-      const names = await buttons.allTextContents();
+      await panel.getByRole("button", { name: "1 finished", exact: true }).press("Enter");
+      const buttons = panel.getByRole("list", { name: "Helpers and commands" }).locator("button[data-helper-row]");
+      const names = await buttons.locator(".helper-name").allTextContents();
       expect(names[1]).toContain("Check the shed");
       expect(names[2]).toContain("A shelf helper");
       expect(names[3]).toContain("Count the trees");
       expect(await buttons.nth(2).locator(".helper-name").evaluate((el) => getComputedStyle(el).textOverflow)).toBe("ellipsis");
       if (width === 390) expect(await buttons.nth(2).locator(".helper-name").evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
-      const colors = await buttons.evaluateAll((rows) => rows.map((row) => getComputedStyle(row.querySelector("svg")!).color));
+      const colors = await buttons.evaluateAll((rows) => rows.map((row) => {
+        const ring = row.querySelector("[data-lamp-status]");
+        return ring ? getComputedStyle(ring).borderBottomColor : getComputedStyle(row.querySelector("svg")!).color;
+      }));
       expect(colors[0]).not.toBe(colors[3]);
       for (const colorScheme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
@@ -207,9 +212,10 @@ test("helper details shares the Changes column, keeps the composer inside its ch
     }
     query.emit({ type: "system", subtype: "task_notification", task_id: "shelf", status: "completed", summary: "Shelf clear" });
     await openHelperHistory(page, "Garden check");
+    await panel.getByRole("button", { name: "2 finished", exact: true }).press("Enter");
     const endedChild = panel.getByRole("button", { name: /under Check the shed · helper · Finished$/u });
     await endedChild.waitFor();
-    expect(await panel.getByRole("list", { name: "Helpers and commands" }).getByRole("button").nth(2).getAttribute("aria-label"))
+    expect(await panel.getByRole("list", { name: "Helpers and commands" }).locator("button[data-helper-row]").nth(2).getAttribute("aria-label"))
       .toBe(await endedChild.getAttribute("aria-label"));
     await panel.getByRole("button", { name: "Close helper details" }).click();
     await page.setViewportSize({ width: 1280, height: 820 });
@@ -340,7 +346,7 @@ test("selection reads immediately, and Escape closes outside the pane without st
     await openHelperHistory(page, "Shed checks");
     const panel = page.getByRole("complementary", { name: "Helper details" });
     await panel.getByRole("heading", { name: "First helper" }).waitFor();
-    await panel.getByText("This helper ran more than once. The steps cover all its runs.", { exact: true }).waitFor();
+    await panel.getByText(/Ran more than once/u).waitFor();
     await panel.getByRole("button", { name: /^Second helper/u }).click();
     await panel.getByText("Reading details…", { exact: true }).waitFor({ timeout: 800 });
     await Bun.sleep(100);
@@ -437,7 +443,7 @@ test("the helpers tray preserves the draft and reading position when it opens an
       expect(await thread.evaluate((node) => node.scrollTop)).toBe(readingAt);
       expect(await list.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
       expect((await head.boundingBox())!.height).toBeGreaterThanOrEqual(40);
-      expect(await head.locator("svg").first().evaluate((node) => getComputedStyle(node).animationName)).toBe("none");
+      expect(await head.locator('[data-lamp-status="working"]').evaluate((node) => getComputedStyle(node).animationName)).toBe("none");
       await head.press("Space");
       expect(await thread.evaluate((node) => node.scrollTop)).toBe(readingAt);
       await page.getByRole("button", { name: /^Jump to latest/u }).click();

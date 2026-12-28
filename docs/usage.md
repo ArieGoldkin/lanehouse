@@ -208,8 +208,9 @@ a row for details. A command started by a helper counts toward the total and has
 when everything ends. A helper's result appears in the conversation when it ends. Open a result there or choose
 **Helpers and commands** from the chat's **⋯** menu to see available history. Saved results can still open after
 a restart where the provider retained their details.
-The panel shows prompts, steps, results and command output where available. **Stop** ends the selected activity
-when the provider allows it.
+The **Helpers** panel puts active work above the finished fold. Select a row to see its details and time where
+available. Use **Show all** to expand a long prompt or command. Output scrolls within its own block and follows
+new lines while you're at the end. **Stop** ends the selected activity when the provider allows it.
 
 **Conversation compacted** marks where the agent shortened the context it sends to the model. Token counts appear
 when the agent supplies them.
