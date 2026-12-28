@@ -75,7 +75,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>, message: str
   throw new Error(message);
 }
 
-test("dedicated speech socket accepts signed-in pages and requires protocol 53", async () => {
+test("dedicated speech socket accepts signed-in pages and requires protocol 54", async () => {
   const { url, token } = await start("good");
   expect(await (await open(url, token)).opened).toBe(false);
   using audit = new Database(join(root, "lanehouse.sqlite"), { readonly: true });
@@ -83,7 +83,7 @@ test("dedicated speech socket accepts signed-in pages and requires protocol 53",
     .toEqual({ reason: "TOKEN" });
   const take = await open(url, await session(url, token));
   expect(await take.opened).toBe(true);
-  expect(PROTOCOL_VERSION).toBe(53);
+  expect(PROTOCOL_VERSION).toBe(54);
   take.socket.send(String(PROTOCOL_VERSION));
   await waitFor(() => take.events.length > 0, "missing ready frame");
   expect(take.events[0]).toEqual({ ready: true });

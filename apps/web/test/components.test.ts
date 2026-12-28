@@ -5874,6 +5874,16 @@ test("approval tool rows keep the decision label separate from execution status"
   expect(host.querySelectorAll("summary")).toHaveLength(0);
 });
 
+test("an ended command step shows a neutral Ended label", () => {
+  const host = mount(() => h(ToolRow, { entry: {
+    id: "ended-command", role: "tool", streaming: false, text: "", tool: { name: "Shell", status: "ended" },
+  } }));
+  const label = host.querySelector('[data-tool-status="ended"]');
+  expect(label?.textContent).toBe("Ended");
+  expect(label?.classList.contains("sr-only")).toBe(false);
+  expect(host.querySelector(".step-reason")).toBeNull();
+});
+
 const lanehouseTree: Entity = { entity: "worktree", value: {
   id, projectId: id, root: "/tmp/lanehouse/worktrees/garden/fix-login-0123456789abcdef",
   checkout: "/tmp/lanehouse/worktrees/garden/fix-login-0123456789abcdef", branch: "lanehouse/fix-login-3fa1c2",
