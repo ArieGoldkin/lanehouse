@@ -7,7 +7,7 @@ import { helperTime } from "./helper-time.ts";
 import { guardClick, rowGuard } from "./row-moves.ts";
 
 const props = defineProps<{ tasks: ChatTasks; enabled: boolean; panelOpen?: boolean;
-  rows?: ChatHelpers["rows"]; read: () => Promise<ChatHelpers | undefined> }>();
+  rows?: (ChatHelpers & { hiddenCommands: number }) | null; read: () => Promise<ChatHelpers | undefined> }>();
 const emit = defineEmits<{ details: [origin: HTMLElement, id?: string]; focusComposer: [] }>();
 const head = ref<HTMLButtonElement>();
 const list = ref<HTMLUListElement>();
@@ -18,7 +18,7 @@ const count = computed(() => [[props.tasks.helpers, "helper"], [props.tasks.comm
   .flatMap(([n, kind]) => n ? [`${n} ${kind}${n === 1 ? "" : "s"}`] : []).join(" and "));
 const extra = computed(() => props.tasks.helpers + props.tasks.commands - props.tasks.names.length);
 const active = computed(() => {
-  const rows = (loaded.value || props.panelOpen ? props.rows : undefined)
+  const rows = (loaded.value || props.panelOpen ? props.rows?.rows : undefined)
     ?.filter(({ state }) => state === "Running" || state === "Stopping") ?? [];
   const seen = new Set<string>();
   function branch(row: (typeof rows)[number]): typeof rows {
@@ -87,17 +87,18 @@ watch(open, async (expanded, _, cleanup) => {
     </button>
     <ul v-if="open" ref="list" class="helper-tray-list" aria-label="Running helpers and commands"
       @click.capture="guardClick(guard, $event)">
-      <template v-if="active.length">
+      <template v-if="active.length || (loaded || panelOpen) && rows?.hiddenCommands">
         <li v-for="row in active" :key="row.id"><button class="chats-ghost" type="button" :data-place="row.id"
           :disabled="!enabled" @click="emit('details', $event.currentTarget as HTMLElement, row.id)">
           <span class="helper-names" :title="row.name">{{ row.name }}</span>
           <small v-if="row.state === 'Stopping'">Stopping</small>
           <small v-if="row.elapsed !== undefined" class="helper-time" aria-hidden="true">{{ helperTime(row.elapsed) }}</small>
         </button></li>
+        <li v-if="(loaded || panelOpen) && rows?.hiddenCommands" class="helper-preview">and {{ rows.hiddenCommands }} more, started by helpers</li>
       </template>
       <template v-else><li v-for="(name, index) in tasks.names" :key="index" class="helper-preview" :title="name">{{ name }}</li>
         <li v-if="extra > 0" class="helper-preview">and {{ extra }} more</li></template>
-      <li v-if="(panelOpen || loaded) && rows?.length === 0" class="helper-preview"><span role="status">Details are not available.</span></li>
+      <li v-if="(panelOpen || loaded) && rows === null" class="helper-preview"><span role="status">Details are not available.</span></li>
     </ul>
   </div>
 </template>

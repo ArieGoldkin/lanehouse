@@ -204,7 +204,7 @@ Neither notice by itself puts a chat in **Needs you**.
 
 In Claude and Codex chats, the tray attached to the top of the message box counts running helpers and background
 commands. Helpers keep the chat in **Working**. Open the tray to see names and times where available, then choose
-a row for details. A command started by a helper counts toward the total and has no separate row. The tray disappears
+a row for details. The line “and … more, started by helpers” counts background commands without individual rows. The tray disappears
 when everything ends. A helper's result appears in the conversation when it ends. Open a result there or choose
 **Helpers and commands** from the chat's **⋯** menu to see available history. Saved results can still open after
 a restart where the provider retained their details.

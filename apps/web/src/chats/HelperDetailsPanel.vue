@@ -12,7 +12,7 @@ const close = ref<HTMLButtonElement>();
 const rows = ref<ChatHelpers["rows"]>([]);
 const detail = ref<ChatHelpers["detail"]>();
 const selected = ref(props.selection.entryId);
-const more = ref(false);
+const more = ref<true | number>(0);
 const error = ref("");
 const busy = ref(false);
 type Row = ChatHelpers["rows"][number];
@@ -89,7 +89,7 @@ async function refresh(stop = false) {
   if (id !== selected.value) { void refresh(); return; }
   if (!result) { error.value = stop ? "Could not stop this activity." : "Details are not available."; return; }
   rows.value = result.rows;
-  more.value = !!result.more;
+  more.value = result.more || ("hiddenCommands" in result && typeof result.hiddenCommands === "number" ? result.hiddenCommands : 0);
   error.value = result.stopFailed ? "Could not stop this activity." : "";
   if (result.detail) {
     const keep = prior?.id === result.detail.id && (stop || prior?.version === result.detail.version);
@@ -135,10 +135,10 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
             <span class="helper-name" :title="name">{{ name }}</span><small v-if="exceptional(row.state)">{{ exceptional(row.state) }}</small>
             <small v-if="row.elapsed !== undefined" class="helper-time">{{ helperTime(row.elapsed) }}</small>
           </button></li>
+        <li v-if="more && group === (more === true ? 'ended' : 'active')" class="helper-meta">{{ more === true ? "Showing the first 40 helpers and commands." : `and ${more} more, started by helpers` }}</li>
       </template>
     </ul>
-    <p v-if="more">Showing the first 40 helpers and commands.</p>
-    <p v-if="!busy && !rows.length && !selected">No helpers or commands yet.</p>
+    <p v-if="!busy && !rows.length && !selected">{{ typeof more === "number" && more > 0 ? `and ${more} more, started by helpers` : "No helpers or commands yet." }}</p>
     <p v-if="selected && !detail && !error" role="status">Reading details…</p>
     <section v-if="detail" :aria-label="detail.name">
       <div class="helper-heading"><h3 class="helper-name" :title="detail.name">{{ detail.name }}</h3><button v-if="detail.state === 'Running' && detail.canStop !== false" class="chats-ghost" type="button"

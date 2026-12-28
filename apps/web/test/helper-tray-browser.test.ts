@@ -160,8 +160,70 @@ test("a helper's remaining background command keeps its name in the tray preview
   expect(await trayHead.innerText()).toContain("Watch the garden");
   expect(await trayHead.innerText()).not.toContain("and 1 more");
   await trayHead.press("Enter");
-  expect(await list(page).getByRole("listitem").allTextContents()).toEqual(["Watch the garden"]);
+  const note = "and 1 more, started by helpers";
+  await list(page).getByText(note, { exact: true }).waitFor();
+  expect(await list(page).getByRole("listitem").allTextContents()).toEqual([note]);
 }), 30_000);
+
+test("the tray and panel explain counted commands that have no row", () => withTray(async (page, _world, query) => {
+  start(query, 1, 2);
+  const command = (id: number, name: string, parent?: number) => ({
+    ...task(id), task_type: "local_bash", description: name, parent_task_id: parent && task(parent).task_id,
+  });
+  for (const item of [command(3, "Check the soil", 1), command(4, "Check the seeds", 2), command(5, "Watch the garden")]) {
+    query.emit({ type: "system", subtype: "task_started", ...item });
+  }
+  finish(query, 1);
+  finish(query, 2);
+  const trayHead = page.getByRole("button", { name: "3 commands running", exact: true });
+  await trayHead.press("Enter");
+  const note = "and 2 more, started by helpers";
+  await list(page).getByText(note, { exact: true }).waitFor();
+  expect(await list(page).getByRole("listitem").allTextContents()).toEqual([expect.stringMatching(/^Watch the garden/u), note]);
+  expect(await list(page).getByRole("button").count()).toBe(1);
+
+  await showHistory(page);
+  const panelRows = panel(page).getByRole("list", { name: "Helpers and commands" });
+  await panelRows.getByText(note, { exact: true }).waitFor();
+  const rows = await panelRows.locator(":scope > li").allTextContents();
+  expect(rows[0]).toContain("Watch the garden");
+  expect(rows[1]).toBe(note);
+  expect(rows[2]).toBe("2 finished");
+
+  query.emit({ type: "system", subtype: "task_notification", ...command(5, "Watch the garden"), status: "completed" });
+  await page.getByRole("button", { name: "2 commands running", exact: true }).waitFor();
+  await row(page, "Watch the garden").waitFor({ state: "detached" });
+  expect(await list(page).getByRole("listitem").allTextContents()).toEqual([note]);
+}), 30_000);
+
+test("a count-only tray waits for a successful empty read before explaining the count", async () => {
+  const reply = Promise.withResolvers<void>();
+  try {
+    await withTray(async (page, _world, query) => {
+      for (const id of [1, 2]) {
+        query.emit({ type: "system", subtype: "task_started", ...task(id), task_type: "local_bash",
+          parent_task_id: "completed-helper", description: `Background command ${id}` });
+      }
+      await page.getByRole("button", { name: "2 commands running", exact: true }).press("Enter");
+      const note = "and 2 more, started by helpers";
+      expect(await list(page).getByText(note, { exact: true }).count()).toBe(0);
+      reply.resolve();
+      await list(page).getByText(note, { exact: true }).waitFor();
+      expect(await list(page).getByRole("listitem").allTextContents()).toEqual([note]);
+      expect(await list(page).getByRole("button").count()).toBe(0);
+      await showHistory(page);
+      await panel(page).getByText(note, { exact: true }).waitFor();
+      expect(await panel(page).getByText("No helpers or commands yet.", { exact: true }).count()).toBe(0);
+    }, (page) => page.routeWebSocket(/.*/, (socket) => {
+      const upstream = socket.connectToServer();
+      upstream.onMessage((payload) => {
+        if (typeof payload === "string" && JSON.parse(payload).type === "chat.helpers.result") {
+          void reply.promise.then(() => socket.send(payload));
+        } else socket.send(payload);
+      });
+    }));
+  } finally { reply.resolve(); }
+}, 30_000);
 
 test("the expanded tray keeps its count and rows across a reconnect", async () => {
   let connection: WebSocketRoute;
@@ -272,6 +334,6 @@ test("a failed tray read keeps the ordered preview, the remaining count and a li
   const upstream = socket.connectToServer();
   upstream.onMessage((payload) => {
     const frame = typeof payload === "string" ? JSON.parse(payload) : undefined;
-    socket.send(frame?.type === "chat.helpers.result" ? JSON.stringify({ ...frame, rows: [], detail: undefined }) : payload);
+    socket.send(frame?.type === "chat.helpers.result" ? JSON.stringify({ ...frame, rows: [], detail: undefined, more: undefined, stopFailed: undefined }) : payload);
   });
 })), 30_000);

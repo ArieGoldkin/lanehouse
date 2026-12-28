@@ -321,7 +321,7 @@ async function leaveReview(target: "back" | "draft" | "pending") {
   else if (!(reviewPrompt.value === "approval" ? panel?.focusApproval() : panel?.focusQuestion())) focusHeading();
 }
 
-const helperRows = shallowRef<ChatHelpers["rows"]>();
+const helperRows = shallowRef<(ChatHelpers & { hiddenCommands: number }) | null>();
 watch(() => props.agent?.id, () => { helperRows.value = undefined; }, { flush: "sync" });
 const helperHere = computed(() => !!props.helperChatId && props.helperChatId === props.chat?.id);
 let helperRead: Promise<ChatHelpers | undefined> | undefined;
@@ -332,8 +332,8 @@ async function readHelpers(id?: string, version?: number, stop?: boolean) {
   if (watchId !== chatWatchId.value) return;
   helperRead = props.runtime.readHelpers(watchId, id, version, stop).finally(() => { helperRead = undefined; });
   const result = await helperRead;
-  if (watchId === chatWatchId.value) helperRows.value = result?.rows ?? [];
-  return result;
+  if (watchId === chatWatchId.value) helperRows.value = result?.more === undefined ? null : { ...result, hiddenCommands: result.more ? 0 : Math.max(0, (props.chat?.tasks?.commands ?? 0) - result.rows.filter(({ kind, state }) => kind === "command" && ["Running", "Stopping"].includes(state)).length) };
+  return watchId === chatWatchId.value ? helperRows.value ?? undefined : undefined;
 }
 function readTray() {
   return helperRead ?? readHelpers("rows");
