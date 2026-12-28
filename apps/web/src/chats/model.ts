@@ -6,6 +6,9 @@ import { lanesRoute, projectRoute } from "../routes.ts";
 // Remove worktree… is offered only for folders Lanehouse created that are there, or were found gone.
 export { canRemoveWorktree };
 
+export const requestReference = (request: { url: string; number: number }) =>
+  (request.url.includes("/-/merge_requests/") ? "!" : "#") + request.number;
+
 export const statusLabels: Record<Status["value"], string> = {
   working: "Working", waiting_approval: "Waiting for approval", waiting_question: "Waiting for answer",
   waiting: "Waiting", ready: "Ready", exited: "Exited", unknown: "Unknown",

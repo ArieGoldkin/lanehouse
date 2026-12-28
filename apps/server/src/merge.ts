@@ -157,6 +157,7 @@ export class RequestMerges {
     if (value && url.includes(value)) return refused("Could not safely show the merge destination.");
     if (!answer || answer.problem === "login") return unreadable(gitlab ? "Sign in with glab auth login --hostname " + new URL(local.web).host + "." : "Sign in to GitHub with gh auth login.");
     if (answer.problem === "limited") return unreadable(host + " is limiting requests. Try again later.");
+    if (gitlab && answer.problem) return unreadable(answer.problem === "offline" ? "Could not reach GitLab." : "Could not read the request on GitLab.");
     const { raw, row, account } = answer;
     if (!account || (value && account.includes(value))) return unreadable("Could not verify the " + host + " account.");
     if (gitlab && (answer.repositoryMoved || raw?.source_branch !== local.branch)) return unreadable("Could not verify the GitLab repository address or source branch.");

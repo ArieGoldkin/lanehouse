@@ -370,25 +370,25 @@ function openLaneRequest(id?: string) {
   return request && (request.state === "Open" || request.state === "Draft") ? request : undefined;
 }
 
-const mergeWindow = shallowRef<{ chat: Chat; origin: HTMLElement; outcome: MergeResponse }>();
+const mergeWindow = shallowRef<{ chat: Chat; origin: HTMLElement; outcome: MergeResponse; host: "GitHub" | "GitLab" }>();
 const openingMerge = ref(false);
-function mergeNumber(chat: Chat) {
+function mergeableRequest(chat: Chat) {
   if (!live.value || !chat.lane || !laneDone(chat.lane)) return;
   const answer = state.value.laneRequests?.get(chat.lane.id);
   const request = answer?.state === "read" ? answer.request : undefined;
   if (request?.state === "Open" && request.merge === "Can merge" && !request.different &&
       (request.url.startsWith("https://github.com/") || /^https:\/\/[a-z0-9.-]*gitlab[a-z0-9.-]*(?::\d+)?\/.+\/-\/merge_requests\/\d+$/u.test(request.url)) &&
-      greenChecks(request.checks)) return request.number;
+      greenChecks(request.checks)) return request;
 }
 
 async function openMerge(chat: Chat, origin: HTMLElement) {
-  const number = mergeNumber(chat);
-  if (!number || openingMerge.value || mergeWindow.value) return;
+  const request = mergeableRequest(chat);
+  if (!request || openingMerge.value || mergeWindow.value) return;
   openingMerge.value = true;
   try {
-    const outcome = await props.runtime.worktreeMerge({ ...pushTarget(chat), number, action: "preview" });
+    const outcome = await props.runtime.worktreeMerge({ ...pushTarget(chat), number: request.number, action: "preview" });
     if (outcome && live.value && !busy.value && !removingWorktree.value && panelChat.value?.id === chat.id) {
-      mergeWindow.value = { chat, origin, outcome };
+      mergeWindow.value = { chat, origin, outcome, host: request.url.startsWith("https://github.com/") ? "GitHub" : "GitLab" };
     }
   } finally { openingMerge.value = false; }
 }
@@ -1571,7 +1571,7 @@ onUnmounted(() => {
         <ChatsTower v-if="!form && phoneTower && project && !peek" :project="project" :chat="selected" :agent-id="agent?.id"
           @select-chat="selectSession" @select-agent="selectAgent" @close="tower = false" />
         <WorkPanel v-if="phone && panelChat && !peek" ref="workPanel" :chat="panelChat" :changes="changes" :live="live"
-          :push-label="pushLabel(panelChat)" :merge-number="mergeNumber(panelChat)" :merging="openingMerge"
+          :push-label="pushLabel(panelChat)" :merge-number="mergeableRequest(panelChat)?.number" :merging="openingMerge"
           @merge="openMerge" @push="openPush" @close="closePanel" @review="openReview" />
       </section>
 
@@ -1589,7 +1589,7 @@ onUnmounted(() => {
           @resize="(width) => { panelWidth = width; writePreference('panel-width', String(width)); }" />
         <HelperDetailsPanel v-if="helpers" :key="helpers.chatId" :selection="helpers" :read="readHelpers" @close="closeHelpers" />
         <WorkPanel v-else-if="panelChat" ref="workPanel" :named="split" :chat="panelChat" :changes="changes" :live="live"
-          :push-label="pushLabel(panelChat)" :merge-number="mergeNumber(panelChat)" :merging="openingMerge"
+          :push-label="pushLabel(panelChat)" :merge-number="mergeableRequest(panelChat)?.number" :merging="openingMerge"
           @merge="openMerge" @push="openPush" @close="closePanel" @review="openReview" />
       </div>
       <div v-else-if="showTower && focusedProject" class="side-surface">
@@ -1604,7 +1604,7 @@ onUnmounted(() => {
       <PushDialog v-if="pushActive" :preview="pushActive.preview" :refusal="pushActive.refusal" :live="live" :run="runPush"
         :existing="openLaneRequest(roster.chats.get(pushActive.chatId)?.lane?.id)"
         :cancel="() => activePushPreview && props.runtime.cancelWorktreePush(activePushPreview)" @dismiss="closePush()" @review="reviewPush()" />
-      <MergeDialog v-if="mergeWindow" :initial="mergeWindow.outcome" :live="live" :run="runMerge" @dismiss="closeMerge" />
+      <MergeDialog v-if="mergeWindow" :initial="mergeWindow.outcome" :host="mergeWindow.host" :live="live" :run="runMerge" @dismiss="closeMerge" />
       <ChatsPalette v-if="showPalette" :entries="entries" @dismiss="closePalette()" @choose="chooseEntry" />
       <AlertDialogRoot v-if="replacingLead" open @update:open="(open) => { if (!open) replacingLead = undefined; }">
         <AlertDialogOverlay class="lead-confirm-backdrop" />

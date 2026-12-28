@@ -146,7 +146,7 @@ export async function gitlabChecks(call: Call, project: string, request: Request
     checks.failures.push({ name: "Pipeline", ...(typeof link === "string" && isRequestCheckLink(link, request.url) && { url: link }) });
   }
   if (state === "running" || state === "waiting" || state === "cancelled") checks[state] ||= 1;
-  if (state !== "running" && state !== "waiting") checks.running = 0;
+  if (!raw && state !== "running" && state !== "waiting") checks.running = 0;
   if (state === "ignored") checks.passed = 0;
   if (!state) checks.incomplete = true;
   const summary = present(checks);

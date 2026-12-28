@@ -3,7 +3,7 @@ import { computed, onMounted, ref, shallowRef } from "vue";
 import type { MergeResponse } from "@lanehouse/contracts";
 import { GUARD_MS } from "./row-moves.ts";
 
-const props = defineProps<{ initial: MergeResponse; live: boolean; run: (action: "confirm" | "check") => Promise<MergeResponse | undefined> }>();
+const props = defineProps<{ initial: MergeResponse; host: "GitHub" | "GitLab"; live: boolean; run: (action: "confirm" | "check") => Promise<MergeResponse | undefined> }>();
 const emit = defineEmits<{ dismiss: [action?: "review" | "close-lane" | "discard" | "heading"] }>();
 const dialog = ref<HTMLDialogElement>();
 const heading = ref<HTMLElement>();
@@ -14,13 +14,12 @@ let openedAt = 0;
 const methodWords = { merge: "Create a merge commit", squash: "Squash into one commit", rebase: "Rebase and merge",
   "merge-squash": "Squash and create a merge commit", "semi-linear": "Create a semi-linear merge commit",
   "semi-linear-squash": "Squash and create a semi-linear merge commit", ff: "Fast-forward", "ff-squash": "Squash and fast-forward" };
-const host = (props.initial.state === "refused" ? props.initial.url : preview?.url)?.includes("/-/merge_requests/") ? "GitLab" : "GitHub";
 const status = computed(() => {
   if (running.value) return running.value === "confirm" ? "Merging…" : "Checking request…";
   const outcome = result.value;
   switch (outcome.state) {
     case "merged": return "Merged into " + preview?.target + " as " + outcome.commit.slice(0, 8) + ".";
-    case "unknown": return outcome.lost ? "The merge result is not known here. Check the request on " + host + "." : "Not known if it was merged";
+    case "unknown": return outcome.lost ? "The merge result is not known here. Check the request on " + props.host + "." : "Not known if it was merged";
     case "open": return "Not merged yet. Open a new window to confirm again.";
     case "refused": return outcome.detail;
     default: return "";

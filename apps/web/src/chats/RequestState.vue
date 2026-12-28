@@ -2,6 +2,7 @@
 import { computed, inject, type ComputedRef } from "vue";
 import type { RequestState } from "@lanehouse/contracts";
 import RequestChecks from "./RequestChecks.vue";
+import { requestReference } from "./model.ts";
 
 const props = defineProps<{ laneId?: string; panel?: boolean }>();
 const answers = inject<ComputedRef<ReadonlyMap<string, RequestState> | undefined>>("laneRequests");
@@ -38,7 +39,7 @@ const detail = computed(() => {
 <template>
   <component :is="panel ? 'div' : 'span'" v-if="request || failed" class="request-state" data-lane-request>
     <template v-if="request">
-      <a :href="request.url" target="_blank" rel="noopener noreferrer">#{{ request.number }} <span class="request-word">{{ request.state }}</span></a>
+      <a :href="request.url" target="_blank" rel="noopener noreferrer">{{ requestReference(request) }} <span class="request-word">{{ request.state }}</span></a>
       <span v-if="request.merge && !hideMerge" class="request-word">{{ request.merge }}</span>
       <span v-if="request.different && (!checks?.old || !showChecks)" class="request-word">{{ different }}</span>
       <RequestChecks v-if="checks && showChecks" :checks="checks" :different="request.different" :panel="panel" />

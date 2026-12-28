@@ -291,8 +291,12 @@ export async function mergeCheckout(worktree: Worktree, root: string, directory:
   if (git) await inspect(git, true);
   const login = git ? selectSettings(git, (await readGitSettings(git)).filter(({ key }) => LOGIN.test(key)), origin.address, directory).login : [];
   const own = login.some(({ scope }) => scope === "local");
-  const fill = () => {
+  const fill = async () => {
     if (!git || !own || !origin.address.startsWith("https://")) return;
+    if (!owned) {
+      const registered = await addressOf(git, true).catch(() => undefined);
+      if (!registered || URL.parse(registered.address)?.origin !== new URL(origin.address).origin) return;
+    }
     for (const { key, value } of login) {
       if (!key.endsWith(".helper") || !value) continue;
       const name = value.replace(/^!/u, "").trim().split(/\s/u)[0]!;
@@ -301,7 +305,7 @@ export async function mergeCheckout(worktree: Worktree, root: string, directory:
     }
     return fillMergeLogin(git, directory, origin.address, login);
   };
-  const subject = async () => (await local(["log", "-1", "--format=%s", head.commit])).stdout.trim();
+  const subject = async () => (await local(["log", "-1", "--no-show-signature", "--format=%s", head.commit])).stdout.trim();
   return { ...origin, ...head, own, path, safe, version: loginVersion(login), fill, subject };
 }
 
@@ -314,7 +318,7 @@ async function fillMergeLogin(git: Git, directory: string, address: string, logi
     if (result.code || result.tooLarge) return;
     const field = ["password", ""].join("=");
     const value = result.stdout.split("\n").find((line) => line.startsWith(field))?.slice(field.length);
-    if (value && /^[\w-]{8,512}$/u.test(value)) return value;
+    if (value && /^[\w.-]{8,512}$/u.test(value)) return value;
   } finally { await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined); }
 }
 

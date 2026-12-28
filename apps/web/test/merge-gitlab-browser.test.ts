@@ -13,10 +13,12 @@ let closeFixture: (() => Promise<void>) | undefined;
 afterEach(() => closeFixture?.());
 
 test.each([
-  ["GitLab uses the existing Changes merge window and shows the checked squash method and login", "push", true],
-  ["GitLab shows one passed check and Merge for a successful external pipeline with no jobs", "external", false],
-  ["GitLab shows no checks or Merge for another successful pipeline with no jobs", "web", false],
-] as const)("%s", async (_title, source, hasJobs) => {
+  ["GitLab uses the existing Changes merge window and shows the checked squash method and login", "push", true, "merge"],
+  ["GitLab shows one passed check and Merge for a successful external pipeline with no jobs", "external", false, "merge"],
+  ["GitLab shows no checks or Merge for another successful pipeline with no jobs", "web", false, "merge"],
+  ["GitLab keeps the merge request title when the preview refusal has no link", "push", true, "refusal"],
+  ["GitLab displays !42 in Changes and the sidebar", "push", true, "number"],
+] as const)("%s", async (_title, source, hasJobs, mode) => {
   const dir = await mkdtemp(join(tmpdir(), "lanehouse-gitlab-page-"));
   const world = new LaneWorld();
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
@@ -83,13 +85,20 @@ test.each([
 
     const page = await browser.newPage();
     await page.goto(await pairingLink(world.dir));
-    await page.locator("[data-home]").getByRole("link", { name: /#42.*Open/u }).waitFor({ timeout: 15_000 });
+    await page.locator("[data-home]").getByRole("link", { name: /[#!]42.*Open/u }).waitFor({ timeout: 15_000 });
     const launch = page.getByRole("button", { name: "Merge…", exact: true });
     expect(await launch.count()).toBe(0);
     await sidebar(page).getByRole("link", { name: "Fixture lane", exact: true }).click();
     await page.locator(".room-header:visible").getByRole("button", { name: /^Changes(?:,|$)/u }).click();
     const changes = page.getByRole("complementary", { name: "Changes", exact: true });
-    await changes.getByRole("link", { name: /#42.*Open/u }).waitFor();
+    await changes.getByRole("link", { name: /[#!]42.*Open/u }).waitFor();
+    if (mode === "number") {
+      const sideRow = sidebar(page).getByRole("link", { name: "Fixture lane", exact: true });
+      expect(await changes.getByRole("link", { name: /[#!]42.*Open/u }).innerText()).toMatch(/^!42/u);
+      expect(await sideRow.locator("[data-lane-request]").innerText()).toContain("!42");
+      expect(await sideRow.getAttribute("aria-description")).toContain("!42");
+      return;
+    }
     if (!hasJobs && source !== "external") {
       expect(await changes.locator("[data-request-checks]").count()).toBe(0);
       expect(await launch.count()).toBe(0);
@@ -97,7 +106,16 @@ test.each([
     }
     expect(await changes.getByText("1 of 1 passed", { exact: true }).count()).toBe(1);
     await launch.waitFor({ timeout: 8_000 });
+    if (mode === "refusal") run(world.root, "config", "credential.interactive", "false");
     await launch.click();
+    if (mode === "refusal") {
+      const refusal = page.getByRole("dialog");
+      await refusal.getByText(/prevents a safe merge/u).waitFor();
+      expect(await refusal.getByRole("heading").innerText()).toBe("Merge request");
+      expect(await refusal.getByRole("link").count()).toBe(0);
+      expect((await tools.calls()).filter(({ argv }) => argv.includes("PUT"))).toHaveLength(0);
+      return;
+    }
     const dialog = page.getByRole("dialog", { name: "Merge request", exact: true });
     await dialog.waitFor();
     expect(await dialog.getByRole("link", { name: /Fixture request/u }).getAttribute("href")).toBe(url);
