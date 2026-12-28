@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ChevronRight, CircleHelp, CircleStop, FileText, Globe, LoaderCircle, Pencil, Search, ShieldX, Terminal, Wrench, X } from "lucide-vue-next";
+import { ChevronRight, CircleHelp, CircleStop, FileText, Globe, Pencil, Search, ShieldX, Terminal, Wrench, X } from "lucide-vue-next";
 import { LEAD_ANSWER, type ChatEntry } from "@lanehouse/contracts";
+import Lamp from "./Lamp.vue";
 
 const props = defineProps<{ entry: ChatEntry; timeLabel?: string; open?: boolean; subagent?: boolean }>();
 const emit = defineEmits<{ toggle: []; output: [entry: ChatEntry, origin: HTMLElement] }>();
@@ -27,7 +28,7 @@ const describedFailure = computed(() => failure.value?.kind === "stopped" ||
   (approvalState.value === "denied" && !props.subagent && /^(?:bash|shell|terminal|edit|write)$/iu.test(toolName.value ?? "")));
 const outcomeMark = { exit: X, failed: X, hook: ShieldX, lanehouse: ShieldX, denied: ShieldX, refused: ShieldX, stopped: CircleStop };
 const actionIcons = { run: Terminal, read: FileText, edit: Pencil, search: Search, web: Globe };
-const icon = computed(() => failure.value ? outcomeMark[failure.value.kind] : running.value ? LoaderCircle :
+const icon = computed(() => failure.value ? outcomeMark[failure.value.kind] :
   (props.entry.tool?.action && actionIcons[props.entry.tool.action]) ??
   toolIcons.get(props.entry.tool?.name.toLowerCase() ?? "") ?? Wrench);
 const canReadOutput = computed(() => !!(props.entry.tool?.omittedLines || props.entry.tool?.partial));
@@ -68,8 +69,8 @@ function toggle(event: MouseEvent) {
     :class="{ 'step-row': !isAgentTool && !subagent }" :data-outcome="failure?.kind" :open="hasDetails ? open : undefined">
     <component :is="hasDetails ? 'summary' : 'div'" class="tool-summary"
       :aria-expanded="hasDetails ? open : undefined" @click="toggle">
-      <component :is="icon" :size="16" :stroke-width="1.75" class="tool-icon"
-        :class="{ 'tool-running': running }" aria-hidden="true" />
+      <Lamp v-if="running" status="working" class="tool-icon" />
+      <component v-else :is="icon" :size="16" :stroke-width="1.75" class="tool-icon" aria-hidden="true" />
       <span class="tool-description">
         <strong>{{ running && entry.tool?.description ? "Running · " : "" }}{{ title }}</strong>
         <template v-if="isAgentTool">{{ agentSummary ? " · " + agentSummary : "" }}</template>
@@ -112,7 +113,7 @@ function toggle(event: MouseEvent) {
 .tool-summary { display: flex; align-items: center; gap: var(--chats-space-8); min-height: 24px; }
 .step-row { color: var(--muted); font-size: var(--chats-text-base); }
 .step-row .tool-summary { align-items: flex-start; line-height: 22px; padding-block: 1px; border-radius: 6px; }
-.step-row .tool-summary > svg { margin-block-start: 3px; }
+.step-row .tool-summary > :is(svg, .tool-icon) { margin-block-start: 3px; }
 summary.tool-summary { cursor: pointer; }
 .tool-summary::-webkit-details-marker { display: none; }
 summary.tool-summary:is(:hover, :focus-visible) { color: var(--text); }
@@ -125,8 +126,7 @@ summary.tool-summary:is(:hover, :focus-visible) { color: var(--text); }
   :is(.step-reason, .tool-icon) { color: var(--amber); }
 .tool-description code { margin-inline-start: var(--chats-space-8); color: var(--text-soft); font: var(--chats-text-small) var(--mono); }
 .tool-icon, .tool-chevron { flex: none; }
-.tool-running { animation: tool-spin 1.1s linear infinite; }
-@keyframes tool-spin { to { transform: rotate(1turn); } }
+.tool-icon[data-lamp-status="working"] { width: 16px; height: 16px; }
 .tool-chevron { transition: transform var(--d-s) var(--ease); }
 .conversation-tool[open] .tool-chevron { transform: rotate(90deg); }
 .tool-status, time { flex: none; font-size: var(--chats-text-meta); }
@@ -155,10 +155,9 @@ time { opacity: 0; transition: opacity var(--d-s) var(--ease); }
   time { display: none; }
   .tool-summary, .step-output-link { min-height: 40px; }
   .step-row .tool-summary { align-items: center; }
-  .step-row .tool-summary > svg { margin-block-start: 0; }
+  .step-row .tool-summary > :is(svg, .tool-icon) { margin-block-start: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .tool-running { animation: none; }
   time, .tool-chevron { transition: none; }
 }
 </style>

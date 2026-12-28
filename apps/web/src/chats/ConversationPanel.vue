@@ -26,7 +26,7 @@ import { shownEffort } from "./effort.ts";
 import ChatTurnActivity from "./ChatTurnActivity.vue";
 import ChatRetryLine from "./ChatRetryLine.vue";
 import ChatUsageLimit from "./ChatUsageLimit.vue";
-import ChatHelperActivity from "./ChatHelperActivity.vue";
+import ChatHelperTray from "./ChatHelperTray.vue";
 import ChatCompactionLine from "./ChatCompactionLine.vue";
 import { activeChatRequest, approvalWaitingElsewhere } from "./approvals.ts";
 import { useApprovalReview } from "./use-approval-review.ts";
@@ -40,11 +40,12 @@ import type { TurnActivityPhase } from "./working-activity.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
 import { rememberChatMode } from "./preferences.ts";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   leadPasses?: Chat["leadPasses"];
-  tasks?: Chat["tasks"];
+  tasks?: Chat["tasks"]; tasksReady?: boolean;
+  tray?: Pick<InstanceType<typeof ChatHelperTray>["$props"], "rows" | "read" | "panelOpen">;
   waitingApproval?: boolean; waitingQuestion?: boolean; roomHeading?: HTMLElement; watchId?: string; commandCatalog?: CommandCatalogState;
   viewing?: boolean; visit?: number; latestReply?: Session["latestReply"]; paneFocused?: boolean; idSuffix?: string;
   // The lanes this lead started, shown as live rows where each started. Only the lead's room passes them.
@@ -55,9 +56,11 @@ const props = defineProps<{
   codex?: boolean;
   lane?: boolean;
   projectRoot?: string;
-}>();
+}>(), { tasksReady: true });
 const emit = defineEmits<{ openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
+const tasksLive = computed(() => props.live && props.tasksReady);
+const trayTasks = computed<Chat["tasks"]>((last) => props.tasks ?? (tasksLive.value ? undefined : last));
 const leadHintNow = computed(() => leadHint(view.value?.sessionId));
 // A lane's report can be the message that tells Claude, so nothing was sent from here.
 watch(() => {
@@ -1185,7 +1188,7 @@ function focusApproval(requested = false) {
   if (!props.readOnly && (requested || idleRoomFocus() || focusDenyAfterSend)) approvalCard.value.focus();
   return !requested || approvalCard.value.containsFocus();
 }
-defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active });
+defineExpose({ focusComposer, focusQuestion, focusApproval, revealLaneReport, dictating: voice.active, trayTasks });
 
 function clearComposerNotices() {
   commandRefusal.value = undefined;
@@ -1421,8 +1424,8 @@ const commandStatus = computed(() => {
       </Transition>
     </div>
     <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
-    <ChatHelperActivity v-if="tasks || view?.helperDetails" :tasks="tasks"
-      :details="live && !readOnly" @details="showHelpers" />
+    <ChatHelperTray v-if="tray && trayTasks && (trayTasks.helpers || trayTasks.commands)" v-bind="tray" :tasks="trayTasks" :enabled="tasksLive && !readOnly"
+      @details="showHelpers" @focus-composer="focusComposer" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>
@@ -1544,6 +1547,11 @@ const commandStatus = computed(() => {
   overscroll-behavior: contain;
   padding: var(--chats-space-12) var(--thread-gutter) var(--chats-space-24);
   mask-image: linear-gradient(to bottom, transparent, var(--text) var(--chats-space-12));
+}
+.conversation:has(> .helper-tray):not(:has(> :is(.question-deck, .approval-card))) > .conversation-thread { min-height: 64px; }
+@media (max-height: 520px) {
+  .conversation:has(> .helper-tray):has(> :is(.question-deck, .approval-card)) > .conversation-thread { padding-block: 0; }
+  .conversation:has(> .helper-tray):has(> :is(.question-deck, .approval-card)) > .conversation-composer { margin-block-end: var(--chats-space-8); }
 }
 .conversation-thread[data-following] { overflow-anchor: none; }
 .conversation-messages {

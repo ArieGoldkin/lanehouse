@@ -695,6 +695,68 @@ test("a Needs you row opens its request in the pane the user was not using", asy
   });
 }, 60_000);
 
+test("the helpers tray fits in a short split beside dictation and a question", async () => {
+  await withSplitBrowser(async (page, fake, dir) => {
+    await createChat(page, dir, "Other plot");
+    await createChat(page, dir, "Garden checks");
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("Check the garden.");
+    await page.locator(".composer-button[data-mode=send]:enabled:not([aria-disabled])").waitFor();
+    await page.getByRole("textbox", { name: "Message", exact: true }).press("Enter");
+    const query = await fake.liveQuery(0);
+    await beginReply(query, "garden", "The checks are underway.");
+    for (let index = 0; index < 6; index++) query.emit({
+      type: "system", subtype: "task_started", task_id: `garden-${index}`, task_type: "local_agent",
+      description: `Check garden bed ${index + 1}`, is_backgrounded: true,
+    });
+    const split = await openBeside(page, "Other plot");
+    const room = split.locator(".conversation").filter({ has: page.getByRole("button", { name: "6 helpers running", exact: true }) });
+    const trayHead = room.getByRole("button", { name: "6 helpers running", exact: true });
+    const tray = room.getByRole("list", { name: "Running helpers and commands" });
+    await trayHead.press("Enter");
+    await tray.getByRole("button", { name: "Check garden bed 6", exact: true }).waitFor();
+    await page.setViewportSize({ width: 1280, height: 510 });
+    const checkFit = async (hasQuestion: boolean) => {
+      const fit = await room.evaluate((node, questionPresent) => {
+        const rect = (selector: string) => node.querySelector(selector)!.getBoundingClientRect();
+        const area = node.closest(".room-content")!.getBoundingClientRect();
+        const tray = rect(".helper-tray");
+        const composer = rect(".conversation-composer");
+        const contained = (box: DOMRect) => box.left >= area.left - 1 && box.right <= area.right + 1 &&
+          box.top >= area.top - 1 && box.bottom <= Math.min(area.bottom, innerHeight) + 1;
+        const question = questionPresent ? rect(".question-deck") : undefined;
+        const list = node.querySelector(".helper-tray-list")!;
+        return { tray: contained(tray), composer: contained(composer),
+          noOverlap: tray.bottom <= composer.top + 1 && (!question || contained(question) && question.bottom <= tray.top + 1),
+          noHorizontalScroll: node.scrollWidth <= node.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1 };
+      }, hasQuestion);
+      expect(fit).toEqual({ tray: true, composer: true, noOverlap: true, noHorizontalScroll: true });
+    };
+
+    await page.evaluate(() => {
+      class Recognition {
+        static available = async () => "available";
+        processLocally = false;
+        onend?: () => void;
+        start() {}
+        stop() { this.onend?.(); }
+        abort() {}
+      }
+      Object.defineProperty(window, "SpeechRecognition", { configurable: true, value: Recognition });
+    });
+    await room.getByRole("button", { name: "Dictate", exact: true }).click();
+    const stopDictation = room.getByRole("button", { name: "Stop dictation", exact: true });
+    await stopDictation.waitFor();
+    await checkFit(false);
+    await stopDictation.click();
+    await stopDictation.waitFor({ state: "detached" });
+
+    void query.ask([{ question: "Which bed should be checked first?", header: "Garden", multiSelect: false,
+      options: [{ label: "North bed", description: "Start with the north bed" }, { label: "South bed", description: "Start with the south bed" }] }]);
+    await room.getByRole("heading", { name: "Which bed should be checked first?", exact: true }).waitFor();
+    await checkFit(true);
+  });
+}, 60_000);
+
 test("a blocked split and draft store leaves the current view usable", async () => {
   await withSplitBrowser(async (page, _, dir) => {
     const project = join(dir, "blocked");
@@ -813,23 +875,27 @@ test("long helper names stay on one line and belong to their own chat after relo
     const announcement = page.getByRole("status").filter({ hasText: "8 helpers running" });
     await announcement.waitFor({ timeout: 2_000 });
     expect(await announcement.innerText()).toBe("8 helpers running");
-    const activity = page.locator(".helper-activity");
+    const activity = page.locator(".helper-tray");
     await page.setViewportSize({ width: 390, height: 780 });
     const fits = await activity.evaluate((row) => {
       const names = row.querySelector(".helper-names")!;
       return row.getBoundingClientRect().right <= innerWidth &&
         getComputedStyle(names).whiteSpace === "nowrap" && names.scrollWidth > names.clientWidth &&
-        names.textContent?.includes("<Check 0>");
+        names.textContent?.startsWith("<Check 7>");
     });
     expect(fits).toBe(true);
     await page.setViewportSize({ width: 1440, height: 900 });
     await createChat(page, dir, "Other conversation");
     await openBeside(page, "Receipt work");
     const split = page.getByRole("group", { name: "Two chats side by side" });
-    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
-    expect(await split.locator('[data-chat-pane="0"]').getByText("8 helpers running", { exact: true }).count()).toBe(0);
+    const trayHead = split.locator('[data-chat-pane="1"]').getByRole("button", { name: "8 helpers running", exact: true });
+    await trayHead.waitFor();
+    expect(await split.locator('[data-chat-pane="0"]').getByRole("button", { name: "8 helpers running", exact: true }).count()).toBe(0);
+    await trayHead.press("Enter");
+    expect(await trayHead.getAttribute("aria-expanded")).toBe("true");
     await page.reload();
     await waitForLive(page);
-    await split.locator('[data-chat-pane="1"]').getByText("8 helpers running", { exact: true }).waitFor();
+    await trayHead.waitFor();
+    expect(await trayHead.getAttribute("aria-expanded")).toBe("false");
   });
 }, 25_000);

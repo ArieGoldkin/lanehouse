@@ -202,14 +202,16 @@ box. When the agent supplies a reset time, the notice shows it in your local tim
 agent decides whether it can run. If a limit and a retry overlap, the limit notice takes precedence for the time shown.
 Neither notice by itself puts a chat in **Needs you**.
 
-In Claude chats, the line above the message box counts and names running helpers and background commands.
-Use **Details** beside that line or open a helper's result in the conversation to see its prompt, steps, duration
-and result where Claude provides them. Command details show the command and any output Claude sent. **Stop** ends
-only the selected running helper or command. After reopening Lanehouse, you can read ended helpers from their
-saved result lines when Claude retained the details.
-Helpers keep the chat in **Working**. Commands are listed beside the chat's current state. When a helper finishes,
-fails or stops, its result appears in the conversation. After a restart, saved helper results are shown where Claude
-recorded them.
+In Claude and Codex chats, the tray attached to the top of the message box counts running helpers and background
+commands. Helpers keep the chat in **Working**. Open the tray to see names and times where available, then choose
+a row for details. On a very low window, clicking the tray opens the Helpers panel directly. The line “and … more,
+started by helpers” counts background commands without individual rows. The tray disappears when everything ends.
+A helper's result appears in the conversation when it ends. Open a result there or choose
+**Helpers and commands** from the chat's **⋯** menu to see available history. Saved results can still open after
+a restart where the provider retained their details.
+The **Helpers** panel puts active work above the finished fold. Select a row to see its details and time where
+available. Use **Show all** to expand a long prompt or command. Output scrolls within its own block and follows
+new lines while you're at the end. **Stop** ends the selected activity when the provider allows it.
 
 **Conversation compacted** marks where the agent shortened the context it sends to the model. Token counts appear
 when the agent supplies them.
