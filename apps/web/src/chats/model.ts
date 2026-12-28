@@ -15,7 +15,7 @@ export const statusLabels: Record<Status["value"], string> = {
 };
 
 type LeadAsk = NonNullable<ChatActivityFrame["leadAsks"]>[number];
-type LaneDisplay = Lane & { askedLead?: true; codexChat?: true; cutOff?: true; reportAt?: { id?: string; time: string } };
+type LaneDisplay = Lane & { askedLead?: true; codexChat?: true; cutOff?: true };
 export type Chat = Session & {
   projectLabel: string;
   branch?: string;
@@ -145,7 +145,6 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
       ...(leadPasses.length > 0 && { leadPasses }),
       ...(lane && { lane: { ...lane, ...(protocol?.profile === "codex-chat" && { codexChat: true as const }),
-        reportAt: { id: session.latestReply?.turnId, time: session.updatedAt },
         ...(askedLead && { askedLead: true as const }), ...(restartCuts.includes(lane.id) && { cutOff: true as const }) } }),
     };
     if (isLead) project.leadChat = chat;

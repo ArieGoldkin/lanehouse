@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import Lamp from "./Lamp.vue";
-import { compareTimes, type Chat } from "./model.ts";
+import type { Lane } from "@lanehouse/contracts";
 
 const props = defineProps<{
-  cut: boolean; reports?: string; lanes?: readonly NonNullable<Chat["lane"]>[];
+  cut: boolean; reports?: readonly string[]; lanes?: readonly Lane[];
   question: boolean; fresh: boolean; disabled: boolean; dismissDisabled: boolean;
   pending: false | "continue" | "dismiss"; error: string;
 }>();
@@ -13,15 +13,12 @@ const emit = defineEmits<{ action: [action: "continue" | "dismiss"] }>();
 const detail = computed(() => {
   if (props.question) return "Answer the question to go on.";
   if (!props.reports) return "Helpers and commands it had running have ended.";
-  // The view gives us only the first turn ID. Skip older results when its lane is in the roster.
-  const lanes = (props.lanes ?? []).filter(({ state, cutOff }) => state === "reported" || cutOff)
-    .sort((a, b) => compareTimes(a.reportAt?.time ?? a.startedAt, b.reportAt?.time ?? b.startedAt));
-  const names = lanes.slice(Math.max(0, lanes.findIndex(({ reportAt }) => reportAt?.id === props.reports)));
-  const [first, second] = names;
+  const [first, second] = [...new Set(props.reports)]
+    .map((id) => props.lanes?.find((lane) => lane.id === id)?.title).filter(Boolean);
   if (!first) return "A lane's report";
-  if (!second) return `A report of ${first.title}`;
-  const more = names.length - 2;
-  return `Reports of ${first.title}${more ? `, ${second.title} and ${more} more` : ` and ${second.title}`}`;
+  const more = props.reports.length - (second ? 2 : 1);
+  const names = second ? `${first}${more ? ", " : " and "}${second}` : first;
+  return `${second ? "Reports" : "A report"} of ${names}${more ? ` and ${more} more` : ""}`;
 });
 </script>
 

@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { basename, extname, isAbsolute } from "node:path";
 import * as v from "valibot";
 import {
-  canRemoveWorktree, cleanChatTitle, CommandSchema, LANE_DRAFT_LIMIT, type ChatActivityFrame, type ChatPermissionMode, type Command, type Receipt, type Worktree,
+  canRemoveWorktree, CHAT_RESTART_REPORT_LIMIT, cleanChatTitle, CommandSchema, LANE_DRAFT_LIMIT, type ChatActivityFrame, type ChatPermissionMode, type Command, type Receipt, type Worktree,
 } from "../../../../packages/contracts/src/index.ts";
 import { CODEX_CHAT_PROFILE, type CommandContext, type CommandService } from "../commands.ts";
 import { reportPromptId } from "./report-prompt.ts";
@@ -1278,7 +1278,7 @@ export class LaneService implements AgentVerbs {
   restartPrompt(batch: RestartBatch, intro: string) {
     let text = intro;
     const first = [];
-    for (const report of batch.slice(0, 8)) {
+    for (const report of batch.slice(0, CHAT_RESTART_REPORT_LIMIT)) {
       const link = this.store.lanes.link(report.laneId);
       if (this.commits.has(report.laneId)) break;
       if (!link) continue;

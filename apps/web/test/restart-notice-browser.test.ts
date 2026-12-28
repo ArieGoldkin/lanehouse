@@ -11,7 +11,7 @@ import { launchHeadlessBrowser } from "./headless-browser.ts";
 const world = new LaneWorld();
 const titles = ["Count plums", "Count pears", "Count apples", "Count peaches"];
 const lanes = new Map<string, { chat: Chat; index: number }>();
-const reportTurns = titles.map(() => crypto.randomUUID());
+const missingLanes = [crypto.randomUUID(), crypto.randomUUID()];
 let web: string;
 let browser: Browser | undefined;
 let lead: Chat;
@@ -51,6 +51,7 @@ const question: ChatQuestionRequest = {
 
 type Scenario = {
   cut?: boolean; reports?: number; olderReport?: boolean; cards?: boolean; question?: boolean; queue?: boolean; width?: number; height?: number;
+  held?: readonly number[]; cutCards?: readonly number[];
   theme?: "light" | "dark";
 };
 
@@ -59,11 +60,9 @@ function rowsFor(row: Entity, { reports, cards, olderReport }: Scenario): Entity
   if (!lane || row.entity !== "session") return [row];
   const { id: sessionId, projectId, worktreeId, title, createdAt } = row.value;
   const { chat, index } = lane;
-  const report = index < (reports ?? 0) + Number(!!olderReport);
+  const report = !cards && index < (reports ?? 0) + Number(!!olderReport);
   const at = new Date(Date.parse(createdAt) + index * 1000).toISOString();
-  const latestReply = { agentId: chat.agentId, turnId: reportTurns[index]!, seen: false };
-  const session = report ? { ...row, value: { ...row.value, updatedAt: at, latestReply } } : row;
-  return [session, { entity: "lane", value: {
+  return [row, { entity: "lane", value: {
     id: chat.agentId, sessionId, projectId, worktreeId, title, parentAgentId: lead.agentId,
     role: "build", provider: "claude", state: report ? "reported" : cards ? "stopped" : "working",
     ...(report && { report: { kind: "DONE", word: "DONE", line: "STATUS: DONE counted" } }),
@@ -72,10 +71,13 @@ function rowsFor(row: Entity, { reports, cards, olderReport }: Scenario): Entity
 }
 
 function chatView(frame: ChatView, scenario: Scenario): ChatView {
-  const { cut, reports, queue } = scenario;
+  const { cut, reports, queue, held } = scenario;
+  const ids = [...lanes.values()].map(({ chat }) => chat.agentId);
+  const reportLanes = (held ?? (reports ? titles.slice(0, reports).map((_, index) => index) : [-1]))
+    .map((index) => (index < 0 ? missingLanes[-index - 1] : ids[index])!);
   return { ...frame,
     restart: { ...(cut && { cut: frame.agentId }),
-      ...(reports !== undefined && { reports: reports ? reportTurns[Number(!!scenario.olderReport)] : frame.sessionId }) },
+      ...(reports !== undefined && { reports: frame.sessionId, reportLanes }) },
     ...(scenario.question && { requests: [question], activeRequestId: question.id }),
     ...(queue && { queue: { paused: true, items: ["One", "Two", "Three"].map((preview) => ({ id: crypto.randomUUID(), preview })) } }),
   };
@@ -104,8 +106,9 @@ async function open(scenario: Scenario) {
       if (frame?.type === "state.snapshot.part") {
         return socket.send(JSON.stringify({ ...frame, rows: frame.rows.flatMap((row) => rowsFor(row, scenario)) }));
       }
-      if (frame?.type === "chat.activity" && scenario.cards) {
-        return socket.send(JSON.stringify({ ...frame, restartCuts: [lanes.values().next().value!.chat.agentId] }));
+      if (frame?.type === "chat.activity" && (scenario.cards || scenario.cutCards)) {
+        const ids = [...lanes.values()].map(({ chat }) => chat.agentId);
+        return socket.send(JSON.stringify({ ...frame, restartCuts: (scenario.cutCards ?? [0]).map((index) => ids[index]!) }));
       }
       socket.send(message);
     });
@@ -129,8 +132,10 @@ const states = [
   { name: "cut", cut: true, heading: "Cut off by a restart", line: "Helpers and commands it had running have ended." },
   { name: "unnamed", reports: 0, heading: "Waiting since a restart", line: "A lane's report" },
   { name: "one-report", reports: 1, heading: "Waiting since a restart", line: "A report of Count plums" },
-  { name: "newer-report", reports: 1, olderReport: true, heading: "Waiting since a restart", line: "A report of Count pears" },
-  { name: "two-reports", reports: 2, heading: "Waiting since a restart", line: "Reports of Count plums and Count pears" },
+  { name: "newer-report", reports: 1, olderReport: true, held: [1], heading: "Waiting since a restart", line: "A report of Count pears" },
+  { name: "heard-cut-lane", reports: 1, cards: true, cutCards: [0, 1], held: [0], heading: "Waiting since a restart", line: "A report of Count plums" },
+  { name: "two-reports", reports: 2, held: [1, 0], heading: "Waiting since a restart", line: "Reports of Count pears and Count plums" },
+  { name: "missing-lanes", reports: 1, held: [-1, 0, -2], heading: "Waiting since a restart", line: "A report of Count plums and 2 more" },
   { name: "combined", cut: true, reports: 4, heading: "Cut off by a restart", line: "Reports of Count plums, Count pears and 2 more" },
   { name: "question", cut: true, question: true, heading: "Cut off by a restart", line: "Answer the question to go on." },
 ];

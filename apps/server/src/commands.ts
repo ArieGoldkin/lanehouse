@@ -4,7 +4,7 @@ import { realpath, stat } from "node:fs/promises";
 import { relative } from "node:path";
 import { safeParse } from "valibot";
 import {
-  CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
+  CHAT_RESTART_REPORT_LIMIT, CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
   type Agent, type ChatActivityFrame, type ChatProfile, type ChatSettings, type ChatView, type Command, type ErrorCode,
   type Grid, type MergeRequest, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
   type Session, type Status, type Terminal, type Worktree, type WorktreeChanges,
@@ -325,8 +325,8 @@ export class CommandService {
   chatView(target: { sessionId: string; agentId: string; watchId: string }): ChatView | undefined {
     const view = this.chats(target.agentId)?.view(target);
     const cut = this.store.conversations.restartCut(target.agentId);
-    const reports = this.laneCards?.restartBatches().get(target.agentId)?.[0]?.id;
-    return view && (cut || reports) ? { ...view, restart: { cut, reports } } : view;
+    const batch = this.laneCards?.restartBatches().get(target.agentId)?.slice(0, CHAT_RESTART_REPORT_LIMIT);
+    return view && (cut || batch?.length) ? { ...view, restart: { cut, reports: batch?.[0]?.id, reportLanes: batch?.map(({ laneId }) => laneId) } } : view;
   }
 
   chatLaneApprovals(target: { sessionId: string; agentId: string }) {

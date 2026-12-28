@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import { chatPromptCommandId, PROTOCOL_VERSION, type Command } from "../../../packages/contracts/src/index.ts";
+import { chatPromptCommandId, PROTOCOL_VERSION, type Command, type ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { AGENT_PROTOCOL_HEADER } from "../src/lanes/api.ts";
 import { CommandService } from "../src/commands.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
@@ -2207,14 +2207,15 @@ test("Continue selects eight oldest reports, keeps its text bounded and leaves t
   const cuts: string[] = [];
   for (let index = 0; index < 9; index++) {
     world.clock.advance(10);
-    const { lane, id } = await startLane(lead, `STATUS: DONE Report ${index}\nResult: /${"r".repeat(1400)}`);
+    const { lane } = await startLane(lead, `STATUS: DONE Report ${index}\nResult: /${"r".repeat(1400)}`);
     await settled(lane);
     save(lane);
-    cuts.push(id);
+    cuts.push(lane.agentId);
   }
   save(lead);
   await world.launch.stop();
   await world.start();
+  expect((await view(lead)).restart).toMatchObject({ reportLanes: cuts.slice(0, 8) });
   const before = world.fake.queries.length;
   await continueChat(lead);
   const query = await world.fake.liveQuery(before);
@@ -2223,16 +2224,39 @@ test("Continue selects eight oldest reports, keeps its text bounded and leaves t
   const first = (await query.nextPrompt())!;
   const text = String(first.message.content);
   expect(text.length).toBeLessThanOrEqual(16_000);
-  expect([...text.matchAll(/about lane ([0-9a-f]{8})/gu)].map((match) => match[1])).toEqual(cuts.slice(0, 8));
+  expect([...text.matchAll(/about lane ([0-9a-f]{8})/gu)].map((match) => match[1])).toEqual(cuts.slice(0, 8).map((id) => id.slice(0, 8)));
   query.echo(first);
   query.result();
   await completed(lead);
   expect((await view(lead)).restart?.reports).toBeTruthy();
   await continueChat(lead);
   const last = (await query.nextPrompt())!;
-  expect(String(last.message.content)).toContain(`about lane ${cuts[8]}`);
+  expect(String(last.message.content)).toContain(`about lane ${cuts[8]!.slice(0, 8)}`);
   expect(String(last.message.content).match(/about lane /gu)).toHaveLength(1);
 }, 12_000);
+
+test("the watched restart notice updates when a later held lane leaves the batch", async () => {
+  const lead = await leadChat();
+  await working(lead);
+  const first = await startLane(lead, "STATUS: DONE First");
+  await settled(first.lane);
+  world.clock.advance(1000);
+  const second = await startLane(lead, "STATUS: DONE Second");
+  await settled(second.lane);
+  for (const chat of [lead, first.lane, second.lane]) save(chat);
+  await world.launch.stop();
+  await world.start();
+  await world.wire(async (peer) => {
+    const before = await world.view(peer, lead);
+    expect(before.restart).toMatchObject({ reportLanes: [first.lane.agentId, second.lane.agentId] });
+    await world.closeChat(second.lane);
+    const after = await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.view" }> => !(frame instanceof Uint8Array)
+      && frame.type === "chat.view" && frame.watchId === before.watchId && frame.state === "ready"
+      && frame.restart?.reportLanes?.length === 1);
+    expect(after.revision).toBe(before.revision);
+    expect(after.restart).toMatchObject({ reports: before.restart?.reports, reportLanes: [first.lane.agentId] });
+  });
+});
 
 test("bad restart references are ignored without losing the current report at startup", async () => {
   const { lead, lane } = await restartWaitingLead();

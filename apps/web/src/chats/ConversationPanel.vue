@@ -1429,7 +1429,7 @@ const commandStatus = computed(() => {
         Passed by the lead. {{ pass?.reason }} Suggested answer: {{ pass?.suggestion }}
       </p>
     </template>
-    <RestartNotice v-if="view?.restart" class="conversation-question" :cut="!!view.restart.cut" :reports="view.restart.reports" :lanes="lanes"
+    <RestartNotice v-if="view?.restart" class="conversation-question" :cut="!!view.restart.cut" :reports="view.restart.reports ? view.restart.reportLanes ?? [] : undefined" :lanes="projectLanes"
       :question="!!pendingQuestion" :fresh="!!view.freshIntentId" :disabled="!live || readOnly || view.state === 'loading' || running"
       :dismiss-disabled="!live || readOnly" :pending="restartPending" :error="restartError" @action="restartChat" />
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"

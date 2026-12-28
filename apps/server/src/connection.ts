@@ -409,7 +409,7 @@ class Peer {
     const view = this.commands.chatView(this.chat);
     if (!view) return;
     if (view.revision === this.lastChat?.revision && view.generation === this.lastChat.generation &&
-        view.restart?.cut === this.lastChat.restart?.cut && view.restart?.reports === this.lastChat.restart?.reports) return;
+        JSON.stringify(view.restart) === JSON.stringify(this.lastChat.restart)) return;
     if (this.send(view)) {
       this.lastChat = { revision: view.revision, generation: view.generation, restart: view.restart };
       this.rememberStepOutputs(view);
