@@ -1135,6 +1135,12 @@ async function checkoutGit(reads: ConfigReads, projectRoot: string, checkout: st
 export const gitForPush = (projectRoot: string, checkout: string, source: NodeJS.ProcessEnv, signal?: AbortSignal) =>
   gitForCheckout(worktreeRepo(projectRoot, checkout), projectRoot, checkout, source, signal);
 
+export function gitForProject(projectRoot: string, source: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const checkout = real(projectRoot);
+  const repo = repoOf(checkout);
+  return repo?.top === checkout ? gitForCheckout(repo, checkout, checkout, source, signal) : undefined;
+}
+
 export function gitForRequest(projectRoot: string, folder: string, source: NodeJS.ProcessEnv, signal: AbortSignal) {
   if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return;
   const repo = repoOf(real(folder));
@@ -1165,15 +1171,15 @@ function gitForCheckout(repo: Repo, projectRoot: string, checkout: string, sourc
     local: (argv: string[], keepPrefix = false) => spawnGit(checkout, [...args, "--git-dir", repo.gitDir, "--work-tree", checkout, ...argv],
       localEnv, GIT_MS, signal, undefined, "SIGKILL", 256 * 1024, keepPrefix ? { detached: false, keepPrefix } : undefined),
     configs: () => checkWorktreeConfigs(repo, localEnv, undefined, { stop: signal }),
-    remote: (directory: string, argv: string[], timeout: number, allowNetwork = true) => {
+    remote: (directory: string, argv: string[], timeout: number, allowNetwork = true, input?: string) => {
       check();
       return spawnGit(directory, [...args, "--git-dir", directory, ...argv], {
         ...env, GIT_ALLOW_PROTOCOL: allowNetwork ? "ssh:https" : "",
-        ...(allowNetwork && { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }),
+        ...((allowNetwork || input !== undefined) && { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }),
         GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(repo.common, "objects")),
         ...(allowNetwork && source.SSH_AUTH_SOCK && { SSH_AUTH_SOCK: source.SSH_AUTH_SOCK }),
         ...(allowNetwork && source.GH_CONFIG_DIR !== undefined && { GH_CONFIG_DIR: source.GH_CONFIG_DIR }),
-      }, timeout, signal, undefined, "SIGKILL", 2 * 1024 * 1024, { detached: allowNetwork, keepPrefix: true });
+      }, timeout, signal, input, "SIGKILL", 2 * 1024 * 1024, { detached: allowNetwork || input !== undefined, keepPrefix: true });
     },
   };
 }

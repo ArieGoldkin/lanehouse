@@ -1093,7 +1093,8 @@ async function planAfterMode(mode: Exclude<ChatPermissionMode, "plan">, selfEnte
   const target = { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
   const ready = await watch(peer, target);
   const chat = { peer, welcome, target, ready };
-  if (mode === "auto") await view(peer, (frame) => !!frame.availableModels?.some(({ supportsAutoMode }) => supportsAutoMode));
+  const hasAutoModel = (frame: View) => !!frame.availableModels?.some(({ supportsAutoMode }) => supportsAutoMode);
+  if (mode === "auto" && !hasAutoModel(ready)) await view(peer, hasAutoModel);
   expect(await pickMode(chat, mode)).toMatchObject({ status: "applied" });
   if (!selfEntered) expect(await pickMode(chat, "plan")).toMatchObject({ status: "applied" });
   if (model) expect(await peer.command({ ...command("chat.configure", { ...target, generation: ready.generation, model }),
