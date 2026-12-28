@@ -414,6 +414,59 @@ test("mixed failed and running checks poll at 30 seconds, manual checks wait for
   } finally { stop(); }
 });
 
+test("a completed merge refreshes its own lane and the repository's other open requests immediately", async () => {
+  const lanes = ["merged", "sibling", "closed", "empty", "elsewhere"].map((id) => ({ id,
+    resolve: async () => ({ ...target(id), web: id === "elsewhere" ? web + "-other" : web }),
+  }));
+  let hasMerged = false;
+  const reads = mock(async (_project, branches: string[]) => new Map(branches.map((branch) => [branch, {
+    request: branch === "empty" ? undefined : { ...request, state: branch === "closed" ? "Closed" as const :
+      branch === "merged" && hasMerged ? "Merged" as const : request.state },
+  }])));
+  const states = new RequestStates(".", {}, () => lanes, () => 0, reads);
+  const shown = new Map<string, RequestState>();
+  const stop = states.attach((id, result) => shown.set(id, result));
+  try {
+    await wait(() => shown.size === 5);
+    reads.mockClear();
+    hasMerged = true;
+    states.refresh("merged", false, web);
+    await wait(() => reads.mock.calls.length === 1);
+    expect(reads.mock.calls.map(([, branches]) => branches)).toEqual([["merged", "sibling"]]);
+    await wait(() => {
+      const result = shown.get("merged");
+      return result?.state === "read" && result.request?.state === "Merged";
+    });
+  } finally { stop(); }
+});
+
+test("an open request without a known merge state polls at the running-check pace until it becomes known", async () => {
+  let now = 0;
+  let merge: "Merge state not known yet" | "Can merge" = "Merge state not known yet";
+  let updates = 0;
+  const reads = mock(async () => new Map([["lane", { request: { ...request, merge } }]]));
+  const states = new RequestStates(".", {}, () => [{ id: "lane", resolve: async () => target("lane") }], () => now, reads);
+  const stop = states.attach(() => { updates++; });
+  try {
+    await wait(() => updates === 1);
+    now = 29_999;
+    states.tick();
+    expect(reads).toHaveBeenCalledTimes(1);
+    now++;
+    merge = "Can merge";
+    states.tick();
+    await Bun.sleep(15);
+    expect(reads).toHaveBeenCalledTimes(2);
+    await wait(() => updates === 2);
+    now += 30_000;
+    states.tick();
+    expect(reads).toHaveBeenCalledTimes(2);
+    now += 90_000;
+    states.tick();
+    await wait(() => updates === 3);
+  } finally { stop(); }
+});
+
 test("check commit, independent of the request head, determines whether current and retained checks are old", async () => {
   let commit = sha;
   let shown: RequestState | undefined;

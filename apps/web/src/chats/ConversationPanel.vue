@@ -580,7 +580,7 @@ const activityPhase = computed<TurnActivityPhase | undefined>(() => {
 const activityShowsAnswerSend = computed(() => activityPhase.value === "sending" && answerFeedback.value === "sending");
 // A report can arrive in the thread while the user is operating the lane controls beside it.
 const readingDetails = () => conversation.value?.parentElement?.contains(document.activeElement?.closest(".chat-details") ?? null) ?? false;
-const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, reveal } =
+const { thread, entries, before, exhausted, loadingOlder, gap, following, newReplies, scroll, jump, loadOlder, fresh, entered, glideEnded, wheel, moveRows, travelFrom, changeInPlace, reveal } =
   useConversationHistory(view, () => props.runtime, pendingPrompt, () => (props.lanes ?? []).map((lane) => laneRowId(lane)), readingDetails);
 watch(entries, (rows) => {
   const last = rows.findLastIndex(({ role, report }) => role === "user" && !report);
@@ -1175,7 +1175,7 @@ function idleRoomFocus() {
   const panel = conversation.value;
   if (!panel || props.paneFocused === false || props.draft.composing || trigger.value) return false;
   const { activeElement, body } = panel.ownerDocument;
-  return activeElement === body || activeElement === panel || activeElement === props.roomHeading;
+  return activeElement === body || activeElement === panel || activeElement === props.roomHeading || activeElement === thread.value;
 }
 function focusApproval(requested = false) {
   if (!approvalCard.value) return false;
@@ -1306,7 +1306,7 @@ const commandStatus = computed(() => {
       {{ view.message }}
     </p>
     <div class="conversation-thread" ref="thread" @scroll.passive="scroll" @scrollend="glideEnded"
-      @wheel.passive="glideEnded" @touchstart.passive="glideEnded" @pointerdown="glideEnded" @keydown="glideEnded">
+      tabindex="0" :data-following="following ? '' : undefined" @wheel.passive="wheel">
       <div v-if="!view || view.state === 'loading'" class="conversation-empty" role="status">Loading conversation…</div>
       <div v-else-if="view.state === 'ready' && !shownRows.length && !view.truncated && !$slots.cards" class="conversation-empty">Write a message to start the conversation.</div>
       <div v-if="gap || (view?.truncated && !before && !exhausted)" class="conversation-banner" role="status">
@@ -1545,6 +1545,7 @@ const commandStatus = computed(() => {
   padding: var(--chats-space-12) var(--thread-gutter) var(--chats-space-24);
   mask-image: linear-gradient(to bottom, transparent, var(--text) var(--chats-space-12));
 }
+.conversation-thread[data-following] { overflow-anchor: none; }
 .conversation-messages {
   display: flex;
   flex-direction: column;

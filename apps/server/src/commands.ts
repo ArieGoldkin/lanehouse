@@ -5,7 +5,7 @@ import { safeParse } from "valibot";
 import {
   CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
   type Agent, type ChatActivityFrame, type ChatProfile, type ChatSettings, type ChatView, type Command, type ErrorCode,
-  type Grid, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
+  type Grid, type MergeRequest, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
   type Session, type Status, type Terminal, type Worktree, type WorktreeChanges,
 } from "../../../packages/contracts/src/index.ts";
 import { HolderFault, matchingDescriptor, validateHolderInventory, type HolderInventory, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
@@ -24,6 +24,7 @@ import type { LaneService } from "./lanes/service.ts";
 import { laneState } from "./lanes/report.ts";
 import { countPushCommits, pushDestinationKey, readPushPreview, requestTarget, runPush, type PushPreview, type PushResult } from "./push.ts";
 import { RequestStates } from "./request-state.ts";
+import { RequestMerges } from "./merge.ts";
 import { chatClock, type ChatClock, type ClaudePort } from "./agents/claude/port.ts";
 
 const DAY_MS = 86_400_000;
@@ -131,6 +132,8 @@ export class CommandService {
   private readonly pushes = new Map<string, PushRun>();
   private readonly pushed = new Map<string, { commit: string; target: string; session: string; outcome: PushOutcome }>();
   readonly requests: RequestStates;
+  readonly merges = new RequestMerges();
+  private readonly mergeStop = new AbortController();
   // Chats whose worktree folder a Remove worktree run is deleting right now.
   private readonly removingSessions = new Set<string>();
   // Worktree folders being removed or rolled back; no chat opens on or under them meanwhile.
@@ -167,6 +170,8 @@ export class CommandService {
 
   async close() {
     this.closed = true;
+    this.mergeStop.abort();
+    this.merges.expire(() => false);
     this.unholder();
     this.unobserve?.();
     await Promise.all(this.legacyRecoveries.values());
@@ -777,6 +782,24 @@ export class CommandService {
     const stop = AbortSignal.any([signal, this.gitAbort.signal]);
     return review ? readReview(worktree, workspace.projectRoot, review.view, review.file, stop) :
       readChanges(worktree, workspace.projectRoot, { signal: stop, shared: this.store.worktreeSessions(worktree.id).length > 1 });
+  }
+
+  worktreeMerge(frame: MergeRequest, session: string, gone: AbortSignal, authorized: () => boolean) {
+    const { laneId, worktreeId, projectId } = frame;
+    const lane = () => {
+      if (this.closed || gone.aborted || !authorized()) return;
+      const worktree = this.store.get("worktree", worktreeId);
+      const workspace = this.workspaceFor(projectId, worktreeId);
+      const facts = this.store.lanes.facts(laneId);
+      if (!worktree || this.store.get("agent", laneId)?.worktreeId !== worktreeId ||
+          !facts?.turnId || (frame.action !== "check" && (laneState(facts) !== "reported" || facts.report.kind !== "DONE")) ||
+          !workspace || !this.workspaceAllowed(workspace) || this.removingFolder(workspace)) return;
+      return { worktree, root: workspace.projectRoot, turn: facts.turnId };
+    };
+    return this.merges.run(frame, { session, gone, lane, stopping: this.mergeStop.signal, refresh: (web) => this.requests.refresh(laneId, false, web) },
+      this.store.directory, this.options.requestEnvironment ?? this.options.pushEnvironment ?? process.env)
+      .catch(() => frame.action === "preview" ? { state: "refused", detail: "Could not safely verify the request or its Git login." } as const
+        : { state: "unknown" } as const);
   }
 
   async worktreePush(frame: PushRequest, session: string, gone: AbortSignal, waiting: () => void): Promise<PushResponse> {

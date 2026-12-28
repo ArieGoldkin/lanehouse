@@ -10,9 +10,11 @@ import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 // The work panel beside a lane's chat; on a phone it has the chat's place. It is there at once, and git
 // fills it in. File names come from the lane: they are plain text here, already made visible by the server.
 // `named`: in a split, which of the two chats this is about.
-const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?: boolean; pushLabel?: string }>();
-const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string]; push: [chat: Chat, origin: HTMLElement] }>();
+const props = defineProps<{ chat: Chat; changes: Changes; live: boolean; named?: boolean; pushLabel?: string; mergeNumber?: number; merging?: boolean }>();
+const emit = defineEmits<{ close: []; review: [path?: string, index?: number, pathKey?: string]; push: [chat: Chat, origin: HTMLElement];
+  merge: [chat: Chat, origin: HTMLElement] }>();
 const panel = ref<HTMLElement>();
+const headingElement = ref<HTMLElement>();
 const reviewButton = ref<HTMLButtonElement>();
 function focusReview(path?: string, index?: number) {
   const file = path === undefined ? undefined :
@@ -20,7 +22,8 @@ function focusReview(path?: string, index?: number) {
       (index === undefined || button.dataset.index === String(index)));
   (file ?? reviewButton.value)?.focus({ preventScroll: true });
 }
-defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement), focusReview });
+defineExpose({ holdsFocus: () => !!panel.value?.contains(document.activeElement), focusReview,
+  focusHeading: () => headingElement.value?.focus({ preventScroll: true }) });
 
 const read = useChangesOf(() => props.changes, () => [props.chat], () => props.live, true);
 function focusIn(event: FocusEvent) {
@@ -72,7 +75,7 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
 <template>
   <aside ref="panel" class="work-panel" aria-label="Changes" @focusin="focusIn">
     <header>
-      <h2>Changes<span v-if="named"> in {{ chat.title }}</span></h2>
+      <h2 ref="headingElement" tabindex="-1">Changes<span v-if="named"> in {{ chat.title }}</span></h2>
       <button class="icon-button" type="button" aria-label="Close changes" @click="emit('close')">
         <X :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
@@ -101,6 +104,8 @@ const word = (file: ChangedFile) => [file.change !== "changed" && file.change !=
       </template>
       <button v-if="data?.list.length || kept" ref="reviewButton" class="chats-ghost again" type="button" :disabled="!live"
         @click="emit('review')">Review changes{{ kept ? " · " + kept + (kept === 1 ? " comment" : " comments") : "" }}</button>
+      <button v-if="mergeNumber" class="chats-ghost again" type="button" aria-haspopup="dialog" :disabled="merging"
+        @click="emit('merge', chat, $event.currentTarget as HTMLElement)">Merge…</button>
       <button v-if="pushLabel" class="chats-ghost again" type="button" aria-haspopup="dialog"
         @click="emit('push', chat, $event.currentTarget as HTMLElement)">{{ pushLabel }}</button>
       <template v-if="data">

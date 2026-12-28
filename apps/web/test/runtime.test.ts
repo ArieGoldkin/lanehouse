@@ -1470,3 +1470,20 @@ test("a read of a folder's changes sends its id, takes only its own answer, and 
   socket.close();
   expect(await lost).toBeUndefined();
 });
+
+test("a silent merge confirmation settles at the page deadline without replaying", async () => {
+  const rig = harness();
+  await startLive(rig);
+  const socket = rig.sockets.at(-1)!;
+  const ids = { projectId: launch, worktreeId: stream, laneId: snapshotId, number: 42 };
+  const confirmation = rig.runtime.worktreeMerge({ ...ids, action: "confirm", previewId: launch, commit: "a".repeat(40) });
+  for (let i = 0; i < 4; i++) {
+    expect(rig.fireTimer()).toBe(25_000);
+    socket.push({ type: "pong" });
+    await flush();
+  }
+  expect(rig.fireTimer()).toBe(10_000);
+  expect(await confirmation).toEqual({ state: "unknown" });
+  expect(rig.runtime.state.connection).toBe("live");
+  expect(socket.sent.filter((frame) => frame.type === "worktree.merge")).toHaveLength(1);
+});

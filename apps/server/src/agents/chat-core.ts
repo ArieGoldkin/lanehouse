@@ -191,6 +191,7 @@ export type Room<R, Res> = {
   account?: string;
   configuredModel?: string;
   shownModels?: ChatModel[];
+  shownSelectedModel?: ChatModel;
   // The last list a live CLI reported, with the count of workspace refreshes completed when it came. It is newer than
   // the workspace list, so it outlives its CLI and wins, for the view and effortGate alike, until another live report
   // or any completed workspace refresh supersedes it. Nothing brings it back.
@@ -366,14 +367,17 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     room.watchIds.add(target.watchId);
     if (!room.loading || (room.loadFailed && newWatch)) this.startLoad(room, space.cwd);
     const { models, selectedModel, settings, stillRuns, accessReview } = this.viewSettings(room, space.cwd, target.sessionId);
-    if (models !== room.shownModels) {
+    if ((models !== room.shownModels && JSON.stringify(models) !== JSON.stringify(room.shownModels)) ||
+        JSON.stringify(selectedModel) !== JSON.stringify(room.shownSelectedModel)) {
       room.shownModels = models;
+      room.shownSelectedModel = selectedModel;
       room.revision++;
     }
     const pending = publicRequests(room);
     const queue = publicQueue(room);
     const retry = room.turn?.interrupt ? undefined : room.turn?.retry;
     const usageLimit = this.liveUsageLimit(room);
+    if (room.usageLimit && !usageLimit) { this.setUsageLimit(room); room.revision++; }
     const fixed = jsonSize(pending) + (queue ? jsonSize(queue) : 0) + (models ? jsonSize(models) : 0) +
       (selectedModel ? jsonSize(selectedModel) : 0) + jsonSize({ retry, usageLimit }) - 2;
     // Pending questions and approvals come first: drafts that would push the view past its frame wait until those are

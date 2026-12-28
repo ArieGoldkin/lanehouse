@@ -40,6 +40,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   let baselined = false;
   let width = 0;
   let height = 0;
+  let lastTop = 0, lastScrollHeight = 0;
   // A smooth Jump to latest fires scroll events on its way down; they must not stop following.
   let gliding = false;
   let glideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -59,6 +60,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
       if (revealed && !revealed.element.isConnected) stopReveal();
       if (revealed && height && revealed.element.offsetHeight) placeReveal(list, revealed.element);
       else if (!revealed && autoFollow() && height) jump();
+      else writeTop(list, list.scrollTop);
     });
     resizeObserver = observer;
     observer.observe(list, { box: "border-box" });
@@ -118,7 +120,11 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   });
   watch(entries, () => {
     if (autoFollow()) {
-      void nextTick(() => { if (autoFollow()) jump(); });
+      void nextTick(() => {
+        const list = thread.value;
+        // A quiet view should leave a smooth jump in progress.
+        if (list && autoFollow() && !atEnd(list, 3) && (!gliding || list.scrollHeight !== lastScrollHeight)) jump();
+      });
       return;
     }
     const list = thread.value;
@@ -127,7 +133,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     void nextTick(() => {
       const matching = [...list.querySelectorAll<HTMLElement>("[data-entry-id]")]
         .find((entry) => entry.dataset.entryId === anchor.id);
-      if (matching) list.scrollTop += matching.getBoundingClientRect().top - anchor.top;
+      if (matching) writeTop(list, list.scrollTop + matching.getBoundingClientRect().top - anchor.top);
     });
   });
 
@@ -188,7 +194,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     stopReveal();
     following.value = true;
     clearNewReplies();
-    if (reducedMotion()) return false;
+    if (reducedMotion()) { jump(); return false; }
     origins.set(id, { left, top });
     return true;
   }
@@ -202,8 +208,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     if (list) list.style.overflowAnchor = "none";
     change();
     if (list) void nextTick(() => {
-      list.scrollTop += element.getBoundingClientRect().top - top;
-      scroll();
+      writeTop(list, list.scrollTop + element.getBoundingClientRect().top - top, true);
       requestAnimationFrame(() => { list.style.overflowAnchor = ""; });
     });
   }
@@ -215,28 +220,53 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     return origin;
   }
 
-  function scroll() {
+  function scroll(event?: Event) {
     const list = thread.value;
     if (!list) return;
     // Scroll anchoring can fire a scroll event before the observer handles a resize.
-    if (list.clientWidth !== width || list.clientHeight !== height) return;
+    const { scrollTop, scrollHeight, clientWidth, clientHeight } = list;
+    const up = scrollTop < Math.min(lastTop, scrollHeight - clientHeight);
+    // While following, the browser's anchoring is off. A native downward scroll can arrive after a row opens.
+    const moved = scrollTop !== lastTop && (following.value && (up || event?.isTrusted && scrollTop > lastTop) ||
+      scrollHeight === lastScrollHeight && clientWidth === width && clientHeight === height);
+    writeTop(list, scrollTop);
+    if (!moved) return;
     if (revealed) {
       if (revealed.cardHeight !== revealed.element.getBoundingClientRect().height ||
           revealed.threadHeight !== list.getBoundingClientRect().height) return;
       if (list.scrollTop !== revealed.top) stopReveal();
     }
     if (holdPosition() && !following.value) return;
-    const near = list.scrollHeight - list.scrollTop - list.clientHeight < NEAR_END;
-    if (gliding && !near) {
+    if (up) return leaveFollow();
+    if (gliding && !atEnd(list)) {
       armGlide();
       return;
     }
+    if (!atEnd(list, NEAR_END)) return leaveFollow(list);
     stopGlide();
-    following.value = near;
-    if (following.value) clearNewReplies();
-    // The reader is on the way to another row, which must be where it looks.
-    else endMoves();
+    following.value = true;
+    clearNewReplies();
   }
+
+  function atEnd(list: HTMLElement, tolerance = 1) {
+    return list.scrollHeight - list.scrollTop - list.clientHeight <= tolerance;
+  }
+
+  function writeTop(list: HTMLElement, top: number, reading = false) {
+    if (top !== list.scrollTop) list.scrollTop = top;
+    if (reading && list.scrollHeight > lastScrollHeight && list.scrollHeight - list.scrollTop - list.clientHeight >= NEAR_END) leaveFollow(list);
+    lastTop = list.scrollTop;
+    lastScrollHeight = list.scrollHeight;
+  }
+
+  function leaveFollow(list = thread.value) {
+    if (gliding && list) list.scrollTo({ top: list.scrollTop, behavior: "instant" });
+    stopGlide();
+    following.value = false;
+    endMoves();
+  }
+
+  function wheel(event: WheelEvent) { if (gliding && !event.ctrlKey && event.deltaY < 0) leaveFollow(); }
 
   function reveal(element: HTMLElement) {
     const list = thread.value;
@@ -256,7 +286,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     const block = cardHeight > list.clientHeight ? "start" : "nearest";
     element.scrollIntoView?.({ block, inline: "nearest", behavior: "instant" });
     revealed = { element, top: list.scrollTop, cardHeight, threadHeight };
-    scroll();
+    writeTop(list, list.scrollTop);
   }
 
   function stopReveal() {
@@ -267,8 +297,9 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   // The glide ends at the end, when the browser says the scroll ended, or when the person scrolls themselves.
   function glideEnded() {
     if (!gliding) return;
+    const list = thread.value;
     stopGlide();
-    scroll();
+    if (list && !atEnd(list)) leaveFollow(list);
   }
 
   function armGlide() {
@@ -287,11 +318,12 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
     stopGlide();
     stopReveal();
     // At the end already, a smooth scroll sends no event that could end the glide.
-    if (list && smooth === true && !reducedMotion() && list.scrollHeight - list.scrollTop - list.clientHeight > 1) {
+    if (list && smooth === true && !reducedMotion() && !atEnd(list)) {
       gliding = true;
       armGlide();
+      writeTop(list, list.scrollTop);
       list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
-    } else if (list) list.scrollTop = list.scrollHeight;
+    } else if (list) writeTop(list, Math.max(0, list.scrollHeight - list.clientHeight));
     following.value = true;
     clearNewReplies();
   }
@@ -342,7 +374,7 @@ export function useConversationHistory(view: Readonly<Ref<ChatView | undefined>>
   }
 
   return { thread, following, newReplies, entries, before, exhausted, loadingOlder, gap, scroll, jump, loadOlder, reveal,
-    fresh, entered, glideEnded, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
+    fresh, entered, glideEnded, wheel, moveRows, travelFrom, changeInPlace, settledCount: () => settled.size };
 }
 
 type Point = { left: number; top: number };
