@@ -436,6 +436,10 @@ export class CommandService {
     this.conversations?.laneOpened(...args);
   }
 
+  codexLaneSignedOut(target: { agentId: string; sessionId: string }) {
+    return this.codexChats?.laneSignedOut(target);
+  }
+
   // A project lead is a Claude chat, so only Claude's rooms keep drafted lanes.
   laneDrafts(agentId: string) {
     return this.conversations?.laneDrafts(agentId) ?? [];

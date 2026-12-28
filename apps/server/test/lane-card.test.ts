@@ -180,7 +180,8 @@ test("the launch client inherits Full access from a Full access lead, but an old
   expect((await lanehouse(lead, "lane", "draft", "--role", "build", "--agent", "codex", "--here", "--message", "On draft")).code).toBe(EXIT.ok);
   const [draft] = await drafts(lead);
   expect(draft?.mode).toBe("bypass");
-  const { result } = await run("lane.start", { leadSessionId: lead.sessionId, role: "build", agent: "codex", worktree: "here", task: "Native" });
+  // The fake app server holds a "hang" turn open, so a lane report cannot wake the lead during the draft check.
+  const { result } = await run("lane.start", { leadSessionId: lead.sessionId, role: "build", agent: "codex", worktree: "here", task: "Native hang" });
   expect(result?.sessionId).toBeDefined();
   await world.wire(async (_peer, _launchId, rows) => {
     expect(rows.find((row) => row.entity === "session" && row.value.id === result!.sessionId)).toMatchObject({

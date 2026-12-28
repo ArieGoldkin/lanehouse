@@ -46,11 +46,14 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
 let running: string | undefined;
+let accountAtThreadStart: (() => void) | undefined;
+let accountNotices = 0;
+let deferredAuthFailure: string | undefined;
 // A prompt with "stuck": this process answers no interrupt and stays when its stdin closes, so only a kill ends it.
 let stuck = false;
 // The request Codex answered itself; a late reply to it is ignored, as Codex does.
@@ -151,11 +154,49 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     if (process.env.FAKE_INIT_FAIL && existsSync(process.env.FAKE_INIT_FAIL)) {
       return send({ id, error: { code: -32000, message: "initialize failed" } });
     }
-    initialized = true;
-    record("launch", process.argv.slice(2));
-    return send({ id, result: {} });
+    const ready = () => {
+      initialized = true;
+      record("launch", process.argv.slice(2));
+      send({ id, result: {} });
+    };
+    if (process.env.FAKE_INIT_DELAY && existsSync(process.env.FAKE_INIT_DELAY)) {
+      setTimeout(ready, 300);
+      return;
+    }
+    return ready();
   }
   if (!initialized) return send({ id, error: { code: -32600, message: "Not initialized" } });
+  if (method === "account/read") {
+    record("account", params);
+    const path = `${statePath}.account`;
+    const reply = statePath && existsSync(path) ? JSON.parse(readFileSync(path, "utf8"))
+      : { result: { account: { type: "apiKey" }, requiresOpenaiAuth: true } };
+    if (reply.failTurn && running) {
+      authFailure(running, !reply.deferFinish);
+      if (reply.deferFinish) deferredAuthFailure = running;
+      running = undefined;
+    }
+    if (reply.finishFailure && deferredAuthFailure) {
+      finishAuthFailure(deferredAuthFailure);
+      deferredAuthFailure = undefined;
+    }
+    const finishing = reply.finishTurn && running;
+    if (finishing) complete(finishing, "Finished", load());
+    if (reply.streamTurn && running) send({ method: "item/agentMessage/delta", params: {
+      threadId, turnId: running, itemId: `msg-${running}`, delta: "Still replying",
+    } });
+    if (reply.silent) return;
+    delete reply.failTurn;
+    delete reply.deferFinish;
+    delete reply.finishFailure;
+    delete reply.finishTurn;
+    const { delay = finishing ? reply.finishDelay : undefined, finishDelay: _finishDelay,
+      streamTurn: _streamTurn, atThreadStart, notify, ...response } = reply;
+    if (atThreadStart) { accountAtThreadStart = () => send({ id, ...response }); return; }
+    if (notify && accountNotices++ < 4) send({ method: "account/updated", params: { authMode: "apiKey" } });
+    if (delay) return void setTimeout(() => send({ id, ...response }), delay);
+    return send({ id, ...response });
+  }
   if (method === "model/list") {
     // A test's own list, when it wrote one.
     if (process.env.FAKE_MODELS && existsSync(process.env.FAKE_MODELS)) {
@@ -173,7 +214,11 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     ? JSON.parse(readFileSync(process.env.FAKE_CONFIG, "utf8")) as { model?: string; model_reasoning_effort?: string } : {};
   if (method === "config/read") return send({ id, result: { config, origins: {} } });
   const settings = { model: saved.model ?? config.model ?? "sol", reasoningEffort: saved.effort ?? config.model_reasoning_effort ?? "medium" };
-  if (method === "thread/start") return send({ id, result: { thread: { id: threadId }, ...settings } });
+  if (method === "thread/start") {
+    accountAtThreadStart?.();
+    accountAtThreadStart = undefined;
+    return send({ id, result: { thread: { id: threadId }, ...settings } });
+  }
   if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
   if (method === "thread/items/list") {
     if (params.threadId === fixtureChild) {
@@ -296,6 +341,24 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     save(saved);
     return;
   }
+  if (text === "login expired" || text === "login unauthorized") {
+    authFailure(turnId, true, text === "login unauthorized" ? { ...authError, codexErrorInfo: "unauthorized" } : authError);
+    save(saved);
+    return;
+  }
+  if (text === "login expired at completion" || text === "account changed" || text === "refused model") {
+    if (text === "login expired at completion") finishAuthFailure(turnId);
+    else if (text === "account changed") {
+      running = turnId;
+      setTimeout(() => send({ method: "account/updated", params: { authMode: "chatgpt" } }), 500);
+    } else {
+      const error = { message: "This model is unavailable", codexErrorInfo: "badRequest" };
+      send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    }
+    save(saved);
+    return;
+  }
   if (text === "hang reasoning") {
     send({ method: "error", params: { threadId, turnId, willRetry: true, error: { message: "Retry", codexErrorInfo: "serverOverloaded" } } });
     send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id: "reason", summary: [], content: [] } } });
@@ -368,6 +431,23 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   // "blocked": a turn that ends needing its lead (no commit).
   complete(turnId, `Reply to ${text}\nSTATUS: ${text.includes("blocked") ? "BLOCKED stuck" : "DONE ok"}`, saved);
+}
+
+const authError = {
+  message: "unexpected status 401 Unauthorized: Incorrect API key provided: [key], url: [address], request id: [request], code: invalid_api_key",
+  codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
+};
+
+function authFailure(turnId: string, finish = true, error: { message: string; codexErrorInfo: unknown } = authError) {
+  const threadId = "thread-1";
+  send({ method: "error", params: { threadId, turnId, willRetry: true,
+    error: { message: authError.message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } } } });
+  send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
+  if (finish) finishAuthFailure(turnId, error);
+}
+
+function finishAuthFailure(turnId: string, error: { message: string; codexErrorInfo: unknown } = authError) {
+  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error } } });
 }
 
 function complete(turnId: string, words: string, saved: Saved) {
