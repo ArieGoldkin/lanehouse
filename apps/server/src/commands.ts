@@ -159,7 +159,8 @@ export class CommandService {
     const codex = options.codexChat;
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
-      { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
+      { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
+      () => this.laneCards?.settle());
     this.unholder = holder.subscribe(() => this.resumeStops());
     this.resumeStops();
     this.unobserve = options.agent?.observe?.((id, generation, status) => {
@@ -373,7 +374,7 @@ export class CommandService {
   }
 
   chatHelpers(...args: Parameters<ClaudeChats["helperDetails"]>) {
-    return this.claudeChats(args[0].agentId)?.helperDetails(...args);
+    return this.chats(args[0].agentId)?.helperDetails(...args);
   }
 
   chatPeek(target: { sessionId: string; agentId: string }) {
@@ -381,11 +382,11 @@ export class CommandService {
   }
 
   chatTasks(agentId: string) {
-    return this.conversations?.liveTasks(agentId);
+    return this.chats(agentId)?.liveTasks(agentId);
   }
 
   chatActivity(): ChatActivityFrame {
-    const tasks = this.conversations?.taskActivity() ?? [];
+    const tasks = [...this.conversations?.taskActivity() ?? [], ...this.codexChats?.taskActivity() ?? []];
     const commits = this.laneCards?.lastCommits() ?? [];
     const dirty = [...this.laneCards?.dirtyAtDone ?? []];
     const leadAsks = this.laneCards?.leadActivity() ?? [];

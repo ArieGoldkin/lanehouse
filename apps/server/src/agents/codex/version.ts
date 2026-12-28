@@ -32,7 +32,7 @@ const LEAD = {
 export type CodexSupport =
   | { state: "missing" }
   | { state: "unsupported"; version: string; missing: string[] }
-  | { state: "supported"; version: string; lead: boolean; missingForLead: string[] };
+  | { state: "supported"; version: string; lead: boolean; missingForLead: string[]; terminalStop?: true };
 
 export type Run = (command: string, args: string[]) => Promise<{ code: number | null; stdout: string }>;
 
@@ -68,7 +68,8 @@ export async function codexSupport(command: string, stateDir: string, exec: Run 
   const missing = missingFrom(schema, CHAT);
   if (missing.length) return { state: "unsupported", version, missing };
   const missingForLead = missingFrom(schema, LEAD);
-  return { state: "supported", version, lead: !missingForLead.length, missingForLead };
+  const terminalStop = ["list", "terminate"].every((name) => schema.methods.has(`thread/backgroundTerminals/${name}`));
+  return { state: "supported", version, lead: !missingForLead.length, missingForLead, ...(terminalStop && { terminalStop: true }) };
 }
 
 type Schema = { methods: Set<string>; requests: Set<string>; notifications: Set<string>; fields: Map<string, Set<string>> };

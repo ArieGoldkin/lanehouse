@@ -248,6 +248,53 @@ test("Chat details opens from Helper Details without toggling off the docked car
   }
 }, 35_000);
 
+test("a Codex helper uses the shared activity, result card and details panel", async () => {
+  const world = new LaneWorld();
+  const browser = await launchHeadlessBrowser();
+  try {
+    if (!browser) throw new Error("An installed headless browser is required.");
+    world.webRoot = web;
+    await world.setUp();
+    await world.wire(async (peer, serverLaunchId) => {
+      const opened = await peer.command(command("session.open", { projectRoot: world.root, profile: "codex-chat", title: "Garden helper" }));
+      expect(opened.status).toBe("applied");
+      const chat = { sessionId: opened.result!.sessionId!, agentId: opened.result!.agentId! };
+      const { generation } = await world.view(peer, chat);
+      const send = await peer.command({ ...command("chat.send", { ...chat, generation, text: "Helper fixture WORKING", effort: "default" }), serverLaunchId });
+      expect(send.status).toBe("accepted");
+    }, true);
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    page.setDefaultTimeout(5000);
+    await page.goto(await pairingLink(world.dir));
+    const chat = sidebar(page).getByRole("link", { name: "Garden helper", exact: true });
+    await chat.click();
+    const details = page.getByRole("button", { name: "Details", exact: true });
+    await page.getByRole("status").filter({ hasText: "1 helper running" }).waitFor();
+    await chat.getByText(/Working.*1 helper/u).waitFor();
+    await page.getByRole("link", { name: "Home", exact: true }).click();
+    await page.getByRole("link", { name: /^Garden helper Working/u }).waitFor();
+    await chat.click();
+    await details.click();
+    const panel = page.getByRole("complementary", { name: "Helper details" });
+    await panel.getByRole("heading", { name: "Shed note" }).waitFor();
+    expect(await panel.getByRole("button", { name: /^Stop/u }).count()).toBe(0);
+    expect(await panel.getByText("Asked", { exact: true }).count()).toBe(0);
+    await Bun.write(join(world.dir, "fake-codex-state.json.helper-end"), "");
+    const result = page.getByRole("button", { name: /^Shed note · Finished/u });
+    await result.click();
+    await panel.getByText("The shed holds 9 rakes.", { exact: true }).waitFor();
+    await Bun.write(join(world.dir, "fake-codex-state.json.child-more"), "");
+    await page.reload();
+    await result.click();
+    await panel.getByText("Read note.txt", { exact: true }).waitFor();
+    await panel.getByText("Earlier steps are not shown", { exact: true }).waitFor();
+    expect(await panel.getByText(/Duration not available/u).count()).toBe(0);
+  } finally {
+    await browser?.close();
+    await world.tearDown();
+  }
+}, 35_000);
+
 test("selection reads immediately, and Escape closes outside the pane without stealing the composer's keys", async () => {
   const world = new LaneWorld();
   const browser = await launchHeadlessBrowser();

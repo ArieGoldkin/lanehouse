@@ -21,7 +21,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 36: chat and lane access modes at creation, and network approval destinations.
 // 37: browser-only worktree push and request links.
 // 53: browser-only confirmation of a GitHub pull request merge.
-export const PROTOCOL_VERSION = 53;
+// 54: helper details expose terminal Stop and command exit status.
+export const PROTOCOL_VERSION = 54;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;

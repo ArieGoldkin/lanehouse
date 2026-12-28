@@ -311,6 +311,7 @@ export class Timeline {
     private readonly cwd?: string) {}
 
   get rows() { return [...this.entries.values()]; }
+  hasRow(id: string) { return this.entries.has(id); }
   origin(id: string) { return this.sources.get(id); }
 
   runningToolLabel(turnId: string) {
@@ -599,7 +600,7 @@ export class Timeline {
       tool: { ...prior?.tool, name, status, ...(inputSummary !== undefined && { inputSummary: limit(inputSummary, 400) }),
         ...(output !== undefined && stepPreview(output)),
         ...detail, ...(prior?.approval && { command: undefined }),
-        ...(prior?.tool?.failure && prior.tool.failure.kind !== "failed" && { failure: prior.tool.failure }) },
+        ...(prior?.tool?.failure && prior.tool.failure.kind !== "failed" && detail?.failure?.kind !== "stopped" && { failure: prior.tool.failure }) },
     }, this.timestamp());
   }
 

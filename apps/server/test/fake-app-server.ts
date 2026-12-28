@@ -46,7 +46,7 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "account", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -61,6 +61,64 @@ let withdrawn = false;
 // Codex refuses its methods before initialize. While the file FAKE_INIT_FAIL names exists, initialize fails and the
 // process keeps running.
 let initialized = false;
+const fixtureChild = "00000000-0000-4000-8000-000000000004";
+const fixtureCommand = "printf 'fixture started'; sleep 45";
+const commandItem = (id: string, processId: string, status: string, extra = {}) => ({
+  type: "commandExecution", id, processId, status, source: "unifiedExecStartup",
+  command: "/bin/zsh -lc 'fixture command'", commandActions: [{ type: "unknown",
+    command: fixtureCommand + "\n# 00000000-0000-4000-8000-000000000020\n" }], ...extra,
+});
+let fixtureTerminal: { turnId: string; item: ReturnType<typeof commandItem> } | undefined;
+const fixtureDone = () => existsSync(`${statePath}.helper-end`);
+
+function helperFixture(text: string, turnId: string, saved: Saved, threadId: string) {
+  const notify = (method: string, item: Record<string, unknown>) => send({ method, params: { threadId, turnId, item } });
+  const when = (file: string, run: () => void) => {
+    const timer = setInterval(() => { if (existsSync(`${statePath}.${file}`)) { clearInterval(timer); run(); } }, 10);
+    timer.unref();
+  };
+  const marked = (name: string) => existsSync(`${statePath}.${name}`);
+  when("app-exit", () => process.exit(0));
+  for (let n = 1; n <= 4; n++) when(`helper-event-${n}`, () => {
+    for (const event of JSON.parse(readFileSync(`${statePath}.helper-event-${n}`, "utf8"))) {
+      send({ ...event, params: { threadId, turnId, ...event.params } });
+    }
+  });
+  if (text.includes("terminal")) {
+    const ordinary = commandItem("ordinary", "80000", "inProgress");
+    notify("item/started", ordinary);
+    notify("item/completed", { ...ordinary, status: "failed", exitCode: 7 });
+    const item = commandItem("background", "80001", "inProgress",
+      marked("terminal-start-snapshot") ? { aggregatedOutput: "before the first delta\n" } : {});
+    fixtureTerminal = { turnId, item };
+    notify("item/started", item);
+    send({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId: item.id, delta: "fixture started\r\n" } });
+    if (marked("terminal-interrupt")) running = turnId;
+    else complete(turnId, text.endsWith("WORKING") ? "STATUS: WORKING" : "The terminal is running.", saved);
+    when("terminal-exit", () => {
+      if (!fixtureTerminal) return;
+      fixtureTerminal = undefined;
+      notify("item/completed", { ...item, status: "failed", exitCode: marked("terminal-minus-one") ? -1 : 7,
+        durationMs: 3000, aggregatedOutput: marked("terminal-empty-aggregate") ? "" : "fixture output\n" });
+    });
+    return;
+  }
+  const item = { type: "subAgentActivity", kind: "started", id: "spawn-call", agentThreadId: fixtureChild, agentPath: "/root/shed_note" };
+  notify("item/started", item);
+  notify("item/completed", item);
+  saved.items.push({ turnId, item });
+  complete(turnId, `STATUS: ${text.split(" ").at(-1)}`, saved);
+  when("helper-end", () => {
+    const finished = { ...item, kind: "completed", id: "completion-item" };
+    notify("item/started", finished);
+    send({ method: "turn/completed", params: { threadId: fixtureChild, turn: { id: "child-turn", status: "completed" } } });
+    notify("item/completed", finished);
+    const history = load();
+    history.items.push({ turnId, item: finished });
+    save(history);
+  });
+}
+
 type ReviewStep = { method?: string; request?: Record<string, unknown>; item?: Record<string, unknown>;
   replacement?: Record<string, unknown> };
 let reviewSteps: ReviewStep[] = [];
@@ -163,10 +221,42 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
   if (method === "thread/items/list") {
+    if (params.threadId === fixtureChild) {
+      record("helper-child", params);
+      const data = fixtureDone() ? [
+        { item: { type: "agentMessage", id: "child-answer", text: existsSync(`${statePath}.child-more`) ? "There are 10 rakes." : "The shed holds 9 rakes.", phase: "final_answer", completedAtMs: 2 } },
+        { item: commandItem("child-read", "80002", "completed", { commandActions: [{ type: "read", command: "cat note.txt", path: "note.txt" }] }) },
+      ] : [];
+      return send({ id, result: { data, nextCursor: existsSync(`${statePath}.child-more`) ? "older" : null } });
+    }
     const all = [...saved.items].reverse();
     const start = typeof params.cursor === "string" ? Number(params.cursor) : 0;
     const end = start + (typeof params.limit === "number" ? params.limit : all.length);
     return send({ id, result: { data: all.slice(start, end), nextCursor: end < all.length ? String(end) : null, backwardsCursor: null } });
+  }
+  if (method === "thread/backgroundTerminals/list") {
+    record("helper-list", params);
+    if (existsSync(`${statePath}.terminal-error`)) return send({ id, error: { code: -32601, message: "missing list" } });
+    const item = fixtureTerminal?.item;
+    const mismatch = existsSync(`${statePath}.terminal-mismatch`);
+    const wrongProcess = existsSync(`${statePath}.terminal-process-mismatch`);
+    return send({ id, result: { data: item && !existsSync(`${statePath}.terminal-missing`) ?
+      [{ itemId: mismatch ? "other-item" : item.id, processId: wrongProcess ? "80099" : item.processId }]: [], nextCursor: null } });
+  }
+  if (method === "thread/backgroundTerminals/terminate") {
+    record("helper-stop", params);
+    const terminal = fixtureTerminal;
+    const terminated = !!terminal && params.threadId === threadId && params.processId === terminal.item.processId;
+    const completionFirst = existsSync(`${statePath}.terminal-exit-before-ack`);
+    if (!completionFirst) send({ id, result: { terminated } });
+    if (terminated) {
+      fixtureTerminal = undefined;
+      if (!existsSync(`${statePath}.terminal-no-completion`)) send({ method: "item/completed", params: { threadId, turnId: terminal.turnId, item: {
+        ...terminal.item, status: "failed", exitCode: -1, durationMs: 4000, aggregatedOutput: "fixture started\r\n",
+      } } });
+    }
+    if (completionFirst) send({ id, result: { terminated } });
+    return;
   }
   if (method === "turn/interrupt") {
     record("interrupt", params);
@@ -193,6 +283,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
   if (text.startsWith("Review fixture ")) {
     running = turnId;
     const fixture = text.slice("Review fixture ".length);

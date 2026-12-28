@@ -1422,7 +1422,7 @@ const commandStatus = computed(() => {
     </div>
     <ChatUsageLimit v-if="!rejectedView" :limit="view?.usageLimit" :codex="codex" />
     <ChatHelperActivity v-if="tasks || view?.helperDetails" :tasks="tasks"
-      :details="!codex && live && !readOnly" @details="showHelpers" />
+      :details="live && !readOnly" @details="showHelpers" />
     <form class="conversation-composer" @submit.prevent="enter()" @focusout="commands.focusout">
       <div v-if="view?.freshIntentId" class="composer-fresh-context">
         <span role="status">Your next message starts a fresh session</span>

@@ -850,7 +850,7 @@ export class LaneService implements AgentVerbs {
     const now = this.clock.now();
     const grace = working ? Math.max(Date.parse(session.updatedAt), tasks.lastEnd) + WORKING_REPORT_GRACE_MS : 0;
     const deadline = Math.max(grace, tasks.graceUntil);
-    const running = !!tasks.active?.helpers || (working && !!tasks.active?.commands);
+    const running = !!tasks.active?.helpers || (working && !!("holdCommands" in tasks ? tasks.holdCommands : tasks.active?.commands));
     if (!running && now >= deadline) return false;
     const cancel = running ? undefined : this.clock.after(deadline - now, () => { this.wake(); this.settle(); });
     this.heldReports.set(laneId, { turnId: heldTurnId, lead, cancel });

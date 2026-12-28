@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import * as v from "valibot";
-import type { ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import type { ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
@@ -9,9 +9,11 @@ import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, 
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
+import { BACKGROUND_WAKE_GRACE_MS } from "../claude/helper-activity.ts";
 import { usageResetMs } from "../claude/waiting.ts";
 import { AppServer, AppServerError } from "./app-server.ts";
 import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.ts";
+import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
@@ -73,6 +75,7 @@ export type CodexRuntime = CoreRuntime & {
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
 type Room = CoreRoom<CodexRuntime, CodexAnswer> & {
   limitId?: string; authChecked?: number; authRefused?: true; authQueue?: true; needsLogin?: boolean;
+  helpers?: CodexHelpers; terminalCheck?: Promise<unknown>;
 };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
@@ -108,6 +111,7 @@ export type CodexOptions = {
   env(agentId?: string): Record<string, string>;
   // Whether this Codex passed the version check (version.ts).
   supported(): boolean;
+  terminalStop?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -179,6 +183,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     private readonly codex: CodexOptions,
     recoveryBlocked?: () => boolean,
     sessionBlocked?: (sessionId: string) => boolean,
+    private readonly tasksChanged?: () => void,
   ) {
     super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
   }
@@ -204,7 +209,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
-        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd), listed, null, -1, this.savedDecisions(room.binding)) > 0;
+        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding)) > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -220,6 +225,82 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       room.loadFailed = true;
       room.revision++;
     }
+  }
+
+  override view(target: Target & { watchId: string }) {
+    const view = super.view(target);
+    if (view.state === "ready" && (this.rooms.get(target.agentId) as Room | undefined)?.helpers?.listed.length) view.helperDetails = true;
+    return view;
+  }
+
+  liveTasks(agentId: string) {
+    const room = this.rooms.get(agentId) as Room | undefined;
+    const helpers = room?.helpers;
+    if (helpers && room?.runtime && !room.runtime.closing) return { active: helpers.summary, lastEnd: helpers.lastEnd,
+      graceUntil: helpers.lastHelperEnd ? helpers.lastHelperEnd + BACKGROUND_WAKE_GRACE_MS : 0,
+      holdCommands: helpers.listed.some(({ present, detail }) => present && (detail.state === "Running" || detail.state === "Stopping")) };
+  }
+
+  taskActivity() {
+    return [...this.rooms.keys()].flatMap((agentId) => {
+      const tasks = this.liveTasks(agentId)?.active;
+      return tasks ? [{ agentId, ...tasks }] : [];
+    });
+  }
+
+  private async checkTerminals(room: Room, runtime: CodexRuntime) {
+    const candidates = room.helpers?.listed.filter(({ detail, terminated }) => detail.kind === "command" &&
+      (detail.state === "Running" || detail.state === "Stopping" && terminated));
+    if (!candidates?.length || runtime.closing || !runtime.threadId) return;
+    const check = room.terminalCheck = runtime.server.request("thread/backgroundTerminals/list",
+      { threadId: runtime.threadId, limit: 100 }, 10_000).catch(() => undefined);
+    const { data, nextCursor } = record(await check);
+    if (room.runtime !== runtime || runtime.closing || room.terminalCheck !== check) return;
+    const terminals = Array.isArray(data) ? data.map(record) : undefined;
+    for (const item of candidates) {
+      const { detail, processId, present, terminated } = item;
+      if (detail.state !== "Running" && !(detail.state === "Stopping" && terminated)) continue;
+      item.present = !!processId && !!terminals?.some((entry) => entry.itemId === detail.id.slice(8) && entry.processId === processId);
+      if (item.present ? present || detail.state !== "Running" : !terminals || nextCursor) continue;
+      room.helpers?.update(room.timeline, item, item.present ? "Running" : terminated ? "Stopped" : "Ended");
+      room.revision++;
+    }
+    this.tasksChanged?.();
+    return true;
+  }
+
+  async helperDetails(target: Target & { watchId: string }, id?: string, _version?: number, stop?: boolean, _saved?: boolean) {
+    const space = this.workspace(target);
+    const room = this.rooms.get(target.agentId) as Room | undefined;
+    if (!space || !room?.watchIds?.has(target.watchId) || this.closed) return;
+    const listed = room.helpers?.listed ?? [];
+    const selected = id ? listed.find(({ detail }) => detail.id === id) : listed[0];
+    const response = (detail?: ChatHelpers["detail"], stopFailed = stop) => ({ more: listed.length > 40, detail, stopFailed,
+      rows: (room.helpers?.listed ?? []).slice(0, 40).map(({ detail: { id, name, kind, state, elapsed } }) => ({ id, name, kind, state, elapsed })) });
+    if (!selected || stop && !id) return response();
+    const runtime = room.runtime?.closing ? undefined : room.runtime;
+    const { detail, processId } = selected;
+    if (detail.kind === "helper") {
+      const child = !stop && await runtime?.server.request("thread/items/list",
+        { threadId: detail.id.slice(7), limit: 40, sortDirection: "desc" }, 10_000).catch(() => undefined);
+      return response({ ...detail, ...childDetails(child, space.cwd) });
+    }
+    const checked = runtime && (detail.state === "Running" || selected.terminated && detail.state === "Stopping") &&
+      await this.checkTerminals(room, runtime);
+    const canStop = !!(checked && selected.present && this.codex.terminalStop?.() && detail.state === "Running");
+    if (!stop || detail.state === "Stopping") return response({ ...detail, canStop }, false);
+    if (!canStop || !runtime || runtime.threadId !== room.binding.nativeId ||
+        !room.watchIds.has(target.watchId) || this.workspace(target)?.cwd !== space.cwd) return response();
+    detail.state = "Stopping";
+    const stopped = record(await runtime.server.request("thread/backgroundTerminals/terminate",
+      { threadId: runtime.threadId, processId }, 10_000).catch(() => undefined)).terminated === true;
+    selected.terminated = stopped;
+    if (stopped && detail.exitCode === -1 && room.runtime === runtime && !runtime.closing) {
+      room.helpers?.update(room.timeline, selected, "Stopped");
+      room.revision++;
+    } else if (stopped) await this.checkTerminals(room, runtime);
+    else if (detail.state === "Stopping") detail.state = "Running";
+    return response({ ...detail, canStop: !stopped && detail.state === "Running" }, !stopped);
   }
 
   private savedDecisions(binding: Binding) {
@@ -263,7 +344,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const list = (cursor: string | null) => runtime.server.request("thread/items/list", { threadId: binding.nativeId,
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
-    const replay = new CodexTimeline(timeline, cwd);
+    const replay = new CodexTimeline(timeline, cwd, (this.rooms.get(binding.agentId) as Room | undefined)?.helpers);
     const listed = await list(page);
     const saved = this.savedDecisions(binding);
     let outputPage = page;
@@ -747,12 +828,14 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   protected async release(room: Room, runtime: CodexRuntime, preserveGeneration = false) {
     if (runtime.closing) return runtime.closing;
     runtime.timeout?.();
+    room.helpers?.release(room.timeline);
     runtime.closing = runtime.server.close().then(() => {
       if (room.runtime !== runtime) return;
       room.runtime = undefined;
       if (!preserveGeneration) this.rotateGeneration(room);
       room.revision++;
     });
+    this.tasksChanged?.();
     return runtime.closing;
   }
 
@@ -760,8 +843,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private runtime(room: Room, cwd: string) {
     if (room.runtime && !room.runtime.closing && room.runtime.server.running) return room.runtime.ready!;
     const timeline = room.timeline;
+    const helpers = room.helpers ??= new CodexHelpers(this.clock.now);
     const runtime: CodexRuntime = {
-      initialized: false, map: new CodexTimeline(timeline, cwd), requests: new Map(), changes: new Map(), programs: new Map(),
+      initialized: false, map: new CodexTimeline(timeline, cwd, helpers), requests: new Map(), changes: new Map(), programs: new Map(),
       cwd, thread: { left: false }, config: {},
       server: new AppServer({
         command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
@@ -837,10 +921,20 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (this.closed || room.runtime !== runtime) return;
     const turn = room.turn;
     const event = record(params);
-    if (event.threadId !== undefined && event.threadId !== runtime.threadId) return;
+    if (event.threadId !== undefined && event.threadId !== runtime.threadId) {
+      const child = room.helpers?.child(event.threadId), { status } = record(event.turn);
+      const state = method === "turn/started" ? "Running" : method !== "turn/completed" ? undefined :
+        status === "failed" ? "Failed" : status === "interrupted" ? "Stopped" : status === "completed" && child?.detail.state === "Running" ? "Finished" : undefined;
+      if (child && state && child.detail.state !== state) {
+        room.helpers?.update(room.timeline, child, state);
+        room.revision++;
+        this.tasksChanged?.();
+      }
+      return;
+    }
     const turnId = turn?.id;
     const current = !!turn && typeof event.turnId === "string" && event.turnId === runtime.codexTurn;
-    if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline, runtime.cwd);
+    if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline, runtime.cwd, room.helpers);
     switch (method) {
       case "turn/started":
         if (turn) {
@@ -854,9 +948,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         if (current && typeof event.delta === "string" && event.delta.length) this.modelProof(room, runtime, turn);
         runtime.map.delta(event.itemId, event.delta, turnId);
         break;
+      case "item/commandExecution/outputDelta":
+        if (event.threadId === runtime.threadId) room.helpers?.delta(event.itemId, event.delta);
+        return;
       case "item/started":
       case "item/completed":
         const item = record(event.item);
+        if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {
           if (method === "item/completed") runtime.programs.delete(item.id);
           else if (typeof item.command === "string") {
@@ -876,7 +974,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
               moved: record(change.kind).move_path != null })));
         }
         if (turn && !turn.delivered) this.confirm(room, turn);
-        runtime.map.item(event.item, turnId, false, false, method === "item/completed");
+        runtime.map.item(item, turnId, false, false, method === "item/completed", typeof event.turnId === "string" ? event.turnId : undefined);
+        if (item.type === "subAgentActivity" ||
+            item.type === "commandExecution" && method === "item/completed") this.tasksChanged?.();
         if (method === "item/completed" && record(event.item).delivery === "async") this.question(room, runtime, record(event.item));
         break;
       // Codex answered a request itself (its automatic review): the card leaves at once.
@@ -909,6 +1009,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "turn/completed": {
         const { status: ended, id, error } = record(event.turn);
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
+        room.helpers?.finishTurn(id, runtime.map.unfinishedSteps);
         const completed = turn && ended === "completed";
         const recheck = completed && runtime.signedOutTurn === turn.id;
         if (completed && !recheck) { delete runtime.authRead; this.signedIn(room); }
@@ -926,6 +1027,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         this.finish(room, ended === "completed" ? "completed" : ended === "interrupted" ? "cancelled" : "failed",
           uncertain(), "result", undefined, stopped);
         if (!recheck) this.resumeAuthQueue(room);
+        void this.checkTerminals(room, runtime);
         this.advance(room);
         if (recheck) void this.checkAuth(room, runtime, true);
         break;
