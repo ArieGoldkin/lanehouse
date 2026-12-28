@@ -121,6 +121,7 @@ test("the whole composer button fits a short window beside a queue and a plan", 
   for (const viewport of [{ width: 1280, height: 480 }, { width: 390, height: 500 }]) {
     await page.setViewportSize(viewport);
     if (viewport.width === 390) await page.getByRole("button", { name: "Sessions", exact: true }).waitFor();
+    await page.locator(".conversation-composer").getByText("Message sent.", { exact: true }).waitFor({ state: "hidden" });
     const button = page.locator(".conversation-composer .composer-button");
     await button.waitFor();
     const geometry = await button.evaluate((node) => {
@@ -148,22 +149,39 @@ test("the tray polls for rows without reading an individual helper transcript", 
   expect(transcriptIds).toEqual(["helper-1"]);
 }), 30_000);
 
+test("a helper's remaining background command keeps its name in the tray preview", () => withTray(async (page, _world, query) => {
+  start(query, 1);
+  query.emit({ type: "system", subtype: "task_started", ...task(2), task_type: "local_bash",
+    parent_task_id: task(1).task_id, description: "Watch the garden" });
+  await page.getByRole("button", { name: "1 helper and 1 command running", exact: true }).waitFor();
+  finish(query, 1);
+  const trayHead = page.getByRole("button", { name: "1 command running", exact: true });
+  await trayHead.waitFor();
+  expect(await trayHead.innerText()).toContain("Watch the garden");
+  expect(await trayHead.innerText()).not.toContain("and 1 more");
+  await trayHead.press("Enter");
+  expect(await list(page).getByRole("listitem").allTextContents()).toEqual(["Watch the garden"]);
+}), 30_000);
+
 test("the expanded tray keeps its count and rows across a reconnect", async () => {
   let connection: WebSocketRoute;
   await withTray(async (page, _world, query) => {
     start(query, 1, 2);
     await head(page).click();
-    await row(page, "Helper 1").waitFor();
+    await row(page, "Helper 1").focus();
+    expect(await row(page, "Helper 1").evaluate((node) => node === document.activeElement)).toBe(true);
     await page.context().setOffline(true);
     await connection.close();
     await page.locator('.chats-view[data-live="false"]').waitFor();
     expect(await head(page).getAttribute("aria-expanded", { timeout: 800 })).toBe("true");
     expect(await head(page).innerText()).toContain("2 helpers");
     expect(await row(page, "Helper 1").isDisabled()).toBe(true);
+    expect(await head(page).evaluate((node) => node === document.activeElement)).toBe(true);
     await page.context().setOffline(false);
     await waitForLive(page);
     await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".helper-tray-list button")?.disabled === false);
     expect(await head(page).getAttribute("aria-expanded")).toBe("true");
+    expect(await head(page).evaluate((node) => node === document.activeElement)).toBe(true);
   }, (page) => page.routeWebSocket(/.*/, (socket) => { connection = socket; socket.connectToServer(); }));
 }, 35_000);
 

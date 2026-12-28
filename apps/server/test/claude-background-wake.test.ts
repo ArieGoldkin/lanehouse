@@ -488,7 +488,7 @@ test("three background helpers and a command survive the reply, then helpers set
   }
   const activity = () => commands.chatActivity();
   const running = { tasks: [{ agentId: target.agentId, helpers: 3, commands: 1,
-    names: ["Check receipts", "<Review margins>", "Count sheets", "Build"] }] };
+    names: ["Build", "Count sheets", "<Review margins>", "Check receipts"] }] };
   query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [first, second, third, shell] });
   await drain();
   expect(activity()).toMatchObject(running);
@@ -751,7 +751,7 @@ test("F9 an ended turn clears foreground helpers with missing end frames", async
       task_type: "local_agent", description: id, is_backgrounded: background });
   }
   await drain();
-  expect(names()).toEqual(["foreground", "background"]);
+  expect(names()).toEqual(["background", "foreground"]);
   emit(query, frames.slice(9, 15));
   await ready(() => view().turn?.outcome === "completed");
   expect(names()).toEqual(["background"]);

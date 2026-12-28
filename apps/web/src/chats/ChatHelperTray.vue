@@ -38,6 +38,9 @@ watch(() => active.value.map(({ id }) => id), (ids, before) => {
     deck.style.setProperty("--tray-tail", `${Math.max(0, deck.scrollTop + deck.clientHeight - 40 * ids.length)}px`);
   }
 });
+watch(() => props.enabled, (enabled) => {
+  if (!enabled && list.value?.contains(document.activeElement)) head.value?.focus({ preventScroll: true });
+});
 onBeforeUnmount(() => {
   if (head.value === document.activeElement || list.value?.contains(document.activeElement)) emit("focusComposer");
 });

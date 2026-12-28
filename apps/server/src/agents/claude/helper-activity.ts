@@ -79,6 +79,7 @@ export class HelperActivity {
     }
     listed.filter(({ parent }) => !listed.some(({ id }) => id === parent)).forEach(add);
     listed.forEach(add);
+    this.active.forEach(add);
     const names = [...preview].map(({ name, kind }) => name ?? (kind === "helper" ? "Helper" : "Command"));
     return { helpers, commands: this.active.size - helpers, names };
   }
