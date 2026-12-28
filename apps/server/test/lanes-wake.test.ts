@@ -2139,6 +2139,33 @@ test("Resume queue authorizes the held reports after the queued turn completes",
   expect(await wakesAbout(lead, id)).toHaveLength(1);
 });
 
+test.each(["closing", "waiting"] as const)("a released restart report waits while its lead is %s", async (blocked) => {
+  const { lead, lane, id } = await restartWaitingLead();
+  const userWrote = LaneService.prototype.userWrote;
+  let service: LaneService | undefined;
+  LaneService.prototype.userWrote = function (...args) {
+    service = this;
+    return userWrote.apply(this, args);
+  };
+  try {
+    const query = await afterRestartTurn(lead, "Go on.");
+    const wait = { caller: lead.agentId, laneId: lane.agentId };
+    if (blocked === "closing") service!["closing"].add(lead.agentId);
+    else service!["waiting"].add(wait);
+    query.final("completed-before-wake", { type: "text", text: "Ready." });
+    query.result();
+    await completed(lead);
+    expect((await view(lead)).restart?.reportLanes).toEqual([lane.agentId]);
+    expect(await wakesAbout(lead, id)).toEqual([]);
+
+    service!["closing"].delete(lead.agentId);
+    service!["waiting"].delete(wait);
+    service!.settle();
+    await world.finishLaneWake(lead, "a Lanehouse restart stopped it");
+    expect(await wakesAbout(lead, id)).toHaveLength(1);
+  } finally { LaneService.prototype.userWrote = userWrote; }
+});
+
 test("an undelivered Continue restores both the cut and its report claim", async () => {
   const { lead, id } = await restartWaitingLead(true);
   const mark = (await view(lead)).restart;
@@ -2256,6 +2283,39 @@ test("the watched restart notice updates when a later held lane leaves the batch
     expect(after.revision).toBe(before.revision);
     expect(after.restart).toMatchObject({ reports: before.restart?.reports, reportLanes: [first.lane.agentId] });
   });
+});
+
+test.each([
+  ["plain reply", "There were twelve.", false, "STATUS: DONE Menus counted"],
+  ["plain reply and a second restart", "There were twelve.", true, "STATUS: DONE Menus counted"],
+  ["new report", "STATUS: DONE Menus recounted", false, "STATUS: DONE Menus recounted"],
+] as const)("the lead gets one report after a %s", async (_case, reply, restartAgain, expected) => {
+  const lead = await leadChat();
+  await working(lead);
+  const { lane, id } = await startLane(lead, "STATUS: DONE Menus counted", "Count menus");
+  await settled(lane);
+  for (const chat of [lead, lane]) save(chat);
+  await world.launch.stop();
+  await world.start();
+  expect((await view(lead)).restart?.reportLanes).toEqual([lane.agentId]);
+
+  await world.say(lane, "How many?", reply);
+  const newer = reply.startsWith("STATUS:");
+  await settled(lane, newer ? "reported" : "ended_without_status");
+  expect((await view(lead)).restart?.reportLanes).toEqual(newer ? undefined : [lane.agentId]);
+  if (restartAgain) {
+    save(lane);
+    await world.launch.stop();
+    await world.start();
+    expect((await view(lead)).restart?.reportLanes).toEqual([lane.agentId]);
+  }
+
+  const before = world.fake.queries.length;
+  await continueChat(lead);
+  await world.reply(lead, "Seen", before);
+  if (newer) await world.finishLaneWake(lead, expected);
+  await until(() => view(lead), ({ restart }) => !restart);
+  expect(await wakesAbout(lead, id)).toEqual([expect.stringContaining(expected)]);
 });
 
 test("bad restart references are ignored without losing the current report at startup", async () => {

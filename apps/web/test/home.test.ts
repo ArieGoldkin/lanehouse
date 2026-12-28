@@ -511,12 +511,15 @@ test("helpers move a finished lane to Working while commands preserve unread sta
   const noReport = lane("No report yet", "ended_without_status");
   const blocked = lane("Blocked with helpers", "reported", report("BLOCKED", "BLOCKED"));
   const question = lane("Question with helpers", "waiting_on_you", {}, "waiting_question");
-  const roster = model.projectChats([...base, ...helping.rows, ...serving.rows, ...noReport.rows, ...blocked.rows, ...question.rows], { tasks: [
-    { agentId: helping.agentId, helpers: 2, commands: 0, names: ["First", "Second"] },
-    { agentId: serving.agentId, helpers: 0, commands: 1, names: ["Serve"] },
-    ...[noReport, blocked, question].map(({ agentId }) => ({ agentId, helpers: 1, commands: 0, names: ["Review"] })),
-  ] });
+  const roster = model.projectChats([...base, ...helping.rows, ...serving.rows, ...noReport.rows, ...blocked.rows, ...question.rows], {
+    restartCuts: [helping.agentId], tasks: [
+      { agentId: helping.agentId, helpers: 2, commands: 0, names: ["First", "Second"] },
+      { agentId: serving.agentId, helpers: 0, commands: 1, names: ["Serve"] },
+      ...[noReport, blocked, question].map(({ agentId }) => ({ agentId, helpers: 1, commands: 0, names: ["Review"] })),
+    ],
+  });
   const active = roster.chats.get(helping.id)!;
+  expect(active.restart).toBe("cut");
   const idle = roster.chats.get(serving.id)!;
   const groups = model.arrangeChats([active, idle]).groups;
   expect(groups.working).toContain(active);

@@ -86,8 +86,10 @@ function chatView(frame: ChatView, scenario: Scenario): ChatView {
 async function open(scenario: Scenario) {
   const { width = 1280, height = 800, theme = "light" } = scenario;
   const page = await browser!.newPage({ viewport: { width, height }, hasTouch: width === 390, colorScheme: theme, reducedMotion: "reduce" });
-  page.setDefaultTimeout(2_500);
-  let respond: (() => void) | undefined;
+  page.setDefaultTimeout(8_000);
+  let shown: ChatView | undefined;
+  let applied = false;
+  let respond: ((status: "applied" | "rejected") => void) | undefined;
   const actions: string[] = [];
   await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
     const upstream = socket.connectToServer();
@@ -95,13 +97,20 @@ async function open(scenario: Scenario) {
       const frame = typeof message === "string" ? JSON.parse(message) : undefined;
       if (frame?.op !== "chat.restart") return upstream.send(message);
       actions.push(frame.args.action);
-      respond = () => socket.send(JSON.stringify({ type: "command.ack", commandId: frame.commandId, requestId: frame.requestId,
-        status: "rejected", code: "UNAVAILABLE", detail: "The chat is busy. Try again." }));
+      respond = (status) => {
+        if (status === "applied") {
+          applied = true;
+          socket.send(JSON.stringify({ ...shown!, restart: undefined }));
+        }
+        socket.send(JSON.stringify({ type: "command.ack", commandId: frame.commandId, requestId: frame.requestId, status,
+          ...(status === "rejected" && { code: "UNAVAILABLE", detail: "The chat is busy. Try again." }) }));
+      };
     });
     upstream.onMessage((message) => {
       const frame = typeof message === "string" ? JSON.parse(message) as ServerMessage : undefined;
       if (frame?.type === "chat.view" && frame.agentId === lead.agentId && frame.state === "ready") {
-        return socket.send(JSON.stringify(chatView(frame, scenario)));
+        shown = applied ? frame : chatView(frame, scenario);
+        return socket.send(JSON.stringify(shown));
       }
       if (frame?.type === "state.snapshot.part") {
         return socket.send(JSON.stringify({ ...frame, rows: frame.rows.flatMap((row) => rowsFor(row, scenario)) }));
@@ -117,7 +126,7 @@ async function open(scenario: Scenario) {
   if (width === 390) await page.locator("[data-home]").getByRole("link", { name: "Projects", exact: true }).click();
   await sidebar(page).getByRole("link", { name: "Fruit lead", exact: true }).click();
   await page.locator(".room-header").getByRole("heading", { name: "Fruit lead", exact: true }).waitFor();
-  return { page, actions, reject: () => respond!() };
+  return { page, actions, reject: () => respond!("rejected"), apply: () => respond!("applied") };
 }
 
 const notice = (page: Page) => page.locator(".restart-notice");
@@ -167,7 +176,7 @@ for (const theme of ["light", "dark"] as const) {
   }
 
   test(`${theme}: the keyboard reaches both actions, and Continue shows pending and rejected feedback`, async () => {
-    const { page, actions, reject } = await open({ cut: true, theme });
+    const { page, actions, reject, apply } = await open({ cut: true, theme });
     try {
       const card = notice(page);
       const proceed = card.getByRole("button", { name: "Continue", exact: true });
@@ -185,13 +194,22 @@ for (const theme of ["light", "dark"] as const) {
       await capture(page, `pending-1280-${theme}`);
       reject();
       await card.getByRole("alert").getByText("The chat is busy. Try again.", { exact: true }).waitFor();
+      expect(await proceed.evaluate((button) => button === document.activeElement)).toBe(true);
       await capture(page, `error-1280-${theme}`);
-      await dismiss.focus();
+      await page.keyboard.press("Tab");
       await page.keyboard.press("Space");
       await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".restart-notice button")?.disabled);
       expect(actions).toEqual(["continue", "dismiss"]);
       reject();
       await card.getByRole("alert").waitFor();
+      expect(await dismiss.evaluate((button) => button === document.activeElement)).toBe(true);
+      await page.keyboard.press("Space");
+      await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".restart-notice button")?.disabled);
+      expect(actions).toEqual(["continue", "dismiss", "dismiss"]);
+      apply();
+      await card.waitFor({ state: "detached" });
+      const editor = page.getByRole("textbox", { name: "Message", exact: true });
+      expect(await editor.evaluate((box) => box === document.activeElement)).toBe(true);
     } finally { await page.close(); }
   }, 20_000);
 }

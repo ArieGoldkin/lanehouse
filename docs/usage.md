@@ -173,11 +173,12 @@ or the latest reply excerpt, then choose **Open lane** to read the rest. Reports
 to **Needs you** on Home and shows the mark in Lanes. A completed, failed, or stopped turn keeps its own outcome.
 A saved question still needs its answer. An old permission card expires and the next turn can ask again.
 **Continue** sends one Lanehouse message asking the agent to check what it already did and carry on, using the
-chat's settings. It keeps the draft and the paused queue. **Resume queue** is separate. Sending a message,
-continuing, dismissing the mark, or closing the chat clears the mark.
+chat's settings. It keeps the draft and the paused queue. Sending a message, choosing **Continue** or **Resume queue**,
+dismissing the mark, or closing the chat clears the cut mark. **Dismiss** leaves waiting reports in place.
 
 A server restart, including an update, never starts an agent turn. **Waiting since a restart** marks unheard lane reports in the recipient's chat.
 They go out with **Continue**, after the next message you send there, or a queue you resume.
+A waiting report stays until the recipient gets it or a newer report from the same lane replaces it.
 Continue takes up to eight reports at a time. Lanehouse never resumes the lane itself. Its lead can resume it once
 you let the lead go on.
 After a server start, an agent can look up its lanes and draft work, and can act on lanes once its chat has had a turn.

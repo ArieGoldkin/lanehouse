@@ -124,7 +124,6 @@ export class LaneService implements AgentVerbs {
   async recover() {
     // Reports are read first, all of them; then each one its chat has not heard is passed on below.
     this.recovering = true;
-    this.holdRestartReports(this.store.lanes.unheard());
     try {
       const lanes = new Set([...this.store.lanes.openLinks().map(({ agentId }) => agentId), ...this.store.lanes.unreported()]);
       await Promise.all([...lanes].map((id) => this.reconcile(id)));
@@ -1223,7 +1222,8 @@ export class LaneService implements AgentVerbs {
       this.owed.delete(laneId);
       this.toldWaiting.delete(laneId);
       if (link.reportTurnId) this.saveHeard(laneId, link.reportTurnId);
-      if (link.restartReports?.length) this.store.write(() => this.store.lanes.saveRestartReports(laneId, []));
+      if (link.restartReports?.length) this.store.write(() => this.store.lanes.saveRestartReports(laneId,
+        link.restartReports!.filter(({ line }) => line)));
       const note = this.commitNotes.get(laneId);
       if (note && note.turnId === link.reportTurnId) note.heard = true;
     }
@@ -1267,8 +1267,8 @@ export class LaneService implements AgentVerbs {
       const to = (typeof link.deliverAfterClose === "string" || this.stillOpen(link.agentId)) && this.hears(link);
       const working = this.store.conversations.get(link.agentId)?.outcome === "running";
       const renderable = link.reportLine !== null || this.cuts.get(link.agentId)?.turnId === link.reportTurnId;
-      const pending = link.restartReports?.filter(({ id, commandId, heard, cut }) =>
-        (includeClaims || !commandId) && !heard && (cut ? !working : renderable && id === link.reportTurnId));
+      const pending = link.restartReports?.filter(({ id, commandId, heard, cut, line }) =>
+        (includeClaims || !commandId) && !heard && (cut ? !working : line || renderable && id === link.reportTurnId));
       if (to && pending?.length) batches.set(to, [...batches.get(to) ?? [],
         ...pending.map((report) => ({ ...report, laneId: link.agentId }))].sort((a, b) => a.at.localeCompare(b.at)));
     }
@@ -1282,7 +1282,8 @@ export class LaneService implements AgentVerbs {
       const link = this.store.lanes.link(report.laneId);
       if (this.commits.has(report.laneId)) break;
       if (!link) continue;
-      const part = this.wakeText(link, 0, report.cut ? "restart" : undefined);
+      const part = this.wakeText(report.line ? { ...link, reportTurnId: report.id, report: null,
+        reportLine: report.line, resultPath: report.resultPath ?? null } : link, 0, report.cut ? "restart" : undefined);
       if (!part) continue;
       if (text.length + part.length + 2 > 16_000) break;
       first.push(report);
@@ -1297,6 +1298,10 @@ export class LaneService implements AgentVerbs {
       this.store.lanes.saveRestartReports(laneId, reports.map((report) =>
         batch.some(({ id }) => id === report.id) ? { ...report, commandId } : report));
     }
+  }
+
+  private reportBlocked(agentId: string, laneId: string) {
+    return this.closing.has(agentId) || [...this.waiting].some((wait) => wait.caller === agentId && wait.laneId === laneId);
   }
 
   private deliverRestart() {
@@ -1328,11 +1333,12 @@ export class LaneService implements AgentVerbs {
       if (!agent || !releasedBy || releasedBy !== "queue" && this.store.receipt(releasedBy.toLowerCase())?.receipt.status !== "applied" ||
           outcome !== "completed" || (releasedBy === "queue" && this.commands.chatBusy(agent.sessionId)) ||
           (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) continue;
-      const { first, text } = this.restartPrompt(batch.filter(({ id }) => release?.reports.has(id)), AUTOMATIC_PROMPT);
+      const { first, text } = this.restartPrompt(batch.filter(({ id, laneId }) => release?.reports.has(id) && !this.reportBlocked(agentId, laneId)), AUTOMATIC_PROMPT);
       if (!first.length) continue;
       const prompt = first.length === 1 ? text.slice(AUTOMATIC_PROMPT.length + 2) : text;
       const id = first.length === 1 ? reportPromptId(prompt) : Bun.randomUUIDv7();
-      void this.say({ agentId, sessionId: agent.sessionId }, prompt, id, () => first.every((report) => this.restartBatches().get(agentId)?.some(({ id }) => id === report.id)),
+      void this.say({ agentId, sessionId: agent.sessionId }, prompt, id, () => first.every((report) => !this.reportBlocked(agentId, report.laneId) &&
+        this.restartBatches().get(agentId)?.some(({ id }) => id === report.id)),
         { chatSent: () => this.claimRestart(first, id) }).catch(() => undefined);
     }
     return batches;
@@ -1403,10 +1409,10 @@ export class LaneService implements AgentVerbs {
         return current?.reportTurnId === reportTurnId && this.hears(current) === to;
       };
       // No outcome: a chat with no turn yet, such as a new lead that started this lane from a card. It is idle.
-      if ([...this.waiting].some((wait) => wait.caller === to && wait.laneId === laneId)) continue;
+      if (this.reportBlocked(to, laneId)) continue;
       const { outcome } = this.store.conversations.get(to) ?? {};
       // A Codex report also waits for the note from any commit in progress.
-      if (restart.has(to) || this.store.conversations.restartCut(to) || this.commits.has(laneId) || sent >= WAKE_LIMIT || this.closing.has(to) || this.commands.chatBusy(agent.sessionId) ||
+      if (restart.has(to) || this.store.conversations.restartCut(to) || this.commits.has(laneId) || sent >= WAKE_LIMIT || this.commands.chatBusy(agent.sessionId) ||
           outcome === "running" || outcome === "failed" || outcome === "cancelled" || !allowed() ||
           (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) {
         const ask = this.asks.get(reportTurnId);

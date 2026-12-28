@@ -1005,13 +1005,18 @@ function editQueued(itemId: string) {
 }
 
 const restartPending = ref<false | "continue" | "dismiss">(false);
-const restartError = ref("");
+const restartId = computed(() => view.value?.restart?.cut ?? view.value?.restart?.reports);
+const restartError = ref<{ id: string; text: string }>();
+const unconfirmedRestart = "Could not confirm that this was sent. Check the chat before you continue again.";
+watch(restartId, (id) => {
+  if (!id && !restartPending.value && conversation.value?.querySelector(".restart-notice :focus")) void nextTick(focusComposer);
+});
 async function restartChat(action: "continue" | "dismiss") {
-  const current = view.value;
-  const id = current?.restart?.cut ?? current?.restart?.reports;
+  const current = view.value, id = restartId.value;
   if (!current || !id || restartPending.value) return;
+  const panel = conversation.value, document = panel?.ownerDocument, focused = panel?.querySelector(".restart-notice :focus");
   restartPending.value = action;
-  restartError.value = "";
+  restartError.value = undefined;
   try {
     const { sessionId, agentId, generation } = current;
     const request = props.runtime.startCommand({ op: "chat.restart", args: { sessionId, agentId, generation, id, action } });
@@ -1020,11 +1025,19 @@ async function restartChat(action: "continue" | "dismiss") {
       await new Promise((resolve) => setTimeout(resolve, 250));
       receipt = await props.runtime.commandStatus(request.id);
     }
-    if (receipt.status === "rejected") restartError.value = receipt.detail ??
-      (receipt.code === "CAPACITY" ? "All chat slots are in use. Try again when one is free." : "This action could not finish. Check the chat and try again.");
+    if (receipt.status === "outcome_unknown") restartError.value = { id, text: unconfirmedRestart };
+    if (receipt.status === "rejected") restartError.value = { id, text: receipt.detail ??
+      (receipt.code === "CAPACITY" ? "All chat slots are in use. Try again when one is free." : "This action could not finish. Check the chat and try again.") };
   } catch {
-    restartError.value = "Could not confirm the action. Check the chat and try again.";
-  } finally { restartPending.value = false; }
+    restartError.value = { id, text: unconfirmedRestart };
+  } finally {
+    restartPending.value = false;
+    await nextTick();
+    if (focused && panel?.isConnected && props.paneFocused !== false && (document?.activeElement === document?.body || document?.activeElement === focused)) {
+      const target = restartId.value === id && panel.querySelector<HTMLButtonElement>(`.restart-notice .${action === "continue" ? "solid" : "chats-ghost"}:enabled`);
+      (target || editor.value)?.focus({ preventScroll: true });
+    }
+  }
 }
 
 async function resumeQueue() {
@@ -1434,7 +1447,7 @@ const commandStatus = computed(() => {
     </template>
     <RestartNotice v-if="view?.restart" class="conversation-question" :cut="!!view.restart.cut" :reports="view.restart.reports ? view.restart.reportLanes ?? [] : undefined" :lanes="projectLanes"
       :question="!!pendingQuestion" :fresh="!!view.freshIntentId" :disabled="!live || readOnly || view.state === 'loading' || running"
-      :dismiss-disabled="!live || readOnly" :pending="restartPending" :error="restartError" @action="restartChat" />
+      :dismiss-disabled="!live || readOnly" :pending="restartPending" :error="restartError?.id === restartId ? restartError?.text ?? '' : ''" @action="restartChat" />
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
       :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
       @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />

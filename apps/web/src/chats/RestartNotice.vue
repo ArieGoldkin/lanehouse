@@ -11,6 +11,7 @@ const props = defineProps<{
 const emit = defineEmits<{ action: [action: "continue" | "dismiss"] }>();
 
 const detail = computed(() => {
+  if (props.fresh) return "Your next message goes on from here.";
   if (props.question) return "Answer the question to go on.";
   if (!props.reports) return "Helpers and commands it had running have ended.";
   const [first, second] = [...new Set(props.reports)]

@@ -210,7 +210,12 @@ export class LaneState {
     const userStop = report.report === "STOPPED" && link?.userStop === report.turnId ? report.turnId : undefined;
     const deliverAfterClose = report.report === "CHECKPOINT" && link
       ? link.deliverAfterClose === undefined ? link.finished?.held : link.deliverAfterClose : undefined;
-    const restartReports = link?.restartReports?.filter(({ id }) => id === report.turnId);
+    const restartReports = link?.restartReports?.flatMap((held): RestartReport[] => {
+      if (held.id === report.turnId) return [held];
+      if (report.line || held.cut || held.heard) return [];
+      if (held.line) return [held];
+      return held.id === link.reportTurnId && link.reportLine ? [{ ...held, line: link.reportLine, resultPath: link.resultPath }] : [];
+    });
     const line = access || userStop || report.reply || deliverAfterClose || restartReports?.length
       ? JSON.stringify({ line: report.line, access, userStop, reply: report.reply, deliverAfterClose, restartReports }) : report.line;
     this.db.run(`UPDATE agent_links SET report_turn_id = ?, report = ?, report_line = ?, result_path = ?
@@ -224,7 +229,7 @@ type ReportReply = { messageId?: string; text: string };
 export type LaneReport = { turnId: string; report: LaneReportKind; line: string | null; resultPath: string | null; reply?: ReportReply };
 type LaneAccess = "full" | "sandboxed";
 type FinishedTurn = { turnId: string; access: LaneAccess; report?: LaneReport; overlap?: true; held?: 1 };
-type RestartReport = { id: string; at: string; cut?: true; commandId?: string; heard?: true };
+type RestartReport = { id: string; at: string; cut?: true; commandId?: string; heard?: true; line?: string; resultPath?: string | null };
 export type LaneLink = {
   restartReports?: RestartReport[];
   agentId: string; parentAgentId: string | null; projectId: string; provider: "claude" | "terminal"; role: string;
@@ -241,10 +246,11 @@ function readLink(row: LaneLink): LaneLink {
   if (!row.reportLine?.startsWith("{")) return row;
   try {
     const { line, access, finished, userStop, reply, deliverAfterClose, restartReports: saved } = JSON.parse(row.reportLine) as
-      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null; restartReports?: (Partial<RestartReport> & { text?: string })[] };
+      { line: string | null; access?: LaneAccess; finished?: FinishedTurn; userStop?: string; reply?: ReportReply; deliverAfterClose?: string | 1 | null; restartReports?: Partial<RestartReport>[] };
     const restartReports = Array.isArray(saved) ? saved.flatMap((item) => item && is(IdSchema, item.id) ? [{
       id: item.id, at: typeof item.at === "string" ? item.at : row.startedAt,
-      ...(item.cut === true || typeof item.text === "string" && (line === null || item.id !== row.reportTurnId) ? { cut: true as const } : {}),
+      ...(item.cut === true && { cut: true as const }),
+      ...(typeof item.line === "string" && { line: item.line, resultPath: typeof item.resultPath === "string" ? item.resultPath : null }),
       ...(item.heard === true && { heard: true as const }), ...(is(IdSchema, item.commandId) && { commandId: item.commandId }),
     }] : []) : undefined;
     return { ...row, reportLine: typeof line === "string" ? line : null, reportAccess: access, finished, userStop, reply, deliverAfterClose, restartReports };

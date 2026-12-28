@@ -8781,5 +8781,35 @@ test("an armed fresh context hides Continue while keeping the cut notice", () =>
   };
   const host = mount(() => h(ConversationPanel, { view, runtime, draft: reactive<Draft>({ text: "" }), live: true, readOnly: false }));
   expect(host.textContent).toContain("Cut off by a restart");
+  expect(host.querySelector(".restart-notice p")?.textContent).toBe("Your next message goes on from here.");
   expect([...host.querySelectorAll("button")].some(({ textContent }) => textContent?.trim() === "Continue")).toBe(false);
+});
+
+test.each(["ready", "loading", "running", "offline", "read-only"] as const)("Continue availability when the chat is %s", (state) => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  const view: ChatView = {
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: state === "loading" ? "loading" : "ready", status: chatAgent("ready").value.status,
+    entries: [], truncated: false, restart: { cut: id }, ...(state === "running" && running),
+  };
+  const host = mount(() => h(ConversationPanel, { view, runtime, draft: { text: "" }, live: state !== "offline", readOnly: state === "read-only" }));
+  expect((named(host, "Continue") as HTMLButtonElement).disabled).toBe(state !== "ready");
+});
+
+test.each([
+  [{ status: "rejected", code: "CAPACITY" }, "All chat slots are in use. Try again when one is free."],
+  [{ status: "outcome_unknown" }, "Could not confirm that this was sent. Check the chat before you continue again."],
+] as const)("Continue explains %j and clears its error for a new mark", async (receipt, message) => {
+  const { host, runtime, update } = protocolRoom([], "ready");
+  runtime.command = mock(async () => chatReceipt(id, receipt));
+  await update({ restart: { cut: id } });
+  named(host, "Continue").click();
+  const alert = () => host.querySelector(".restart-notice [role=alert]");
+  await until(() => !!alert());
+  expect(alert()?.textContent).toBe(message);
+  await update({ restart: undefined });
+  await update({ restart: { cut: secondId } });
+  expect(host.querySelector(".restart-notice")).not.toBeNull();
+  expect(alert()).toBeNull();
 });

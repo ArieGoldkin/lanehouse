@@ -97,5 +97,5 @@ export const LAST_WAKE_TEXT = `This is the last automatic report from this lane 
 later ones.`;
 
 export const AUTOMATIC_PROMPT = "Automatic message from Lanehouse.";
-export const CONTINUE_CUT = AUTOMATIC_PROMPT + " Lanehouse restarted and cut off your last reply. First check what was already done. Do not repeat finished steps. Then continue.";
+export const CONTINUE_CUT = AUTOMATIC_PROMPT + " Lanehouse restarted and stopped what was running in this chat. First check what was already done. Do not repeat finished steps. Then continue.";
 export const CONTINUE_REPORTS = AUTOMATIC_PROMPT + " Lane reports waited through a restart. Review the reports before going on.";
