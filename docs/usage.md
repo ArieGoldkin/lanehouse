@@ -435,6 +435,16 @@ sign-in, **Changes** shows the command and keeps the last result and its time. O
 two minutes while a signed-in page is connected, or every 30 seconds while checks are running. Opening Changes, returning to the window, finishing a turn or
 pushing also refreshes request state.
 
+### Merge a finished GitHub pull request
+
+In **Changes**, choose **Merge…** when the lane is done and the open pull request has passed checks for its current commit.
+Review the target, commit, method and account before confirming. If the answer is unknown, **Check request** reads what GitHub reports.
+Use GitHub for merge queues, stacks, or rules that prevent a merge here.
+A Full access lane can use your GitHub login to merge on its own. To restrict those merges, use GitHub rules or an account that cannot merge.
+It can also sign in as a page or drive your signed-in browser. Other modes may allow a host command if you or the mode approve it.
+Green means the branch's own checks passed. The lane can edit those checks, and the target branch can still change just before the merge is sent.
+Opening the window can run the project's Git login command before you confirm. The window shows the resulting account.
+
 ## Replies
 
 While a reply streams in, its new words fade in over 420 ms and nothing on the page moves. Code blocks, a chat you open,

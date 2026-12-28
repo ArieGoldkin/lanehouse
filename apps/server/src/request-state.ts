@@ -56,10 +56,10 @@ export class RequestStates {
     queueMicrotask(() => this.tick());
   }
 
-  refresh(laneId?: string, focus = false) {
+  refresh(laneId?: string, focus = false, web?: string) {
     if (!this.pages.size) return;
     for (const [id, slot] of this.slots) {
-      if (laneId && id !== laneId) continue;
+      if (laneId && id !== laneId && (!web || slot.target?.web.toLowerCase() !== web.toLowerCase() || !open(lastRead(slot.shown)?.request))) continue;
       wake(slot, focus && slot.readAt !== undefined ? slot.readAt + 15_000 : 0);
     }
     queueMicrotask(() => this.tick());
@@ -150,7 +150,7 @@ export class RequestStates {
           slot.pipeline = answer.pipeline;
           slot.checksSha = request?.checks ? answer.request?.checksSha : undefined;
           slot.retry = slot.failures = 0;
-          if (open(request)) slot.due = Math.min(slot.due, now + (request?.checks?.running ? 30_000 : 120_000));
+          if (open(request)) slot.due = Math.min(slot.due, now + (request?.checks?.running || request?.merge === "Merge state not known yet" ? 30_000 : 120_000));
           this.publish(slot, { state: "read", checkedAt: date(now), request });
         }
       }));
