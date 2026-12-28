@@ -15,8 +15,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
+  # In two parts: in one job these files take 10 to 12 minutes, and over 15 on a slow runner.
+  test-parts:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     container:
       image: oven/bun:1.4.5
       # GitHub's first process in the container never reaps dead children, so a killed one would still look alive.
@@ -32,14 +37,15 @@ jobs:
       # The container's user does not own the checkout, and git refuses such a folder unless it is named here.
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: bun --no-env-file install --frozen-lockfile
-      - run: bun --no-env-file run typecheck
-      # Every *.test.ts runs, found by Bun's own glob, in one process with a fresh global per file.
+      - if: matrix.part == 1
+        run: bun --no-env-file run typecheck
+      # Every *.test.ts runs, found by Bun's own glob, in one of the two parts, with a fresh global per file.
       # Only two kinds are left out, each by pattern or by name:
       # - apps/web/test/**/*-browser.test.ts needs Chromium and runs in the browser-tests job.
       # - These files start the real holder, which calls macOS libSystem ("The holder requires macOS"). They run in the
       #   macos-tests job. A new file that needs macOS fails here first; add it to both lists with the same reason.
       - run: >
-          bun --no-env-file test --isolate
+          bun --no-env-file test --isolate --shard=${{ matrix.part }}/2
           --path-ignore-patterns='apps/web/test/**/*-browser.test.ts'
           --path-ignore-patterns='apps/holder/test/holder.test.ts'
           --path-ignore-patterns='apps/holder/test/registry.test.ts'
@@ -52,6 +58,15 @@ jobs:
           --path-ignore-patterns='apps/server/test/start.test.ts'
           --path-ignore-patterns='apps/server/test/terminal-environment.test.ts'
           --path-ignore-patterns='apps/server/test/unix-holder.test.ts'
+
+  # The check that main requires. It runs also after a failed or cancelled part, because GitHub counts a skipped check as passed.
+  tests:
+    if: always()
+    needs: test-parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.test-parts.result }}" = success
 
   # In three parts: in one job these files take about 14 minutes.
   browser-tests:
@@ -74,7 +89,7 @@ jobs:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: bun --no-env-file install --frozen-lockfile
-      # Every *-browser.test.ts and *.browser.ts under apps/web/test, at any depth. The tests job ignores the same
+      # Every *-browser.test.ts and *.browser.ts under apps/web/test, at any depth. The test-parts job ignores the same
       # *-browser.test.ts rule, and *.browser.ts never matches its test glob, so each file runs in one job.
       # browser-port-isolation.browser.ts is a plain script and runs on its own below. find -exec hands Bun
       # each path as one argument, so a name with a space still runs, and find fails when the tests fail.
@@ -88,7 +103,7 @@ jobs:
         run: bun --no-env-file ./apps/web/test/browser-smoke.ts
       # real-browser.smoke.ts is left out: it drives the real holder, which needs macOS.
 
-  # The files the tests job leaves out because they start the real holder.
+  # The files the test-parts job leaves out because they start the real holder.
   macos-tests:
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
