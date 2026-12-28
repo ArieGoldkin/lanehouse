@@ -90,7 +90,7 @@ export class CodexTimeline {
     }
     const at = typeof item.startedAtMs === "number" && item.startedAtMs >= 0 && item.startedAtMs <= 253402300799999
       ? new Date(item.startedAtMs).toISOString() : undefined;
-    this.helpers?.item(item, this.timeline, item.type === "commandExecution" ? providerTurn : turnId, replay, at);
+    const tracked = this.helpers?.item(item, this.timeline, item.type === "commandExecution" ? providerTurn : turnId, replay, at);
     switch (item.type) {
       case "userMessage": {
         if (!replay) return;
@@ -106,8 +106,8 @@ export class CodexTimeline {
       }
       case "commandExecution": {
         const command = commandText(item);
-        const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : undefined;
-        const failure = itemFailure(item, stopped, output);
+        const output = (typeof item.aggregatedOutput === "string" && item.aggregatedOutput) || tracked?.output;
+        const failure = tracked?.state === "Stopped" ? stepFailure("stopped", "You stopped this step.") : itemFailure(item, stopped, output);
         this.timeline.toolRow(toolEntryId(id), "Shell", command, failure ? "failed" : status(item.status, item.exitCode),
           output, turnId, at, { ...commandStep(item, command, output ?? ""), failure });
         return;

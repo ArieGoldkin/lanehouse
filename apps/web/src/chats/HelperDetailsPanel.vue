@@ -15,7 +15,7 @@ const error = ref("");
 const busy = ref(false);
 type Row = ChatHelpers["rows"][number];
 const running = (row: Row) => row.state === "Running" || row.state === "Stopping";
-const icons = { Running: LoaderCircle, Stopping: LoaderCircle, Finished: Check, Failed: X, Stopped: CircleStop };
+const icons = { Running: LoaderCircle, Stopping: LoaderCircle, Finished: Check, Failed: X, Stopped: CircleStop, Ended: CircleStop };
 const grouped = computed(() => {
   const used = new Set<string>();
   function branch(row: Row, depth = 0): { row: Row; name: string; depth: number }[] {
@@ -97,6 +97,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
       <template v-if="detail.kind === 'helper'">
         <p v-if="detail.resumed">This helper ran more than once. The steps cover all its runs.</p>
         <strong v-if="detail.steps?.length || !selection.codex">Steps</strong><p v-if="detail.earlier">{{ detail.earlier }} earlier steps not shown</p>
+        <p v-if="detail.moreSteps">Earlier steps are not shown</p>
         <ol v-if="detail.steps?.length" class="helper-steps" aria-label="Steps"><li v-for="(step, index) in detail.steps" :key="index">
           <Wrench :size="16" aria-hidden="true" /><span>{{ step }}</span></li></ol>
         <p v-else-if="!selection.codex">{{ running(detail) ? 'No steps yet' : 'Steps not available' }}</p>
@@ -104,7 +105,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
         <template v-if="selection.codex ? detail.result : !running(detail)"><strong>{{ running(detail) ? 'Last message' : 'Result' }}</strong>
           <p>{{ detail.result ?? 'Not available' }}</p></template>
       </template>
-      <template v-else><p v-if="detail.exitCode !== undefined">Exit code {{ detail.exitCode }}</p>
+      <template v-else><p v-if="detail.state !== 'Stopped' && detail.exitCode !== undefined">Exit code {{ detail.exitCode }}</p>
         <strong>Output</strong><pre>{{ detail.output || (selection.codex ? 'Codex did not send the output' : 'Claude did not send the output') }}</pre></template>
     </section>
     </div>

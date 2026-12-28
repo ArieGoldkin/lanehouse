@@ -61,7 +61,7 @@ export type CodexRuntime = CoreRuntime & {
 };
 // What an ask is answered with: an approval decision, or the text that answers a question.
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
-type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string; helpers?: CodexHelpers };
+type Room = CoreRoom<CodexRuntime, CodexAnswer> & { limitId?: string; helpers?: CodexHelpers; terminalCheck?: Promise<unknown> };
 type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type Ask = CoreAsk<CodexRuntime, CodexAnswer>;
 
@@ -217,7 +217,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const room = this.rooms.get(agentId) as Room | undefined;
     const helpers = room?.helpers;
     if (helpers && room?.runtime && !room.runtime.closing) return { active: helpers.summary, lastEnd: helpers.lastEnd,
-      graceUntil: helpers.lastHelperEnd ? helpers.lastHelperEnd + BACKGROUND_WAKE_GRACE_MS : 0 };
+      graceUntil: helpers.lastHelperEnd ? helpers.lastHelperEnd + BACKGROUND_WAKE_GRACE_MS : 0,
+      holdCommands: helpers.listed.some(({ present, detail }) => present && (detail.state === "Running" || detail.state === "Stopping")) };
   }
 
   taskActivity() {
@@ -227,39 +228,59 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     });
   }
 
-  async helperDetails(target: Target & { watchId: string }, id?: string, _version?: number, stop?: boolean, _saved?: boolean):
-    Promise<Pick<ChatHelpers, "rows" | "more" | "detail" | "stopFailed"> | undefined> {
+  private async checkTerminals(room: Room, runtime: CodexRuntime) {
+    const candidates = room.helpers?.listed.filter(({ detail, terminated }) => detail.kind === "command" &&
+      (detail.state === "Running" || detail.state === "Stopping" && terminated));
+    if (!candidates?.length || runtime.closing || !runtime.threadId) return;
+    const check = room.terminalCheck = runtime.server.request("thread/backgroundTerminals/list",
+      { threadId: runtime.threadId, limit: 100 }, 10_000).catch(() => undefined);
+    const { data, nextCursor } = record(await check);
+    if (room.runtime !== runtime || runtime.closing || room.terminalCheck !== check) return;
+    const terminals = Array.isArray(data) ? data.map(record) : undefined;
+    for (const item of candidates) {
+      const { detail, processId, present, terminated } = item;
+      if (detail.state !== "Running" && !(detail.state === "Stopping" && terminated)) continue;
+      item.present = !!processId && !!terminals?.some((entry) => entry.itemId === detail.id.slice(8) && entry.processId === processId);
+      if (item.present ? present || detail.state !== "Running" : !terminals || nextCursor) continue;
+      room.helpers?.update(room.timeline, item, item.present ? "Running" : terminated ? "Stopped" : "Ended");
+      room.revision++;
+    }
+    this.tasksChanged?.();
+    return true;
+  }
+
+  async helperDetails(target: Target & { watchId: string }, id?: string, _version?: number, stop?: boolean, _saved?: boolean) {
     const space = this.workspace(target);
     const room = this.rooms.get(target.agentId) as Room | undefined;
     if (!space || !room?.watchIds?.has(target.watchId) || this.closed) return;
     const listed = room.helpers?.listed ?? [];
     const selected = id ? listed.find(({ detail }) => detail.id === id) : listed[0];
-    const response = () => ({ rows: (room.helpers?.listed ?? []).slice(0, 40).map(({ detail: { id, name, kind, state, elapsed } }) =>
-      ({ id, name, kind, state, elapsed })), more: listed.length > 40 });
-    if (!selected || stop && !id) return { ...response(), stopFailed: stop };
-    const runtime = room.runtime;
-    const server = runtime && !runtime.closing ? runtime.server : undefined;
-    const threadId = room.binding.nativeId;
+    const response = (detail?: ChatHelpers["detail"], stopFailed = stop) => ({ more: listed.length > 40, detail, stopFailed,
+      rows: (room.helpers?.listed ?? []).slice(0, 40).map(({ detail: { id, name, kind, state, elapsed } }) => ({ id, name, kind, state, elapsed })) });
+    if (!selected || stop && !id) return response();
+    const runtime = room.runtime?.closing ? undefined : room.runtime;
     const { detail, processId } = selected;
     if (detail.kind === "helper") {
-      const child = !stop && await server?.request("thread/items/list",
+      const child = !stop && await runtime?.server.request("thread/items/list",
         { threadId: detail.id.slice(7), limit: 40, sortDirection: "desc" }, 10_000).catch(() => undefined);
-      return { ...response(), detail: { ...detail, ...childDetails(child, space.cwd) }, stopFailed: stop };
+      return response({ ...detail, ...childDetails(child, space.cwd) });
     }
-    const terminals = server && processId && detail.state === "Running" && this.codex.terminalStop?.()
-      ? record(await server.request("thread/backgroundTerminals/list", { threadId, limit: 100 }, 10_000).catch(() => undefined)).data : undefined;
-    const canStop = detail.state === "Running" && room.runtime === runtime && !runtime?.closing && room.binding.nativeId === threadId &&
-      Array.isArray(terminals) && terminals.some((entry) => record(entry).itemId === detail.id.slice(8) && record(entry).processId === processId);
-    if (!stop) return { ...response(), detail: { ...detail, canStop } };
-    if (detail.state === "Stopping") return { ...response(), detail: { ...detail, canStop: false } };
-    if (!canStop || !server || !room.watchIds.has(target.watchId) || this.workspace(target)?.cwd !== space.cwd) return { ...response(), stopFailed: true };
+    const checked = runtime && (detail.state === "Running" || selected.terminated && detail.state === "Stopping") &&
+      await this.checkTerminals(room, runtime);
+    const canStop = !!(checked && selected.present && this.codex.terminalStop?.() && detail.state === "Running");
+    if (!stop || detail.state === "Stopping") return response({ ...detail, canStop }, false);
+    if (!canStop || !runtime || runtime.threadId !== room.binding.nativeId ||
+        !room.watchIds.has(target.watchId) || this.workspace(target)?.cwd !== space.cwd) return response();
     detail.state = "Stopping";
-    const stopped = record(await server.request("thread/backgroundTerminals/terminate", { threadId, processId }, 10_000).catch(() => undefined)).terminated === true;
+    const stopped = record(await runtime.server.request("thread/backgroundTerminals/terminate",
+      { threadId: runtime.threadId, processId }, 10_000).catch(() => undefined)).terminated === true;
     selected.terminated = stopped;
-    if (stopped && detail.exitCode === -1) detail.state = "Stopped";
-    if (!stopped && detail.state === "Stopping") detail.state = "Running";
-    return { ...response(), detail: { id: detail.id, name: detail.name, kind: detail.kind, state: detail.state, canStop: !stopped },
-      stopFailed: !stopped };
+    if (stopped && detail.exitCode === -1 && room.runtime === runtime && !runtime.closing) {
+      room.helpers?.update(room.timeline, selected, "Stopped");
+      room.revision++;
+    } else if (stopped) await this.checkTerminals(room, runtime);
+    else if (detail.state === "Stopping") detail.state = "Running";
+    return response({ ...detail, canStop: !stopped && detail.state === "Running" }, !stopped);
   }
 
   private savedDecisions(binding: Binding) {
@@ -800,7 +821,17 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (this.closed || room.runtime !== runtime) return;
     const turn = room.turn;
     const event = record(params);
-    if (event.threadId !== undefined && event.threadId !== runtime.threadId) return;
+    if (event.threadId !== undefined && event.threadId !== runtime.threadId) {
+      const child = room.helpers?.child(event.threadId), { status } = record(event.turn);
+      const state = method === "turn/started" ? "Running" : method !== "turn/completed" ? undefined :
+        status === "failed" ? "Failed" : status === "interrupted" ? "Stopped" : undefined;
+      if (child && state && child.detail.state !== state) {
+        room.helpers?.update(room.timeline, child, state);
+        room.revision++;
+        this.tasksChanged?.();
+      }
+      return;
+    }
     const turnId = turn?.id;
     const current = !!turn && typeof event.turnId === "string" && event.turnId === runtime.codexTurn;
     if (runtime.map.timeline !== room.timeline) runtime.map = new CodexTimeline(room.timeline, runtime.cwd, room.helpers);
@@ -819,11 +850,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         break;
       case "item/commandExecution/outputDelta":
         if (event.threadId === runtime.threadId) room.helpers?.delta(event.itemId, event.delta);
-        break;
+        return;
       case "item/started":
       case "item/completed":
         const item = record(event.item);
-        if (item.type === "subAgentActivity" && (!runtime.threadId || event.threadId !== runtime.threadId)) return;
+        if (item.type === "subAgentActivity" && !event.threadId) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {
           if (method === "item/completed") runtime.programs.delete(item.id);
           else if (typeof item.command === "string") {
@@ -844,7 +875,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         }
         if (turn && !turn.delivered) this.confirm(room, turn);
         runtime.map.item(item, turnId, false, false, method === "item/completed", typeof event.turnId === "string" ? event.turnId : undefined);
-        if (item.type === "subAgentActivity" && (item.kind === "completed" || item.kind === "interrupted") ||
+        if (item.type === "subAgentActivity" ||
             item.type === "commandExecution" && method === "item/completed") this.tasksChanged?.();
         if (method === "item/completed" && record(event.item).delivery === "async") this.question(room, runtime, record(event.item));
         break;
@@ -873,7 +904,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "turn/completed": {
         const { status: ended, id, error } = record(event.turn);
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
-        room.helpers?.finishTurn(id);
+        room.helpers?.finishTurn(id, runtime.map.unfinishedSteps);
         if (turn && ended === "failed") this.observeQuotaError(room, record(error).codexErrorInfo);
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
           ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
@@ -881,6 +912,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         runtime.interrupted = undefined;
         this.finish(room, ended === "completed" ? "completed" : ended === "interrupted" ? "cancelled" : "failed",
           uncertain(), "result", undefined, stopped);
+        void this.checkTerminals(room, runtime);
         this.advance(room);
         break;
       }

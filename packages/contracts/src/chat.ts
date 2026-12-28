@@ -176,13 +176,13 @@ export const ChatStepOutputPageSchema = v.variant("state", [
 export const ChatHelperFields = { watchId: IdSchema, requestId: IdSchema, id: v.optional(EntryIdSchema),
   version: v.optional(CursorNumberSchema), stop: v.optional(v.boolean()) };
 const helperRow = { id: EntryIdSchema, name: bounded(128), kind: v.picklist(["helper", "command"]), parent: v.optional(EntryIdSchema),
-  state: v.picklist(["Running", "Stopping", "Finished", "Failed", "Stopped"]), elapsed: v.optional(CursorNumberSchema) };
+  state: v.picklist(["Running", "Stopping", "Finished", "Failed", "Stopped", "Ended"]), elapsed: v.optional(CursorNumberSchema) };
 export const ChatHelpersSchema = v.strictObject({ type: v.literal("chat.helpers.result"), ...ChatWatchFields,
   requestId: IdSchema, rows: v.pipe(v.array(v.strictObject(helperRow)), v.maxLength(40)), more: v.optional(v.boolean()),
   stopFailed: v.optional(v.boolean()), detail: v.optional(v.strictObject({ ...helperRow, version: v.optional(CursorNumberSchema), resumed: v.optional(v.boolean()),
     prompt: v.optional(bounded(2000)), result: v.optional(bounded(2000)), output: v.optional(bounded(8192)),
     canStop: v.optional(v.boolean()), exitCode: v.optional(v.pipe(v.number(), v.safeInteger())),
-    steps: v.optional(v.pipe(v.array(bounded(2000)), v.maxLength(40))), earlier: v.optional(CursorNumberSchema) })) });
+    steps: v.optional(v.pipe(v.array(bounded(2000)), v.maxLength(40))), earlier: v.optional(CursorNumberSchema), moreSteps: v.optional(v.boolean()) })) });
 export type ChatHelpers = v.InferOutput<typeof ChatHelpersSchema>;
 const ChatCompactionSchema = v.strictObject({
   beforeTokens: v.optional(CursorNumberSchema),

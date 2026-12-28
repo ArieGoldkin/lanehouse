@@ -283,9 +283,11 @@ test("a Codex helper uses the shared activity, result card and details panel", a
     const result = page.getByRole("button", { name: /^Shed note · Finished/u });
     await result.click();
     await panel.getByText("The shed holds 9 rakes.", { exact: true }).waitFor();
+    await Bun.write(join(world.dir, "fake-codex-state.json.child-more"), "");
     await page.reload();
     await result.click();
     await panel.getByText("Read note.txt", { exact: true }).waitFor();
+    await panel.getByText("Earlier steps are not shown", { exact: true }).waitFor();
     expect(await panel.getByText(/Duration not available/u).count()).toBe(0);
   } finally {
     await browser?.close();

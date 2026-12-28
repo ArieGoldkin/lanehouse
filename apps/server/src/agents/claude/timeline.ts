@@ -599,7 +599,7 @@ export class Timeline {
       tool: { ...prior?.tool, name, status, ...(inputSummary !== undefined && { inputSummary: limit(inputSummary, 400) }),
         ...(output !== undefined && stepPreview(output)),
         ...detail, ...(prior?.approval && { command: undefined }),
-        ...(prior?.tool?.failure && prior.tool.failure.kind !== "failed" && { failure: prior.tool.failure }) },
+        ...(prior?.tool?.failure && prior.tool.failure.kind !== "failed" && detail?.failure?.kind !== "stopped" && { failure: prior.tool.failure }) },
     }, this.timestamp());
   }
 
