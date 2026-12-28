@@ -191,11 +191,12 @@ export class RequestMerges {
     const current = context.lane();
     if (!current) return refused("The page signed out or the lane worked again. " + again, url);
     if (current.turn !== lane.turn) return refused("The lane worked again. " + again, url);
+    const changesRequested = raw.reviewDecision === "CHANGES_REQUESTED" || undefined;
     if (frame.action === "preview") {
       const shown: Preview = { state: "preview", previewId: crypto.randomUUID(), number: frame.number, url,
         repository: new URL(local.web).host + new URL(local.web).pathname, title: clean(raw.title, value), subject: clean(row.commit?.messageHeadline, value),
         target, method, account, commit: row.sha, passed: row.checks.passed, login: identity, otherPushLogin: local.own && identity === "gh",
-        ...(raw.reviewDecision === "CHANGES_REQUESTED" && { changesRequested: true }) };
+        ...(changesRequested && { changesRequested }) };
       if (JSON.stringify(shown).includes(value)) return refused("Could not safely show the merge preview.");
       if (this.slots.size >= 64) this.slots.delete(this.slots.keys().next().value!);
       this.slots.set(shown.previewId, { shown, session: context.session, laneId: frame.laneId, worktreeId: frame.worktreeId,
@@ -204,7 +205,7 @@ export class RequestMerges {
     }
     if (!slot) return refused(again);
     const changed = target !== slot.shown.target ? "target branch" : method !== slot.shown.method ? "merge method" :
-      account !== slot.shown.account ? "account" : undefined;
+      account !== slot.shown.account ? "account" : changesRequested !== slot.shown.changesRequested ? "review decision" : undefined;
     if (changed) return refused("The " + changed + " changed. Nothing was merged. " + again, url);
     const latest = await checkout();
     if (!latest || latest.commit !== local.commit || latest.address !== local.address || latest.branch !== local.branch || latest.version !== local.version) {

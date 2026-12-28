@@ -61,7 +61,9 @@ process.exit(reply.code ?? 0);
 
 export async function fakeMergeTools(dir: string) {
   // Keep the fake executable outside temporary checkouts that the production path guard excludes.
-  const root = await mkdtemp(join(homedir(), "lanehouse-merge-fixture-"));
+  const fixtures = join(homedir(), ".cache", "lanehouse-merge-tests");
+  await mkdir(fixtures, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(fixtures, "request-"));
   try {
     const tools = await fakeRequestTools(dir, root);
     tools.env.PATH = join(root, "request-tools");

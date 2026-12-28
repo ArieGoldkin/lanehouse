@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,16 +7,30 @@ import { LaneWorld } from "../../server/test/lane-fixture.ts";
 import { fakeMergeTools, githubChecks, githubReply, githubRun } from "../../server/test/request-cli-fixture.ts";
 import type { LaneRequest } from "@lanehouse/contracts";
 import { buildWeb } from "../build.ts";
-import { openSettings, pairingLink, sidebar } from "./browser-fixture.ts";
+import { chooseRowAction, openSettings, pairingLink, sidebar } from "./browser-fixture.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
-test.each(["keyboard and button states", "early pointer", "intervening dialog", "real server and fake CLI"])("Merge in Changes: %s", async (scenario) => {
+let closeFixture: (() => Promise<void>) | undefined;
+afterEach(() => closeFixture?.());
+
+test.each(["keyboard and button states", "early pointer", "intervening dialog", "pending push", "pending dirty confirmation", "merge keyboard",
+  "real server and fake CLI"])("Merge in Changes: %s", async (scenario) => {
   const dir = await mkdtemp(join(tmpdir(), "lanehouse-merge-page-"));
   const world = new LaneWorld();
-  const browser = await launchHeadlessBrowser();
-  if (!browser) throw new Error("An installed headless browser is required.");
-  const tools = await fakeMergeTools(dir);
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  let tools: Awaited<ReturnType<typeof fakeMergeTools>> | undefined;
+  const cleanup = async () => {
+    if (closeFixture !== cleanup) return;
+    closeFixture = undefined;
+    try {
+      try { await browser?.close(); } finally { await world.tearDown(); }
+    } finally { await Promise.all([tools?.close(), rm(dir, { recursive: true, force: true })]); }
+  };
+  closeFixture = cleanup;
   try {
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    tools = await fakeMergeTools(dir);
     world.webRoot = join(dir, "web");
     await buildWeb(false, world.webRoot);
     world.requestEnvironment = tools.env;
@@ -65,6 +79,8 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
     let refuse = false;
     let lost = false;
     let releasePreview: (() => void) | undefined;
+    const pushPreview = Promise.withResolvers<() => void>();
+    const removal = Promise.withResolvers<() => void>();
     let disconnect: (() => void) | undefined;
     await page.routeWebSocket((address) => address.pathname === "/ws", (socket) => {
       const upstream = socket.connectToServer();
@@ -74,6 +90,16 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
       });
       socket.onMessage((message) => {
         const input = typeof message === "string" && JSON.parse(message);
+        if (scenario === "pending push" && input?.type === "worktree.push" && input.details) {
+          pushPreview.resolve(() => socket.send(JSON.stringify({ type: "worktree.push.result", requestId: input.requestId,
+            result: { state: "refused", detail: "Delayed push fixture" } })));
+          return;
+        }
+        if (scenario === "pending dirty confirmation" && input?.op === "worktree.remove") {
+          removal.resolve(() => socket.send(JSON.stringify({ type: "command.ack", requestId: input.requestId, commandId: input.commandId,
+            status: "rejected", code: "WORKTREE_DIRTY", detail: "Fixture changes" })));
+          return;
+        }
         if (input?.type !== "worktree.merge") { upstream.send(message); return; }
         actions.push(input.action);
         if (scenario === "real server and fake CLI") { upstream.send(message); return; }
@@ -84,7 +110,7 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
           : input.action === "confirm" ? { state: "unknown" } : lost ? { state: "unknown", lost: true } : { state: "merged", commit: merged };
         if (input.action !== "preview") expect(input).toMatchObject({ previewId, number: 42, commit });
         const reply = () => socket.send(JSON.stringify({ type: "worktree.merge.result", requestId: input.requestId, result }));
-        if (scenario === "intervening dialog" && !releasePreview) releasePreview = reply;
+        if (["intervening dialog", "pending dirty confirmation"].includes(scenario) && !releasePreview) releasePreview = reply;
         else reply();
       });
       showRequest = (request) => socket.send(JSON.stringify({ type: "worktree.request.state", laneId: lane.value.id,
@@ -104,6 +130,49 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
     await launch.waitFor({ timeout: 5000 });
     const dialog = page.getByRole("dialog", { name: "Merge pull request" });
     const confirm = dialog.getByRole("button", { name: "Merge into main", exact: true });
+
+    if (scenario === "pending push") {
+      const changes = page.getByRole("complementary", { name: "Changes", exact: true });
+      await changes.getByRole("button", { name: /^(Request 42|Open pull request|Push branch…)$/u }).click();
+      const release = await pushPreview.promise;
+      await launch.click();
+      await dialog.waitFor();
+      override = true;
+      release();
+      showRequest!({ number: 42, url, state: "Closed" });
+      await page.locator("[data-lane-request] a").filter({ hasText: /#42.*Closed/u }).first().waitFor();
+      expect(await page.locator("dialog[open][aria-labelledby='push-title']").count()).toBe(0);
+      expect(await dialog.isVisible()).toBe(true);
+      expect(actions).toEqual(["preview"]);
+      return;
+    }
+
+    if (scenario === "merge keyboard") {
+      await launch.click();
+      await dialog.waitFor();
+      await page.keyboard.press("Control+k");
+      expect(await page.locator(".command-palette").count()).toBe(0);
+      expect(actions).toEqual(["preview"]);
+      return;
+    }
+
+    if (scenario === "pending dirty confirmation") {
+      await launch.click();
+      await chooseRowAction(page, "Fixture lane", "Close…");
+      const close = page.getByRole("alertdialog", { name: "Close Fixture lane?" });
+      await close.getByRole("checkbox", { name: "Also remove its worktree" }).check();
+      await close.getByRole("button", { name: "Close and remove worktree" }).click();
+      const finishRemoval = await removal.promise;
+      await close.waitFor({ state: "hidden" });
+      releasePreview!();
+      await page.waitForFunction(() => [...document.querySelectorAll("button")].some((button) =>
+        button.textContent?.trim() === "Merge…" && !button.disabled));
+      expect(await page.locator("dialog[open][aria-labelledby='merge-title']").count()).toBe(0);
+      finishRemoval();
+      await page.getByRole("alertdialog", { name: "The folder has changes that are not committed" }).waitFor();
+      expect(actions).toEqual(["preview"]);
+      return;
+    }
 
     if (scenario === "intervening dialog") {
       await launch.click();
@@ -231,9 +300,6 @@ test.each(["keyboard and button states", "early pointer", "intervening dialog", 
     await launch.waitFor({ state: "hidden" });
     await context.close();
   } finally {
-    await browser.close();
-    await world.tearDown();
-    await tools.close();
-    await rm(dir, { recursive: true, force: true });
+    await cleanup();
   }
 }, 120_000);

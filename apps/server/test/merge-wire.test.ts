@@ -86,11 +86,31 @@ test("chat and lane token holders cannot mint a ticket or invoke a merge through
   }
 });
 
-test("F2: signing out sweeps merge previews immediately", async () => {
-  const bearer = await browserToken();
-  const expire = spyOn(RequestMerges.prototype, "expire");
+test("F2/N7: signing out removes the session's preview and keeps another session's preview", async () => {
+  const previews: string[] = [];
+  let merges: RequestMerges | undefined;
+  const run = spyOn(RequestMerges.prototype, "run").mockImplementation(async function (this: RequestMerges, frame, { session }) {
+    merges = this;
+    const previewId = crypto.randomUUID();
+    const shown = { state: "preview" as const, previewId, commit: "a".repeat(40), number: 42,
+      url: "https://github.com/example/repository/pull/42", repository: "github.com/example/repository",
+      title: "Fixture", target: "main", subject: "Fixture", passed: 1, method: "squash" as const,
+      account: "fixture", login: "gh" as const, otherPushLogin: false };
+    this["slots"].set(previewId, { shown, session, laneId: frame.laneId, worktreeId: frame.worktreeId, turn: id,
+      expires: performance.now() + 300_000, address: "https://github.com/example/repository",
+      branch: "fixture", version: "fixture", credential: "fixture-only" });
+    previews.push(previewId);
+    return shown;
+  });
   try {
-    expect((await post("/api/session/sign-out", bearer)).status).toBe(204);
-    expect(expire).toHaveBeenCalledTimes(1);
-  } finally { expire.mockRestore(); }
+    const first = await browserToken();
+    const second = await browserToken();
+    for (const bearer of [first, second]) {
+      const { ticket } = await (await post("/api/ws-ticket", bearer)).json();
+      expect(await ask(ticket, "")).toMatchObject({ type: "worktree.merge.result", result: { state: "preview" } });
+    }
+    expect([...merges!["slots"].keys()]).toEqual(previews);
+    expect((await post("/api/session/sign-out", first)).status).toBe(204);
+    expect([...merges!["slots"].keys()]).toEqual([previews[1]!]);
+  } finally { run.mockRestore(); }
 });

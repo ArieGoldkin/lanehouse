@@ -385,7 +385,9 @@ async function openMerge(chat: Chat, origin: HTMLElement) {
   openingMerge.value = true;
   try {
     const outcome = await props.runtime.worktreeMerge({ ...pushTarget(chat), number, action: "preview" });
-    if (outcome && live.value && panelChat.value?.id === chat.id) mergeWindow.value = { chat, origin, outcome };
+    if (outcome && live.value && !busy.value && !removingWorktree.value && panelChat.value?.id === chat.id) {
+      mergeWindow.value = { chat, origin, outcome };
+    }
   } finally { openingMerge.value = false; }
 }
 
@@ -420,6 +422,7 @@ async function openPush(chat: Chat, origin: HTMLElement) {
   pushLoading = true;
   try {
     const answer = await props.runtime.worktreePush({ action: "preview", details: true, ...pushTarget(chat) });
+    if (mergeWindow.value) return;
     if (answer?.state === "preview") pushActive.value = { chatId: chat.id, origin, preview: answer };
     else if (answer?.state === "refused") pushActive.value = { chatId: chat.id, origin, refusal: answer.detail ?? "The branch could not be checked." };
   } finally { pushLoading = false; }
@@ -1336,7 +1339,7 @@ function onKey(event: KeyboardEvent) {
   const { key: pressed } = event;
   if (chatDialog.value || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
   // A confirm dialog owns the keyboard: no palette, and its Escape must not also close Peek.
-  if (removingWorktree.value || replacingLead.value || newLane.value) return;
+  if (removingWorktree.value || replacingLead.value || newLane.value || mergeWindow.value) return;
   const command = pressed.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
   if (command && !event.repeat && (showPalette.value || shortcutAvailable(event))) {
     event.preventDefault();

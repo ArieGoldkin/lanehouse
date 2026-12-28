@@ -124,7 +124,7 @@ async function inspect(git: Git, merge = false) {
     if (!merge && PARTIAL.test(name)) refuse("A partial Git repository cannot be pushed from Lanehouse.");
     if (scope === "worktree" && LOGIN.test(key)) refuse("Git login setting " + configLabel(key) + " in " + escaped(source) + " is outside trusted config.");
     if ((!merge || /^(?:url|credential)\./u.test(name)) && !LOGIN.test(key) && UNSAFE_CONFIG.test(name)) {
-      refuse("Git setting " + configLabel(key) + " in " + escaped(source) + " prevents a safe push.");
+      refuse("Git setting " + configLabel(key) + " in " + escaped(source) + (merge ? " prevents a safe merge." : " prevents a safe push."));
     }
     if (name === "extensions.worktreeconfig") usesWorktreeConfig = true;
   }

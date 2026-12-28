@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MergeResponse } from "../../../packages/contracts/src/index.ts";
 import { CommandService } from "../src/commands.ts";
@@ -83,11 +83,13 @@ beforeEach(async () => {
   await respond();
 });
 afterEach(async () => {
-  await service.close();
-  holder.close();
-  store.close();
-  await rm(directory, { recursive: true, force: true });
-  await tools.close();
+  try {
+    await service.close();
+    holder.close();
+    store.close();
+  } finally {
+    await Promise.all([rm(directory, { recursive: true, force: true }), tools?.close()]);
+  }
 });
 
 test("confirmation sends one exact guarded PUT, polls the UUID and refreshes", async () => {
@@ -117,6 +119,8 @@ for (const [name, changes, reason] of [
   ["behind", { mergeStateStatus: "BEHIND" }, /Branch is behind/u],
   ["review", { mergeStateStatus: "BLOCKED", mergeable: "UNKNOWN", reviewDecision: "REVIEW_REQUIRED" }, /Needs approval/u],
   ["source", { headRefName: "another-branch" }, /source branch/u], ["draft", { isDraft: true }, /draft/i],
+  ["fork", { isCrossRepository: true }, /source branch/u],
+  ["review decision", { reviewDecision: "CHANGES_REQUESTED" }, /review decision changed/u],
   ["closed", { state: "CLOSED" }, /closed/i], ["merged", { state: "MERGED" }, /already merged/i],
 ] as const) {
   test("Confirm refuses changed " + name, async () => {
@@ -328,7 +332,15 @@ test("W2: push defaults and LFS filters do not prevent reviewing a merge", async
 
 test("W2: unsafe origin config reports the push guard's exact reason", async () => {
   git(root, "config", "url.https://github.com/another/.insteadOf", "https://github.com/example/");
-  expect(await preview()).toMatchObject({ state: "refused", detail: expect.stringMatching(/Git setting url\.\*\.insteadof.*prevents a safe push/u) });
+  expect(await preview()).toMatchObject({ state: "refused", detail: expect.stringMatching(/Git setting url\.\*\.insteadof.*prevents a safe merge/u) });
+});
+
+test("N6: merge tools live in a test-owned cache folder and are removable", async () => {
+  const root = tools.env.PATH.replace(/\/request-tools$/u, "");
+  expect(root.startsWith(join(homedir(), ".cache", "lanehouse-merge-tests") + "/")).toBe(true);
+  expect(await Bun.file(join(root, "request-tools", "gh")).exists()).toBe(true);
+  await tools.close();
+  expect(await Bun.file(join(root, "request-tools", "gh")).exists()).toBe(false);
 });
 
 test("W3: an unreadable lane lookup resolves to a fixed refusal", async () => {
