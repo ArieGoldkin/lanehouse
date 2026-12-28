@@ -167,10 +167,12 @@ test.each([false, true])("a restart with an older transcript never uses its repo
     expect(read).not.toContain("\nstatus:");
     expect(read).toEndWith("\nlast saved reply (turn unconfirmed):\nSTATUS: DONE first");
   }
-  // Not stuck: the lead can wait and send again.
+  // Reading and waiting still work. The lead can send again after a user message.
   const waiting = (await lanehouse(lead, "lane", "wait", id, "--timeout", "1")).out;
   if (hasStatus) expect(waiting).toMatch(new RegExp(`^${id} reported\\nSTATUS: BLOCKED second\\nRequest: [a-f0-9-]{36}$`, "u"));
   else expect(waiting).toBe(`${id} ended_without_status`);
+  expect((await lanehouse(lead, "lane", "send", id, "third")).err).toContain("waiting for the user after a restart");
+  await world.say(lead, "Continue with the lane.");
   expect((await lanehouse(lead, "lane", "send", id, "third")).code).toBe(EXIT.ok);
 });
 
