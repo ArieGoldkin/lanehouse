@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { safeParse } from "valibot";
 import { ClientMessageSchema, PROTOCOL_VERSION, ServerMessageSchema } from "../src/index.ts";
 
-test("request reads use protocol 51, with no client control over the destination", () => {
+test("request reads use protocol 52, with no client control over the destination", () => {
   const laneId = crypto.randomUUID();
-  expect(PROTOCOL_VERSION).toBe(51);
+  expect(PROTOCOL_VERSION).toBe(52);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh" }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId, host: "example.invalid" }).success).toBe(false);

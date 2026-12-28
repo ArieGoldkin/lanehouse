@@ -187,6 +187,17 @@ function describeTool(name: string, input: Record<string, unknown>, path?: strin
   }
 }
 
+export function helperStep(name: string, input: unknown, cwd: string) {
+  const fields = record(input);
+  const path = TOOL_PATH_FIELDS.find((key) => fields[key] != null);
+  if (isAgentTool(name)) return agentToolDescription(fields.description) ?? "Helper";
+  const label = describeTool(name, fields, path ? stepPath(fields[path], cwd) : undefined).description ?? stepTitle(name);
+  if ((name === "Bash" || name === "Shell") && typeof fields.command === "string" && fields.command !== label) {
+    return label ? `${label}\n${fields.command}` : fields.command;
+  }
+  return label;
+}
+
 export function stepPreview(value: string): Pick<Tool, "output" | "omittedLines"> {
   const text = stepText(value);
   const end = text.endsWith("\n") ? text.length - 1 : text.length;
@@ -288,7 +299,7 @@ export class Timeline {
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
   latestReply?: ChatPeekReply;
-  readonly savedHelperReports = new Map<string, string>();
+  readonly savedHelpers = new Map<string, { id?: string; name: string; outcome: string; prompt?: string; result?: string; resumed?: boolean }>();
   peekHistoryReason?: "HISTORY_LIMIT" | "HISTORY_UNAVAILABLE";
   truncated = false;
   hasEarlierRows = false;
@@ -365,13 +376,13 @@ export class Timeline {
   }
 
   wakeNotice(id: string, text: string, turnId: string | undefined, at = this.timestamp()) {
-    this.put({ id, role: "notice", text, turnId, at, streaming: false });
+    this.put({ id, role: "notice", text, turnId, at, helper: this.entries.get(id)?.helper, streaming: false });
   }
 
   helperNotice(id: string, text: string, turnId?: string, at?: string) {
     const prior = this.entries.get(id);
-    if (prior?.text === text) return false;
-    this.wakeNotice(id, text, prior?.turnId ?? turnId, prior?.at ?? at);
+    if (prior?.helper && prior.text === text) return false;
+    this.put({ id, text, role: "notice", helper: true, turnId: prior?.turnId ?? turnId, at: prior?.at ?? at ?? this.timestamp(), streaming: false });
     return true;
   }
 
@@ -500,7 +511,10 @@ export class Timeline {
       const agent = isAgentTool(prior.tool.name);
       if (agent && detail.status === "completed") {
         const name = helperText(prior.tool.inputSummary) ?? "Helper";
-        this.helperNotice(`helper:${block.tool_use_id}`, helperResult(name, failed ? "failed" : "completed",
+        const key = `helper:${block.tool_use_id}`;
+        this.savedHelpers.set(key, { id: label(detail.agentId), name, outcome: failed ? "failed" : "completed",
+          prompt: typeof detail.prompt === "string" ? detail.prompt : undefined, result: textContent(detail.content) });
+        this.helperNotice(key, helperResult(name, failed ? "failed" : "completed",
           helperText(textContent(detail.content))), prior.turnId, providerTimestamp(frame.timestamp));
       }
       const legacy = agent || !!prior.question;
@@ -779,7 +793,14 @@ async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string
 
 export async function readHelperReport(port: ClaudePort, binding: Binding, cwd: string, id: string) {
   const messages = await readSavedMessages(port, binding, cwd);
-  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelperReports.get(id);
+  if (Array.isArray(messages)) return projectHistory(messages.slice(-MAX_MESSAGES), 0, binding, Date.now, () => new Map()).savedHelpers.get(id)?.result;
+}
+
+export async function readSavedHelper(port: ClaudePort, binding: Binding, cwd: string, id: string) {
+  const info = await locateHistory(port, binding, cwd);
+  if (!info?.cwd || !info.fileSize || info.fileSize > PEEK_HISTORY_FILE_BYTES) return;
+  const messages = await displayMessages(port, binding.nativeId, cwd, info.cwd);
+  return projectHistory(messages, 0, binding, Date.now, () => new Map()).savedHelpers.get(id);
 }
 
 export async function readPeekHistory(port: ClaudePort, binding: Binding, cwd: string): Promise<ChatPeekSummary> {
@@ -901,10 +922,11 @@ export function projectHistory(
   };
   const handbacks = new Map<string, string>();
   const helperResults = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
+  const helperRuns = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
   for (const [index, item] of messages.entries()) {
     if (!belongsToHistory(item, binding.nativeId)) continue;
     const handback = item.type === "user" ? helperHandback(record(item).origin) : undefined;
-    if (handback?.text) handbacks.set(handback.id, handback.text);
+    if (handback?.full) handbacks.set(handback.id, handback.full);
     if (handback || internalSavedUser(item)) continue;
     const source = { offset: start + index, uuid: item.uuid };
     const message = record(item.message);
@@ -925,7 +947,10 @@ export function projectHistory(
         if (helper && helperId) {
           timeline.historySource = source;
           timeline.helperNotice(helperId, helper.text, historyTurn, at);
-          if (helper.report) timeline.savedHelperReports.set(helperId, helper.report);
+          const earlier = helper.id && helperRuns.get(helper.id);
+          if (earlier && earlier !== helper) earlier.resumed = helper.resumed = true;
+          if (helper.id) helperRuns.set(helper.id, helper);
+          timeline.savedHelpers.set(helperId, helper);
         }
         if (record(item).isQueuedCommand) continue;
         if (wake && !wake.id && !helperId) {
@@ -1006,8 +1031,9 @@ function savedHelper(text: string, handbacks: Map<string, string>) {
   if (id) handbacks.delete(id);
   const result = /<result>\s*([\s\S]*?)<\/result>/u.exec(text)?.[1] ?? summary[3]?.replace(/^\s*[:–—-]\s*/u, "");
   const outcome = summary[2]!.toLowerCase();
-  const shown = helperResult(name, outcome, report || helperText(result));
-  return { text: shown, report: shown.slice(helperResult(name, outcome).length + " · ".length) };
+  const shown = helperResult(name, outcome, helperText(report || result));
+  return { id: id || undefined, name, outcome, result: helperResult(name, outcome, (report || result)?.trim()) !== helperResult(name, outcome) ? report || result : undefined,
+    text: shown, resumed: false };
 }
 
 function wakeOrigin(item: SessionMessage) {
@@ -1035,7 +1061,9 @@ export function helperText(value: unknown) {
 export function helperHandback(value: unknown) {
   const origin = record(value);
   const id = origin.kind === "peer" && label(origin.senderTaskId);
-  if (id && (origin.handback === true || typeof origin.handbackReportText === "string")) return { id, text: helperText(origin.handbackReportText) };
+  if (id && (origin.handback === true || typeof origin.handbackReportText === "string")) {
+    return { id, text: helperText(origin.handbackReportText), full: typeof origin.handbackReportText === "string" ? origin.handbackReportText.slice(0, 2001) : undefined };
+  }
 }
 
 export function helperResult(name: string, status: string, summary?: string) {

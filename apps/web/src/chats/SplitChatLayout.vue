@@ -45,7 +45,7 @@ function resize(width: number) {
 .chat-split > .room-header .room-status { white-space: nowrap; }
 .chat-split > .terminal-choices { grid-row: terminal-picker; }
 .chat-split > .codex-asks { grid-row: terminal-note; }
-.chat-split > :is(.room-content, .room-empty, .lanes-view) { grid-row: body; }
+.chat-split > :is(.room-content, .room-empty, .lanes-view, .helper-cover) { grid-row: body; }
 .chats-view .panel-grip.chat-split-divider {
   grid-column: 2;
   grid-row: header / -1;
