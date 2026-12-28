@@ -1,5 +1,6 @@
 import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
 import { exitFailure, label, stepCommand, stepFailure, stepPath, stepText, stepTitle, type Timeline } from "../claude/timeline.ts";
+import type { CodexHelpers } from "./helpers.ts";
 
 // App-server items and events as chat entries. The same map serves a live turn and a history
 // replay. Approvals and questions become cards in the driver; here they are only the rows they belong to.
@@ -68,7 +69,7 @@ export class CodexTimeline {
   // Live steps with no provider outcome of their own, for a confirmed Stop at turn completion.
   readonly unfinishedSteps = new Set<string>();
 
-  constructor(readonly timeline: Timeline, private readonly cwd?: string) {}
+  constructor(readonly timeline: Timeline, private readonly cwd?: string, private readonly helpers?: CodexHelpers) {}
 
   delta(itemId: unknown, delta: unknown, turnId?: string) {
     if (typeof itemId !== "string" || typeof delta !== "string") return;
@@ -78,7 +79,7 @@ export class CodexTimeline {
   }
 
   // An item started or completed. `replay` items come from saved history, where user messages are shown too.
-  item(value: unknown, turnId?: string, replay = false, stopped = false, completed = false) {
+  item(value: unknown, turnId?: string, replay = false, stopped = false, completed = false, providerTurn?: string) {
     const item = record(value) as Item;
     const id = typeof item.id === "string" ? item.id : undefined;
     if (!id) return;
@@ -89,6 +90,7 @@ export class CodexTimeline {
     }
     const at = typeof item.startedAtMs === "number" && item.startedAtMs >= 0 && item.startedAtMs <= 253402300799999
       ? new Date(item.startedAtMs).toISOString() : undefined;
+    this.helpers?.item(item, this.timeline, item.type === "commandExecution" ? providerTurn : turnId, replay, at);
     switch (item.type) {
       case "userMessage": {
         if (!replay) return;
