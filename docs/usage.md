@@ -443,7 +443,7 @@ If the answer is unknown, **Check request** reads the host without resending the
 Use GitHub for queues and stacks, or GitLab for trains. Approval rules, discussions, and branch protection stay on the host.
 A Full access lane can use your host login to merge on its own. To restrict those merges, use host rules or an account that cannot merge.
 It can also sign in as a page or drive your signed-in browser. Other modes may allow a host command if you or the mode approve it.
-Green means the branch's own checks passed. The lane can edit those checks, and the target branch can still change just before the merge is sent.
+Green means the branch's own checks passed. The lane can edit those checks, anyone your host lets post a check result can make one green, and the target branch can still change just before the merge is sent.
 Opening the window can run the project's Git login command before you confirm. The window shows the resulting account.
 
 ## Replies
