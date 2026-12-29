@@ -544,7 +544,8 @@ class Peer {
       while (this.probeNext) {
         const next = this.probeNext;
         this.probeNext = undefined;
-        const result = await this.takeGitTurn(() => this.commands.probeFolder(next.projectRoot, this.gone.signal, !!this.session))
+        const result = await this.takeGitTurn(() =>
+          this.commands.probeFolder(next.projectRoot, this.gone.signal, !!this.session, next.projectFolder))
           .catch(() => ({ state: "unavailable" as const }));
         if (this.closed || !this.authorized() || !this.state.ready) break;
         this.required({ type: "git.probe.result", probeId: next.probeId, ...result });

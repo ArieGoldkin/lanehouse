@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
 import { is } from "valibot";
 import type { ChatWhere } from "./conversation.ts";
@@ -15,9 +15,9 @@ const props = defineProps<{
   folderWasDisclosed(root: string): boolean;
   canStart: boolean;
   busy: boolean;
-  problem?: { message: string; code?: ErrorCode; field?: "name"; detail?: string };
+  problem?: { message: string; code?: ErrorCode; field?: "name"; detail?: string; keptFolder?: string };
   readinessMessage?: string;
-  probe?: (root: string) => Promise<GitProbe | undefined>;
+  probe?: (root: string, projectFolder?: true) => Promise<GitProbe | undefined>;
 }>();
 const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string];
   dismiss: []; edit: [] }>();
@@ -75,7 +75,7 @@ let probeSeq = 0;
 let pending: Promise<GitProbe | undefined> | undefined;
 function readProbe(path: string, seq: number) {
   clearTimeout(probeTimer);
-  return pending ??= Promise.resolve(props.probe?.(path)).catch(() => undefined).then((result) => {
+  return pending ??= Promise.resolve(project ? props.probe?.(path, true) : props.probe?.(path)).catch(() => undefined).then((result) => {
     if (seq === probeSeq) {
       probed.value = { root: path, result };
       probePending.value = false;
@@ -93,8 +93,18 @@ function probeFolder(path: string) {
   if (probePending.value) probeTimer = setTimeout(() => { void readProbe(path, seq); }, PROBE_DELAY_MS);
 }
 watch(root, probeFolder, { immediate: true, flush: "sync" });
-watch(() => props.problem?.code, (code) => {
-  if (code === "PROJECT_PATH_CHANGED" || code === "PROJECT_PATH_EXISTS" ||
+watch(() => props.problem, (problem) => {
+  const code = problem?.code;
+  const keptFolder = problem?.keptFolder;
+  if (keptFolder) {
+    missingOffered.value = false;
+    if (!project && root.value !== keptFolder) {
+      wherePicked.value ||= where.value === "new_worktree";
+      folder.value = keptFolder;
+      return;
+    }
+  }
+  if (keptFolder || code === "PROJECT_PATH_CHANGED" || code === "PROJECT_PATH_EXISTS" ||
       (code === "NOT_FOUND" && probe.value?.state !== "missing")) probeFolder(root.value);
 });
 watch(() => props.canStart, (ready) => {
@@ -109,9 +119,14 @@ const missingRoot = computed(() => probe.value?.state === "missing" ? probe.valu
 const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
   props.folders.find((choice) => choice.root === root.value)?.root);
 const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
+const modeDescription = computed(() => {
+  const label = chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1];
+  return chosenAccess.value === "bypass" ? `${label}. ${FULL_ACCESS_DESCRIPTION}` : `${label}.`;
+});
 const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");
+const copyBlocked = computed(() => where.value === "new_worktree" && !copyAvailable.value && !probePending.value && !missingRoot.value);
 const copyNote = computed(() => copyAvailable.value ? "A separate copy lets you try changes without changing this folder."
   : probePending.value ? "Checking whether you can use a separate copy…"
   : !root.value ? ""
@@ -144,7 +159,7 @@ const nameInvalid = computed(() => props.problem?.field === "name" || (project &
 const startLabel = computed(() => project ? "Start project"
   : checkingFolder.value ? "Checking folder…" : props.busy && where.value === "new_worktree" ? "Creating separate copy…" : "Start chat");
 const canSubmit = computed(() => props.canStart && !checkingFolder.value && (!project || !!missingRoot.value) &&
-  !(probePending.value && wherePicked.value && where.value === "new_worktree"));
+  !copyBlocked.value && !(probePending.value && wherePicked.value && where.value === "new_worktree"));
 
 onMounted(() => {
   dialog.value?.showModal();
@@ -184,6 +199,12 @@ function confirmMissing(event: MouseEvent) {
   if (event.detail <= 1 && canSubmit.value && recoverFolder.value) createFolder(recoverFolder.value);
 }
 
+function useThisFolder() {
+  where.value = "local";
+  wherePicked.value = true;
+  void nextTick(() => dialog.value?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus());
+}
+
 async function submit() {
   if (!canSubmit.value || recoverFolder.value) return;
   if (project && missingRoot.value) return createFolder(missingRoot.value);
@@ -215,9 +236,9 @@ async function submit() {
     focusFolder();
     return;
   }
-  const choice = copyAvailable.value ? where.value : "local";
-  if (copyAvailable.value) rememberWhere(typed, choice);
-  emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, choice, agent.value, chosenAccess.value, !!access.value);
+  if (where.value === "new_worktree" && !copyAvailable.value) return;
+  if (copyAvailable.value || wherePicked.value) rememberWhere(typed, where.value);
+  emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, where.value, agent.value, chosenAccess.value, !!access.value);
 }
 
 function wrapTab(event: KeyboardEvent) {
@@ -275,6 +296,9 @@ function wrapTab(event: KeyboardEvent) {
         <output id="new-chat-create-path" class="folder-path">{{ recoverFolder }}</output>
       </div>
       <p v-if="project || recoverFolder" class="muted">{{ savedVersion }}</p>
+      <p v-if="(project || recoverFolder) && probe?.state === 'missing' && probe.insideProject" class="muted">
+        This place is inside another project. That project will not include the new files.
+      </p>
       <fieldset v-if="(profiles?.length ?? 0) > 1" class="field where" :disabled="busy">
         <legend>Agent</legend>
         <div class="where-choices">
@@ -291,14 +315,19 @@ function wrapTab(event: KeyboardEvent) {
         </select>
         <p v-if="chosenAccess === 'bypass'" class="muted">{{ FULL_ACCESS_DESCRIPTION }}</p>
       </div>
+      <p v-else class="muted">{{ modeDescription }}</p>
       <fieldset v-if="!project && !recoverFolder" class="field where" :disabled="busy">
         <legend>Where</legend>
         <div v-if="copyAvailable" class="where-choices">
           <label><input v-model="where" type="radio" name="new-chat-where" value="local" @click="wherePicked = true"> {{ startInFolder }}</label>
           <label><input v-model="where" type="radio" name="new-chat-where" value="new_worktree" @click="wherePicked = true"> In a separate copy</label>
         </div>
+        <template v-else-if="where === 'new_worktree'">
+          <p>A separate copy is selected.</p>
+          <button class="chats-ghost where-switch" type="button" @click="useThisFolder">Use this folder</button>
+        </template>
         <p v-else>{{ startInFolder }}</p>
-        <p v-if="copyNote" class="muted" data-where-note>{{ copyNote }}</p>
+        <p v-if="copyNote" class="muted" aria-live="polite" data-where-note>{{ copyNote }}</p>
       </fieldset>
       <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
       <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
@@ -348,6 +377,7 @@ summary { cursor: pointer; width: fit-content; }
 .where-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .where-choices label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-weight: 400; }
 .where-choices input { width: auto; min-height: 0; }
+.where-switch { justify-self: start; min-height: 44px; }
 .detail { margin-top: 4px; overflow-wrap: anywhere; font-family: var(--mono); }
 input {
   width: 100%;

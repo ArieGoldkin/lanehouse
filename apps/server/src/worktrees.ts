@@ -1027,6 +1027,10 @@ async function branchExists(reads: ConfigReads, cwd: string, branch: string) {
 
 type Repo = { gitDir: string; common: string };
 
+export function isInsideGitProject(folder: string) {
+  return repoOf(folder) !== undefined;
+}
+
 // The git dir and common dir of the repository holding `folder`, read from its .git, or undefined outside one.
 function repoOf(folder: string): (Repo & { top: string }) | undefined {
   for (let directory = resolve(folder); ; directory = dirname(directory)) {

@@ -1,5 +1,6 @@
 import { CONTINUE_CUT, CONTINUE_REPORTS } from "./roles/texts.ts";
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { relative } from "node:path";
 import { safeParse } from "valibot";
@@ -143,11 +144,13 @@ export class CommandService {
   private readonly removingSessions = new Set<string>();
   // Worktree folders being removed or rolled back; no chat opens on or under them meanwhile.
   private readonly removingFolders = new Set<string>();
+  private readonly stateRoot: string;
 
   constructor(
     private readonly store: StateStore, private readonly holder: HolderProjection,
     private readonly launchId: string, private readonly options: CommandOptions = {},
   ) {
+    this.stateRoot = realpathSync(store.directory);
     const env = options.requestEnvironment ?? options.pushEnvironment ?? process.env;
     this.requests = new RequestStates(store.directory, env, () => store.lanes.rows().flatMap((lane) => {
       const tree = store.get("worktree", lane.worktreeId);
@@ -657,7 +660,7 @@ export class CommandService {
     context: CommandContext): Promise<ProjectCreation> {
     const { projectRoot, workspace, profile } = command.args;
     if (workspace?.kind !== "new_project") return { receipt: reject("INVALID_COMMAND") };
-    const destination = await projectDestination(projectRoot, (root) => this.workspaceAllowed({ projectRoot: root, worktreeRoot: root }));
+    const destination = await projectDestination(projectRoot, this.projectDestinationAllowed);
     if (destination.reason) return { receipt: reject(destinationError[destination.reason]) };
     if (destination.root !== workspace.confirmedRoot) return { receipt: reject("PROJECT_PATH_CHANGED") };
     const prepared = { projectRoot: destination.root, worktreeRoot: destination.root };
@@ -823,14 +826,23 @@ export class CommandService {
       isWithinWorkspace(folder, workspace.projectRoot) || isWithinWorkspace(folder, workspace.worktreeRoot));
   }
 
+  private readonly projectDestinationAllowed = (root: string) => {
+    if (isWithinWorkspace(this.stateRoot, root) || !this.workspaceAllowed({ projectRoot: root, worktreeRoot: root })) return false;
+    return ![...this.store.ownedWorktrees(), ...this.store.creatingWorktrees()]
+      .some((tree) => tree.origin === "lanehouse" && isWithinWorkspace(tree.checkout ?? tree.root, root));
+  };
+
   /** Read-only answer for the New chat dialog. Uses the same folder checks as session.open; no git state changes. */
-  async probeFolder(projectRoot: string, signal = this.gitAbort.signal, offerCreation = false): Promise<
+  async probeFolder(projectRoot: string, signal = this.gitAbort.signal, offerCreation = false, projectFolder = false): Promise<
     (GitProbe & { root?: string }) | { state: "unavailable"; reason: "forbidden" } | Awaited<ReturnType<typeof missingProjectFolder>>> {
     if (this.closed || !safeParse(RootSchema, projectRoot).success) return { state: "unavailable" };
+    if (projectFolder) {
+      return offerCreation ? missingProjectFolder(projectRoot, this.projectDestinationAllowed) : { state: "unavailable" };
+    }
     const workspace = await prepareWorkspace({ projectRoot });
     if (typeof workspace === "string") {
       if (!offerCreation) return { state: "unavailable" };
-      return missingProjectFolder(projectRoot, (root) => this.workspaceAllowed({ projectRoot: root, worktreeRoot: root }));
+      return missingProjectFolder(projectRoot, this.projectDestinationAllowed);
     }
     if (!this.workspaceAllowed(workspace)) {
       return offerCreation ? { state: "unavailable", reason: "forbidden" } : { state: "unavailable" };

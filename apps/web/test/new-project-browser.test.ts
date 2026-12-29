@@ -143,8 +143,13 @@ test("New project and New chat fit desktop and phone in both themes", async () =
         await settings.getByRole("button", { name: "Close Settings" }).click();
         const project = await newProject(page);
         await project.getByLabel("Project name", { exact: true }).fill("Garden Notes");
-        await changeParent(project, parent);
-        await project.getByText(join(parent, "Garden Notes"), { exact: true }).waitFor();
+        const location = width === 1280 && theme === "Light" ? repo : parent;
+        await changeParent(project, location);
+        await project.getByText(join(location, "Garden Notes"), { exact: true }).waitFor();
+        await project.getByText("Full access. Runs as you: your logins, tools and network. Does not ask first.", { exact: true }).waitFor();
+        if (location === repo) {
+          await project.getByText("This place is inside another project. That project will not include the new files.", { exact: true }).waitFor();
+        }
         const box = await project.boundingBox();
         expect(box && box.x >= 0 && box.x + box.width <= width).toBe(true);
         expect(await project.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);

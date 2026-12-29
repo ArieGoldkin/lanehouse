@@ -5912,6 +5912,97 @@ test("New project skips managed worktree projects and preserves spaces in the se
   expect(dialog.querySelector("output")?.textContent).toBe("/tmp/Projects /Field Notes");
 });
 
+test("New project defaults beside the known enclosing project", async () => {
+  const outer: Entity = { ...project, value: { ...project.value, root: "/tmp/Projects/Garden" } };
+  const inner: Entity = { ...project, value: { id: secondId, root: "/tmp/Projects/Garden/Notes" } };
+  const { host } = chats("#/project/" + secondId, "live", [outer, inner], (runtime) => {
+    runtime.probeGit = async (root) => ({ state: "missing", root });
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Field Notes");
+  await probeWait();
+  expect(dialog.querySelector("output")?.textContent).toBe("/tmp/Projects/Field Notes");
+});
+
+test("New project shows when the confirmed destination is inside another project", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.projectHome = "/tmp/Projects";
+    runtime.probeGit = async (root) => ({ state: "missing", root, insideProject: true });
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Field Notes");
+  await probeWait();
+  expect(dialog.textContent).toContain("This place is inside another project. That project will not include the new files.");
+});
+
+test("New project describes its default full access before creating a folder", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => { runtime.state.projectHome = "/tmp/Projects"; });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(dialog.textContent).toContain("Full access. Runs as you: your logins, tools and network. Does not ask first.");
+  expect(dialog.querySelector("select")).toBeNull();
+});
+
+test.each(["quick submit", "unavailable"] as const)("remembered separate copy never submits in the real folder on %s", async (when) => {
+  const root = project.value.root;
+  browser.localStorage.setItem(preferences + "where", JSON.stringify({ [root]: "new_worktree" }));
+  const pending = Promise.withResolvers<undefined>();
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async () => when === "quick submit" ? pending.promise : { state: "unavailable" };
+  });
+  const dialog = await openNewChat(host);
+  if (when === "unavailable") await probeWait();
+  submitNewChat(dialog);
+  pending.resolve(undefined);
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  expect(dialog.textContent).toContain("Lanehouse couldn’t check whether this folder supports a separate copy.");
+  named(dialog, "Use this folder").click();
+  await nextTick();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root });
+  expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
+});
+
+test("New chat rechecks a folder kept after setup failed and can start in it", async () => {
+  const root = project.value.root;
+  const alias = "/tmp/shortcut-to-garden";
+  let kept = false;
+  const command = mock<ClientRuntime["command"]>(async (frame) => {
+    if (frame.op === "session.open" && frame.args.workspace?.kind === "new_project") {
+      kept = true;
+      return { ...openedChat, status: "rejected", code: "PROJECT_SETUP_FAILED", result: { projectRoot: root } };
+    }
+    return openedChat;
+  });
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (path) => kept && path === root ? { state: "not_repo", root } : { state: "missing", root };
+  });
+  const dialog = await openNewChat(host);
+  const folder = dialog.querySelector<HTMLInputElement>("#new-chat-folder")!;
+  fill(folder, alias);
+  await probeWait();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  named(dialog, "Create folder and start chat").click();
+  await probeWait();
+  expect(dialog.textContent).toContain("Lanehouse couldn’t save its first version.");
+  expect(dialog.textContent).not.toContain("Create folder and start chat");
+  expect(named(dialog, "Start chat")).toBeDefined();
+  expect(folder.value).toBe(root);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls.map(([frame]) => frame.op === "session.open" && frame.args.workspace?.kind))
+    .toEqual(["new_project", undefined]);
+  expect(command.mock.calls[1]?.[0].args).toMatchObject({ projectRoot: root });
+});
+
 test("New chat refreshes a missing folder on refusal and requires an explicit create click", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
   let gone = false;

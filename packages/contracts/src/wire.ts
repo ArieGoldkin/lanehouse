@@ -205,8 +205,8 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("chat.approval.detail"), ...ChatApprovalDetailFields }),
   v.strictObject({ type: v.literal("chat.step.output"), ...ChatStepOutputFields }),
   v.strictObject({ type: v.literal("chat.helpers"), ...ChatHelperFields }),
-  // Read-only: is this folder a git repository, and what would a New worktree start from?
-  v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema }),
+  // Read-only: worktree readiness for an existing folder, or the destination for a new project.
+  v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema, projectFolder: v.optional(v.literal(true)) }),
   // Read-only: what did the chats in this folder change? The page names the row, never a path.
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
   v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
@@ -249,7 +249,8 @@ export const CommandAckSchema = v.strictObject({
 export const GitProbeResultSchema = v.variant("state", [
   v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("repo"),
     ref: LabelSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{7,64}$/)), root: v.optional(RootSchema) }),
-  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("missing"), root: RootSchema }),
+  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("missing"), root: RootSchema,
+    insideProject: v.optional(v.literal(true)) }),
   v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.picklist(["not_repo", "unavailable"]),
     root: v.optional(RootSchema),
     reason: v.optional(v.picklist(["forbidden", "name", "occupied", "parent", "no_commit", "untracked"])) }),

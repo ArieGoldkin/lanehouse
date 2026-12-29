@@ -2,7 +2,7 @@ import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { RootSchema, validProjectFolderName, type ErrorCode } from "@lanehouse/contracts";
 import { is } from "valibot";
-import { gitSafeArgs, spawnGit } from "./worktrees.ts";
+import { gitSafeArgs, isInsideGitProject, spawnGit } from "./worktrees.ts";
 
 export async function canonicalDirectory(path: string) {
   const canonical = await realpath(path);
@@ -14,12 +14,13 @@ type PathProblem = "name" | "parent" | "forbidden";
 
 export async function projectDestination(path: string, allowed: (root: string) => boolean): Promise<
   { root: string; reason?: never } | { root?: never; reason: PathProblem }> {
+  if (inGitMetadata(path)) return { reason: "forbidden" };
   const name = basename(path);
   if (!validProjectFolderName(name)) return { reason: "name" as const };
   try {
     const root = join(await canonicalDirectory(dirname(path)), name);
     if (!is(RootSchema, root)) return { reason: "name" as const };
-    return allowed(root) ? { root } : { reason: "forbidden" as const };
+    return !inGitMetadata(root) && allowed(root) ? { root } : { reason: "forbidden" as const };
   } catch {
     return { reason: "parent" as const };
   }
@@ -34,9 +35,14 @@ export async function missingProjectFolder(path: string, allowed: (root: string)
     return { state: "unavailable", reason: "occupied" } as const;
   } catch (error) {
     return fsCode(error) === "ENOENT"
-      ? { state: "missing", root: destination.root } as const
+      ? { state: "missing", root: destination.root,
+        ...(isInsideGitProject(dirname(destination.root)) && { insideProject: true as const }) } as const
       : { state: "unavailable" } as const;
   }
+}
+
+function inGitMetadata(path: string) {
+  return path.split("/").some((part) => part.toLowerCase() === ".git");
 }
 
 export const destinationError: Record<PathProblem, ErrorCode> = {

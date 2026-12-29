@@ -62,7 +62,7 @@ const title = ref("");
 const busy = ref(false);
 const creatingChat = ref(false);
 const disclosedFolders = new Map<string, string>();
-const problem = ref<{ message: string; code?: ErrorCode; field?: "name"; detail?: string }>();
+const problem = ref<{ message: string; code?: ErrorCode; field?: "name"; detail?: string; keptFolder?: string }>();
 const terminalFeed = new TerminalFeed(props.runtime);
 const unsubscribe = props.runtime.subscribe((value) => { state.value = value; });
 
@@ -121,9 +121,14 @@ function newProject(origin?: HTMLElement) {
 function defaultProjectParent() {
   const managed = state.value.rows.flatMap((row) => row.entity === "worktree" && row.value.origin === "lanehouse"
     ? [row.value.checkout ?? row.value.root] : []);
-  const lastRoot = [lastProjectRoot.value, ...recentProjects.value.map(({ root }) => root)]
+  const roots = recentProjects.value.map(({ root }) => root);
+  const lastRoot = [lastProjectRoot.value, ...roots]
     .find((root) => root && !managed.some((folder) => root === folder || root.startsWith(folder + "/")));
-  return lastRoot ? lastRoot.slice(0, lastRoot.lastIndexOf("/")) || "/" : state.value.projectHome ?? "";
+  if (!lastRoot) return state.value.projectHome ?? "";
+  // When the last project was a subfolder of a known project, start beside the enclosing project.
+  const outside = roots.filter((root) => lastRoot.startsWith(root === "/" ? root : root + "/"))
+    .reduce((outer, root) => root.length < outer.length ? root : outer, lastRoot);
+  return outside.slice(0, outside.lastIndexOf("/")) || "/";
 }
 
 // A + menu choice. A chat agent starts its chat at once in the current project. The folder actions open a dialog.
@@ -266,7 +271,7 @@ function projectCreationProblem(receipt: CommandAck) {
     : code === "PROJECT_PATH_CHANGED" ? "The folder destination changed. Check the path before trying again."
     : code === "FORBIDDEN" ? "This folder is outside the permitted workspace. Choose a different location."
     : "Lanehouse couldn’t create this folder. Check its location and try again.";
-  return { message, code, detail };
+  return { message, code, detail, keptFolder: result?.projectRoot };
 }
 
 async function runAction(action: () => Promise<void>) {
@@ -1755,7 +1760,7 @@ onUnmounted(() => {
         </AlertDialogContent>
       </AlertDialogRoot>
       <NewChatDialog v-if="chatDialog" ref="chatDialogView" :initial-folder="chatDialog.root" :project-parent="chatDialog.projectParent" :profiles="state.chatProfiles ?? noProfiles" :initial-profile="chatDialog.profile" :folders="folders"
-        :probe="(root: string) => props.runtime.probeGit(root)"
+        :probe="(root: string, projectFolder?: true) => props.runtime.probeGit(root, projectFolder)"
         :folder-was-disclosed="folderWasDisclosed" :can-start="canCreateChat" :busy="creatingChat" :problem="problem"
         :readiness-message="!live ? 'Waiting for the connection…' : undefined"
         @start="createChat" @dismiss="closeChatDialog()" @edit="problem = undefined" />

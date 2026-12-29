@@ -483,7 +483,7 @@ export class ClientRuntime {
   }
 
   /** Read-only folder probe for the New chat dialog. Resolves undefined when offline or after 15 s. */
-  probeGit(projectRoot: string): Promise<GitProbe | undefined> {
+  probeGit(projectRoot: string, projectFolder?: true): Promise<GitProbe | undefined> {
     if (this.state.connection !== "live") return Promise.resolve(undefined);
     const probeId = crypto.randomUUID();
     return new Promise((resolve) => {
@@ -494,7 +494,7 @@ export class ClientRuntime {
       };
       const cancel = this.schedule(() => finish(), 15_000);
       this.gitProbes.set(probeId, finish);
-      this.send({ type: "git.probe", probeId, projectRoot });
+      this.send({ type: "git.probe", probeId, projectRoot, ...(projectFolder && { projectFolder }) });
     });
   }
 

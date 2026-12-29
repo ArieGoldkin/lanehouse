@@ -1,31 +1,29 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClientMessage, Command } from "@lanehouse/contracts";
-import { CommandService } from "../src/commands.ts";
+import type { ClientMessage, Command, ServerMessage } from "@lanehouse/contracts";
+import { CommandService, type CommandOptions } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
 import { startServer } from "../src/server.ts";
 import { StateStore } from "../src/store.ts";
 import { FakeClaude } from "./fake-claude.ts";
-import { reserveTestPorts } from "./ports.ts";
+import { reserveTestPorts, type PortLease } from "./ports.ts";
 import { WireClient, command } from "./wire-client.ts";
 
 let scratch: string;
 let parent: string;
 let launch: Awaited<ReturnType<typeof startServer>> | undefined;
-let releasePorts: (() => void) | undefined;
+let ports: PortLease;
 const peers = new Set<WireClient>();
 
 beforeEach(async () => {
   scratch = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-projects-")));
   parent = join(scratch, "Projects");
   await mkdir(parent);
-  const ports = await reserveTestPorts();
-  releasePorts = ports.release;
-  launch = await startServer({ stateDir: join(scratch, "state"), webRoot: scratch, ...ports.range,
-    commands: { claude: new FakeClaude(), workspaceAllowed: ({ projectRoot }) => projectRoot.startsWith(parent + "/") } });
+  ports = await reserveTestPorts();
+  await boot();
 });
 
 afterEach(async () => {
@@ -33,9 +31,15 @@ afterEach(async () => {
   peers.clear();
   await launch?.stop();
   launch = undefined;
-  releasePorts?.();
+  ports?.release();
   await rm(scratch, { recursive: true, force: true });
 });
+
+async function boot(options?: CommandOptions) {
+  await launch?.stop();
+  launch = await startServer({ stateDir: join(scratch, "state"), webRoot: scratch, ...ports.range,
+    commands: { claude: new FakeClaude(), ...options } });
+}
 
 async function connect(signedIn = true) {
   const peer = signedIn ? await WireClient.page(launch!) : new WireClient(launch!);
@@ -75,6 +79,7 @@ test("signed-in page previews a missing folder without creating it, then starts 
 });
 
 test("only the signed-in page on this launch can create within the workspace", async () => {
+  await boot({ workspaceAllowed: ({ projectRoot }) => projectRoot.startsWith(parent + "/") });
   const { peer: launcher, welcome: launcherWelcome } = await connect(false);
   const { peer, welcome } = await connect();
   const root = join(parent, "Garden Notes");
@@ -88,6 +93,150 @@ test("only the signed-in page on this launch can create within the workspace", a
   expect(await peer.command(create(join(link, "Outside"), welcome.serverLaunchId, outside))).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
   expect(existsSync(root)).toBe(false);
   expect(existsSync(outside)).toBe(false);
+});
+
+test("a launch-token socket gets no creation preview, and a dangling symlink is occupied", async () => {
+  const { peer: launcher } = await connect(false);
+  const { peer } = await connect();
+  const root = join(parent, "Garden");
+  expect(await probe(launcher, root)).toMatchObject({ state: "unavailable" });
+  expect(await probe(peer, root)).toMatchObject({ state: "missing", root });
+  const link = join(parent, "Alias");
+  await symlink(root, link);
+  expect(await probe(peer, link)).toMatchObject({ state: "unavailable", reason: "occupied" });
+  expect(existsSync(root)).toBe(false);
+});
+
+test("a named-project preview refuses the existing state folder without changing ordinary folder probes", async () => {
+  const { peer } = await connect();
+  const state = join(scratch, "state");
+  expect(await probe(peer, state)).toMatchObject({ state: "not_repo", root: state });
+  peer.send({ type: "git.probe", projectRoot: state, probeId: crypto.randomUUID(), projectFolder: true });
+  const preview = await peer.find((frame): frame is Extract<ServerMessage, { type: "git.probe.result" | "error" }> =>
+    !(frame instanceof Uint8Array) && (frame.type === "git.probe.result" || frame.type === "error"));
+  expect(preview).toMatchObject({ type: "git.probe.result", state: "unavailable", reason: "forbidden" });
+});
+
+function git(root: string, ...args: string[]) {
+  const env = { PATH: process.env.PATH ?? "", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const result = Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: root, env });
+  expect(result.exitCode).toBe(0);
+  return result.stdout.toString();
+}
+
+test("normal launch refuses project creation in its state, managed worktrees and Git metadata", async () => {
+  const { peer, welcome } = await connect();
+  const repo = join(parent, "Repo");
+  await mkdir(repo);
+  git(repo, "init", "-q", "--template=", "-b", "main");
+  git(repo, "commit", "-qm", "Start", "--allow-empty", "--no-gpg-sign");
+  const opened = await peer.command(command("session.open", { projectRoot: repo, profile: "conversation",
+    workspace: { kind: "new_worktree" } }));
+  expect(opened.status).toBe("applied");
+  const checkout = git(repo, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))[1]!.slice(9);
+  const state = join(scratch, "state");
+  const metadata = join(repo, ".git");
+  const alias = join(parent, "Alias");
+  await symlink(metadata, alias);
+  for (const [requested, actual] of [
+    [state, state], [join(state, "worktrees"), join(state, "worktrees")],
+    [checkout, checkout], [metadata, metadata], [alias, metadata],
+  ] as const) {
+    const path = join(requested, "Garden");
+    const canonical = join(actual, "Garden");
+    expect(await probe(peer, path)).toMatchObject({ state: "unavailable", reason: "forbidden" });
+    expect(await peer.command(create(path, welcome.serverLaunchId, canonical))).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+    expect(existsSync(canonical)).toBe(false);
+  }
+});
+
+test("a registered managed worktree stays protected even outside the state directory", async () => {
+  await boot({ worktreesRoot: join(scratch, "checkouts") });
+  const { peer, welcome } = await connect();
+  git(parent, "init", "-q", "--template=", "-b", "main");
+  git(parent, "commit", "-qm", "Start", "--allow-empty", "--no-gpg-sign");
+  const opened = await peer.command(command("session.open", { projectRoot: parent, profile: "conversation",
+    workspace: { kind: "new_worktree" } }));
+  expect(opened.status).toBe("applied");
+  const checkout = git(parent, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))[1]!.slice(9);
+  const root = join(checkout, "Garden");
+  expect(await probe(peer, root)).toMatchObject({ state: "unavailable", reason: "forbidden" });
+  expect(await peer.command(create(root, welcome.serverLaunchId))).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+  expect(existsSync(root)).toBe(false);
+});
+
+test("a new project inside an ordinary repository is allowed and carries a preview notice", async () => {
+  const { peer, welcome } = await connect();
+  git(parent, "init", "-q", "--template=", "-b", "main");
+  const subfolder = join(parent, "Notes");
+  await mkdir(subfolder);
+  const root = join(subfolder, "Garden");
+  expect(await probe(peer, root)).toMatchObject({ state: "missing", root, insideProject: true });
+  expect(await peer.command(create(root, welcome.serverLaunchId))).toMatchObject({ status: "applied", result: { projectRoot: root } });
+});
+
+test("an unavailable conversation agent refuses before making the project folder", async () => {
+  const fake = new FakeClaude();
+  fake.sdkAvailable = false;
+  await boot({ claude: fake });
+  const { peer, welcome } = await connect();
+  const root = join(parent, "Garden");
+  expect(await peer.command(create(root, welcome.serverLaunchId))).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(existsSync(root)).toBe(false);
+});
+
+test("an expired creation command is rejected before making a folder", async () => {
+  const { peer, welcome } = await connect();
+  const root = join(parent, "Garden");
+  const expired = Bun.randomUUIDv7("hex", Date.now() - 25 * 60 * 60 * 1_000);
+  expect(await peer.command(create(root, welcome.serverLaunchId, root, expired)))
+    .toMatchObject({ status: "rejected", code: "COMMAND_ID_EXPIRED" });
+  expect(existsSync(root)).toBe(false);
+});
+
+test("a full chat roster cannot leave a folder behind", async () => {
+  const { peer, welcome } = await connect();
+  for (let i = 0; i < 32; i++) {
+    expect((await peer.command(command("session.open", { projectRoot: parent }))).status).toBe("applied");
+  }
+  const root = join(parent, "Garden");
+  expect(await peer.command(create(root, welcome.serverLaunchId))).toMatchObject({ status: "rejected", code: "CAPACITY" });
+  expect(existsSync(root)).toBe(false);
+});
+
+test("a full receipt table refuses before creating a project folder", async () => {
+  const { peer, welcome } = await connect();
+  const root = join(parent, "Garden");
+  const receiptLimit = spyOn(StateStore.prototype, "admitReceipt").mockReturnValue({ time: Date.now(), full: true });
+  try {
+    expect(await peer.command(create(root, welcome.serverLaunchId))).toMatchObject({ status: "rejected", code: "CAPACITY" });
+    expect(existsSync(root)).toBe(false);
+  } finally {
+    receiptLimit.mockRestore();
+  }
+});
+
+test("an in-flight folder removal prevents creating a project within its claim", async () => {
+  const directory = join(scratch, "claim-state");
+  await mkdir(directory, { mode: 0o700 });
+  const store = new StateStore(directory);
+  const projection = new HolderProjection(store);
+  const launchId = crypto.randomUUID();
+  const service = new CommandService(store, projection, launchId, { claude: new FakeClaude() });
+  // Hold the same claim as Remove worktree. An ordinary path isolates this guard from managed-folder protection.
+  const release = service["claimFolder"](parent);
+  const root = join(parent, "Garden");
+  try {
+    expect(release).toBeDefined();
+    expect(await service.run(create(root, launchId), { canControl: () => false, signedInPage: true, isActive: () => true }))
+      .toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+    expect(existsSync(root)).toBe(false);
+  } finally {
+    release?.();
+    projection.close();
+    await service.close();
+    store.close();
+  }
 });
 
 test("creation follows a permitted parent link and refuses a changed preview", async () => {
