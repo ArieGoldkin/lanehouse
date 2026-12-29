@@ -104,7 +104,9 @@ test("a lane starts at the model and effort its lead names, with the level as it
   expect(session.chatSettings).toEqual({ model: "claude-sonnet-5-5", effort: "medium" });
   expect(query.options.model).toBe("claude-sonnet-5-5");
   expect(query.options.effort).toBe("medium");
-  expect(query.options.settings).toMatchObject({ maxEffortLevel: "medium" });
+  expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect((await query.nextPrompt())?.message.content).toBe("hey");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
 });
 
 // With neither flag, a lane starts on Lanehouse's default, Opus at medium, as every new
@@ -128,7 +130,9 @@ test("a lane with no --model or --effort starts on Opus at medium, Lanehouse's d
   expect(session.chatSettings).toEqual({ model: "opus", effort: "medium" });
   expect(query.options.model).toBe("opus");
   expect(query.options.effort).toBe("medium");
-  expect(query.options.settings).toMatchObject({ maxEffortLevel: "medium" });
+  expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect((await query.nextPrompt())?.message.content).toBe("hey");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
 });
 
 test("a lane with no flags in a project whose model list has not loaded still starts at medium", async () => {
@@ -213,7 +217,9 @@ test("a lane keeps its checked list through its first send, over a narrower cach
   const { session, query } = await laneQuery(lead, before, "--effort", "max");
   expect(session.chatSettings).toEqual({ effort: "max" });
   expect(query.options.effort).toBe("max");
-  expect(query.options.settings).toMatchObject({ maxEffortLevel: "max" });
+  expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect((await query.nextPrompt())?.message.content).toBe("hey");
+  expect(query.flagChanges).toEqual([{ effortLevel: "max", maxEffortLevel: "max" }]);
 });
 
 test("a lane made lead drops the list it borrowed: its chat menu no longer takes a model only that list had", async () => {

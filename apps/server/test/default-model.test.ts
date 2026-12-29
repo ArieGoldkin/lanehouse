@@ -191,7 +191,9 @@ test("a new Claude chat starts on Opus at medium, set by Lanehouse, and its firs
   expect((await chat.send("Hello")).status).toBe("accepted");
   const query = await fake.liveQuery(0);
   expect(query.options).toMatchObject({ model: "opus", effort: "medium" });
-  expect(query.options.settings).toMatchObject({ maxEffortLevel: "medium" });
+  expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect((await query.nextPrompt())?.message.content).toBe("Hello");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
 });
 
 test("in a fresh project whose model list has not loaded, the default medium is sent, not refused", async () => {
@@ -213,6 +215,43 @@ test("in a fresh project whose model list has not loaded, the default medium is 
   const done = await view(chat.peer, (frame) => frame.turn?.outcome !== undefined && frame.turn.outcome !== "running");
   expect(done.turn?.outcome).toBe("completed");
   expect(done.entries.filter(({ role }) => role === "notice")).toEqual([]);
+});
+
+test("the first Opus Medium prompt still goes out when the model list arrives during the ceiling wait", async () => {
+  offer(undefined);
+  const applying = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<void>();
+  fake.onQuery = (query) => {
+    Object.assign(query, { supportedModels: async () => [{ value: "default", displayName: "Default", description: "" }] });
+    const apply = query.applyFlagSettings.bind(query);
+    query.applyFlagSettings = async (settings) => {
+      applying.resolve();
+      await confirmed.promise;
+      await apply(settings);
+    };
+  };
+  const chat = await create();
+  const ready = await chat.shown();
+  expect(ready.availableModels ?? []).toEqual([]);
+  expect(shownEffort(ready.settings, ready.selectedModel, ready.availableModels)).toBe("medium");
+  const accepted = await chat.send("First message");
+  expect(accepted.status).toBe("accepted");
+  const query = await fake.liveQuery(0);
+  await applying.promise;
+  expect(query.options).toMatchObject({ model: "opus", effort: "medium" });
+  query.init();
+  const listed = await view(chat.peer, (frame) => !!frame.availableModels?.length);
+  expect(listed.availableModels?.map(({ id }) => id)).toEqual(["default"]);
+  expect(listed.selectedModel?.effortLevels ?? []).toEqual([]);
+  confirmed.resolve();
+  const prompt = await query.nextPrompt();
+  expect(prompt?.message.content).toBe("First message");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+  query.echo(prompt!);
+  query.result();
+  const done = await view(chat.peer, (frame) => frame.turn?.id === accepted.result?.turnId && frame.turn?.outcome === "completed");
+  expect(done.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["First message"]);
+  expect(fake.queries).toHaveLength(1);
 });
 
 test("a new chat starts at 80% of a 1M window another chat measured, from its first CLI start", async () => {
