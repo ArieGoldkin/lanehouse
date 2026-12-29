@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser, Page } from "playwright-core";
+import type { Browser, Locator, Page } from "playwright-core";
 import { EXIT, runAgentCli } from "../../server/src/lanes/cli.ts";
 import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command, settle } from "../../server/test/wire-client.ts";
@@ -91,6 +91,106 @@ test("the user edits the lead's Codex card; a failed start keeps it; then it giv
 }, 60_000);
 
 const newLane = (page: Page) => page.getByRole("dialog", { name: /^New lane in / });
+
+const codexEfforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const ultraHint = "Thinks the most, and hands parts of the work to helpers by itself.";
+const persistentHint = "Keeps working on long tasks.";
+const unavailableHint = "Codex also offers “future-level”, which this version of Lanehouse cannot use yet.";
+
+async function screenshotEffort(page: Page, surface: Locator, name: string) {
+  const directory = process.env.LANEHOUSE_SMOKE_SCREENSHOTS;
+  if (directory) await mkdir(directory, { recursive: true, mode: 0o700 });
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 880 });
+      await surface.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+      expect(await surface.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (directory) await page.screenshot({ path: join(directory, `${name}-${width}-${theme}.png`), animations: "disabled" });
+    }
+  }
+}
+
+test("Codex effort fits the chat menu and New lane on a phone, with the same available choices", async () => {
+  const levels = (values: string[]) => values.map((reasoningEffort) => ({ reasoningEffort }));
+  await writeFile(join(world.dir, "codex-models.json"), JSON.stringify([
+    { id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", isDefault: true, supportedReasoningEfforts: levels(codexEfforts) },
+    { id: "gpt-6-luna", displayName: "GPT-6-Luna", supportedReasoningEfforts: levels(["low", "future-level"]) },
+  ]));
+  await leadChat();
+  await world.wire(async (peer) => {
+    expect((await peer.command(command("session.open", {
+      projectRoot: world.root, profile: "codex-chat", title: "Codex effort", mode: "default",
+    }))).status).toBe("applied");
+  }, true);
+  const page = await open("Codex effort");
+  const fixtureNotice = page.locator(".cli-compatibility-notice").getByRole("button", { name: "Dismiss", exact: true });
+  if (await fixtureNotice.isVisible()) await fixtureNotice.click();
+  await page.getByRole("button", { name: /^Model and mode:/ }).click();
+  const menu = page.getByRole("menu", { name: "Model and mode" });
+  await menu.waitFor();
+  await menu.getByRole("menuitemradio", { name: "GPT-6.3-Astra", exact: true }).click();
+  const row = menu.getByRole("group", { name: "Effort for GPT-6.3-Astra", exact: true });
+  await row.waitFor();
+  const items = row.getByRole("menuitemradio");
+  expect((await items.allTextContents()).map((text) => text.trim())).toEqual([
+    "Default", "Low", "Medium", "High", "X-high", "Max", "Ultra", "Persistent",
+  ]);
+  await page.setViewportSize({ width: 390, height: 880 });
+  const ultra = row.getByRole("menuitemradio", { name: "Ultra" });
+  const persistent = row.getByRole("menuitemradio", { name: "Persistent" });
+  await ultra.click();
+  await menu.getByText(ultraHint, { exact: true }).waitFor();
+  const boxes = await items.evaluateAll((nodes) => nodes.map((node) => {
+    const { top, width, height } = node.getBoundingClientRect();
+    return { top, width, height };
+  }));
+  expect(boxes.every(({ width, height }) => width >= 24 && height >= 24)).toBe(true);
+  const wrap = boxes.findIndex(({ top }) => top > boxes[0]!.top);
+  expect(wrap).toBeGreaterThan(0);
+  await items.nth(wrap - 1).focus();
+  await page.keyboard.press("ArrowRight");
+  await items.nth(wrap).and(page.locator(":focus")).waitFor();
+  await page.keyboard.press("ArrowLeft");
+  await items.nth(wrap - 1).and(page.locator(":focus")).waitFor();
+  await persistent.click();
+  await menu.getByText(persistentHint, { exact: true }).waitFor();
+  await ultra.click();
+  await menu.getByText(ultraHint, { exact: true }).waitFor();
+  await screenshotEffort(page, menu, "chat-effort");
+  await menu.getByRole("menuitemradio", { name: "GPT-6-Luna", exact: true }).click();
+  await menu.getByText(unavailableHint, { exact: true }).waitFor();
+  expect(await menu.getByRole("menuitemradio", { name: /Ultra|Persistent|future-level/u }).count()).toBe(0);
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+
+  await page.setViewportSize({ width: 1280, height: 880 });
+  await openNewLaneDialog(page);
+  const card = newLane(page);
+  await card.getByRole("radio", { name: "Codex", exact: true }).check();
+  const model = card.getByRole("combobox", { name: "Model", exact: true });
+  const effort = card.getByRole("combobox", { name: "Effort", exact: true });
+  await model.selectOption("gpt-6-luna");
+  await card.getByText(unavailableHint, { exact: true }).waitFor();
+  expect(await effort.locator("option").evaluateAll((nodes) => nodes.map((node) => (node as HTMLOptionElement).value)))
+    .toEqual(["default", "low"]);
+  await model.selectOption("gpt-6.3-astra");
+  expect(await effort.locator("option").evaluateAll((nodes) => nodes.map((node) => (node as HTMLOptionElement).value)))
+    .toEqual(["default", ...codexEfforts]);
+  await effort.selectOption("ultra");
+  await card.getByText(ultraHint, { exact: true }).waitFor();
+  await effort.selectOption("persistent");
+  await card.getByText(persistentHint, { exact: true }).waitFor();
+  await card.getByRole("textbox", { name: "Task" }).fill("Check how the model and effort reach this lane.");
+  await screenshotEffort(page, card, "new-lane-effort");
+  await card.getByRole("button", { name: "Start lane" }).click();
+  await card.waitFor({ state: "detached" });
+  const [lane] = await lanes();
+  const settings = await world.wire(async (_peer, _launchId, rows) =>
+    rows.flatMap((row) => row.entity === "session" && row.value.id === lane!.sessionId ? [row.value.chatSettings] : []));
+  expect(settings[0]).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+}, 60_000);
 
 test("capacity refusal keeps the chat message and New lane fields with the same retry advice", async () => {
   await leadChat();

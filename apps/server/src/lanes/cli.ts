@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { safeParse } from "valibot";
+import { EffortLevelSchema, SentEffortSchema } from "../../../../packages/contracts/src/domain.ts";
 import { PROTOCOL_VERSION } from "../../../../packages/contracts/src/wire.ts";
 import { readLiveLaunchState } from "../state.ts";
 import {
@@ -102,8 +103,8 @@ Codex settings load there; with --here or an existing path, the folder keeps the
   --worktree <path>   an existing worktree of this project
   --here              your own folder (needed when the project is not a git repository)
   --model <model>     the lane chat's model, an id from the chat menu's model list (default: the chat default)
-  --effort <level>    low, medium, high, xhigh or max, as the model takes it (default: the chat default); the
-                      level is also the lane's ceiling, so a skill cannot raise it. Claude lanes only.
+  --effort <level>    low, medium, high, xhigh, max, ultra or persistent, as the model takes it (default: the
+                      chat default). On Claude lanes the level is also the ceiling, so a skill cannot raise it.
 
 A lane ends a turn that finishes or needs you with "STATUS: <WORD> <one line>": DONE, CHECKPOINT,
 BLOCKED or its own project word.
@@ -141,7 +142,8 @@ async function lane(args: readonly string[], io: CliIo): Promise<number> {
       if (agent !== undefined && agent !== "claude" && agent !== "codex") {
         return usage(io, "--agent is claude or codex.");
       }
-      if (values.effort !== undefined && !(EFFORTS as readonly string[]).includes(values.effort)) {
+      const effort = safeParse(SentEffortSchema, values.effort ?? "default");
+      if (!effort.success) {
         return usage(io, `--effort is one of ${EFFORTS.join(", ")}.`);
       }
       if (values.name !== undefined && !safeParse(LaneNameSchema, values.name).success) {
@@ -154,7 +156,7 @@ async function lane(args: readonly string[], io: CliIo): Promise<number> {
         ...(values.task !== undefined && { task: resolve(values.task) }),
         ...(values.message !== undefined && { message: values.message }),
         ...(values.model !== undefined && { model: values.model }),
-        ...(values.effort !== undefined && { effort: values.effort as (typeof EFFORTS)[number] }) };
+        ...(values.effort !== undefined && { effort: effort.output }) };
       return exitFor(await call(io, { verb, ...args }), io);
     }
     case "list":
@@ -206,7 +208,7 @@ const LANE_OPTIONS = {
   pick: { type: "string", multiple: true }, text: { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } as const;
-const EFFORTS = ["default", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORTS = ["default", ...EffortLevelSchema.options];
 const VERB_OPTIONS: Record<string, readonly string[]> = {
   start: ["role", "name", "agent", "task", "message", "worktree", "here", "model", "effort"],
   draft: ["role", "name", "agent", "task", "message", "worktree", "here", "model", "effort"], wait: ["timeout"], close: ["remove-worktree"],

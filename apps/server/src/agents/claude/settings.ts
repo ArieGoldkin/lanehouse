@@ -20,7 +20,7 @@ export function readStoredChatSettings(value: unknown): ChatSettings | undefined
   const model = "model" in value && is(LabelSchema, value.model) ? value.model : undefined;
   // Any valid mode is kept as saved (a Codex chat's `bypass` too); an unknown one reads as Default.
   const mode = "mode" in value && value.mode !== undefined ? (is(ChatPermissionModeSchema, value.mode) ? value.mode : "default") : undefined;
-  // An unknown level is dropped: the chat then inherits Claude Code's own effort setting.
+  // An unknown level is dropped so the chat can fall back to the provider's own setting.
   const effort = "effort" in value && is(EffortLevelSchema, value.effort) ? value.effort : undefined;
   if (model === undefined && mode === undefined && effort === undefined) return;
   return { model, mode, ...(effort && { effort }) };

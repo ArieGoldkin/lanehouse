@@ -157,8 +157,7 @@ test("a model or level the list does not have is refused with exit 2, and no lan
     "--model", "claude-sonnet-5-5", "--effort", "max");
   expect(level).toMatchObject({ code: EXIT.usage, err: "Sonnet 5.5 does not take --effort max (it takes low, medium, high)" });
   const named = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "x", "--effort", "ultra");
-  expect(named.code).toBe(EXIT.usage);
-  expect(named.err).toStartWith("--effort is one of default, low, medium, high, xhigh, max.");
+  expect(named).toMatchObject({ code: EXIT.usage, err: "Default does not take --effort ultra (it takes low, medium, high, xhigh, max)" });
   expect((await sessions()).length).toBe(count);
   expect((await lanehouse(lead, "lane", "list")).out).toBe("no open lanes");
 });

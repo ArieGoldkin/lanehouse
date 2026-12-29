@@ -3,7 +3,7 @@ import { computed, onMounted, ref, useId, watch } from "vue";
 import { ChevronDown, CircleAlert } from "lucide-vue-next";
 import type { ChatModel, ChatProfile, Worktree } from "@lanehouse/contracts";
 import type { ClientRuntime, GitProbe } from "../runtime.ts";
-import { CLAUDE_CODE_SETTING, effortLabels } from "./effort.ts";
+import { CLAUDE_CODE_SETTING, effortHints, effortLabels, unavailableEffortNote } from "./effort.ts";
 import { cancelCard, cardDefaults, startCard, type LaneCard } from "./lane-cards.ts";
 import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
 
@@ -46,14 +46,17 @@ const modelChoices = computed(() => {
   const own = props.card.agent === "codex" ? "Default" : CLAUDE_CODE_SETTING;
   return [{ id: "default", label: own }, ...(model === "default" || listed.some(({ id }) => id === model) ? [] : [{ id: model, label: model }]), ...listed];
 });
+const selectedModel = computed(() => models.value.find(({ id }) => id === props.card.model));
+const reportedLevels = computed(() => selectedModel.value?.effortLevels ?? []);
+const effortHint = computed(() => effortHints[props.card.effort]);
+const unavailableEffort = computed(() => unavailableEffortNote(selectedModel.value, props.card.agent === "codex" ? "Codex" : "Claude"));
 const effortChoices = computed(() => {
-  const levels = models.value.find(({ id }) => id === props.card.model)?.effortLevels ?? [];
+  const levels = reportedLevels.value;
   const { effort } = props.card;
   return effort === "default" || levels.includes(effort) ? levels : [effort, ...levels];
 });
 function modelPicked() {
-  const levels: readonly string[] = models.value.find(({ id }) => id === props.card.model)?.effortLevels ?? [];
-  if (!levels.includes(props.card.effort)) props.card.effort = "default";
+  if (props.card.effort !== "default" && !reportedLevels.value.includes(props.card.effort)) props.card.effort = "default";
 }
 function agentPicked() {
   Object.assign(props.card, cardDefaults(props.card.agent));
@@ -141,13 +144,16 @@ defineExpose({ focus: () => task.value?.focus() });
       <div>
         <span class="lane-card-label" aria-hidden="true">Effort</span>
         <span class="lane-card-select lane-card-field">
-          <select v-model="card.effort" aria-label="Effort" :disabled="card.starting">
+          <select v-model="card.effort" aria-label="Effort" :disabled="card.starting"
+            :aria-describedby="effortHint ? `${ids}-effort-note` : undefined">
             <option value="default">Default</option>
-            <option v-for="level in effortChoices" :key="level" :value="level">{{ effortLabels[level] }}</option>
+            <option v-for="level in effortChoices" :key="level" :value="level" :disabled="!reportedLevels.includes(level)">{{ effortLabels[level] }}</option>
           </select>
           <ChevronDown :size="14" :stroke-width="1.75" aria-hidden="true" />
         </span>
       </div>
+      <p v-if="effortHint" :id="`${ids}-effort-note`" class="lane-card-effort-note">{{ effortHint }}</p>
+      <p v-if="unavailableEffort" class="lane-card-effort-note">{{ unavailableEffort }}</p>
       <div class="lane-card-mode">
         <span class="lane-card-label" aria-hidden="true">Mode</span>
         <span class="lane-card-select lane-card-field">
@@ -187,6 +193,7 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-field:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .lane-card-choices, .lane-card-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--chats-space-16); }
 .lane-card-mode { grid-column: 1 / -1; }
+.lane-card-effort-note { grid-column: 1 / -1; margin: -8px 0 0; color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anywhere; }
 .lane-card-choices > div, .lane-card-settings > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 /* The select covers its whole field, so a click on the arrow opens it too. */
 .lane-card-select { position: relative; display: flex; align-items: center; flex: 1 1 auto; min-width: 0; }
