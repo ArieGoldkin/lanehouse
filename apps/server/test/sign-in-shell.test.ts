@@ -1,0 +1,152 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { safeParse } from "valibot";
+import { CommandSchema } from "@lanehouse/contracts";
+import { startServer } from "../src/server.ts";
+import type { SpawnSpec } from "../src/holder.ts";
+import { FakeClaude } from "./fake-claude.ts";
+import { FakeHolder } from "./fake-holder.ts";
+import { reserveTestPorts } from "./ports.ts";
+import { command, settle, WireClient } from "./wire-client.ts";
+
+const grid = { cols: 80, rows: 24 };
+
+async function fixture(run: (world: {
+  page: WireClient; token: WireClient; holder: FakeHolder; root: string;
+}) => Promise<void>) {
+  const root = await mkdtemp("/tmp/lh-sign-in-");
+  const ports = await reserveTestPorts();
+  const holder = new FakeHolder();
+  const shell = join(root, "normal shell");
+  const claude = join(root, "Claude's CLI");
+  const codex = join(root, "Codex CLI");
+  let launch: Awaited<ReturnType<typeof startServer>> | undefined;
+  const peers: WireClient[] = [];
+  try {
+    await writeFile(shell, '#!/bin/sh\nprintf "Normal shell [%s]\\n" "$*"\n', { mode: 0o700 });
+    for (const executable of [claude, codex]) {
+      await writeFile(executable, '#!/bin/sh\nprintf "Started [%s]\\n" "$*"\nexit 7\n', { mode: 0o700 });
+    }
+    launch = await startServer({ stateDir: root, webRoot: root, holder, ...ports.range, commands: {
+      shell, claude: new FakeClaude(), resolveClaudeExecutable: () => ({ executable: claude, path: "/bin" }),
+      codexChat: { command: codex, unavailable: () => undefined, env: () => ({ PATH: "/bin" }) },
+    } });
+    const page = await WireClient.page(launch);
+    peers.push(page);
+    await page.open();
+    await page.snapshot();
+    const token = new WireClient(launch, true);
+    peers.push(token);
+    await token.open();
+    await token.snapshot();
+    await run({ page, token, holder, root });
+  } finally {
+    for (const peer of peers) peer.socket.close();
+    try { await launch?.stop(); }
+    finally {
+      ports.release();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+}
+
+async function openChat(peer: WireClient, root: string, profile?: string) {
+  const opened = await peer.command(command("session.open", { projectRoot: root, profile }));
+  expect(opened.status).toBe("applied");
+  return opened.result!.sessionId!;
+}
+
+async function prompt(spec: SpawnSpec, expected: string, press: "\r" | "\x04") {
+  let screen = "";
+  const proc = Bun.spawn([...spec.argv], {
+    cwd: spec.cwd, detached: true, env: { PATH: "/bin" },
+    terminal: { ...spec.grid, data: (_terminal, bytes) => { screen += Buffer.from(bytes).toString(); } },
+  });
+  try {
+    const ready = performance.now() + 1500;
+    while (!screen.includes("Press Enter to sign in") && proc.exitCode === null && performance.now() < ready) await Bun.sleep(10);
+    expect(screen).toContain(expected);
+    expect(screen).toContain("Press Enter to sign in");
+    expect(screen).not.toContain("Started");
+    proc.terminal!.write(press);
+    const finished = performance.now() + 1500;
+    while (proc.exitCode === null && proc.signalCode === null && performance.now() < finished) await Bun.sleep(10);
+    expect(proc.exitCode).toBe(0);
+    const drained = performance.now() + 1500;
+    while (!screen.includes("Normal shell") && performance.now() < drained) await Bun.sleep(10);
+    expect(screen).toContain("Normal shell [-l]");
+    expect(screen.match(/Press Enter to sign in/gu)).toHaveLength(1);
+    return screen;
+  } finally {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+    await proc.exited;
+    proc.terminal?.close();
+  }
+}
+
+test.each([
+  ["conversation", "claude auth login", "auth login"],
+  ["codex-chat", "codex login", "login"],
+])("a paired page stages %s, waits for Enter and then returns to the normal shell", async (profile, display, args) => {
+  await fixture(async ({ page, token, holder, root }) => {
+    const sessionId = await openChat(page, root, profile);
+    const request = command("terminal.open", { sessionId, grid, signIn: true });
+    expect(await token.command(request)).toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+    const opened = await page.command(request);
+    expect(opened).toMatchObject({ status: "accepted" });
+    expect(await settle(page, request.commandId)).toMatchObject({ status: "applied" });
+    expect(await page.command({ ...request, requestId: crypto.randomUUID() })).toMatchObject({
+      status: "applied", result: { terminalId: opened.result!.terminalId },
+    });
+    expect(holder.spawnSpecs).toHaveLength(1);
+    const screen = await prompt(holder.spawnSpecs[0]!, display, "\r");
+    expect(screen).toContain(`Started [${args}]`);
+  });
+});
+
+test("Ctrl+D at the sign-in prompt continues to the normal shell without starting the CLI", async () => {
+  await fixture(async ({ page, holder, root }) => {
+    const sessionId = await openChat(page, root, "conversation");
+    const request = command("terminal.open", { sessionId, grid, signIn: true });
+    await page.command(request);
+    await settle(page, request.commandId);
+    const screen = await prompt(holder.spawnSpecs[0]!, "claude auth login", "\x04");
+    expect(screen).not.toContain("Started");
+  });
+});
+
+test("sign-in refuses plain sessions and preserves a chat's already starting shell", async () => {
+  await fixture(async ({ page, holder, root }) => {
+    const plain = await openChat(page, root);
+    expect(await page.command(command("terminal.open", { sessionId: plain, grid, signIn: true })))
+      .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+    const sessionId = await openChat(page, root, "conversation");
+    const gate = Promise.withResolvers<void>();
+    holder.spawnGate = gate.promise;
+    const normal = command("terminal.open", { sessionId, grid });
+    try {
+      const opened = await page.command(normal);
+      expect(await page.command(command("terminal.open", { sessionId, grid, signIn: true }))).toMatchObject({
+        status: "applied", result: { terminalId: opened.result!.terminalId },
+      });
+    } finally {
+      gate.resolve();
+    }
+    const settled = await settle(page, normal.commandId);
+    const target = { terminalId: settled.result!.terminalId!, holderEpoch: holder.epoch };
+    const text = Buffer.from("part of a command");
+    await holder.input(target, text);
+    expect(await page.command(command("terminal.open", { sessionId, grid, signIn: true }))).toMatchObject({
+      status: "applied", result: { terminalId: target.terminalId },
+    });
+    expect(holder.spawnSpecs.map(({ argv }) => argv)).toEqual([[join(root, "normal shell"), "-l"]]);
+    expect(holder.inputs).toEqual([text]);
+  });
+});
+
+test("the sign-in request is an intent and accepts no client-supplied command", () => {
+  const intent = command("terminal.open", { sessionId: crypto.randomUUID(), grid, signIn: true });
+  expect(safeParse(CommandSchema, intent).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...intent, args: { ...intent.args, command: "other command" } }).success).toBe(false);
+});

@@ -97,6 +97,7 @@ const modelChanged = (model: string, level: EffortLevel) => `The chat's model ch
 const effortUnlisted = (level: EffortLevel) => `Claude's model list has not loaded, so ${level} effort cannot be ` +
   "confirmed for this chat. Send again once the menu shows the levels, or choose effort Default. Your draft was kept.";
 const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
+const SIGN_IN_POLL_MS = 10_000;
 const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
 const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
 const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Ask the user to switch this chat to Full access if the task can continue there.";
@@ -106,7 +107,7 @@ type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
 type Callback = Parameters<CanUseTool>[2];
 type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"];
-  planPreview?: ChatSettings["mode"]; helperRows?: Map<string, Task> };
+  planPreview?: ChatSettings["mode"]; helperRows?: Map<string, Task>; signInCheckedAt?: number; checkingSignIn?: boolean };
 type Ask = CoreAsk<Runtime, PermissionResult>;
 type Wake = { previous: CurrentBinding; notice?: string; result?: Record<string, unknown>; key?: string; text: string;
   ended?: PromiseWithResolvers<void> };
@@ -238,7 +239,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return settings;
   }
 
-  protected viewSettings(room: Room, cwd: string, sessionId: string) {
+  protected viewSettings(room: Room, cwd: string, sessionId: string, newWatch?: boolean) {
+    if (newWatch !== undefined) this.checkSignIn(room, cwd, sessionId);
     const catalog = this.availableModels(room, cwd);
     const savedSettings = this.settledSettings(room, cwd, sessionId);
     const selected = selectedProviderModel(catalog, savedSettings?.model);
@@ -1880,6 +1882,24 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (shown.state === "signed_out" || account && room.account && account !== room.account) delete room.usageLimit;
     room.auth = shown;
     room.account = account;
+    room.signInCheckedAt = this.clock.monotonicNow();
+  }
+
+  private checkSignIn(room: Room, cwd: string, sessionId: string) {
+    const previous = room.auth;
+    const now = this.clock.monotonicNow();
+    if (room.state !== "ready" || room.turn || previous?.state !== "signed_out" || room.checkingSignIn ||
+        now - (room.signInCheckedAt ?? now) < SIGN_IN_POLL_MS) return;
+    const { agentId } = room.binding;
+    const current = () => !this.closed && this.rooms.get(agentId) === room && room.state === "ready" &&
+      !room.turn && room.auth === previous && this.workspace({ agentId, sessionId })?.cwd === cwd;
+    room.signInCheckedAt = now;
+    room.checkingSignIn = true;
+    void this.verifyWorkspace(cwd).then((verified) => verified && current() ? this.port.auth(cwd) : undefined).then((auth) => {
+      if (auth?.state !== "signed_in" || !current()) return;
+      this.setAuth(room, auth);
+      room.revision++;
+    }).catch(() => {}).finally(() => { room.checkingSignIn = false; });
   }
 
   private account(room: Room, runtime: Runtime) {
