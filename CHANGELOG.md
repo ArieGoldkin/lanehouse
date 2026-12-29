@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Claude chats list every effort level allowed by their model and settings while keeping the chosen ceiling from the first prompt.
+- The effort menu of a Claude chat shows every level that its model and your own settings allow. A skill still can’t go above the level you chose.
 
 ## 0.2.0
 
