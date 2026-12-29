@@ -35,7 +35,5 @@ bun test --isolate                  # everything
 - A change to what a chat may read, write or reach needs a test and an update to [docs/isolation.md](docs/isolation.md).
 - Never change the SQL of a migration that has been released: its checksum is stored in every database. Add a new one.
 - If you copy code or assets, keep the licence notice and add the file to `THIRD_PARTY_NOTICES.md`.
-- `.claude/settings.json` makes Claude Code ask before commands that push, delete or merge. It is a prompt aid, not a
-  security boundary.
 
 By contributing you agree that your contribution is under the [MIT licence](LICENSE).
