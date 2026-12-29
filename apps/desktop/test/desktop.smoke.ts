@@ -8,6 +8,7 @@ import { BROWSER_SESSION_PATH, SUBPROTOCOL } from "../../../packages/contracts/s
 import { assertCleanAddress, createSession, openSettings, waitForLive, visible } from "../../web/test/browser-fixture.ts";
 import { stopHolder } from "../../server/src/holder-stop.ts";
 import { migrations } from "../../server/src/migrations.ts";
+import { acquireLaunchLock } from "../../server/src/owner.ts";
 import { readLiveLaunchState, writeLaunchState } from "../../server/src/state.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { eventually } from "../../server/test/real-terminal-fixture.ts";
@@ -890,23 +891,32 @@ test("the installer removes a wrong-checksum archive before unpacking", async ()
   });
 });
 
-test("the installer blocks a running checkout using only the default launch record", async () => {
+test("the installer blocks a running checkout and ignores the record of a server that has gone", async () => {
   await withInstallerFixture(async (scratch, invoke) => {
     const state = join(scratch, ".lanehouse");
     await mkdir(state, { mode: 0o700 });
     const launch = { pid: process.pid, version: "0.1.0" as const, token: "d".repeat(43), url: "http://127.0.0.1:47283/" };
     const archive = Bun.file(join(scratch, cachedElectron));
     await Bun.write(archive, "invalid cached Electron archive");
-    for (const checkout of [await realpath(scratch), undefined]) {
-      await writeLaunchState(state, { ...launch, checkout });
-      const stopped = invoke();
-      expect(stopped.exitCode).toBe(1);
-      expect(stopped.stderr.toString().trim()).toBe("Stop the running Lanehouse server before building Lanehouse Preview.");
-      expect(await archive.exists()).toBe(true);
-      expect(await readdir(state)).toEqual(["launch.json"]);
+    const release = acquireLaunchLock(state);
+    try {
+      for (const checkout of [await realpath(scratch), undefined]) {
+        await writeLaunchState(state, { ...launch, checkout });
+        const stopped = invoke();
+        expect(stopped.exitCode).toBe(1);
+        expect(stopped.stderr.toString().trim())
+          .toBe("Stop the running Lanehouse server before building Lanehouse Preview. See “Stop the server” in docs/usage.md.");
+        expect(await archive.exists()).toBe(true);
+      }
+      expect(invoke("--output", "scratch.app").stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
+      await writeLaunchState(state, { ...launch, checkout: "/another-checkout" });
+      await Bun.write(archive, "invalid cached Electron archive");
+      expect(invoke().stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
+    } finally {
+      release();
     }
-    expect(invoke("--output", "scratch.app").stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
-    await writeLaunchState(state, { ...launch, checkout: "/another-checkout" });
+    // After a crash the record stays, and its number can belong to any other program.
+    await writeLaunchState(state, { ...launch, checkout: await realpath(scratch) });
     await Bun.write(archive, "invalid cached Electron archive");
     expect(invoke().stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
   });

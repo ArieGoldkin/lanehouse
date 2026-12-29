@@ -91,7 +91,7 @@ export async function writePrivateStateFile(directory: string, name: string, con
   }
 }
 
-export async function readLiveLaunchState(directory: string, { recordOnly = false } = {}): Promise<LaunchState | undefined> {
+export async function readLiveLaunchState(directory: string): Promise<LaunchState | undefined> {
   const path = join(directory, LAUNCH_RECORD);
   let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -111,7 +111,7 @@ export async function readLiveLaunchState(directory: string, { recordOnly = fals
     } catch {
       return;
     }
-    if (!recordOnly && !launchLockHeld(directory)) return;
+    if (!launchLockHeld(directory)) return;
     const current = await lstat(path);
     if (current.dev !== info.dev || current.ino !== info.ino) return;
     return { url: launch.url, token: launch.token, pid: launch.pid, version: launch.version,

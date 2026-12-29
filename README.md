@@ -60,10 +60,10 @@ Keep the checkout in the same place. Open the app from Finder and drag its icon 
 download of Lanehouse Preview yet, because macOS blocks a downloaded app that is not signed.
 
 - **Closing the app stops nothing.** The server, your agents and terminals keep running.
-- **To update,** finish running work and quit the app. Press Ctrl+C in the terminal that started the server. If you
-  opened Lanehouse from the app, run `kill <pid>` in Terminal with the `pid` from `~/.lanehouse/launch.json`.
-  Once it stops, run `git pull`, `bun install`, and `bun --no-env-file scripts/install-desktop.ts` in that order, then open
-  the app. `lanehouse update` does not rebuild the app. [How to stop the server](docs/usage.md#stop-the-server)
+- **To update,** finish running work and quit the app. Stop the server: Ctrl+C in the terminal that started it, or
+  [this way](docs/usage.md#stop-the-server) if the app started it. Then run `git pull`, `bun install` and
+  `bun --no-env-file scripts/install-desktop.ts` in that order, and open the app. After `lanehouse update`, leave out
+  `git pull`; that command does not rebuild the app.
 - **To remove it,** quit the app, then run `bun --no-env-file scripts/install-desktop.ts uninstall`. Your chats stay.
 
 ### Command line and browser

@@ -102,9 +102,9 @@ const output = resolve(path ?? join(homedir(), "Applications", name + ".app"));
 const parent = dirname(output);
 if (!path && !uninstall) {
   // Older servers do not record their checkout. Protect those launches too.
-  const live = await readLiveLaunchState(join(homedir(), ".lanehouse"), { recordOnly: true });
+  const live = await readLiveLaunchState(join(homedir(), ".lanehouse"));
   if (live && (!live.checkout || live.checkout === realpathSync(root))) {
-    console.error("Stop the running Lanehouse server before building Lanehouse Preview.");
+    console.error("Stop the running Lanehouse server before building Lanehouse Preview. See “Stop the server” in docs/usage.md.");
     process.exit(1);
   }
 }
