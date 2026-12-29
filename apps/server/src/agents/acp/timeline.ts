@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { CHAT_APPROVAL_FILE_BYTES } from "../../../../../packages/contracts/src/index.ts";
 import { approvalReview, fallback, safeOptional } from "../claude/approvals.ts";
 import { limit, stepPath, stepTitle, type Timeline } from "../claude/timeline.ts";
 import type { SavedStepOutput } from "../chat-core.ts";
@@ -6,12 +7,15 @@ import type { SavedStepOutput } from "../chat-core.ts";
 const TEXT_LIMIT = 16_000;
 const FULL_REPLY_LIMIT = 128 * 1024;
 const OMITTED_TEXT = "\n…\n";
+const REVIEW_FIELDS = ["toolCallId", "kind", "title", "status", "locations", "rawInput", "content"];
 export function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function toolKey(id: unknown) {
-  if (typeof id === "string" && id.length && id.length <= 1024) return createHash("sha256").update(id, "utf16le").digest("base64url");
+export function toolKey(id: unknown, turnId = "") {
+  if (typeof id === "string" && id.length && id.length <= 1024) {
+    return createHash("sha256").update(turnId + "\0").update(id, "utf16le").digest("base64url");
+  }
 }
 
 function only(fields: Record<string, unknown>, allowed: string[]) {
@@ -22,7 +26,7 @@ export function permissionReview(call: Record<string, unknown>, canAllow: boolea
   const title = limit(stepTitle(call.title) ?? "ACP tool", 128);
   const denied = (reason: string) => ({ body: fallback({ tool: title, reason }, "unsupported_input") });
   if (!canAllow) return denied("The agent did not offer a single one-time allow choice.");
-  if (only(call, ["toolCallId", "kind", "title", "status", "locations", "rawInput", "content"])) {
+  if (only(call, REVIEW_FIELDS)) {
     const input = record(call.rawInput);
     if (call.kind === "execute" && call.content === undefined && call.locations === undefined && only(input, ["command", "cwd"]) &&
         typeof input.command === "string" && typeof input.cwd === "string" && input.cwd.startsWith("/") && safeOptional(input.cwd, 1024, true)) {
@@ -45,6 +49,31 @@ export function permissionReview(call: Record<string, unknown>, canAllow: boolea
     }
   }
   return denied("The agent did not provide enough detail to review this action.");
+}
+
+// A permission request patches the same tool call as timeline updates. Keep the review fields for this turn,
+// independently of the display's shortened fields. An incomplete snapshot can only be denied.
+export class AcpToolCalls {
+  private readonly calls = new Map<string, Record<string, unknown>>();
+
+  merge(key: string, patch: Record<string, unknown>) {
+    const previous = this.calls.get(key);
+    if (!previous && this.calls.size >= 100) return {};
+    const merged = { ...previous };
+    for (const [field, value] of Object.entries(patch)) {
+      if (!REVIEW_FIELDS.includes(field)) {
+        merged.unrecognizedField = true;
+        continue;
+      }
+      try {
+        merged[field] = Buffer.byteLength(JSON.stringify(value) ?? "") <= CHAT_APPROVAL_FILE_BYTES ? value : null;
+      } catch {
+        merged[field] = null;
+      }
+    }
+    this.calls.set(key, merged);
+    return merged;
+  }
 }
 
 type Step = { title?: string; state?: string; places?: string; output?: SavedStepOutput };
@@ -81,9 +110,9 @@ export class AcpTools {
 
   update(value: unknown, turnId?: string) {
     const { sessionUpdate, toolCallId, title, status, locations, content, rawOutput } = record(value);
-    if (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") return false;
-    const key = toolKey(toolCallId);
-    if (!key) return false;
+    if (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") return;
+    const key = toolKey(toolCallId, turnId);
+    if (!key) return;
     const previous = this.steps.get(key);
     const step: Step = { ...previous };
     if (title !== undefined) step.title = stepTitle(title);
@@ -107,7 +136,7 @@ export class AcpTools {
       .filter(Boolean).join(" · ");
     this.timeline.toolRow(`tool:${key}`, limit(step.title ?? "ACP tool", 128), summary, statusForRow, step.output?.text, turnId,
       undefined, { partial: step.output?.partial ? true : undefined });
-    return true;
+    return key;
   }
 }
 

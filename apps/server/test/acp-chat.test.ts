@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatView } from "../../../packages/contracts/src/index.ts";
+import { AcpConnection } from "../src/agents/acp/connection.ts";
 import { AcpText } from "../src/agents/acp/timeline.ts";
 import { Timeline } from "../src/agents/claude/timeline.ts";
 import { parseReport } from "../src/lanes/report.ts";
@@ -92,7 +93,12 @@ test("streams text once and replays only when watched after restart", async () =
 
   const second = await boot();
   expect(await log()).toEqual(prior);
-  const replay = await second.watch(target).until(({ state }) => state === "ready");
+  const requests = spyOn(AcpConnection.prototype, "request");
+  const replay = await second.watch(target).until(({ state }) => state === "ready").finally(() => {
+    const load = requests.mock.calls.find(([method]) => method === "session/load");
+    requests.mockRestore();
+    expect(load?.[2]).toBeGreaterThan(5_000);
+  });
   expect(replay.turn).toEqual(live.turn);
   expect(replay.entries.map(({ text }) => text)).toEqual(["ask first", "Hello from ACP"]);
   expect(replay.entries.every(({ streaming }) => !streaming)).toBe(true);

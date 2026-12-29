@@ -9,15 +9,29 @@ const input = createInterface({ input: process.stdin });
 let lateId: number | undefined;
 
 if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")) {
-  const [, , , log, history] = process.argv as [string, string, string, string, string];
+  const [, , , log, history, control] = process.argv as [string, string, string, string, string, string];
   const sessionId = "fake-session";
+  const toolCallId = "edit file/1";
   const update = (role: string, text: string, session = sessionId) => ({ method: "session/update", params: {
     sessionId: session, update: { sessionUpdate: `${role}_message_chunk`, content: { type: "text", text } },
   } });
   const step = (sessionUpdate: string, fields: object) => ({ method: "session/update", params: {
-    sessionId, update: { sessionUpdate, toolCallId: "edit file/1", ...fields },
+    sessionId, update: { sessionUpdate, toolCallId, ...fields },
   } });
   const diff = { type: "diff", path: `${process.cwd()}/notes.txt`, oldText: "before\n", newText: "after\n" };
+  const edit = { kind: "edit", title: "Edit notes", locations: [{ path: diff.path }], content: [diff] };
+  const execute = { kind: "execute", title: "Print notes", rawInput: { command: "printf notes", cwd: process.cwd() } };
+  const ask = (id: string, call: object, session = sessionId, options = [
+    { optionId: "allow-private", kind: "allow_once" }, { optionId: "deny-private", kind: "reject_once" },
+  ]) => write({ id, method: "session/request_permission", params: { sessionId: session, toolCall: { toolCallId, ...call }, options } });
+  const waitForSignal = async (wanted: string) => {
+    const file = Bun.file(`${control}-${wanted}`);
+    for (let attempt = 0; attempt < 400; attempt++) {
+      if (await file.exists()) return;
+      await Bun.sleep(10);
+    }
+    throw new Error(`Missing fixture signal: ${wanted}`);
+  };
   let permission: { id: number; text: string } | undefined;
   const finish = async (id: number, text: string, steps: object[] = []) => {
     const frames = [update("user", text), ...steps, update("agent", "Hello "), update("agent", "from ACP")];
@@ -30,7 +44,8 @@ if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")
   };
   for await (const line of input) {
     const { method, id, params, result } = JSON.parse(line);
-    appendFileSync(log, `${method ?? result?.outcome?.optionId ?? "answer"}\n`, { mode: 0o600 });
+    const reply = id === "probe" ? `probe:${result?.outcome?.outcome}` : result?.outcome?.optionId ?? "answer";
+    appendFileSync(log, `${method ?? reply}\n`, { mode: 0o600 });
     if (method === "initialize") write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== "no-history" } } });
     if (method === "session/new") write({ id, result: { sessionId } });
     if (method === "session/load") {
@@ -50,13 +65,31 @@ if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")
       const text = params.prompt[0].text;
       if (text === "left waiting") {
         writeFileSync(history, JSON.stringify([update("user", text), update("agent", "Saved without a live reply")]), { mode: 0o600 });
-      } else if (["actions", "unclear", "ambiguous", "stop", "ignore stop", "fail", "exit on deny"].includes(text)) {
+      } else if (text === "execute" || text === "conflicting edit") {
+        permission = { id, text };
+        write(step("tool_call", { ...execute, status: "pending" }));
+        ask("ask", text === "execute" ? {} : edit);
+      } else if (text === "edited request") {
+        permission = { id, text };
+        write(step("tool_call", { ...edit, status: "pending" }));
+        ask("ask", {});
+        await waitForSignal("change");
+        write(step("tool_call_update", { content: [{ ...diff, newText: "amended\n" }] }));
+        await waitForSignal("retry");
+      } else if (text === "foreign request" || text === "duplicate options" || text === "request after Stop") {
+        permission = { id, text };
+        write(step("tool_call", { ...edit, status: "pending" }));
+        if (text === "foreign request") ask("probe", edit, "another-session");
+        if (text === "duplicate options") ask("probe", edit, sessionId, [
+          { optionId: "same-private", kind: "allow_once" }, { optionId: "same-private", kind: "reject_once" },
+        ]);
+      } else if (["actions", "unclear", "ambiguous", "stop", "slow stop", "ignore stop", "fail", "exit on deny"].includes(text)) {
         permission = { id, text };
         const pending = step("tool_call", { title: "Edit notes", kind: "edit", status: "pending", locations: [{ path: diff.path }] });
         write(pending);
         writeFileSync(history, JSON.stringify([update("user", text), pending]), { mode: 0o600 });
         write({ id: "ask", method: "session/request_permission", params: { sessionId,
-          toolCall: { toolCallId: "edit file/1", kind: "edit", title: "Edit notes", locations: [{ path: diff.path }],
+          toolCall: { toolCallId, kind: "edit", title: "Edit notes", locations: [{ path: diff.path }],
             ...(text !== "unclear" && { content: [diff] }) },
           options: [{ optionId: "allow-private", kind: "allow_once" }, { optionId: "deny-private", kind: "reject_once" },
             ...(text === "ambiguous" ? [{ optionId: "other-private", kind: "allow_once" }] : [])],
@@ -67,7 +100,17 @@ if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")
           options: [{ optionId: "deny-once", kind: "reject_once" }] } });
       } else await finish(id, text);
     }
-    if (id === "ask" && permission && permission.text !== "stop" && permission.text !== "ignore stop") {
+    if (id === "ask" && permission?.text === "edited request") {
+      ask("again", {});
+      continue;
+    }
+    if ((id === "probe" || id === "again") && permission) {
+      const { id: promptId, text } = permission;
+      permission = undefined;
+      if (text === "request after Stop") write({ id: promptId, result: { stopReason: "cancelled" } });
+      else await finish(promptId, text);
+    }
+    if (id === "ask" && permission && !["stop", "slow stop", "ignore stop"].includes(permission.text)) {
       const { id: promptId, text } = permission;
       permission = undefined;
       if (text === "exit on deny") process.exit(7);
@@ -82,7 +125,9 @@ if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")
         await finish(promptId, text, [running, completed, failed]);
       }
     }
-    if (method === "session/cancel" && permission?.text === "stop") {
+    if (method === "session/cancel" && permission?.text === "request after Stop") ask("probe", edit);
+    if (method === "session/cancel" && (permission?.text === "stop" || permission?.text === "slow stop")) {
+      if (permission.text === "slow stop") await Bun.sleep(900);
       write(step("tool_call_update", { status: "failed", content: [{ type: "content", content: { type: "text", text: "Cancelled by agent" } }] }));
       write({ id: permission.id, result: { stopReason: "cancelled" } });
       permission = undefined;

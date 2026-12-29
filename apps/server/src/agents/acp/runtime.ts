@@ -1,5 +1,5 @@
 import { AcpConnection } from "./connection.ts";
-import { AcpText, AcpTools, permissionReview, record, toolKey } from "./timeline.ts";
+import { AcpText, AcpToolCalls, AcpTools, permissionReview, record, toolKey } from "./timeline.ts";
 import { acpSessionId, type Binding, type CurrentBinding } from "../conversation-state.ts";
 import { ChatCore, jsonSize, reject, uncertain, viewEntries, VIEW_BYTES,
   type Ask, type CoreRuntime, type Decide, type HistoryCut, type Room as ChatRoom, type Target, type Turn } from "../chat-core.ts";
@@ -9,14 +9,14 @@ import { Timeline } from "../claude/timeline.ts";
 export const ACP_TEST_PROFILE = "acp-test";
 const SETUP_MS = 5_000;
 const LOAD_MS = 20_000;
-const STOP_GRACE_MS = 750;
+const STOP_GRACE_MS = 2_000;
 const CANNOT_LOAD = "This agent can’t reload the saved conversation. Start a new chat to continue.";
 const HISTORY_REQUIRED = "This ACP agent does not support saved history.";
 class MissingHistorySupport extends Error {}
 type Launch = Pick<Parameters<typeof AcpConnection.start>[0], "command" | "args" | "env">;
 type Runtime = CoreRuntime & {
   opening: Promise<AcpConnection>; connection?: AcpConnection; sessionId?: string;
-  replay?: { text: AcpText; tools: AcpTools }; live?: AcpText; cancelStop?: () => void;
+  replay?: { text: AcpText; tools: AcpTools }; live?: { text: AcpText; calls: AcpToolCalls }; cancelStop?: () => void;
 };
 type Permission = { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } };
 const cancelled: Permission = { outcome: { outcome: "cancelled" } };
@@ -169,13 +169,13 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
         room.binding.nativeId = binding;
         runtime.sessionId = sessionId;
       }
-      runtime.live = new AcpText(room.timeline, turn.id);
+      runtime.live = { text: new AcpText(room.timeline, turn.id), calls: new AcpToolCalls() };
       room.acpTools ??= new AcpTools(room.timeline);
       turn.submitted = true;
       const { stopReason } = record(await connection.request("session/prompt", { sessionId: runtime.sessionId,
         prompt: [{ type: "text", text: target.text }] }));
       if (!this.active(room, turn) || runtime.closing) return;
-      runtime.live.finish();
+      runtime.live.text.finish();
       if (stopReason === "end_turn" && !turn.delivered) this.confirm(room, turn);
       if (stopReason !== "end_turn" && stopReason !== "cancelled") room.timeline.notice("The ACP agent ended this reply early.", turn.id);
       this.finish(room, stopReason === "end_turn" ? "completed" : stopReason === "cancelled" ? "cancelled" : "failed",
@@ -183,7 +183,7 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
       this.advance(room);
     } catch (error) {
       if (!this.active(room, turn) || runtime.closing) return;
-      runtime.live?.finish();
+      runtime.live?.text.finish();
       if (turn.interrupt) {
         const lost = runtime.connection?.closed.aborted;
         room.timeline.notice(lost ? "The ACP connection ended before the agent answered Stop."
@@ -206,7 +206,8 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
     const { sessionId, update } = record(value);
     if (method !== "session/update" || !runtime.sessionId || sessionId !== runtime.sessionId || runtime.closing) return;
     const fields = record(update);
-    const isTool = fields.sessionUpdate === "tool_call" || fields.sessionUpdate === "tool_call_update";
+    const { sessionUpdate, ...patch } = fields;
+    const isTool = sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update";
     if (runtime.replay) {
       if (isTool) {
         runtime.replay.text.finish();
@@ -217,15 +218,21 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
     const turn = room.turn;
     if (!turn?.submitted || !this.active(room, turn)) return;
     if (isTool) {
-      runtime.live?.finish();
-      if (!room.acpTools?.update(fields, turn.id)) return;
-      if (["kind", "rawInput", "content", "locations"].some((key) => key in fields) || fields.status === "completed" || fields.status === "failed") {
-        const key = toolKey(fields.toolCallId);
-        for (const ask of room.asks.values()) if (ask.kind === "approval" && ask.toolUseID === key) this.settle(room, ask, "cancelled");
-      }
-    } else if (turn.interrupt || !runtime.live?.update(update)) return;
+      runtime.live?.text.finish();
+      const key = room.acpTools?.update(fields, turn.id);
+      if (!key) return;
+      runtime.live?.calls.merge(key, patch);
+      if (Object.keys(patch).some((field) => !["toolCallId", "title", "status"].includes(field)) ||
+        patch.status === "completed" || patch.status === "failed") this.cancelToolApproval(room, key);
+    } else if (turn.interrupt || !runtime.live?.text.update(update)) return;
     if (!turn.delivered && !turn.interrupt) this.confirm(room, turn);
     room.revision++;
+  }
+
+  private cancelToolApproval(room: Room, key: string) {
+    for (const ask of room.asks.values()) {
+      if (ask.kind === "approval" && ask.entryId === `tool:${key}`) this.settle(room, ask, "cancelled");
+    }
   }
 
   private requestPermission(room: Room, runtime: Runtime, method: string, value: unknown) {
@@ -242,19 +249,21 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
     const deny = once("reject_once");
     const allow = once("allow_once");
     const call = record(toolCall);
-    const key = toolKey(call.toolCallId);
+    const key = toolKey(call.toolCallId, turn.id);
+    const merged = key ? runtime.live?.calls.merge(key, call) : undefined;
+    if (key) this.cancelToolApproval(room, key);
     const refuse = () => {
       room.timeline.notice("Lanehouse refused an ACP permission request it could not safely show.", turn.id);
       room.revision++;
       return deny ? selected(deny) : cancelled;
     };
-    if (!deny || !key || room.asks.size >= 4) return refuse();
-    const review = permissionReview(call, !!allow);
+    if (!deny || !key || !merged || room.asks.size >= 4) return refuse();
+    const review = permissionReview(merged, !!allow);
     const body = approvalForBudget(review.body, (candidate) => jsonSize(candidate) <= APPROVAL_BYTES);
     if (!body) return refuse();
     const identity = this.requestIdentity(turn, key, room);
     const reply = Promise.withResolvers<Permission>();
-    const ask: Approval = { ...identity, kind: "approval", fromSubagent: false, toolUseID: key, body,
+    const ask: Approval = { ...identity, kind: "approval", fromSubagent: false, toolUseID: identity.id, body,
       runtime, file: body.reviewable ? review.file : undefined, resolve: reply.resolve, unbind: () => {},
       row: { ...approvalRow(body.tool, {}, "pending"), requestId: identity.id } };
     if (!turn.delivered) this.confirm(room, turn);
@@ -268,7 +277,7 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
     if (turn.submitted && runtime.connection && runtime.sessionId && !runtime.connection.closed.aborted) {
       runtime.cancelStop = this.clock.after(STOP_GRACE_MS, () => {
         if (!this.active(room, turn) || runtime.closing) return;
-        runtime.live?.finish();
+        runtime.live?.text.finish();
         room.timeline.notice("The ACP agent did not answer Stop. Lanehouse closed its process.", turn.id);
         room.loadFailed = true;
         void this.closeInterrupted(room, runtime, turn);
