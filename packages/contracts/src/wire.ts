@@ -25,7 +25,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 55: GitLab merge methods and login source in the shared browser preview.
 // 56: chats interrupted by a server restart wait for the user before resuming.
 // 57: model lists and chat settings support Codex Ultra and Persistent, and model lists show unfamiliar effort names.
-export const PROTOCOL_VERSION = 57;
+// 58: signed-in project folder creation and folder readiness.
+export const PROTOCOL_VERSION = 58;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -60,6 +61,7 @@ const sessionOpen = v.pipe(
     workspace: v.optional(v.variant("kind", [
       v.strictObject({ kind: v.literal("local") }),
       v.strictObject({ kind: v.literal("new_worktree") }),
+      v.strictObject({ kind: v.literal("new_project"), confirmedRoot: RootSchema }),
     ])),
   }),
   v.transform((args) => args.profile === "conversation" && args.title !== undefined
@@ -67,7 +69,8 @@ const sessionOpen = v.pipe(
     : args),
   v.check(({ title }) => title === undefined || v.is(LabelSchema, title)),
   v.check(({ mode, profile }) => mode === undefined || profile === "conversation" || profile === "codex-chat"),
-  v.check(({ worktreeRoot, workspace }) => worktreeRoot === undefined || workspace?.kind !== "new_worktree"),
+  v.check(({ worktreeRoot, workspace }) => worktreeRoot === undefined || !workspace || workspace.kind === "local"),
+  v.check(({ profile, workspace }) => workspace?.kind !== "new_project" || profile === "conversation" || profile === "codex-chat"),
 );
 
 export const CommandSchema = v.variant("op", [
@@ -206,8 +209,8 @@ export const ClientMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("chat.approval.detail"), ...ChatApprovalDetailFields }),
   v.strictObject({ type: v.literal("chat.step.output"), ...ChatStepOutputFields }),
   v.strictObject({ type: v.literal("chat.helpers"), ...ChatHelperFields }),
-  // Read-only: is this folder a git repository, and what would a New worktree start from?
-  v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema }),
+  // Read-only: worktree readiness for an existing folder, or the destination for a new project.
+  v.strictObject({ type: v.literal("git.probe"), probeId: IdSchema, projectRoot: RootSchema, projectFolder: v.optional(v.literal(true)) }),
   // Read-only: what did the chats in this folder change? The page names the row, never a path.
   v.strictObject({ type: v.literal("worktree.changes"), readId: IdSchema, worktreeId: IdSchema }),
   v.strictObject({ type: v.literal("worktree.review"), readId: IdSchema, worktreeId: IdSchema, view: reviewMode, file: v.optional(reviewFile) }),
@@ -225,6 +228,7 @@ export const ErrorCodeSchema = v.picklist([
   "CAPACITY", "SESSION_BUSY", "HOLDER_CHANGED", "STALE_SUBSCRIPTION", "READ_ONLY", "INTERNAL",
   "TERMINAL_SERVICE_UNAVAILABLE", "SIGN_IN_REQUIRED", "STALE_REQUEST", "QUESTION_ANSWERED", "CHAT_CLEAR_UNAVAILABLE", "CHAT_COMMAND_TERMINAL",
   "STALE_FRESH_INTENT", "CHAT_CLEAR_ARGUMENTS", "WORKTREE_FAILED", "WORKTREE_DIRTY",
+  "PROJECT_PATH_EXISTS", "PROJECT_PATH_CHANGED", "PROJECT_FOLDER_FAILED", "PROJECT_SETUP_FAILED",
 ]);
 const HolderStartupReasonSchema = v.picklist(["incompatible", "socket_directory", "state_permissions", "timeout", "unknown"]);
 export type HolderStartupReason = v.InferOutput<typeof HolderStartupReasonSchema>;
@@ -249,7 +253,11 @@ export const CommandAckSchema = v.strictObject({
 export const GitProbeResultSchema = v.variant("state", [
   v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("repo"),
     ref: LabelSchema, commit: v.pipe(v.string(), v.regex(/^[0-9a-f]{7,64}$/)), root: v.optional(RootSchema) }),
-  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.picklist(["not_repo", "unavailable"]), root: v.optional(RootSchema) }),
+  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.literal("missing"), root: RootSchema,
+    insideProject: v.optional(v.literal(true)) }),
+  v.strictObject({ type: v.literal("git.probe.result"), probeId: IdSchema, state: v.picklist(["not_repo", "unavailable"]),
+    root: v.optional(RootSchema),
+    reason: v.optional(v.picklist(["forbidden", "name", "occupied", "parent", "no_commit", "untracked"])) }),
 ]);
 
 // The answer to worktree.changes. Names are cut and made visible by the server (visibleName), so a page shows them as they are.
@@ -375,7 +383,7 @@ export function greenChecks(checks?: LaneRequest["checks"]) {
 
 export const ServerMessageSchema = v.variant("type", [
   v.strictObject({ type: v.literal("welcome"), version: revision, serverLaunchId: IdSchema,
-    chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),
+    chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)), projectHome: v.optional(RootSchema) }),
   v.strictObject({ type: v.literal("dictation.available") }),
   // 26: the + menu's agents again, when they change after the welcome (a Codex check ends).
   v.strictObject({ type: v.literal("chat.profiles"), chatProfiles: v.pipe(v.array(ChatProfileSchema), v.maxLength(16)) }),

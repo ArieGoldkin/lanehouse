@@ -84,9 +84,9 @@ export async function createWorktree(store: StateStore, request: {
 
   const top = await git(reads, projectRoot, ["rev-parse", "--show-toplevel"]);
   if (top.code !== 0) throw new WorktreeError("UNSUPPORTED_OPERATION");
-  const prefix = (await git(reads, projectRoot, ["rev-parse", "--show-prefix"])).stdout.trim().replace(/\/+$/, "");
+  const prefix = await repoPrefix(reads, projectRoot);
   // A subfolder must be tracked, or it would not exist inside the new worktree.
-  if (prefix && (await git(reads, projectRoot, ["rev-parse", "--verify", "--quiet", "HEAD:./"])).code !== 0) {
+  if (prefix && !await trackedGitFolder(reads, projectRoot)) {
     throw new WorktreeError("WORKTREE_FAILED", "The project folder is not tracked by git, so a worktree would not contain it.");
   }
   const base = await readBase(reads, projectRoot);
@@ -232,7 +232,8 @@ async function settleCreating(store: StateStore, worktree: Worktree, projectRoot
   await rollbackWorktree(store, worktree, projectRoot, { claimFolder, reads });
 }
 
-export type GitProbe = { state: "repo"; ref: string; commit: string } | { state: "not_repo" | "unavailable" };
+export type GitProbe = { state: "repo"; ref: string; commit: string }
+  | { state: "not_repo" | "unavailable"; reason?: "no_commit" | "untracked" };
 
 /**
  * Read-only: what a New worktree in this folder would start from. The dialog shows it as
@@ -247,12 +248,24 @@ export async function probeGit(projectRoot: string, signal?: AbortSignal): Promi
 async function readProbe(reads: ConfigReads, projectRoot: string): Promise<GitProbe> {
   const top = await git(reads, projectRoot, ["rev-parse", "--show-toplevel"]).catch(() => undefined);
   if (!top) return { state: "unavailable" };
-  // Only git's own "not a git repository" answer hides New worktree; other refusals (safe.directory, ownership)
-  // leave the choice in place, and session.open reports them.
   if (top.code !== 0) return /not a git repository/i.test(top.stderr) ? { state: "not_repo" } : { state: "unavailable" };
   const base = await readBase(reads, projectRoot);
-  if (!base || base.baseRef.length > LABEL_MAX_LENGTH) return { state: "unavailable" };
+  if (!base) return { state: "not_repo", reason: "no_commit" };
+  if (base.baseRef.length > LABEL_MAX_LENGTH) return { state: "unavailable" };
+  if (await repoPrefix(reads, projectRoot) && !await trackedGitFolder(reads, projectRoot)) {
+    return { state: "not_repo", reason: "untracked" };
+  }
   return { state: "repo", ref: base.baseRef, commit: base.baseCommit.slice(0, 7) };
+}
+
+async function repoPrefix(reads: ConfigReads, root: string) {
+  const prefix = await git(reads, root, ["rev-parse", "--show-prefix"]);
+  if (prefix.code !== 0) throw new WorktreeError("WORKTREE_FAILED");
+  return prefix.stdout.trimEnd().replace(/\/+$/u, "");
+}
+
+async function trackedGitFolder(reads: ConfigReads, root: string) {
+  return (await git(reads, root, ["rev-parse", "--verify", "--quiet", "HEAD:./"])).code === 0;
 }
 
 /**
@@ -1013,6 +1026,10 @@ async function branchExists(reads: ConfigReads, cwd: string, branch: string) {
 }
 
 type Repo = { gitDir: string; common: string };
+
+export function isInsideGitProject(folder: string) {
+  return repoOf(folder) !== undefined;
+}
 
 // The git dir and common dir of the repository holding `folder`, read from its .git, or undefined outside one.
 function repoOf(folder: string): (Repo & { top: string }) | undefined {

@@ -10,9 +10,11 @@ export const MAX_DRAFT = 16_000;
 export type ChatWhere = "local" | "new_worktree";
 
 export function openConversation(runtime: ClientRuntime, projectRoot: string, title = "Claude chat", where: ChatWhere = "local",
-  profile = "conversation", mode?: ChatPermissionMode) {
+  profile = "conversation", mode?: ChatPermissionMode, confirmedRoot?: string) {
+  const workspace = confirmedRoot ? { kind: "new_project" as const, confirmedRoot }
+    : where === "new_worktree" ? { kind: "new_worktree" as const } : undefined;
   return runtime.command({ op: "session.open", args: {
-    projectRoot, profile, title, ...(mode && { mode }), ...(where === "new_worktree" && { workspace: { kind: "new_worktree" as const } }),
+    projectRoot, profile, title, ...(mode && { mode }), ...(workspace && { workspace }),
   } });
 }
 

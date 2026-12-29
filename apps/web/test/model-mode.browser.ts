@@ -237,7 +237,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     const shots = process.env.LANEHOUSE_ACCESS_SHOTS;
     const dialog = page.getByRole("dialog", { name: "New chat" });
     const mode = dialog.getByLabel("Mode", { exact: true });
-    await dialog.getByText("Local · not a git repository", { exact: true }).waitFor();
+    await dialog.getByText("Separate copies need a Git project with a saved version.", { exact: true }).waitFor();
     expect(await mode.inputValue()).toBe("bypass");
     expect(await mode.locator("option").allTextContents()).toEqual(["Full access", "Ask permissions", "Accept edits", "Plan", "Auto"]);
     expect(await dialog.getByText(/runs in|sandbox/iu).count()).toBe(0);

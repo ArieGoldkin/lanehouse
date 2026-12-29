@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { safeParse } from "valibot";
-import { ChatCommandPageSchema, ChatModelSchema, ChatSettingsSchema, CommandSchema, PROTOCOL_VERSION, slashCommandTreatment } from "../src/index.ts";
+import { ChatCommandPageSchema, ChatModelSchema, ChatSettingsSchema, CommandSchema, PROTOCOL_VERSION, slashCommandTreatment, validProjectFolderName } from "../src/index.ts";
 
 test("Close came in protocol 23", () => {
   expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(23);
@@ -63,12 +63,12 @@ test("command pages validate complete target metadata and bound fields in UTF-8"
   expect(safeParse(ChatCommandPageSchema, { ...page, rows: Array.from({length: 513}, () => ({ name: "x" })) }).success).toBe(false);
 });
 
-test("protocol 57 distinguishes saved command pages from live reports", () => {
+test("protocol 58 distinguishes saved command pages from live reports", () => {
   const id = crypto.randomUUID();
   const page = { type: "chat.commands", watchId: id, agentId: id, sessionId: id, revision: 1,
     page: 0, last: true, state: "ready", overflow: false, rows: [{ name: "plugin:review" }] };
   expect(safeParse(ChatCommandPageSchema, { ...page, source: "saved" }).success).toBe(true);
-  expect(PROTOCOL_VERSION).toBe(57);
+  expect(PROTOCOL_VERSION).toBe(58);
 });
 
 test("only exact terminal-owned tokens and management forms are refused", () => {
@@ -135,4 +135,22 @@ test("a send carries the effort the chat showed: a level or default, never missi
     revision: 1, reply: { kind: "decline" } } };
   expect(safeParse(CommandSchema, answer).success).toBe(true);
   expect(safeParse(CommandSchema, { ...answer, args: { ...answer.args, effort: "high" } }).success).toBe(true);
+});
+
+test("project creation is an explicitly confirmed conversation in a valid folder", () => {
+  const root = "/tmp/Garden Notes";
+  const args = { projectRoot: root, profile: "conversation", workspace: { kind: "new_project", confirmedRoot: root } };
+  const frame = { type: "command", op: "session.open", requestId: "open", commandId: crypto.randomUUID(), args };
+  expect(safeParse(CommandSchema, frame).success).toBe(true);
+  expect(safeParse(CommandSchema, { ...frame, args: { ...args, profile: "first-chat" } }).success).toBe(false);
+  expect(safeParse(CommandSchema, { ...frame, args: { ...args, worktreeRoot: "/tmp/other" } }).success).toBe(false);
+  expect(safeParse(CommandSchema, { ...frame, args: { ...args, workspace: { kind: "new_project" } } }).success).toBe(false);
+
+  for (const name of ["Garden Notes", "garden.v2", "Mixed_Case-2", "Café", "e\u0301", "庭".repeat(80)]) {
+    expect(validProjectFolderName(name)).toBe(true);
+  }
+  for (const name of ["", ".", "..", "-garden", ".garden", "garden.", "garden/", "garden\\path", "garden\n",
+    "a\u200bb", "a\ufe0fb", "a".repeat(81), "𐐀".repeat(61)]) {
+    expect(validProjectFolderName(name)).toBe(false);
+  }
 });

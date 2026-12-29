@@ -37,11 +37,12 @@ async function withPage(run: (world: World) => Promise<void>) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-page-")));
   const ports = await reserveTestPorts();
   const fake = new FakeClaude();
+  const stateDir = join(dir, "state");
   const folder = join(dir, "workspace");
   fake.plansDirectory = join(dir, "plans");
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   let page: Page | undefined;
-  const boot = () => startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+  const boot = () => startServer({ stateDir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
     claude: fake, codexChat: {
       command: process.execPath, args: ["--no-env-file", fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
       unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex-state.json") }),
@@ -53,7 +54,7 @@ async function withPage(run: (world: World) => Promise<void>) {
     server = await boot();
     page = await browser!.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(5_000);
-    await run({ page, fake, folder, address: await pairingLink(dir), async restart() {
+    await run({ page, fake, folder, address: await pairingLink(stateDir), async restart() {
       await server?.stop();
       server = await boot();
     } });
@@ -800,7 +801,7 @@ test("#71 a rejected folder is described by the alert next to Folder", async () 
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
     const alert = dialog.getByRole("alert");
     await alert.waitFor();
-    expect(await alert.innerText()).toBe("This project folder is unavailable. Choose an accessible folder.");
+    expect(await alert.innerText()).toBe("This folder doesn’t exist. Create it and start a chat here?");
     expect(await folder.getAttribute("aria-invalid")).toBe("true");
     expect(await folder.getAttribute("aria-describedby")).toBe(await alert.getAttribute("id"));
     expect(await folder.evaluate((input) => input.parentElement!.contains(document.getElementById(input.getAttribute("aria-describedby")!)))).toBe(true);

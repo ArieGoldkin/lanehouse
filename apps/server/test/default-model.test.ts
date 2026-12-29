@@ -37,7 +37,7 @@ test("folder probing and chat creation return the same canonical project for ali
     peer.send({ type: "git.probe", probeId, projectRoot: path });
     const result = await peer.take("git.probe.result");
     if (path === alternativeCase && !await realpath(path).catch(() => undefined)) {
-      expect(result).toEqual({ type: "git.probe.result", probeId, state: "unavailable" });
+      expect(result).toEqual({ type: "git.probe.result", probeId, state: "unavailable", reason: "forbidden" });
       continue;
     }
     expect(result).toMatchObject({ probeId, root });

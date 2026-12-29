@@ -82,17 +82,15 @@ export async function openShellForm(page: Page) {
   await page.getByRole("option", { name: "New terminal", exact: true }).click();
 }
 
-// + opens the New menu, and New worktree… opens the New chat dialog. The tests start from Local, the dialog's
-// own default, as they did when + opened the dialog itself.
+// Open the folder form from +. Callers start chats in the chosen folder by default.
 export async function openNewChatDialog(page: Page) {
   await page.getByRole("button", { name: "New chat", exact: true }).first().click();
-  await page.getByRole("menuitem", { name: "New worktree…" }).click();
+  await page.getByRole("menuitem", { name: "Chat in another folder…", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New chat" });
   await dialog.waitFor();
   // The dialog scales in; let it land so the controls are stable.
   await dialog.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
-  // The folder probe can replace the choice with "Local · not a git repository" at any moment; Local is then implied. So the
-  // page looks and clicks in one step: between two calls the choice can go, and the second would wait for it in vain.
+  // Clear a remembered copy choice if the current folder already offers it.
   await dialog.evaluate((element) => {
     const local = element.querySelector<HTMLInputElement>('input[name="new-chat-where"][value="local"]');
     if (local && !local.checked) local.click();

@@ -166,7 +166,7 @@ test("the empty view opens New chat, and Settings shows the current appearance",
     await empty.getByRole("button", { name: "Start a new chat", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "New chat" });
     await dialog.waitFor();
-    const local = dialog.getByRole("radio", { name: "Local" });
+    const local = dialog.getByRole("radio", { name: "In this folder" });
     if (await local.count() && !await local.isChecked()) await local.check();
     await dialog.getByLabel("Folder", { exact: true }).fill(folder);
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
@@ -179,7 +179,7 @@ test("Pending sits on the bubble's edge, the composer keeps its box, and a finis
     await page.locator(".home-empty").getByRole("button", { name: "Start a new chat", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "New chat" });
     await dialog.waitFor();
-    const local = dialog.getByRole("radio", { name: "Local" });
+    const local = dialog.getByRole("radio", { name: "In this folder" });
     if (await local.count() && !await local.isChecked()) await local.check();
     await dialog.getByLabel("Folder", { exact: true }).fill(folder);
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
