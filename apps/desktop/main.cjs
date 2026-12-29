@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, Menu, powerMonitor, session, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, session, shell, systemPreferences } = require("electron");
 const { execFile } = require("node:child_process");
 const { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
@@ -37,6 +37,7 @@ if (hidden) {
 const preview = app.isPackaged ? require("./preview.json") : undefined;
 const checkout = preview?.root ?? resolve(__dirname, "../..");
 const bun = preview?.bun ?? (process.env.LANEHOUSE_DESKTOP_BUN || "bun");
+const bunArgs = preview?.bunArgs ?? require("../../packages/bun-runtime.ts").BUN_RUNTIME_ARGS;
 const appPath = "/lanehouse/";
 const proofHeader = "x-lanehouse-page-proof";
 const proofKey = "lanehouse.page-proof";
@@ -51,7 +52,7 @@ async function broker(action, ...args) {
   const reinstall = "Run scripts/install-desktop.ts again from the checkout.";
   const helper = join(checkout, "apps/desktop/launch.ts");
   if (!existsSync(helper)) throw new Error(reinstall);
-  const { stdout } = await run(bun, ["--no-env-file", helper, state, action, ...args], {
+  const { stdout } = await run(bun, [...bunArgs, helper, state, action, ...args], {
     cwd: checkout, timeout: action === "locate" ? 64_000 : 24_000, maxBuffer: 8192,
   }).catch((error) => {
     throw new Error(error.code === "ENOENT" || error.code === "EACCES" ? reinstall :
@@ -142,11 +143,11 @@ function windowSize() {
   return { width: 1200, height: 820 };
 }
 
-async function openWindow(origin, previousAddress) {
+async function openWindow(origin, previousAddress, startingBounds) {
   const storage = session.fromPartition("persist:lanehouse");
   await storage.setProxy({ mode: "direct" });
   const view = new BrowserWindow({
-    title: "Lanehouse Preview", ...(window?.getNormalBounds() ?? windowSize()), show: false,
+    title: "Lanehouse Preview", ...(window?.getNormalBounds() ?? startingBounds() ?? windowSize()), show: false,
     webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
   });
   if (hidden) view.show = () => {};
@@ -175,6 +176,8 @@ async function openWindow(origin, previousAddress) {
       new Promise((_, reject) => abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true })),
     ]);
     view.webContents.navigationHistory.clear();
+    const bounds = startingBounds();
+    if (bounds) view.setBounds(bounds);
     view.show();
     const previous = window;
     window = view;
@@ -192,12 +195,13 @@ async function openWindow(origin, previousAddress) {
 }
 
 function showStartingWindow() {
+  const page = readFileSync(join(__dirname, "starting.html"), "utf8");
   const view = new BrowserWindow({
-    title: "Lanehouse Preview", width: 340, height: 120, resizable: false, show: !hidden,
+    title: "Lanehouse Preview", ...windowSize(), show: false,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fcfcfc",
     webPreferences: { partition: "lanehouse-starting", javascript: false, sandbox: true },
   });
-  const page = "<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy content=\"default-src 'none'\">" +
-    "<title>Starting Lanehouse…</title><p>Starting Lanehouse…</p>";
+  if (!hidden) view.once("ready-to-show", () => view.show());
   void view.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(page)).catch(() => {});
   return view;
 }
@@ -205,7 +209,8 @@ function showStartingWindow() {
 function reconnect() {
   if (opening) return opening;
   let starting;
-  const timer = setTimeout(() => { if (!window) starting = showStartingWindow(); }, 1000);
+  const timer = setTimeout(() => { if (!window) starting = showStartingWindow(); }, 300);
+  const startingBounds = () => starting && !starting.isDestroyed() ? starting.getBounds() : undefined;
   const dismiss = () => {
     clearTimeout(timer);
     if (starting && !starting.isDestroyed()) starting.destroy();
@@ -217,7 +222,7 @@ function reconnect() {
     if (address?.origin === origin && address.pathname === appPath && !contents.isCrashed() && pageStatus.get(contents) !== 401) {
       contents.reload();
     }
-    else return openWindow(origin, address);
+    else return openWindow(origin, address, startingBounds);
   }).then(dismiss, (error) => { dismiss(); tell(error.message); }).finally(() => { opening = undefined; });
   return opening;
 }

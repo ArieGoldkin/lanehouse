@@ -2,6 +2,7 @@ import { lstatSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { requireSupportedBun } from "../packages/bun-version.ts";
+import { BUN_RUNTIME_ARGS } from "../packages/bun-runtime.ts";
 
 const root = resolve(import.meta.dir, "..");
 const version = "45.8.2";
@@ -41,8 +42,9 @@ async function assemble(staging: string, archive: string) {
   await mkdir(appDir);
   await rm(join(resources, "default_app.asar"), { force: true });
   await copyFile(join(root, "apps/desktop/main.cjs"), join(appDir, "main.cjs"));
+  await copyFile(join(root, "apps/desktop/starting.html"), join(appDir, "starting.html"));
   await writeFile(join(appDir, "package.json"), JSON.stringify({ name: "lanehouse-preview", main: "main.cjs" }));
-  await writeFile(join(appDir, "preview.json"), JSON.stringify({ root, bun: Bun.which("bun") ?? process.execPath }));
+  await writeFile(join(appDir, "preview.json"), JSON.stringify({ root, bun: Bun.which("bun") ?? process.execPath, bunArgs: BUN_RUNTIME_ARGS }));
   for (const file of ["LICENSE", "LICENSES.chromium.html"]) await copyFile(join(staging, file), join(resources, file));
   await copyFile(join(import.meta.dir, "Lanehouse.icns"), join(resources, "electron.icns"));
   const plist = join(bundle, "Contents/Info.plist");

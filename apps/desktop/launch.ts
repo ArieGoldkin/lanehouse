@@ -3,6 +3,7 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync } from "node:fs";
 import { get } from "node:http";
 import { dirname, join } from "node:path";
 import { version } from "../../package.json";
+import { BUN_RUNTIME_ARGS } from "../../packages/bun-runtime.ts";
 import { PROTOCOL_VERSION, SUBPROTOCOL, type Cursor, type ServerMessage } from "../../packages/contracts/src/index.ts";
 import { discoverPairing } from "../server/src/discovery.ts";
 import { launchLockHeld } from "../server/src/owner.ts";
@@ -21,7 +22,7 @@ function start(directory: string, ports: string[], log: string) {
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.()) throw new Error(`Use a private regular file for ${log}.`);
     fchmodSync(fd, 0o600);
     const child = spawn(process.execPath, [
-      "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
+      ...BUN_RUNTIME_ARGS, join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
     ], {
       detached: true, stdio: ["ignore", fd, fd], cwd: join(import.meta.dir, "../.."),
       env: { ...process.env, PATH: resources + ":/usr/bin:/bin:/usr/sbin:/sbin", LANEHOUSE_APP_RESOURCES: resources },

@@ -134,19 +134,54 @@ test("a slow login shows the starting window and reaches Home after 20 seconds",
     const serverReady = eventually(() => readLiveLaunchState(state), 32_000).catch(() => undefined);
     try {
       const starting = await eventually(() => app.windows().find((page) => page.url().startsWith("data:text/html")), 7000);
-      expect(decodeURIComponent(starting.url())).toContain("<p>Starting Lanehouse…</p>");
+      await starting.getByRole("heading", { name: "Lanehouse" }).waitFor();
+      expect(await starting.getByText("Starting…", { exact: true }).isVisible()).toBe(true);
       expect(await app.evaluate(({ BrowserWindow, session }) => {
         const view = BrowserWindow.getAllWindows().find((win: { webContents: { getURL(): string } }) =>
           win.webContents.getURL().startsWith("data:text/html"));
         return [view.isVisible(), view.webContents.getLastWebPreferences().javascript,
           view.webContents.session === session.fromPartition("persist:lanehouse")];
       })).toEqual([false, false, false]);
+      const bounds = await app.evaluate(({ BrowserWindow }) => {
+        const view = BrowserWindow.getAllWindows().find((win: { webContents: { getURL(): string } }) =>
+          win.webContents.getURL().startsWith("data:text/html"));
+        const original = view.getBounds();
+        view.setBounds({ ...original, width: 900, height: 640 });
+        return { original, resized: view.getBounds() };
+      });
+      expect(bounds.original).toMatchObject({ width: 1200, height: 820 });
+      const pictures = process.env.LANEHOUSE_DESKTOP_STARTING_PICTURES;
+      if (pictures) {
+        await mkdir(pictures, { recursive: true });
+        for (const [width, height] of [[1200, 820], [900, 640]]) {
+          await app.evaluate(({ BrowserWindow }, size) => {
+            BrowserWindow.getAllWindows()[0].setContentSize(size.width, size.height);
+          }, { width, height });
+          for (const colorScheme of ["light", "dark"] as const) {
+            for (const reducedMotion of ["no-preference", "reduce"] as const) {
+              await starting.emulateMedia({ colorScheme, reducedMotion });
+              const png = await eventually(async () => {
+                const frame = await starting.screenshot({ scale: "css" });
+                if (frame.readUInt32BE(16) === width && frame.readUInt32BE(20) === height) return frame;
+              });
+              await Bun.write(join(pictures, `${width}x${height}-${colorScheme}-${reducedMotion}.png`), png);
+            }
+          }
+        }
+        await app.evaluate(({ BrowserWindow }, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), bounds.resized);
+      }
+      await starting.getByText("Still starting…", { exact: true }).waitFor({ timeout: 11_000 });
+      expect(await starting.getByText("Starting…", { exact: true }).isVisible()).toBe(false);
+      await starting.emulateMedia({ reducedMotion: "reduce" });
+      expect(await starting.locator(".prompt").evaluateAll((prompts) =>
+        prompts.map((prompt) => getComputedStyle(prompt).animationName))).toEqual(["none", "none"]);
       const page = await mainPage(app, undefined, 33_000);
       await waitForLive(page);
       expect(await Bun.file(join(state, "login-started")).exists()).toBe(true);
       expect(performance.now() - began).toBeGreaterThan(20_000);
       await eventually(() => starting.isClosed() || undefined, 4000);
-      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((win: { getBounds(): unknown }) =>
+        win.getBounds()))).toEqual([bounds.resized]);
     } finally {
       await serverReady;
     }
@@ -670,16 +705,16 @@ test("the installer removes a wrong-checksum archive before unpacking", async ()
   const scratch = await mkdtemp("/tmp/lh-desktop-checksum-");
   try {
     for (const dir of ["scripts", "packages", ".develop/electron"]) await mkdir(join(scratch, dir), { recursive: true });
-    for (const file of ["scripts/install-desktop.ts", "packages/bun-version.ts", "package.json"]) {
+    for (const file of ["scripts/install-desktop.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json"]) {
       await copyFile(join(root, file), join(scratch, file));
     }
     const archive = Bun.file(join(scratch, ".develop/electron/electron-v45.8.2-darwin-arm64.zip"));
     await Bun.write(archive, "invalid cached Electron archive");
-    const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts"], { cwd: scratch });
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", "--output", "preview.app"], { cwd: scratch });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
     expect(await archive.exists()).toBe(false);
-    expect(await Bun.file(join(scratch, ".develop/Lanehouse Preview.app/Contents/Info.plist")).exists()).toBe(false);
+    expect(await Bun.file(join(scratch, "preview.app/Contents/Info.plist")).exists()).toBe(false);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
