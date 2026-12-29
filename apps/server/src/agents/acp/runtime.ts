@@ -69,12 +69,14 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
   }
 
   protected async segmentPage(binding: CurrentBinding, cut: HistoryCut) {
-    const rows = this.rooms.get(binding.agentId)?.timeline.rows;
+    const timeline = this.rooms.get(binding.agentId)?.timeline;
+    const rows = timeline?.rows;
     if (!rows || !cut.at || !("entryId" in cut.at)) return;
     const id = cut.at.entryId;
     const index = rows.findIndex((row) => row.id === id);
     if (index < 0) return;
-    const { entries, truncated } = viewEntries({ rows: rows.slice(0, index), truncated: false }, VIEW_BYTES, binding);
+    const { entries, truncated } = viewEntries({ rows: rows.slice(0, index), truncated: false,
+      origin: (rowId) => timeline.origin(rowId) }, VIEW_BYTES, binding);
     const before = truncated && entries[0] ? { ordinal: binding.ordinal, at: { entryId: entries[0].id } } : undefined;
     return { entries, before };
   }
