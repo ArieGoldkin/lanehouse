@@ -3,8 +3,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { safeParse } from "valibot";
 import { CommandSchema } from "@lanehouse/contracts";
+import { Pty } from "../../holder/src/pty.ts";
 import { startServer } from "../src/server.ts";
 import type { SpawnSpec } from "../src/holder.ts";
+import { signInShell } from "../src/sign-in-shell.ts";
 import { FakeClaude } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
 import { reserveTestPorts } from "./ports.ts";
@@ -118,6 +120,46 @@ test.each([["Ctrl+D", "\x04"], ["Ctrl+C", "\x03"]] as const)(
       expect(screen).not.toContain("Started");
     });
   });
+
+test.skipIf(process.platform !== "darwin")("Ctrl+C at sign-in leaves the next bash shell able to interrupt a foreground command", async () => {
+  const root = await mkdtemp("/tmp/lh-sign-in-interrupt-");
+  let screen = "";
+  let pty: Pty | undefined;
+  const waitFor = async (line: string) => {
+    const deadline = performance.now() + 2000;
+    while (!screen.includes(line) && performance.now() < deadline) await Bun.sleep(10);
+    expect(screen).toContain(line);
+  };
+  try {
+    const login = join(root, "fixture-claude");
+    await writeFile(login, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+    await writeFile(join(root, ".bash_profile"), "PS1='after sign-in> '\n", { mode: 0o600 });
+    pty = new Pty({
+      terminalId: crypto.randomUUID(), epoch: crypto.randomUUID(), ordinal: 1, name: "Shell", role: "shell", profile: "default",
+      cwd: root, grid, argv: signInShell(["/bin/bash", "-l"], login, "claude"),
+      env: { HOME: root, PATH: "/bin:/usr/bin", BASH_SILENCE_DEPRECATION_WARNING: "1" },
+    }, {
+      output: (bytes) => { screen += Buffer.from(bytes).toString(); }, draining: () => {}, exit: () => {},
+    });
+    await waitFor("Ctrl+D skips this and opens the shell.");
+    pty.input(Buffer.from("\x03"));
+    await waitFor("after sign-in> ");
+
+    pty.input(Buffer.from("sh -c 'printf \"%s%s\\n\" command- ready; exec sleep 30'\r"));
+    await waitFor("command-ready");
+    screen = "";
+    pty.input(Buffer.from("\x03"));
+    await waitFor("after sign-in> ");
+    pty.input(Buffer.from("printf '%s%s\\n' shell- responsive\r"));
+    await waitFor("shell-responsive");
+  } finally {
+    if (pty) {
+      await pty.stop();
+      await pty.finished;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 10_000);
 
 test("sign-in refuses plain sessions and preserves a chat's already starting shell", async () => {
   await fixture(async ({ page, holder, root }) => {

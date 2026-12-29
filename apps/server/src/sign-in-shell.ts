@@ -4,6 +4,7 @@ const LOGIN = {
 } as const;
 
 // This runs in a fresh PTY. The CLI and its arguments are data, including when the executable path has spaces.
+// The interruptible subshell prints the prompt once it exists. The parent hands off outside its signal handler.
 const PROMPT = `
 shell=$1
 login_flag=$2
@@ -11,9 +12,11 @@ login_path=$3
 product=$4
 label=$5
 shift 5
-trap 'exec "$shell" "$login_flag"' INT
-printf '%s\\n' "Press Enter to sign in to $product." "Runs: $label" 'Ctrl+D skips this and opens the shell.'
-if IFS= read -r line; then
+trap ':' INT
+if (
+  printf '%s\\n' "Press Enter to sign in to $product." "Runs: $label" 'Ctrl+D skips this and opens the shell.'
+  IFS= read -r line
+); then
   PATH=\${login_path:-$PATH} "$@" || :
 fi
 trap - INT
