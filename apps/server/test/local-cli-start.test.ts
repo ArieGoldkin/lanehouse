@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stopHolder } from "../src/holder-stop.ts";
 import { acquireOwnerLock } from "../src/owner.ts";
@@ -50,6 +50,23 @@ test("an app launch through main saves the login PATH in its selected state dire
     });
     await expectFreshOwner({ ...fixture, cli }, range.portBase, async () => {
       expect(JSON.parse(await readFile(join(fixture.stateDir, "login-path.json"), "utf8"))).toBe("/fixture/bin:/bin");
+    });
+  });
+}, 35_000);
+
+test("the real checkout launcher writes its private marker when the store opens", async () => {
+  await withCli(async (fixture) => {
+    const marker = join(fixture.root, "database-opened");
+    const { range, stateDir } = fixture;
+    const cli: Cli["cli"] = (args, signal) => Bun.spawn([process.execPath, "--no-env-file", join(repository, "bin/lanehouse"),
+      "--no-open", "--port-base", String(range.portBase), "--port-limit", String(range.portLimit), ...args], {
+      cwd: fixture.project, env: { PATH: fixture.root, HOME: fixture.root, LANEHOUSE_UPDATE_DB_MARKER: marker },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", signal,
+    });
+    await expectFreshOwner({ ...fixture, cli }, range.portBase, async () => {
+      expect((await stat(marker)).mode & 0o777).toBe(0o600);
+      expect(await readFile(marker, "utf8")).toBe("");
+      expect((await stat(join(stateDir, "lanehouse.sqlite"))).isFile()).toBe(true);
     });
   });
 }, 35_000);

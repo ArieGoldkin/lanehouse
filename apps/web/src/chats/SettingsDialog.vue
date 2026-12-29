@@ -6,7 +6,8 @@ import Dialog from "./ui/Dialog.vue";
 import { PALETTES, THEMES, paletteWord, themeWord, type PaletteChoice, type ThemeChoice } from "./theme.ts";
 
 defineProps<{ theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
-  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string; updatesEnabled?: boolean }>();
+  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string;
+  updatesEnabled?: boolean; updatesDisabled: boolean; updatesError: string }>();
 const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: []; updates: [boolean] }>();
 const id = useId();
 </script>
@@ -61,11 +62,18 @@ const id = useId();
           <p v-if="signOutError" class="sign-out-error" role="alert">{{ signOutError }}</p>
         </div>
       </section>
-      <div v-if="appVersion || updatesEnabled !== undefined" class="settings-box settings-row">
-        <strong v-if="appVersion">Lanehouse {{ appVersion }}</strong>
-        <label v-if="updatesEnabled !== undefined"><input type="checkbox" :checked="updatesEnabled"
-          @change="emit('updates', ($event.target as HTMLInputElement).checked)"> Check for Lanehouse updates</label>
-      </div>
+      <section v-if="appVersion || updatesEnabled !== undefined" aria-label="Updates">
+        <h3>Updates</h3>
+        <div class="settings-box">
+          <div v-if="updatesEnabled !== undefined" class="settings-row">
+            <strong>Check for Lanehouse updates</strong>
+            <button class="notification-switch" type="button" role="switch" aria-label="Check for Lanehouse updates"
+              :aria-checked="updatesEnabled" :disabled="updatesDisabled" @click="emit('updates', !updatesEnabled)"><i aria-hidden="true" /></button>
+          </div>
+          <div v-if="appVersion" class="settings-row"><strong>Lanehouse {{ appVersion }}</strong></div>
+        </div>
+        <p v-if="updatesError" class="sign-out-error" role="alert">{{ updatesError }}</p>
+      </section>
     </DialogContent>
   </Dialog>
 </template>

@@ -699,13 +699,23 @@ watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
 const settingsOrigin = ref<HTMLButtonElement>();
 const appVersion = ref<string>();
 const updates = ref<Awaited<ReturnType<typeof props.runtime.releaseState>>>();
+const savingUpdates = ref(false);
+const updatesError = ref("");
 const online = ref(navigator.onLine);
 let releaseRead = 0;
 async function refreshRelease(enabled?: boolean) {
-  if (state.value.connection !== "live") return;
+  if (state.value.connection !== "live" || savingUpdates.value) return;
+  if (enabled !== undefined) {
+    savingUpdates.value = true;
+    updatesError.value = "";
+  }
   const read = ++releaseRead;
   const result = await props.runtime.releaseState(enabled);
-  if (read === releaseRead) updates.value = result;
+  if (read === releaseRead && result) updates.value = result;
+  if (enabled !== undefined) {
+    savingUpdates.value = false;
+    if (!result) updatesError.value = "Could not save the update setting.";
+  }
 }
 watch(() => state.value.connection, (connection) => { if (connection === "live") void refreshRelease(); }, { immediate: true });
 const refreshOnline = () => { online.value = navigator.onLine; if (online.value) void refreshRelease(); };
@@ -1500,7 +1510,7 @@ onUnmounted(() => {
       </ChatsList>
       <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
         :app-version="appVersion"
-        :updates-enabled="updates?.enabled" @updates="refreshRelease"
+        :updates-enabled="updates?.enabled" :updates-disabled="!live || savingUpdates" :updates-error="updatesError" @updates="refreshRelease"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
         @dismiss="closeSettings()" @theme="setTheme" @palette="setPalette" @notifications="toggleNotifications"
         @reload="props.runtime.reloadPage()" @sign-out="signOut" />

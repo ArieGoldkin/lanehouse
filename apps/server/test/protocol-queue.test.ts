@@ -816,11 +816,16 @@ test("a typed message whose delivery is unknown when it ends holds the queue pau
 test("an authenticated update refuses to stop a chat with work running or queued", async () => {
   const tab = await client(await openChat());
   expect((await tab.send("First")).status).toBe("accepted");
-  await cli();
+  const query = await cli();
+  const first = (await query.nextPrompt())!;
   const ask = (method: string) => fetch(new URL("/api/update", launch.url), { method, headers: {
     authorization: `Bearer ${launch.token}`, "x-lanehouse-checkout": encodeURIComponent(root),
   } });
   expect((await ask("GET")).status).toBe(409);
   expect((await tab.queue("Second")).status).toBe("applied");
+  reply(query, first, { error: true });
+  await tab.until((frame) => frame.turn?.outcome === "failed" && same(frame, ["Second"], true));
   expect((await ask("POST")).status).toBe(409);
+  expect((await tab.remove(tab.current.queue!.items[0]!.id)).status).toBe("applied");
+  expect((await ask("GET")).status).toBe(200);
 });

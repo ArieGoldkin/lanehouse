@@ -45,19 +45,18 @@ export function releaseCheck(directory: string, version: string, request = fetch
   let abort: AbortController | undefined;
   return async (enabled?: boolean) => {
     if (enabled !== undefined) {
+      await writePrivateStateFile(directory, name, JSON.stringify({ ...saved, enabled }));
       saved.enabled = enabled;
       if (!enabled) abort?.abort();
-      await writePrivateStateFile(directory, name, JSON.stringify(saved));
     }
     if (saved.enabled !== false && !checking && (saved.checked === undefined || now() - saved.checked >= 86_400_000)) {
       saved.checked = now();
-      saved.release = undefined;
       abort = new AbortController();
       const signal = AbortSignal.any([AbortSignal.timeout(2000), abort.signal]);
       checking = writePrivateStateFile(directory, name, JSON.stringify(saved)).then(async () => {
         if (signal.aborted) return;
         const release = await latestRelease(request, signal);
-        if (release && newer(release.version, version)) saved.release = release;
+        if (release) saved.release = release;
         await writePrivateStateFile(directory, name, JSON.stringify(saved));
       }).catch(() => {}).finally(() => { checking = undefined; });
     }

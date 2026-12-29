@@ -13,6 +13,8 @@ const run: Run = (cwd, file, args) => execFileSync(file, args, { cwd, encoding: 
 const bun = process.execPath;
 const install = ["--no-env-file", "install", "--frozen-lockfile"];
 const build = ["--no-env-file", "./apps/web/build.ts"];
+const gitOptions = ["-c", "core.hooksPath=/dev/null"];
+const ownerWait = { busyTimeoutMs: 5000 };
 const command = (args: string[]) => args.map(shellWord).join(" ");
 class UpdateRefused extends Error {}
 async function local(launch: Launch, path: string, method = "GET", checkout?: string) {
@@ -36,6 +38,7 @@ function backupDatabase(directory: string, database: string) {
 
 function restoreDatabase(database: string, backup: string) {
   const copy = database + ".restore";
+  rmSync(copy, { force: true });
   privateUmask(() => copyFileSync(backup, copy, constants.COPYFILE_EXCL));
   for (const suffix of ["-wal", "-shm"]) rmSync(database + suffix, { force: true });
   renameSync(copy, database);
@@ -75,10 +78,12 @@ export async function updateCheckout(checkout: string, state: string, version: s
   request?: typeof fetch; remote?: string; execute?: Run; backup?: typeof backupDatabase;
 } = {}) {
   const execute = options.execute ?? run;
-  const git = (...args: string[]) => execute(checkout, "git", args);
+  const git = (...args: string[]) => execute(checkout, "git", [...gitOptions, ...args]);
   const clean = () => { if (git("status", "--porcelain", "--untracked-files=all")) throw new Error("The checkout has changes of its own"); };
   const prepare = (cwd: string) => { execute(cwd, bun, install); execute(cwd, bun, build); };
-  const head = git("rev-parse", "HEAD"), restoreRef = git("rev-parse", "--abbrev-ref", "HEAD");
+  const head = git("rev-parse", "HEAD");
+  let branch: string | undefined;
+  try { branch = git("symbolic-ref", "--quiet", "HEAD").replace(/^refs\/heads\//u, ""); } catch { /* Detached checkout. */ }
   clean();
   const release = await latestRelease(options.request);
   if (!release || !newer(release.version, version)) throw new Error("No newer Lanehouse release is available");
@@ -92,9 +97,9 @@ export async function updateCheckout(checkout: string, state: string, version: s
   await ask("GET");
   const ref = `refs/lanehouse/update/${crypto.randomUUID()}`;
   const stage = mkdtempSync(join(dirname(state), ".lanehouse-update-"));
-  const tag = `v${release.version}`;
+  console.log(`Staging folder: ${stage}\nIf interrupted during staging, the old server stays running.`);
   try {
-    git("fetch", "--no-tags", "--no-write-fetch-head", options.remote ?? "https://github.com/ArieGoldkin/lanehouse.git", `refs/tags/${tag}:${ref}`);
+    git("fetch", "--no-tags", "--no-write-fetch-head", options.remote ?? "https://github.com/ArieGoldkin/lanehouse.git", `refs/tags/v${release.version}:${ref}`);
     const target = git("rev-parse", `${ref}^{commit}`);
     try { git("merge-base", "--is-ancestor", head, target); }
     catch { throw new Error("The checkout is ahead of or has diverged from the release"); }
@@ -107,48 +112,60 @@ export async function updateCheckout(checkout: string, state: string, version: s
     const port = new URL(live.url).port;
     const args = ["--no-env-file", "./bin/lanehouse", "--no-open", "--state-dir", state, "--port-base", port, "--port-limit", port];
     const database = join(state, "lanehouse.sqlite");
-    const original = restoreRef === "HEAD" ? ["--detach", head] : [restoreRef];
+    const original = branch ? [branch] : ["--detach", head];
     const restart = command([bun, ...args]);
-    const reset = [["cd", checkout], ["git", "switch", "--no-overwrite-ignore", ...original], [bun, ...install], [bun, ...build]].map(command).join("\n");
+    const reset = [["cd", checkout], ["git", ...gitOptions, "switch", "--no-overwrite-ignore", "--detach", head], [bun, ...install], [bun, ...build]].map(command).join("\n");
     let backup: string | undefined, marker: string | undefined;
     let switched = false, restore = "";
-    const stopped = () => waitFor(async () => (await readLiveLaunchState(state))?.pid !== live.pid, "The old server did not stop");
+    const stopped = () => waitFor(async () => (await readLiveLaunchState(state))?.pid !== live.pid,
+      `Lanehouse PID ${live.pid} did not stop. Once it stops, run:\n${command(["cd", checkout])}\n${restart}`, 45_000);
+    const otherStart = async () => {
+      const running = await readLiveLaunchState(state);
+      return running && running.pid !== live.pid;
+    };
+    const race = "Another Lanehouse start won the race. The updater did not stop it.";
     try {
-      console.log(`If interrupted before switching versions, restart from the checkout:\n${command(["cd", checkout])}\n${restart}`);
+      console.log(`Staging folder: ${stage}\nIf interrupted before switching versions, wait for Lanehouse PID ${live.pid} to stop, then run:\n${command(["cd", checkout])}\n${restart}`);
       try { await ask("POST"); } catch (error) {
-        if (!(error instanceof UpdateRefused)) await stopped().catch(() => {});
+        if (!(error instanceof UpdateRefused)) await stopped();
         throw error;
       }
       await stopped();
-      const unlock = acquireOwnerLock(state, { busyTimeoutMs: 250 });
+      const unlock = acquireOwnerLock(state, ownerWait);
       try {
         clean();
         if (git("rev-parse", "HEAD") !== head) throw new Error("The checkout changed during shutdown");
         backup = (options.backup ?? backupDatabase)(state, database);
         marker = join(dirname(backup), "opening");
         restore = [["rm", "-f", database + "-wal", database + "-shm"], ["cp", "-p", backup, database]].map(command).join("\n");
-        console.log(`Backup: ${backup}\nIf interrupted after switching, stop Lanehouse and run:\n${reset}\nIf ${marker} exists, also run:\n${restore}\nThen restart:\n${restart}`);
-        git("switch", "--no-overwrite-ignore", "--detach", target);
+        console.log(`Backup: ${backup}\nStaging folder: ${stage}\nIf interrupted after switching, make sure Lanehouse is stopped (original PID ${live.pid}) and run:\n${reset}\nIf ${marker} exists, also run:\n${restore}\nThen restart:\n${restart}`);
         switched = true;
+        git("switch", "--no-overwrite-ignore", "--detach", target);
         prepare(checkout);
       } finally { unlock(); }
       await start(checkout, args, state, release.version, marker);
     } catch (error) {
       if (error instanceof UpdateRefused || (await readLiveLaunchState(state))?.pid === live.pid) throw error;
-      if (error instanceof ServerAlreadyRunning) throw new Error("Another Lanehouse start won the race. The updater did not stop it.");
-      const opened = marker && existsSync(marker);
+      if (error instanceof ServerAlreadyRunning && await otherStart()) throw new Error(race);
+      const opened = !!marker && existsSync(marker);
       try {
-        const unlock = acquireOwnerLock(state);
+        const unlock = acquireOwnerLock(state, ownerWait);
         try {
           if (switched) {
             git("switch", "--no-overwrite-ignore", ...original);
             prepare(checkout);
           }
-          if (opened && backup) restoreDatabase(database, backup);
+          if (git("rev-parse", "HEAD") !== head) throw new Error("The checkout did not return to its original commit");
+          if (opened && backup && marker) {
+            restoreDatabase(database, backup);
+            rmSync(marker, { force: true });
+          }
         } finally { unlock(); }
-        await start(checkout, args, state, version);
+        await start(checkout, args, state, version, marker);
       } catch (rollback) {
-        throw new Error(`${error}\nRecovery also failed: ${rollback}\nBackup: ${backup ?? "not created"}\nWith Lanehouse stopped, run:\n${reset}\n${opened ? restore + "\n" : ""}${restart}`);
+        if (rollback instanceof ServerAlreadyRunning && await otherStart()) throw new Error(race);
+        const openedDuringRecovery = marker && existsSync(marker);
+        throw new Error(`${error}\nRecovery also failed: ${rollback}\nBackup: ${backup ?? "not created"}\nWith Lanehouse stopped (original PID ${live.pid}), run:\n${reset}\n${opened || openedDuringRecovery ? restore + "\n" : ""}${restart}`);
       }
       throw new Error(`${error}\nLanehouse ${version} is running again.`);
     } finally {

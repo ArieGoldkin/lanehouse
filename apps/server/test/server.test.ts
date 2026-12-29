@@ -12,6 +12,7 @@ import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
 import { FakeClaude, FakeClock } from "./fake-claude.ts";
 import { startServer } from "../src/server.ts";
+import { StateStore } from "../src/store.ts";
 import { prepareStateDirectory, readLiveLaunchState, writeLaunchState } from "../src/state.ts";
 import { terminalEnvironment } from "../src/terminal-environment.ts";
 
@@ -96,7 +97,7 @@ function checkHealth(url: URL, token = launch!.token) {
 test("only the matching launcher can request an idle stop for update", async () => {
   const stopped = Promise.withResolvers<void>();
   launch = await startServer({ stateDir, webRoot: directory, ...ports.range,
-    update: { checkout: directory, stopped: stopped.resolve,
+    update: { checkout: directory, stopped: () => stopped.resolve(),
       opening() { expect(existsSync(join(stateDir, "lanehouse.sqlite"))).toBe(true); } } });
   const ask = (method: string, checkout: string, token?: string) => fetch(new URL("/api/update", launch!.url), {
     method, headers: { "x-lanehouse-checkout": encodeURIComponent(checkout), ...(token && { authorization: `Bearer ${token}` }) },
@@ -107,6 +108,31 @@ test("only the matching launcher can request an idle stop for update", async () 
   expect((await ask("POST", directory, launch.token)).status).toBe(202);
   await stopped.promise;
   expect(await readLiveLaunchState(stateDir)).toBeUndefined();
+});
+
+test("an update stop failure is logged and still asks the launcher to exit", async () => {
+  const exited = Promise.withResolvers<number | undefined>();
+  const server = await startServer({ stateDir, webRoot: directory, ...ports.range,
+    update: { checkout: directory, stopped: exited.resolve } });
+  const close = StateStore.prototype.close;
+  const failed = spyOn(StateStore.prototype, "close").mockImplementation(function (this: StateStore) {
+    close.call(this);
+    throw new Error("fixture database close failed");
+  });
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const response = await fetch(new URL("/api/update", server.url), { method: "POST", headers: {
+      authorization: `Bearer ${server.token}`, "x-lanehouse-checkout": encodeURIComponent(directory),
+    } });
+    expect(response.status).toBe(202);
+    expect(await exited.promise).toBe(1);
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ message: "fixture database close failed" }));
+    expect(await readLiveLaunchState(stateDir)).toBeUndefined();
+  } finally {
+    failed.mockRestore();
+    log.mockRestore();
+    await server.stop().catch(() => {});
+  }
 });
 
 test("authenticated health reports the app version and uptime", async () => {

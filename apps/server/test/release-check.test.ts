@@ -24,7 +24,11 @@ test("checks the public endpoint with fixed headers and accepts stable numeric r
 test("shares one check across concurrent callers and restarts, saves opt-out and cools down failures", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lanehouse-release-test-"));
   let now = 0, count = 0;
-  const request = fakeFetch(async () => ++count === 1 ? Response.json(data) : new Response(null, { status: 503 }));
+  const request = fakeFetch(async () => {
+    count++;
+    if (count === 2) return new Response(null, { status: 503 });
+    return Response.json(count === 1 ? data : { ...data, tag_name: "v0.1.0" });
+  });
   const open = () => releaseCheck(directory, "0.1.0", request, () => now);
   try {
     const check = open();
@@ -36,8 +40,11 @@ test("shares one check across concurrent callers and restarts, saves opt-out and
     now = 86_400_000;
     expect(await open()()).toEqual({ enabled: false, release: null });
     expect(count).toBe(1);
-    expect(await open()(true)).toEqual({ enabled: true, release: null });
-    expect(await open()()).toEqual({ enabled: true, release: null });
+    expect(await open()(true)).toMatchObject({ enabled: true, release: { version: "0.10.0" } });
+    expect(await open()()).toMatchObject({ enabled: true, release: { version: "0.10.0" } });
     expect(count).toBe(2);
+    now += 86_400_000;
+    expect(await open()()).toEqual({ enabled: true, release: null });
+    expect(count).toBe(3);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

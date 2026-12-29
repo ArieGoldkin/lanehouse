@@ -463,7 +463,8 @@ export class CommandService {
   get updateBusy() {
     const chats = this.store.conversations;
     return !!(chats.pending().length || chats.pendingFresh().length || chats.queuedChats().length ||
-      chats.legacyHandoffs().length || this.chatActivity().tasks?.length || this.worktreeWork.size);
+      chats.legacyHandoffs().length || this.chatActivity().tasks?.length || this.worktreeWork.size ||
+      this.pushes.size || this.merges.busy);
   }
 
   // Claude chats only; a Codex chat gets no notice (false).

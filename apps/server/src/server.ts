@@ -47,7 +47,7 @@ interface ServerOptions {
   storeLimits?: ConstructorParameters<typeof StateStore>[1];
   browserSessionNow?: () => number;
   dictation?: true | (() => Promise<readonly string[] | undefined>);
-  update?: { checkout: string; stopped?: () => void; opening?: () => void; fetch?: typeof fetch };
+  update?: { checkout: string; stopped?: (code?: number) => void; opening?: () => void; fetch?: typeof fetch };
 }
 
 function takeLaunchLock(stateDir: string) {
@@ -153,11 +153,14 @@ export async function startServer({
       if (!auth.isLauncher(request) || request.headers.get("x-lanehouse-checkout") !== encodeURIComponent(update.checkout)) {
         return message(403, "This launcher does not own the running server");
       }
-      if (service.updateBusy || lanes.updateBusy) return message(409, "A chat or lane is working or queued. Finish it before updating.");
+      if (service.updateBusy || lanes.updateBusy) return message(409, "A chat, lane, push or merge is active. Finish it before updating.");
       if (request.method === "GET") return message(200, "Idle");
       if (request.method !== "POST") return message(405, "Method not allowed");
       ready = false;
-      void launch.stop().then(update.stopped, (error) => console.error(error));
+      void launch.stop().then(() => update.stopped?.(), (error) => {
+        console.error(error);
+        update.stopped?.(1);
+      });
       return message(202, "Stopping");
     }));
     let ready = false;

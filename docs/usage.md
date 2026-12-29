@@ -57,7 +57,8 @@ Keep Lanehouse open and finish working and queued chats and lanes, then run `lan
 chose a custom state folder, add the same `--state-dir`. The updater refuses checkout changes and won’t go backwards
 from a checkout already ahead of the release. It builds the release before stopping the server, keeps two database
 backups in the state folder, and restarts Lanehouse. Terminals stay in the holder. Run `lanehouse open` or click the
-app icon to reopen it. If the update fails after shutdown, Lanehouse tries to put the previous version back. If recovery
+app icon to reopen it. The checkout is on the release tag. To return to the `main` branch, run `git switch main` in the
+Lanehouse checkout. If the update fails after shutdown, Lanehouse tries to put the previous version back. If recovery
 also fails, follow the commands printed with the backup path.
 
 ### After an uninstall

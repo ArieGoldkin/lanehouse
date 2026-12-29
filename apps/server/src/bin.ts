@@ -85,7 +85,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     preview: stateDir !== defaultStateDir,
     requireHolder: true, commands: { shell: environment.SHELL }, prepareWeb, codexChats: true,
     dictation: import.meta.main ? true : undefined,
-    update: { checkout: realpathSync(workspaceRoot), stopped: () => process.exit(0), opening() {
+    update: { checkout: realpathSync(workspaceRoot), stopped: (code) => process.exit(code ?? 0), opening() {
       const marker = process.env.LANEHOUSE_UPDATE_DB_MARKER;
       if (marker) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
     } },

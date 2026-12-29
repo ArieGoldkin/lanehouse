@@ -111,6 +111,7 @@ test("duplicate confirmations share the pending push, and only the owning browse
     expect(service["pushPreviews"].get(preview.previewId)?.allowCreate).toBe(false);
     lookup.mockRestore();
     const first = service["sharePush"]("remote", "session", "preview-one", shown, false, () => {}, start);
+    expect(service.updateBusy).toBe(true);
     const second = service["sharePush"]("remote", "session", "preview-two", shown, false, () => {}, start);
     const wrong = await service["sharePush"]("remote", "session", "preview-two", { ...shown, target: "other" }, false, () => {}, start);
     expect(wrong.state).toBe("refused");
@@ -122,6 +123,7 @@ test("duplicate confirmations share the pending push, and only the owning browse
     expect(start.mock.calls[0]![0].aborted).toBe(false);
     service.cancelWorktreePush("session", "preview-two");
     expect(await Promise.all([first, second])).toEqual([{ state: "unknown" }, { state: "unknown" }]);
+    expect(service.updateBusy).toBe(false);
     await service["sharePush"]("remote", "session", "preview-one", shown, false, () => {},
       async () => ({ state: "pushed", request: 12 }));
     await service["sharePush"]("remote", "session", "preview-two", { ...shown, commit: "c".repeat(40) }, false, () => {},
