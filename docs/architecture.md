@@ -27,7 +27,7 @@ Lanehouse is three programs on one Mac: a web page, a server and a terminal hold
 | Contracts | `packages/contracts` | The message shapes. Browser and agent messages are checked with Valibot, holder messages by hand |
 | Holder client | `packages/holder-client` | Starts the holder and connects to it |
 
-`apps/desktop` is a placeholder.
+`apps/desktop` opens the Vue page in an Electron window and reuses or starts the same local Bun server.
 
 ## Server and page
 

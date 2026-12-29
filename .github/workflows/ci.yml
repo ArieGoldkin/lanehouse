@@ -102,6 +102,7 @@ jobs:
       - if: matrix.part == 1
         run: bun --no-env-file ./apps/web/test/browser-smoke.ts
       # real-browser.smoke.ts is left out: it drives the real holder, which needs macOS.
+      # desktop.smoke.ts is left out: it requires Lanehouse Preview.app and an Apple Silicon macOS session.
 
   # The files the test-parts job leaves out because they start the real holder.
   macos-tests:

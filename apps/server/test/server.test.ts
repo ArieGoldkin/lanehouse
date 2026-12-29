@@ -99,6 +99,7 @@ test("only the matching launcher can request an idle stop for update", async () 
   launch = await startServer({ stateDir, webRoot: directory, ...ports.range,
     update: { checkout: directory, stopped: () => stopped.resolve(),
       opening() { expect(existsSync(join(stateDir, "lanehouse.sqlite"))).toBe(true); } } });
+  expect((await readLiveLaunchState(stateDir))?.checkout).toBe(directory);
   const ask = (method: string, checkout: string, token?: string) => fetch(new URL("/api/update", launch!.url), {
     method, headers: { "x-lanehouse-checkout": encodeURIComponent(checkout), ...(token && { authorization: `Bearer ${token}` }) },
   });

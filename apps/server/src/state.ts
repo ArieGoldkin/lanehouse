@@ -15,6 +15,7 @@ export interface LaunchEndpoint {
 interface LaunchState extends LaunchEndpoint {
   pid: number;
   version: AppVersion;
+  checkout?: string;
   // The agent API's PROTOCOL_VERSION; absent in a record from before it.
   protocol?: number;
 }
@@ -114,6 +115,7 @@ export async function readLiveLaunchState(directory: string): Promise<LaunchStat
     const current = await lstat(path);
     if (current.dev !== info.dev || current.ino !== info.ino) return;
     return { url: launch.url, token: launch.token, pid: launch.pid, version: launch.version,
+      ...(typeof launch.checkout === "string" && { checkout: launch.checkout }),
       ...(typeof launch.protocol === "number" && { protocol: launch.protocol }) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

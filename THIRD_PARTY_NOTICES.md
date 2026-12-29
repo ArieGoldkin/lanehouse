@@ -1,5 +1,7 @@
 # Third-party notices
 
+The optional Lanehouse Preview for macOS uses Electron 45.8.2 under the [MIT license](https://github.com/electron/electron/blob/v45.8.2/LICENSE). The preview bundle retains upstream `LICENSE` and `LICENSES.chromium.html` in `Contents/Resources`.
+
 `apps/server/src/agents/claude/process.ts` adapts the launch gate and parent-liveness pipe from t3code, commit `fba92ae`, `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`. `apps/server/src/agents/claude/compact-settings.ts` adapts the local settings directory lookup (`claudeLocalSettingsDirectory`, `mainCheckoutRoot`) from the same commit, `apps/server/src/provider/Drivers/ClaudeHome.ts`. The t3code license follows.
 
 MIT License

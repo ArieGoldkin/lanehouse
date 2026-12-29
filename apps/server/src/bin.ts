@@ -10,6 +10,7 @@ import { openBrowser } from "./browser.ts";
 import { runAgentCli } from "./lanes/cli.ts";
 import type { CommandOptions } from "./commands.ts";
 import { discoverPairing, findPairing } from "./discovery.ts";
+import { DesktopMigrationRequired } from "./migrations.ts";
 import { ServerAlreadyRunning } from "./owner.ts";
 import { startServer } from "./server.ts";
 import { stopHolder } from "./holder-stop.ts";
@@ -34,6 +35,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     allowPositionals: true,
     options: {
       "no-open": { type: "boolean" },
+      "desktop-update": { type: "string" },
       print: { type: "boolean" },
       "port-base": { type: "string" },
       "port-limit": { type: "string" },
@@ -81,6 +83,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
   }, workspaceRoot, undefined, { stateDir });
   const holder = new UnixHolder(stateDir, environment);
   const launch = await startServer({
+    desktopUpdate: values["desktop-update"],
     stateDir, webRoot, portBase, portLimit, holder, loginShellPath: environment.PATH, terminalEnvironment: environment, pathFallback,
     preview: stateDir !== defaultStateDir,
     requireHolder: true, commands: { shell: environment.SHELL }, prepareWeb, codexChats: true,
@@ -175,7 +178,7 @@ function printBrowserHint(origin: string) {
 
 function reportError(error: unknown) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  process.exitCode = error instanceof DesktopMigrationRequired ? 3 : 1;
 }
 
 if (import.meta.main) await main().catch(reportError);

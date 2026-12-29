@@ -370,7 +370,9 @@ export const migrations = [{
   sql: "ALTER TABLE protocol_chats ADD COLUMN restart_cut TEXT;",
 }] as const;
 
-export function migrate(db: Database): void {
+export class DesktopMigrationRequired extends Error {}
+
+export function pendingMigrations(db: Database) {
   const ledgerExists = db.query(
     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'",
   ).get();
@@ -386,7 +388,11 @@ export function migrate(db: Database): void {
       throw new Error("Database migration history diverges from this build. Upgrade to the build that wrote it or restore a compatible backup.");
     }
   }
-  for (const { version, name, checksum, sql } of expected.slice(ledger.length)) {
+  return expected.slice(ledger.length);
+}
+
+export function migrate(db: Database): void {
+  for (const { version, name, checksum, sql } of pendingMigrations(db)) {
     db.transaction(() => {
       db.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL) STRICT");
       db.exec(sql);

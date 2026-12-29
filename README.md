@@ -2,8 +2,13 @@
 
 # Lanehouse
 
-Lanehouse runs several coding agents side by side on your Mac, in one web page. It uses the Claude Code or Codex you
+Lanehouse runs several coding agents side by side on your Mac, in an app window or your browser. It uses the Claude Code or Codex you
 already have installed, with your own login.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/desktop-dark.png">
+  <img src="docs/brand/desktop-light.png" alt="Lanehouse Preview with a sample coding chat">
+</picture>
 
 ## The problem
 
@@ -28,21 +33,55 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 
 ## Install
 
+Get the code first. Both ways to use Lanehouse start from this folder, the checkout:
+
 ```sh
 git clone https://github.com/ArieGoldkin/lanehouse.git
 cd lanehouse
 bun install
-./scripts/install-local.ts install
 ```
-
-The last command puts `lanehouse` in `~/.local/bin` and adds `~/Applications/Lanehouse.app`. If `~/.local/bin` is not on
-your `PATH`, the installer says so: add it, then open a new terminal. To remove both, run the same command from the same
-checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
-a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
 
 `bun install` also downloads the
 [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) from npm. It is Anthropic's software
 under Anthropic's own terms, not under this repository's licence.
+
+The app and the browser show the same Lanehouse and the same chats. Use either, or both at once.
+
+### Desktop app
+
+For Macs with Apple Silicon. In the checkout, run:
+
+```sh
+bun --no-env-file scripts/install-desktop.ts
+```
+
+The build downloads Electron from GitHub (about 120 MB) and puts the app at `~/Applications/Lanehouse Preview.app`.
+Keep the checkout in the same place. Open the app from Finder and drag its icon to the Dock if you like. There is no
+download of Lanehouse Preview yet, because macOS blocks a downloaded app that is not signed.
+
+- **Closing the app stops nothing.** The server, your agents and terminals keep running.
+- **To update,** finish running work and quit the app. Stop the server: Ctrl+C in the terminal that started it, or
+  [this way](docs/usage.md#stop-the-server) if the app started it. Then run `git pull`, `bun install` and
+  `bun --no-env-file scripts/install-desktop.ts` in that order, and open the app. After `lanehouse update`, leave out
+  `git pull`; that command does not rebuild the app.
+- **To remove it,** quit the app, then run `bun --no-env-file scripts/install-desktop.ts uninstall`. Your chats stay.
+
+### Command line and browser
+
+In the checkout, run:
+
+```sh
+./scripts/install-local.ts install
+```
+
+This puts `lanehouse` in `~/.local/bin` and adds `~/Applications/Lanehouse.app`. If `~/.local/bin` is not on
+your `PATH`, the installer says so: add it, then open a new terminal. To remove both, run the same command from the same
+checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
+a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
+
+### Sign in to an agent
+
+Install Claude Code or Codex. Run `claude auth login` for Claude Code or `codex login` for Codex.
 
 ## Run
 

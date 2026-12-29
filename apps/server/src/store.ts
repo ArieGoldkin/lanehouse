@@ -1,5 +1,6 @@
 import { Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
-import { join } from "node:path";
+import { closeSync, fsyncSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { is, parse } from "valibot";
 import {
   ChatPermissionModeSchema, CONTROL_FRAME_BYTES, EntitySchema, ReceiptSchema,
@@ -9,7 +10,7 @@ import { ConversationState } from "./agents/conversation-state.ts";
 import { KEPT_LANE_WORKTREE, LaneState } from "./lanes/lane-state.ts";
 import { readStoredChatSettings } from "./agents/claude/settings.ts";
 import { NATIVE_MODE_REVISION, roleReceiptMarker } from "./roles/notices.ts";
-import { migrate } from "./migrations.ts";
+import { DesktopMigrationRequired, migrate, pendingMigrations } from "./migrations.ts";
 import { isWithinWorkspace } from "./workspace.ts";
 import { privateStateFile, privateUmask } from "./owner.ts";
 
@@ -67,9 +68,9 @@ export class StateStore {
   private readonly pendingDenialCounts = new Map<string, number>();
   private denialBucket = -1;
 
-  constructor(readonly directory: string, limits: Partial<Limits> = {}, opened?: () => void) {
+  constructor(readonly directory: string, limits: Partial<Limits> = {}, opened?: () => void, desktopUpdate?: string) {
     this.limits = { feedCount: 10_000, feedBytes: 8 * 1024 * 1024, feedAgeMs: 2 * DAY_MS, ...limits };
-    this.db = openDatabase(join(directory, "lanehouse.sqlite"), opened);
+    this.db = openDatabase(join(directory, "lanehouse.sqlite"), opened, desktopUpdate);
     this.conversations = new ConversationState(this.db);
     this.lanes = new LaneState(this.db);
   }
@@ -599,13 +600,18 @@ export class StateStore {
   }
 }
 
-function openDatabase(path: string, opened?: () => void): Database {
+function openDatabase(path: string, opened?: () => void, desktopUpdate?: string): Database {
   const paths = [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
+  const existing = privateStateFile(path);
   for (const file of paths) privateStateFile(file);
   return privateUmask(() => {
     const db = new Database(path, { create: true, strict: true });
     try {
       opened?.();
+      if (desktopUpdate && existing && pendingMigrations(db).length) {
+        if (desktopUpdate !== "approved") throw new DesktopMigrationRequired("The desktop must approve this database update.");
+        backupForDesktopUpdate(db, dirname(path));
+      }
       db.exec("PRAGMA busy_timeout=250; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA auto_vacuum=INCREMENTAL");
       migrate(db);
       db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
@@ -620,6 +626,22 @@ function openDatabase(path: string, opened?: () => void): Database {
       throw error;
     }
   });
+}
+
+function backupForDesktopUpdate(db: Database, state: string) {
+  const folder = mkdtempSync(join(state, "desktop-backup-"));
+  const backup = join(folder, "lanehouse.sqlite");
+  try {
+    db.run("VACUUM INTO ?", [backup]);
+    privateStateFile(backup, true);
+    for (const path of [backup, folder, state]) {
+      const fd = openSync(path, "r");
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+    }
+  } catch (error) {
+    rmSync(folder, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function metadataFields(row: Exclude<Entity, { entity: "lane" }>, body: string): Record<string, SQLQueryBindings> {

@@ -1,4 +1,5 @@
 {
   "name": "@lanehouse/desktop",
-  "private": true
+  "private": true,
+  "main": "main.cjs"
 }
