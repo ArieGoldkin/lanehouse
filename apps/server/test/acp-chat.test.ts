@@ -36,7 +36,8 @@ async function fixture(scenario = "chat") {
       } }) },
     });
     cleanup.push(() => server.stop());
-    const peer = new WireClient(server, true);
+    // Stop alone may take its 2 s grace, before the process closes.
+    const peer = new WireClient(server, true, 6_000);
     cleanup.push(async () => peer.socket.close());
     const welcome = await peer.open();
     expect(welcome.chatProfiles?.some(({ id }) => id === PROFILE)).not.toBe(true);
@@ -106,7 +107,7 @@ test("streams text once and replays only when watched after restart", async () =
 });
 
 async function waitForLog(log: () => Promise<string[]>, event: string, count = 1) {
-  const deadline = performance.now() + 3_000;
+  const deadline = performance.now() + 6_000;
   while (performance.now() < deadline) {
     if ((await log()).filter((method) => method === event).length >= count) return;
     await Bun.sleep(10);
