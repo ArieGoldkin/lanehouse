@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The effort menu of a Claude chat shows every level that its model and your own settings allow. A skill still can’t go above the level you chose.
+- Starting with updates from this version, `lanehouse update` tells you when your Mac app needs rebuilding.
 
 ## 0.2.0
 

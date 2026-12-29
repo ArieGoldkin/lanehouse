@@ -13,13 +13,14 @@ import { readLiveLaunchState, writeLaunchState } from "../../server/src/state.ts
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { eventually } from "../../server/test/real-terminal-fixture.ts";
 import { HolderClient, readHolderLaunch } from "../../../packages/holder-client/src/index.ts";
+import { ELECTRON_VERSION } from "../../../scripts/desktop-bundle.ts";
 import { LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
 
 const root = resolve(import.meta.dir, "../../..");
 const bundle = resolve(process.env.LANEHOUSE_DESKTOP_BUNDLE ?? join(root, ".develop/Lanehouse Preview.app"));
 const electron = join(bundle, "Contents/MacOS/Lanehouse Preview");
-const cachedElectron = ".develop/electron/electron-v45.8.2-darwin-arm64.zip";
+const cachedElectron = `.develop/electron/electron-v${ELECTRON_VERSION}-darwin-arm64.zip`;
 
 type LaunchOptions = { cwd?: string; env?: Record<string, string> };
 
@@ -867,7 +868,7 @@ async function withInstallerFixture(run: (scratch: string, invoke: (...args: str
   const scratch = await mkdtemp("/tmp/lh-desktop-installer-");
   try {
     for (const dir of ["scripts", "packages", "apps/server/src", ".develop/electron"]) await mkdir(join(scratch, dir), { recursive: true });
-    for (const file of ["scripts/install-desktop.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json",
+    for (const file of ["scripts/install-desktop.ts", "scripts/desktop-bundle.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json",
       "apps/server/src/state.ts", "apps/server/src/owner.ts"]) {
       await copyFile(join(root, file), join(scratch, file));
     }
