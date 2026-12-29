@@ -19,7 +19,6 @@
   "workspaces": [
     "apps/server",
     "apps/web",
-    "apps/desktop",
     "packages/contracts",
     "apps/holder",
     "packages/holder-client"

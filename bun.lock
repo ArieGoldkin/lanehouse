@@ -14,9 +14,6 @@
         "vue-tsc": "^3.1.8",
       },
     },
-    "apps/desktop": {
-      "name": "@lanehouse/desktop",
-    },
     "apps/holder": {
       "name": "@lanehouse/holder",
       "dependencies": {
@@ -179,8 +176,6 @@
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
     "@lanehouse/contracts": ["@lanehouse/contracts@workspace:packages/contracts"],
-
-    "@lanehouse/desktop": ["@lanehouse/desktop@workspace:apps/desktop"],
 
     "@lanehouse/holder": ["@lanehouse/holder@workspace:apps/holder"],
 
