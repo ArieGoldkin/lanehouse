@@ -1131,6 +1131,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (this.active(room, turn)) this.finish(room, "failed", { ...reject("FORBIDDEN"), detail: "The workspace is unavailable." });
         return;
       }
+      let recheckEffort = false;
       const resumeCatalogs = startFresh && this.catalogs.pause();
       try {
         while (true) {
@@ -1145,6 +1146,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             // From here to the launch below nothing awaits, so the list checked is the one the launch meets.
             const refusal = this.sendGate(room, cwd, turn);
             if (refusal) return this.refuseTurn(room, turn, refusal);
+            // A send admitted without a list keeps the default pair it showed when sent.
+            recheckEffort = turn.effort !== "default" && !!this.availableModels(room, cwd);
             startFresh?.();
             break;
           }
@@ -1182,7 +1185,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (!this.active(room, turn) || turn.interrupt) return;
       const failure = runtime.closing ? undefined : setupFailure;
       if (!runtime.closing) {
-        const refusal = failure?.notice ?? (turn.effort === "default" ? undefined : this.sendGate(room, cwd, turn));
+        const refusal = failure?.notice ?? (recheckEffort ? this.sendGate(room, cwd, turn) : undefined);
         if (refusal) {
           // A rejected SDK request can precede process exit. Closing drains the final startup diagnostics.
           void this.release(room, runtime, true);
@@ -2324,9 +2327,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   // The only place that refuses a prompt for its effort. A prompt goes out at exactly the effort the chat showed
-  // when it was sent (turn.effort), never one worked out again here. Warm and cold sends check before applying
-  // settings and again before delivery if they waited for setters. Fresh context checks before releasing the old
-  // CLI. `runtime` is the warm CLI that would take the prompt.
+  // when it was sent (turn.effort), never one worked out again here. Warm sends and cold sends validated against
+  // a model list recheck after setters. Fresh context checks before releasing the old CLI. `runtime` is the warm
+  // CLI that would take the prompt.
   private effortGate(room: Room, cwd: string, turn: Pick<Turn, "effort" | "settings">, runtime?: Runtime) {
     const warm = runtime && !runtime.closing ? runtime : undefined;
     if (turn.effort === "default") {
