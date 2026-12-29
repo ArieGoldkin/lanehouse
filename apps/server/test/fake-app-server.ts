@@ -279,6 +279,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (typeof params.model === "string") saved.model = params.model;
   if (typeof params.effort === "string") saved.effort = params.effort;
   const text = String((params.input as { text?: string }[])[0]?.text ?? "");
+  if (text === "reject turn start") return send({ id, error: { code: -32602, message: "Turn refused" } });
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
@@ -343,6 +344,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   if (text === "login expired" || text === "login unauthorized") {
     authFailure(turnId, true, text === "login unauthorized" ? { ...authError, codexErrorInfo: "unauthorized" } : authError);
+    save(saved);
+    return;
+  }
+  if (text === "login interrupted") {
+    authFailure(turnId, false);
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
     save(saved);
     return;
   }

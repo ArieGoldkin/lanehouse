@@ -11,7 +11,7 @@ import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { SDKResultError } from "@anthropic-ai/claude-agent-sdk";
 import { CHAT_MODEL_LIMIT, PROTOCOL_VERSION, type ChatSettings, type ClientMessage, type ServerMessage } from "../../../packages/contracts/src/index.ts";
-import { projectHistory, readStepResult, spilledOutput, Timeline } from "../src/agents/claude/timeline.ts";
+import { projectHistory, readHistory, readStepResult, spilledOutput, Timeline } from "../src/agents/claude/timeline.ts";
 import { ClaudeProcesses } from "../src/agents/claude/process.ts";
 import { providerModels, selectedProviderModel, WorkspaceCommandCatalog } from "../src/agents/claude/command-catalog.ts";
 import { projectChats } from "../../web/src/chats/model.ts";
@@ -4656,7 +4656,7 @@ test("pages behind a stable saved anchor and reports a gap if that anchor change
   expect(older.gap).toBe(false);
   expect(older.entries.at(-1)?.id).toBe(latest.entries[0]?.id);
   expect(older.history.before).toBeDefined();
-  expect(fake.reads.at(-1)).toMatchObject({ options: { limit: expect.any(Number), offset: expect.any(Number) } });
+  expect(fake.reads.at(-1)).toMatchObject({ id });
 
   fake.save(id, root, saved.slice(1));
   next.send({ type: "chat.history", watchId: latest.watchId, before: older.history.before! });
@@ -4697,6 +4697,186 @@ test("a history page over saved tool calls includes input summaries", async () =
   const tools = page.entries.filter(({ role }) => role === "tool");
   expect(tools.length).toBeGreaterThan(0);
   expect(tools.every(({ tool }) => tool?.inputSummary?.startsWith("/fake/"))).toBe(true);
+});
+
+test("a saved page keeps the interruption with its prompt when the next turn is outside the page", () => {
+  const nativeId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const promptId = crypto.randomUUID();
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const saved = [
+    { ...base, type: "user" as const, uuid: promptId, message: { content: "Find the report" } },
+    { ...base, type: "assistant" as const, uuid: crypto.randomUUID(), message: { id: "call", content: [
+      { type: "tool_use", id: "read", name: "Read", input: { file_path: "report.txt" } },
+    ] } },
+    { ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: "Try another report" } },
+  ];
+  const binding = { agentId: crypto.randomUUID(), nativeId, commandId: null, turnId: null, outcome: null,
+    delivered: 1, stopped: 0, stopReason: null };
+  const page = projectHistory(saved, 0, binding, Date.now, () => new Map([[promptId, turnId]]), false,
+    undefined, undefined, undefined, undefined, { start: 0, end: 2 });
+  expect(page.rows.map(({ id }) => id)).toEqual([promptId, "tool:read", `interrupted:${turnId}`]);
+  expect(page.rows[1]?.tool?.failure?.kind).toBe("stopped");
+});
+
+test.each([
+  { beforeStop: 60, afterStop: 150, recorded: false },
+  { beforeStop: 60, afterStop: 150, recorded: true },
+  { beforeStop: 300, afterStop: 0, recorded: false },
+  { beforeStop: 3, afterStop: 98, recorded: false },
+])("reopened history keeps one saved interruption after $beforeStop steps ($afterStop later, recorded: $recorded)",
+  async ({ beforeStop, afterStop, recorded }) => {
+    const { peer, send, target, welcome } = await create();
+    const request = send("Find the report");
+    const sent = await peer.command(request);
+    const query = await nextQuery();
+    const prompt = (await query.nextPrompt())!;
+    const nativeId = query.options.sessionId!;
+    const turnId = sent.result!.turnId!;
+    query.init();
+    query.echo(prompt);
+    if (recorded) {
+      const stop = peer.command({ ...command("chat.interrupt", { ...target, generation: request.args.generation, turnId }),
+        serverLaunchId: welcome.serverLaunchId });
+      await view(peer, (frame) => frame.interrupt === "stopping");
+      query.emit({ type: "result", subtype: "success", terminal_reason: "aborted_tools" });
+      expect(await stop).toMatchObject({ status: "applied" });
+    } else query.result();
+    await view(peer, (frame) => frame.turn?.outcome === (recorded ? "cancelled" : "completed"));
+
+    const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+    const user = (content: string) => ({ ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content } });
+    const step = (index: number) => [
+      { ...base, type: "assistant" as const, uuid: crypto.randomUUID(), message: { id: `call-${index}`, content: [
+        { type: "tool_use", name: "Read", id: `read-${index}`, input: { file_path: `file-${index}.txt` } },
+      ] } },
+      { ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { content: [
+        { type: "tool_result", tool_use_id: `read-${index}`, content: "Read the file" },
+      ] } },
+    ];
+    const following = afterStop ? [user("Try another report"), ...Array.from({ length: afterStop }, (_, i) => step(beforeStop + i)).flat()] : [];
+    fake.save(nativeId, root, [{ ...base, type: "user", uuid: request.commandId, message: prompt.message },
+      ...Array.from({ length: beforeStop }, (_, i) => step(i)).flat(), user("[Request interrupted by user]"), ...following]);
+    await launch.stop();
+    await start();
+    const { peer: reader } = await connect();
+    const head = await watch(reader, target);
+    let rows = head.entries;
+    let before = head.history?.before;
+    for (let i = 0; before && i < beforeStop + afterStop; i++) {
+      reader.send({ type: "chat.history", watchId: head.watchId, before });
+      const page = await reader.take("chat.page");
+      expect(page.gap).toBe(false);
+      rows = [...new Map([...page.entries, ...rows].map((row) => [row.id, row])).values()];
+      before = page.history.before;
+    }
+    expect(before).toBeUndefined();
+    const stops = rows.filter(({ text }) => text.startsWith("This reply was interrupted."));
+    expect(stops).toHaveLength(1);
+    expect(rows.indexOf(stops[0]!)).toBe(beforeStop + 1);
+    expect(stops[0]?.id).toBe(`interrupted-without-prompt:${turnId}`);
+    if (!afterStop) expect(head.entries.at(-1)?.id).toBe(stops[0]?.id);
+    expect(rows.filter(({ role }) => role === "tool")).toHaveLength(beforeStop + afterStop);
+  });
+
+test("the first saved view keeps a reply's block number across the 500-message cutoff", async () => {
+  const nativeId = crypto.randomUUID();
+  const base = { session_id: nativeId, parent_tool_use_id: null, parent_agent_id: null };
+  const reply = (text: string) => ({ ...base, type: "assistant" as const, uuid: crypto.randomUUID(),
+    message: { id: "split-at-cutoff", content: [{ type: "text", text }] } });
+  const padding = Array.from({ length: 499 }, () => ({ ...base, type: "user" as const, uuid: crypto.randomUUID(),
+    message: { content: [{ type: "tool_result", tool_use_id: "unlisted", content: "Already handled" }] } }));
+  fake.save(nativeId, root, [reply("First block"), ...padding, reply("Second block")]);
+  const binding = { agentId: crypto.randomUUID(), nativeId, commandId: null, turnId: null, outcome: null,
+    delivered: 1, stopped: 0, stopReason: null };
+  const history = await readHistory(fake, binding, root, Date.now, () => new Map());
+  expect(history.rows.map(({ id, text }) => [id, text])).toEqual([["split-at-cutoff:1", "Second block"]]);
+});
+
+test("a saved step without a prompt or result is no longer marked running", () => {
+  const nativeId = crypto.randomUUID();
+  const binding = { agentId: crypto.randomUUID(), nativeId, commandId: null, turnId: null, outcome: null,
+    delivered: 1, stopped: 0, stopReason: null };
+  const page = projectHistory([{ type: "assistant", uuid: crypto.randomUUID(), session_id: nativeId,
+    parent_tool_use_id: null, parent_agent_id: null, message: { id: "orphan", content: [
+      { type: "tool_use", id: "read", name: "Read", input: { file_path: "report.txt" } },
+    ] } }], 0, binding, Date.now, () => new Map());
+  expect(page.rows).toEqual([expect.objectContaining({ id: "tool:read", streaming: false,
+    tool: expect.objectContaining({ status: "unknown" }) })]);
+});
+
+test("every page of a long saved turn keeps live reply IDs and shows each step result", async () => {
+  const { peer, send, target } = await create();
+  const request = send();
+  await peer.command(request);
+  const query = await nextQuery();
+  const prompt = (await query.nextPrompt())!;
+  const id = query.options.sessionId!;
+  const base = { session_id: id, parent_tool_use_id: null, parent_agent_id: null };
+  const savedPrompt = { ...base, type: "user" as const, uuid: request.commandId, message: prompt.message };
+  const steps = 175;
+  const replies = new Map<string, string>();
+  query.init();
+  query.echo(prompt);
+  const history = Array.from({ length: steps }, (_, i) => {
+    const messageId = `sample-${i}`;
+    const toolId = `read-${i}`;
+    const first = { type: "text", text: `Before step ${i}` };
+    const second = { type: "text", text: `After step ${i}` };
+    const tool = { type: "tool_use", id: toolId, name: "Read", input: { file_path: `/sample/${i}.txt` } };
+    replies.set(first.text, `${messageId}:0`);
+    replies.set(second.text, `${messageId}:2`);
+    query.partial({ type: "message_start", message: { id: messageId } });
+    const frames = [first, tool, second].map((block, index) => {
+      query.partial({ type: "content_block_start", index, content_block: block });
+      const frame = { ...base, type: "assistant" as const, uuid: crypto.randomUUID(), message: { id: messageId, content: [block] } };
+      query.emit(frame);
+      return frame;
+    });
+    const result = { ...base, type: "user" as const, uuid: crypto.randomUUID(), message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: toolId, is_error: i % 2 === 1, content: `Result ${i}` },
+    ] } };
+    query.emit(result);
+    return [...frames, result];
+  }).flat();
+  fake.save(id, root, [savedPrompt, ...history]);
+  query.result();
+
+  const live = await view(peer, (frame) => frame.turn?.outcome === "completed");
+  expect(live.history?.before).toBeDefined();
+  peer.send({ type: "chat.history", watchId: live.watchId, before: live.history!.before! });
+  const livePage = await peer.take("chat.page");
+  expect(livePage.gap).toBe(false);
+  expect(livePage.entries.at(-1)?.id).toBe(live.entries[0]?.id);
+  await launch.stop();
+  await start();
+  const { peer: reader } = await connect();
+  const head = await watch(reader, target);
+  expect(head.history?.revision).not.toBe(live.history?.revision);
+  const pages = [live.entries, livePage.entries, head.entries];
+  let before = head.history?.before;
+  for (let i = 0; i < steps && before; i++) {
+    reader.send({ type: "chat.history", watchId: head.watchId, before });
+    const page = await reader.take("chat.page");
+    expect(page.gap).toBe(false);
+    pages.push(page.entries);
+    before = page.history.before;
+  }
+  expect(before).toBeUndefined();
+  expect(pages.length).toBeGreaterThan(5);
+  const rows = pages.flat();
+  // Page anchors can overlap. Deduplicate using the same ID the browser merges on.
+  const unique = [...new Map(rows.map((row) => [row.id, row])).values()];
+  expect(unique.some(({ id }) => id === request.commandId)).toBe(true);
+  const wrongIds = rows.filter(({ role, id, text }) => role === "assistant" && id !== replies.get(text));
+  const unfinished = rows.filter(({ id, streaming, tool }) => streaming || tool && tool.status !==
+    (Number(id.slice("tool:read-".length)) % 2 === 1 ? "failed" : "succeeded"));
+  expect({
+    wrongIds: wrongIds.slice(0, 3).map(({ id, text }) => [id, replies.get(text)]),
+    unfinished: unfinished.slice(0, 3).map(({ id, tool }) => [id, tool?.status]),
+    replyCount: unique.filter(({ role }) => role === "assistant").length,
+    stepCount: unique.filter(({ role }) => role === "tool").length,
+  }).toEqual({ wrongIds: [], unfinished: [], replyCount: steps * 2, stepCount: steps });
 });
 
 test("a delayed conversation reader receives a bounded live head and can page behind it", async () => {
