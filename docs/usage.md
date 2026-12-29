@@ -50,8 +50,8 @@ minutes. It works once. Bookmark the clean address after signing in.
 
 ### Stop the server
 
-Press Ctrl+C in the terminal where you started Lanehouse. If you started it from the app, open `~/.lanehouse/launch.json`
-in a text editor and find the number next to `pid`. Open Terminal and run `ps -ww -p <pid> -o command=` with
+Press Ctrl+C in the terminal where you started Lanehouse. If you started it from the app or just ran `lanehouse update`,
+open `~/.lanehouse/launch.json` in a text editor and find the number next to `pid`. Open Terminal and run `ps -ww -p <pid> -o command=` with
 that number first. If the line contains `lanehouse`, run `kill <pid>` and wait for `launch.json` to disappear. If it shows
 something else, or nothing, the server has already stopped and the file is left over from a crash. If you chose a custom state folder, use its launch record.
 
@@ -79,8 +79,8 @@ app icon to reopen it. Stay on the release tag and run `lanehouse update` when a
 fails after shutdown, Lanehouse tries to put the previous version back. If recovery also fails, follow the commands
 printed with the backup path.
 
-If the update says Lanehouse Preview needs rebuilding, quit the app, use the PID steps to [stop the server](#stop-the-server), then run
-`bun --no-env-file scripts/install-desktop.ts` in the Lanehouse checkout.
+If the update says Lanehouse Preview needs rebuilding, quit the app, use the PID steps to [stop the server](#stop-the-server),
+run the printed rebuild command, then open the app again.
 
 To return to `main`, stop Lanehouse and run these commands in the Lanehouse checkout:
 

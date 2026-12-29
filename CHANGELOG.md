@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `lanehouse update` tells you when your Mac app needs rebuilding.
+- Starting with updates from this version, `lanehouse update` tells you when your Mac app needs rebuilding.
 
 ## 0.2.0
 

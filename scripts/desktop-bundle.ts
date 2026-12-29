@@ -6,7 +6,6 @@ import { isAbsolute, join, resolve } from "node:path";
 import { BUN_RUNTIME_ARGS } from "../packages/bun-runtime.ts";
 
 export const ELECTRON_VERSION = "45.8.2";
-export const ELECTRON_SHA256 = "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e";
 export const appName = "Lanehouse Preview";
 export const ownerFile = "Contents/Resources/desktop-install-owner";
 export const bundledFiles = {
@@ -21,13 +20,9 @@ export const plistEntries = {
   CFBundleDisplayName: appName,
   NSMicrophoneUsageDescription: "Lanehouse uses your microphone when you dictate a message.",
 };
-export const removedPlistEntries = ["NSCameraUsageDescription", "NSBluetoothAlwaysUsageDescription", "NSBluetoothPeripheralUsageDescription"];
 
-export function appMetadata(root: string, bun = Bun.which("bun") ?? process.execPath) {
-  return {
-    "package.json": JSON.stringify({ name: "lanehouse-preview", main: "main.cjs" }),
-    "preview.json": JSON.stringify({ root, bun, bunArgs: BUN_RUNTIME_ARGS }),
-  };
+export function previewConfig(root: string, bun = Bun.which("bun") ?? process.execPath) {
+  return JSON.stringify({ root, bun, bunArgs: BUN_RUNTIME_ARGS });
 }
 
 export function userDirectory(path: string) {
@@ -77,15 +72,12 @@ async function needsRebuild(root: string) {
   // This path was chosen at install time and can differ across shells.
   const { bun } = JSON.parse(preview) as { bun?: unknown };
   if (typeof bun !== "string" || !isAbsolute(bun)) return false;
-  const expected = appMetadata(root, bun);
-  const installedPackage = (await readBundleFile(join(app, "package.json"))).toString("utf8");
   const plist = JSON.parse(execFileSync("plutil", ["-convert", "json", "-o", "-", "--", "-"], {
     input: await readBundleFile(join(bundle, "Contents/Info.plist")), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], timeout: 3000,
   })) as Record<string, unknown>;
   if (typeof plist.CFBundleShortVersionString !== "string") return false;
   return plist.CFBundleShortVersionString !== ELECTRON_VERSION || filesMatch.includes(false) ||
-    preview !== expected["preview.json"] || installedPackage !== expected["package.json"] ||
-    Object.entries(plistEntries).some(([key, value]) => plist[key] !== value) || removedPlistEntries.some((key) => Object.hasOwn(plist, key));
+    preview !== previewConfig(root, bun) || Object.entries(plistEntries).some(([key, value]) => plist[key] !== value);
 }
 
 if (import.meta.main && await needsRebuild(resolve(import.meta.dir, ".."))) console.log("stale");

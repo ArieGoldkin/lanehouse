@@ -53,7 +53,9 @@ function printDesktopRebuildHint(checkout: string) {
       cwd: checkout, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
     });
     if (result.trim() === "stale") {
-      console.log('Lanehouse Preview needs rebuilding. Quit the app, use the PID steps under “Stop the server” in docs/usage.md, then run `bun --no-env-file scripts/install-desktop.ts` in this checkout.');
+      console.log(`Lanehouse Preview needs rebuilding. Quit the app and use the PID steps under “Stop the server” in ${shellWord(join(checkout, "docs/usage.md"))}.
+${command(["cd", checkout])} && bun --no-env-file scripts/install-desktop.ts
+Then open Lanehouse Preview again.`);
     }
   } catch { /* The optional hint must never fail an update. */ }
 }

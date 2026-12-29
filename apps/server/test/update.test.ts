@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BUN_RUNTIME_ARGS } from "../../../packages/bun-runtime.ts";
 import { updateCheckout } from "../src/update.ts";
 import { acquireLaunchLock, acquireOwnerLock } from "../src/owner.ts";
 import { readLiveLaunchState, writeLaunchState } from "../src/state.ts";
@@ -11,7 +12,6 @@ import * as launchState from "../src/state.ts";
 import { reserveTestPorts } from "./ports.ts";
 
 const fixtureElectron = "44.0.0";
-const hint = 'Lanehouse Preview needs rebuilding. Quit the app, use the PID steps under “Stop the server” in docs/usage.md, then run `bun --no-env-file scripts/install-desktop.ts` in this checkout.';
 
 function desktopRelease(remote: string, electron: string) {
   for (const directory of ["apps/desktop", "packages", "scripts"]) mkdirSync(join(remote, directory), { recursive: true });
@@ -20,10 +20,8 @@ function desktopRelease(remote: string, electron: string) {
   }
   copyFileSync(new URL("../../../packages/bun-runtime.ts", import.meta.url), join(remote, "packages/bun-runtime.ts"));
   const check = new URL("../../../scripts/desktop-bundle.ts", import.meta.url);
-  if (existsSync(check)) {
-    writeFileSync(join(remote, "scripts/desktop-bundle.ts"), readFileSync(check, "utf8")
-      .replace(/(ELECTRON_VERSION = )"[^"]+"/u, `$1"${electron}"`));
-  }
+  writeFileSync(join(remote, "scripts/desktop-bundle.ts"), readFileSync(check, "utf8")
+    .replace(/(ELECTRON_VERSION = )"[^"]+"/u, `$1"${electron}"`));
 }
 
 function installedApp(home: string, checkout: string, change: string) {
@@ -36,8 +34,7 @@ function installedApp(home: string, checkout: string, change: string) {
   writeFileSync(join(app, "main.cjs"), change === "main.cjs" ? "old main" : "apps/desktop/main.cjs");
   writeFileSync(join(app, "starting.html"), change === "starting.html" ? "old HTML" : "apps/desktop/starting.html");
   const icon = join(bundle, "Contents/Resources/electron.icns");
-  writeFileSync(icon, ["icon", "foreign", "no owner", "app link", "resource link", "unreadable", "rollback"].includes(change) ? "old icon" : "scripts/Lanehouse.icns");
-  writeFileSync(join(app, "package.json"), JSON.stringify({ name: "lanehouse-preview", main: "main.cjs" }));
+  writeFileSync(icon, ["icon", "foreign", "no owner", "app link", "resource link", "unreadable"].includes(change) ? "old icon" : "scripts/Lanehouse.icns");
   let installedBun = Bun.which("bun") ?? process.execPath;
   if (change === "different Bun path") {
     installedBun = join(home, "setup-bun");
@@ -53,6 +50,7 @@ function installedApp(home: string, checkout: string, change: string) {
 <key>CFBundleDisplayName</key><string>Lanehouse Preview</string>
 <key>CFBundleShortVersionString</key><string>${fixtureElectron}</string>
 <key>NSMicrophoneUsageDescription</key><string>${change === "Info.plist" ? "Old text." : "Lanehouse uses your microphone when you dictate a message."}</string>
+${change === "extra Info.plist entry" ? "<key>NSCameraUsageDescription</key><string>Old text.</string>" : ""}
 </dict></plist>`);
   if (change === "app link") {
     renameSync(bundle, `${bundle}.real`);
@@ -66,9 +64,10 @@ function installedApp(home: string, checkout: string, change: string) {
 }
 
 async function fixture(run: (data: { checkout: string; remote: string; state: string; git: (...args: string[]) => string; update: () => Promise<void>; original: number;
-  fail: (step: string) => void; events: () => string; home: string }) => Promise<void>, desktop?: string) {
+  fail: (step: string) => void; events: () => string; home: string }) => Promise<void>, desktop?: "same" | "Electron") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "lanehouse-update-test-")));
-  const checkout = join(root, "checkout"), remote = join(root, "upstream"), state = join(root, "state");
+  const checkout = join(root, desktop ? "Lanehouse checkout" : "checkout");
+  const remote = join(root, "upstream"), state = join(root, "state");
   const home = join(root, "home");
   mkdirSync(checkout); mkdirSync(remote); mkdirSync(home);
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
@@ -152,35 +151,55 @@ async function fixture(run: (data: { checkout: string; remote: string; state: st
   }
 }
 
-test.skipIf(process.platform !== "darwin").each([
-  ["same", false], ["different Bun path", false], ["main.cjs", true], ["starting.html", true], ["icon", true], ["Electron", true],
-  ["preview.json", true], ["Info.plist", true], ["no app", false], ["foreign", false], ["no owner", false],
-  ["app link", false], ["resource link", false], ["unreadable", false],
-] as const)("desktop hint after a successful update (%s)", async (change, stale) => {
+const probeTest = process.platform === "darwin" ? test.concurrent : test.skip;
+probeTest.each([
+  ["main.cjs", "stale", 0], ["starting.html", "stale", 0], ["icon", "stale", 0],
+  ["preview.json", "stale", 0], ["Info.plist", "stale", 0], ["extra Info.plist entry", "", 0],
+  ["different Bun path", "", 0], ["no app", "", 0], ["foreign", "", 1],
+  ["no owner", "", 1], ["app link", "", 1], ["resource link", "", 1], ["unreadable", "", 1],
+] as const)("desktop bundle probe (%s)", async (change, expected, status) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "lanehouse-bundle-test-")));
+  const checkout = join(root, "checkout"), home = join(root, "home");
+  try {
+    mkdirSync(home);
+    desktopRelease(checkout, fixtureElectron);
+    installedApp(home, checkout, change);
+    const child = Bun.spawn([process.execPath, ...BUN_RUNTIME_ARGS, "./scripts/desktop-bundle.ts"], {
+      cwd: checkout, env: { ...process.env, HOME: home }, stdout: "pipe", stderr: "ignore",
+    });
+    const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ output: output.trim(), exitCode }).toEqual({ output: expected, exitCode: status });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "darwin").each(["same", "Electron"] as const)("desktop hint after a successful update (%s)", async (change) => {
   await fixture(async ({ checkout, home, state, update }) => {
     installedApp(home, checkout, change);
+    const hint = `Lanehouse Preview needs rebuilding. Quit the app and use the PID steps under “Stop the server” in '${checkout}/docs/usage.md'.
+cd '${checkout}' && bun --no-env-file scripts/install-desktop.ts
+Then open Lanehouse Preview again.`;
     const output = spyOn(console, "log").mockImplementation(() => {});
     const errors = spyOn(console, "error").mockImplementation(() => {});
     try {
       await update();
       expect((await readLiveLaunchState(state))?.version).toBe("0.2.0");
-      expect(output.mock.calls.flat().filter((line) => String(line).startsWith("Lanehouse Preview"))).toEqual(stale ? [hint] : []);
+      expect(output.mock.calls.flat().filter((line) => String(line).startsWith("Lanehouse Preview"))).toEqual(change === "Electron" ? [hint] : []);
       expect(errors).not.toHaveBeenCalled();
     } finally { output.mockRestore(); errors.mockRestore(); }
   }, change);
 }, 45_000);
 
-test.each(["stage build", "checkout build"])("no desktop hint after %s failure", async (failure) => {
+test("no desktop hint after an update rolls back", async () => {
   await fixture(async ({ checkout, home, state, update, fail }) => {
-    installedApp(home, checkout, "rollback");
+    installedApp(home, checkout, "icon");
     const output = spyOn(console, "log").mockImplementation(() => {});
     try {
-      fail(failure);
-      await expect(update()).rejects.toThrow(`fixture ${failure}`);
+      fail("checkout build");
+      await expect(update()).rejects.toThrow("Lanehouse 0.1.0 is running again");
       expect((await readLiveLaunchState(state))?.version).toBe("0.1.0");
       expect(output.mock.calls.flat().filter((line) => String(line).startsWith("Lanehouse Preview"))).toEqual([]);
     } finally { output.mockRestore(); }
-  }, "rollback");
+  }, "same");
 }, 45_000);
 
 function checkOldState(state: string) {
