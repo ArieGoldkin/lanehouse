@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, Menu, session } = require("electron");
+const { app, BrowserWindow, dialog, Menu, session, shell, systemPreferences } = require("electron");
 const { execFile } = require("node:child_process");
 const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
@@ -68,15 +68,51 @@ async function signIn(view, origin, storage) {
   await storage.cookies.flushStore();
 }
 
-function guard(view, origin) {
+function guard(view, origin, storage) {
   const contents = view.webContents;
-  const allowed = (address) => URL.canParse(address) && new URL(address).origin === origin;
-  const check = (event) => {
-    if (!event.isMainFrame || !allowed(event.url)) event.preventDefault();
+  const allowed = (address) => address.startsWith(origin + "/");
+  const external = (address) => {
+    if (!URL.canParse(address)) return;
+    const url = new URL(address);
+    if (url.origin !== origin && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+      void shell.openExternal(url.href).catch(() => {});
+    }
   };
-  contents.on("will-frame-navigate", check);
-  contents.on("will-redirect", check);
-  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-frame-navigate", (event) => {
+    if (event.isMainFrame && allowed(event.url)) return;
+    event.preventDefault();
+    if (event.isMainFrame && event.initiator === contents.mainFrame) external(event.url);
+  });
+  contents.on("will-redirect", (event) => {
+    if (!event.isMainFrame || !allowed(event.url)) event.preventDefault();
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    external(url);
+    return { action: "deny" };
+  });
+  const socketOrigin = origin.replace(/^http:/, "ws:");
+  storage.webRequest.onBeforeRequest(({ url }, callback) => {
+    callback({ cancel: !allowed(url) && !url.startsWith(socketOrigin + "/") && !url.startsWith("data:") });
+  });
+}
+
+function permissions(view, origin, storage) {
+  const permits = (sender, name, details, audioOnly) => {
+    if (view.isDestroyed() || sender !== view.webContents || !details.isMainFrame ||
+        sender.getURL().split(/[?#]/)[0] !== origin + appPath ||
+        (details.requestingUrl && !details.requestingUrl.startsWith(origin + appPath))) return false;
+    return name === "notifications" || name === "clipboard-sanitized-write" || (name === "media" && audioOnly);
+  };
+  storage.setPermissionCheckHandler((sender, name, requestingOrigin, details) =>
+    requestingOrigin === origin && permits(sender, name, details, details.mediaType === "audio"));
+  storage.setPermissionRequestHandler((sender, name, callback, details) => {
+    const audioOnly = details.mediaTypes?.length === 1 && details.mediaTypes[0] === "audio";
+    const allowed = permits(sender, name, details, audioOnly);
+    if (allowed && name === "media") {
+      if (hidden) callback(false);
+      else void systemPreferences.askForMediaAccess("microphone").then(callback, () => callback(false));
+    } else callback(allowed);
+  });
 }
 
 function windowSize() {
@@ -92,11 +128,9 @@ async function openWindow(hash) {
   const { origin } = await broker("locate", ...ports);
   const storage = session.fromPartition("persist:lanehouse");
   await storage.setProxy({ mode: "direct" });
-  storage.setPermissionCheckHandler(() => false);
-  storage.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   const view = window = new BrowserWindow({
     title: "Lanehouse Preview", ...windowSize(), show: false,
-    webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true },
+    webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
   });
   view.on("close", () => {
     const { width, height } = view.getNormalBounds();
@@ -107,7 +141,8 @@ async function openWindow(hash) {
     view.destroy();
     if (!hidden) dialog.showErrorBox("Lanehouse Preview", "The window closed unexpectedly. Choose File → Reload or Reconnect.");
   });
-  guard(view, origin);
+  guard(view, origin, storage);
+  permissions(view, origin, storage);
   try {
     await signIn(view, origin, storage);
     await view.loadURL(origin + appPath + hash);
@@ -165,6 +200,8 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { role: "appMenu" },
     { label: "File", submenu: [{ id: "reconnect", label: "Reload or Reconnect", accelerator: "Command+R", click: reconnect }, { role: "close" }] },
+    { role: "editMenu" },
+    { label: "View", submenu: [{ role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }] },
   ]));
   await reconnect();
 });

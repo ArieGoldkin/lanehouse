@@ -202,3 +202,66 @@ test("Quit records the notice once while an agent continues working", async () =
     await world.tearDown();
   }
 }, 120_000);
+
+test("only Lanehouse loads in the window and safe links go to the browser", async () => {
+  await fixture(async ({ open }) => {
+    const { app, page } = await open();
+    await app.evaluate(({ shell }) => {
+      const links: string[] = [];
+      Reflect.set(globalThis, "desktopExternalLinks", links);
+      shell.openExternal = async (url: string) => { links.push(url); };
+    });
+    const home = page.url();
+    expect(await page.evaluate(() => typeof Reflect.get(globalThis, "require"))).toBe("undefined");
+    await page.evaluate(() => {
+      window.open("file:///private/tmp/");
+      window.open("https://account:private@example.test/");
+      window.open("https://example.test/lanehouse");
+      location.assign("https://example.test/other");
+    });
+    const links = () => app.evaluate((): string[] => Reflect.get(globalThis, "desktopExternalLinks"));
+    await eventually(async () => (await links()).length === 2, 5000);
+    expect(await links()).toEqual(["https://example.test/lanehouse", "https://example.test/other"]);
+    expect(page.url()).toBe(home);
+    expect(app.windows()).toHaveLength(1);
+    await page.reload();
+    await waitForLive(page);
+    await page.keyboard.press("Meta+k");
+    await page.getByRole("combobox", { name: "Search commands" }).waitFor();
+  });
+}, 60_000);
+
+test("the window grants only the expected capabilities to its signed-in top frame", async () => {
+  await fixture(async ({ open }) => {
+    const { app } = await open();
+    await app.evaluate(({ session }) => {
+      const storage = session.fromPartition("persist:lanehouse");
+      const install = storage.setPermissionCheckHandler.bind(storage);
+      storage.setPermissionCheckHandler = (handler: unknown) => {
+        Reflect.set(globalThis, "desktopPermissionCheck", handler);
+        install(handler);
+      };
+    });
+    const newWindow = app.waitForEvent("window");
+    await reconnect(app);
+    await waitForLive(await newWindow);
+    const result = await app.evaluate(({ BrowserWindow, Menu }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      const testPermission = Reflect.get(globalThis, "desktopPermissionCheck");
+      const requestingUrl = contents.getURL();
+      const origin = new URL(requestingUrl).origin;
+      const check = (name: string, mediaType?: string, isMainFrame = true, source = origin) =>
+        testPermission(contents, name, source, { requestingUrl, mediaType, isMainFrame });
+      const menus = Menu.getApplicationMenu().items.flatMap((item: { submenu?: { items: { role: string }[] } }) =>
+        item.submenu?.items.map(({ role }) => role) || []);
+      return {
+        permissions: [check("media", "audio"), check("media", "video"), check("display-capture"),
+          check("notifications"), check("clipboard-sanitized-write"), check("clipboard-read"),
+          check("media", "audio", false), check("media", "audio", true, "https://example.test")],
+        menus,
+      };
+    });
+    expect(result.permissions).toEqual([true, false, false, true, true, false, false, false]);
+    expect(result.menus).toEqual(expect.arrayContaining(["copy", "paste", "zoomin", "zoomout", "resetzoom"]));
+  });
+}, 60_000);
