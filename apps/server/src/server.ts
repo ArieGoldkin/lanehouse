@@ -114,6 +114,8 @@ export async function startServer({
       // A Codex chat runs on its own app server, with the chat's identity in its env.
       codexChat: commands?.codexChat ?? (!codexChats ? undefined : codexChatOptions(stateDir, terminalEnvironment ?? process.env, (agentId) => identities.environment(agentId),
         serverUrl)),
+      // ACP reaches the server only through the injected fixture profile for now.
+      acpTest: commands?.acpTest,
       claudeTerminal: commands?.claudeTerminal ?? (() => installed.terminalLaunch(terminalCwd, terminalEnvironment)),
       chatRecoveryBlocked: () => processes.blocked,
       worktreesRoot: commands?.worktreesRoot ?? join(stateDir, "worktrees"),

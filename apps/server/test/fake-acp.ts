@@ -1,12 +1,58 @@
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const scenario = process.argv[2];
 const send = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
 const write = (frame: object) => process.stdout.write(send(frame));
-
 const input = createInterface({ input: process.stdin });
+
+if (scenario === "chat" || scenario === "no-history") {
+  const [, , , log, history] = process.argv as [string, string, string, string, string];
+  const sessionId = "fake-session";
+  const update = (role: string, text: string, session = sessionId) => ({ method: "session/update", params: {
+    sessionId: session, update: { sessionUpdate: `${role}_message_chunk`, content: { type: "text", text } },
+  } });
+  let permission: { id: number; text: string } | undefined;
+  const finish = async (id: number, text: string) => {
+    const frames = [update("user", text), update("agent", "Hello "), update("agent", "from ACP")];
+    write(update("agent", "wrong session", "another-session"));
+    write(frames[0]!);
+    write(frames[1]!);
+    await Bun.sleep(40);
+    write(frames[2]!);
+    writeFileSync(history, JSON.stringify(frames), { mode: 0o600 });
+    write({ id, result: { stopReason: "end_turn" } });
+  };
+  for await (const line of input) {
+    const { method, id, params, result } = JSON.parse(line);
+    appendFileSync(log, `${method ?? result?.outcome?.optionId ?? "answer"}\n`, { mode: 0o600 });
+    if (method === "initialize") write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario === "chat" } } });
+    if (method === "session/new") write({ id, result: { sessionId } });
+    if (method === "session/load") {
+      try {
+        if (params.sessionId !== sessionId || params.cwd !== process.cwd()) throw new Error("wrong session or folder");
+        for (const frame of JSON.parse(readFileSync(history, "utf8"))) write(frame);
+        write({ id, result: {} });
+      } catch {
+        write({ id, error: { code: -32603, message: "Missing history" } });
+      }
+    }
+    if (method === "session/prompt") {
+      const text = params.prompt[0].text;
+      if (text === "left waiting") {
+        writeFileSync(history, JSON.stringify([update("user", text), update("agent", "Saved without a live reply")]), { mode: 0o600 });
+      } else if (text !== "ask first") await finish(id, text);
+      else {
+        permission = { id, text };
+        write({ id: "ask", method: "session/request_permission", params: { sessionId,
+          options: [{ optionId: "deny-once", kind: "reject_once" }] } });
+      }
+    }
+    if (id === "ask" && permission) await finish(permission.id, permission.text);
+  }
+}
+
 for await (const line of input) {
   const { jsonrpc, method, id, params, result, error } = JSON.parse(line);
   if (jsonrpc !== "2.0") process.exit(2);
