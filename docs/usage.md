@@ -51,9 +51,9 @@ minutes. It works once. Bookmark the clean address after signing in.
 ### Stop the server
 
 Press Ctrl+C in the terminal where you started Lanehouse. If you started it from the app, open `~/.lanehouse/launch.json`
-in a text editor and find the number next to `pid`. Open Terminal and run `ps -p <pid>` with that number first.
-If the line names Lanehouse, run `kill <pid>` and wait for `launch.json` to disappear. If it names something else, or nothing,
-the server has already stopped and the file is left over from a crash. If you chose a custom state folder, use its launch record.
+in a text editor and find the number next to `pid`. Open Terminal and run `ps -ww -p <pid> -o command=` with
+that number first. If the line contains `lanehouse`, run `kill <pid>` and wait for `launch.json` to disappear. If it shows
+something else, or nothing, the server has already stopped and the file is left over from a crash. If you chose a custom state folder, use its launch record.
 
 Stopping the server leaves the holder and its terminals running. Restart with the same state directory to reconnect and
 replay terminal output. A running server replaces a holder after its endpoint disappears and its lock becomes free. To
