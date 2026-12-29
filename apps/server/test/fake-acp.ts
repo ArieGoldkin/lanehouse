@@ -13,14 +13,17 @@ if (scenario === "chat" || scenario === "no-history") {
   const update = (role: string, text: string, session = sessionId) => ({ method: "session/update", params: {
     sessionId: session, update: { sessionUpdate: `${role}_message_chunk`, content: { type: "text", text } },
   } });
+  const step = (sessionUpdate: string, fields: object) => ({ method: "session/update", params: {
+    sessionId, update: { sessionUpdate, toolCallId: "edit file/1", ...fields },
+  } });
+  const diff = { type: "diff", path: `${process.cwd()}/notes.txt`, oldText: "before\n", newText: "after\n" };
   let permission: { id: number; text: string } | undefined;
-  const finish = async (id: number, text: string) => {
-    const frames = [update("user", text), update("agent", "Hello "), update("agent", "from ACP")];
+  const finish = async (id: number, text: string, steps: object[] = []) => {
+    const frames = [update("user", text), ...steps, update("agent", "Hello "), update("agent", "from ACP")];
     write(update("agent", "wrong session", "another-session"));
-    write(frames[0]!);
-    write(frames[1]!);
+    for (const frame of frames.slice(0, -1)) write(frame);
     await Bun.sleep(40);
-    write(frames[2]!);
+    write(frames.at(-1)!);
     writeFileSync(history, JSON.stringify(frames), { mode: 0o600 });
     write({ id, result: { stopReason: "end_turn" } });
   };
@@ -42,14 +45,44 @@ if (scenario === "chat" || scenario === "no-history") {
       const text = params.prompt[0].text;
       if (text === "left waiting") {
         writeFileSync(history, JSON.stringify([update("user", text), update("agent", "Saved without a live reply")]), { mode: 0o600 });
-      } else if (text !== "ask first") await finish(id, text);
-      else {
+      } else if (["actions", "unclear", "ambiguous", "stop", "ignore stop", "fail", "exit on deny"].includes(text)) {
+        permission = { id, text };
+        const pending = step("tool_call", { title: "Edit notes", kind: "edit", status: "pending", locations: [{ path: diff.path }] });
+        write(pending);
+        writeFileSync(history, JSON.stringify([update("user", text), pending]), { mode: 0o600 });
+        write({ id: "ask", method: "session/request_permission", params: { sessionId,
+          toolCall: { toolCallId: "edit file/1", kind: "edit", title: "Edit notes", locations: [{ path: diff.path }],
+            ...(text !== "unclear" && { content: [diff] }) },
+          options: [{ optionId: "allow-private", kind: "allow_once" }, { optionId: "deny-private", kind: "reject_once" },
+            ...(text === "ambiguous" ? [{ optionId: "other-private", kind: "allow_once" }] : [])],
+        } });
+      } else if (text === "ask first") {
         permission = { id, text };
         write({ id: "ask", method: "session/request_permission", params: { sessionId,
           options: [{ optionId: "deny-once", kind: "reject_once" }] } });
+      } else await finish(id, text);
+    }
+    if (id === "ask" && permission && permission.text !== "stop" && permission.text !== "ignore stop") {
+      const { id: promptId, text } = permission;
+      permission = undefined;
+      if (text === "exit on deny") process.exit(7);
+      if (text === "fail") write({ id: promptId, result: { stopReason: "max_tokens" } });
+      else if (text !== "actions") await finish(promptId, text);
+      else {
+        const running = step("tool_call_update", { status: "in_progress" });
+        write(running);
+        const completed = step("tool_call_update", { status: "completed", content: [diff,
+          { type: "content", content: { type: "text", text: "detail\n".repeat(30) + "Edited notes" } }] });
+        const failed = step("tool_call", { toolCallId: "unknown", title: "Other tool", status: "failed", content: [{ type: "new-kind" }] });
+        await finish(promptId, text, [running, completed, failed]);
       }
     }
-    if (id === "ask" && permission) await finish(permission.id, permission.text);
+    if (method === "session/cancel" && permission?.text === "stop") {
+      write(step("tool_call_update", { status: "failed", content: [{ type: "content", content: { type: "text", text: "Cancelled by agent" } }] }));
+      write({ id: permission.id, result: { stopReason: "cancelled" } });
+      permission = undefined;
+      write(update("agent", "late text"));
+    }
   }
 }
 

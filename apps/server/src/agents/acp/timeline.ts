@@ -1,8 +1,112 @@
-import type { Timeline } from "../claude/timeline.ts";
+import { createHash } from "node:crypto";
+import { approvalReview, fallback, safeOptional } from "../claude/approvals.ts";
+import { limit, stepPath, stepTitle, type Timeline } from "../claude/timeline.ts";
+import type { SavedStepOutput } from "../chat-core.ts";
 
 const TEXT_LIMIT = 16_000;
 export function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function toolKey(id: unknown) {
+  if (typeof id === "string" && id.length && id.length <= 1024) return createHash("sha256").update(id, "utf16le").digest("base64url");
+}
+
+function only(fields: Record<string, unknown>, allowed: string[]) {
+  return Object.keys(fields).every((key) => allowed.includes(key));
+}
+
+export function permissionReview(call: Record<string, unknown>, canAllow: boolean): ReturnType<typeof approvalReview> {
+  const title = limit(stepTitle(call.title) ?? "ACP tool", 128);
+  const denied = (reason: string) => ({ body: fallback({ tool: title, reason }, "unsupported_input") });
+  if (!canAllow) return denied("The agent did not offer a single one-time allow choice.");
+  if (only(call, ["toolCallId", "kind", "title", "status", "locations", "rawInput", "content"])) {
+    const input = record(call.rawInput);
+    if (call.kind === "execute" && call.content === undefined && call.locations === undefined && only(input, ["command", "cwd"]) &&
+        typeof input.command === "string" && typeof input.cwd === "string" && input.cwd.startsWith("/") && safeOptional(input.cwd, 1024, true)) {
+      const checked = approvalReview("Bash", { command: input.command }, {});
+      if (checked.body.reviewable && checked.body.summary.kind === "command") {
+        checked.body.summary.cwd = input.cwd;
+        return checked;
+      }
+    }
+    const diff = Array.isArray(call.content) && call.content.length === 1 ? record(call.content[0]) : {};
+    const { path, oldText, newText } = diff;
+    const samePlaces = call.locations === undefined || (Array.isArray(call.locations) && call.locations.every((value) => {
+      const place = record(value);
+      return only(place, ["path"]) && place.path === path;
+    }));
+    if (call.kind === "edit" && call.rawInput === undefined && diff.type === "diff" && only(diff, ["type", "path", "oldText", "newText"]) &&
+        samePlaces && typeof path === "string" && typeof newText === "string") {
+      if (typeof oldText === "string") return approvalReview("Edit", { file_path: path, old_string: oldText, new_string: newText }, {});
+      if (oldText === null) return approvalReview("Write", { file_path: path, content: newText }, {});
+    }
+  }
+  return denied("The agent did not provide enough detail to review this action.");
+}
+
+type Step = { title?: string; state?: string; places?: string; output?: SavedStepOutput };
+const STEP_OUTPUT_LIMIT = 48_000;
+
+function stepOutput(content: unknown): SavedStepOutput {
+  let text = "";
+  let partial = false;
+  const append = (value: string) => {
+    const part = (text ? "\n" : "") + value;
+    const remaining = STEP_OUTPUT_LIMIT - text.length;
+    if (part.length > remaining) partial = true;
+    text += part.slice(0, remaining);
+  };
+  for (const block of Array.isArray(content) ? content : [content]) {
+    const { type, content: inside, path, oldText, newText } = record(block);
+    const plain = record(inside);
+    if (type === "content" && plain.type === "text" && typeof plain.text === "string") append(plain.text);
+    else if (type === "diff" && typeof path === "string" && (typeof oldText === "string" || oldText == null) && typeof newText === "string") {
+      append(`Diff for ${stepPath(path) ?? "file"}\nBefore:\n${oldText ?? ""}\nAfter:\n${newText}`);
+    } else append("This ACP tool output is unavailable here.");
+    if (partial) break;
+  }
+  const shown = text.toWellFormed();
+  return partial ? { text: shown, partial: "limit" } : { text: shown };
+}
+
+export class AcpTools {
+  private readonly steps = new Map<string, Step>();
+
+  constructor(private readonly timeline: Timeline) {}
+
+  output(key: string) { return this.steps.get(key)?.output; }
+
+  update(value: unknown, turnId?: string) {
+    const { sessionUpdate, toolCallId, title, status, locations, content, rawOutput } = record(value);
+    if (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") return false;
+    const key = toolKey(toolCallId);
+    if (!key) return false;
+    const previous = this.steps.get(key);
+    const step: Step = { ...previous };
+    if (title !== undefined) step.title = stepTitle(title);
+    if (status !== undefined) step.state = typeof status === "string" ? status.slice(0, 64) : "unknown";
+    if (locations !== undefined) step.places = Array.isArray(locations)
+      ? locations.slice(0, 12).map((value) => {
+        const { path, line } = record(value);
+        const place = stepPath(path);
+        return place && (typeof line === "number" && Number.isSafeInteger(line) && line >= 0 ? `${place}:${line + 1}` : place);
+      }).filter(Boolean).join(", ").slice(0, 360).toWellFormed() : undefined;
+    if (content !== undefined) step.output = stepOutput(content);
+    else if (rawOutput !== undefined && !step.output) step.output = stepOutput(null);
+    if (!previous && this.steps.size >= 100) this.steps.delete(this.steps.keys().next().value!);
+    this.steps.set(key, step);
+    const state = step.state ?? "pending";
+    const open = state === "pending" || state === "in_progress";
+    const statusForRow = open ? turnId ? "running" : "ended" : state === "completed" ? "succeeded"
+      : state === "failed" ? "failed" : "unknown";
+    const summary = [open && !turnId ? "No final ACP tool status" : state === "pending" ? "Pending"
+      : statusForRow === "unknown" ? "ACP tool status unavailable" : undefined, step.places]
+      .filter(Boolean).join(" · ");
+    this.timeline.toolRow(`tool:${key}`, limit(step.title ?? "ACP tool", 128), summary, statusForRow, step.output?.text, turnId,
+      undefined, { partial: step.output?.partial ? true : undefined });
+    return true;
+  }
 }
 
 export class AcpText {

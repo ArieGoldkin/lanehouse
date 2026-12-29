@@ -1,39 +1,65 @@
 import { AcpConnection } from "./connection.ts";
-import { AcpText, record } from "./timeline.ts";
+import { AcpText, AcpTools, permissionReview, record, toolKey } from "./timeline.ts";
 import { acpSessionId, type Binding, type CurrentBinding } from "../conversation-state.ts";
-import { ChatCore, reject, uncertain, viewEntries, VIEW_BYTES,
-  type CoreRuntime, type HistoryCut, type Room as ChatRoom, type Target, type Turn } from "../chat-core.ts";
+import { ChatCore, jsonSize, reject, uncertain, viewEntries, VIEW_BYTES,
+  type Ask, type CoreRuntime, type Decide, type HistoryCut, type Room as ChatRoom, type Target, type Turn } from "../chat-core.ts";
+import { APPROVAL_BYTES, approvalForBudget, approvalRow } from "../claude/approvals.ts";
 import { Timeline } from "../claude/timeline.ts";
 
 export const ACP_TEST_PROFILE = "acp-test";
 const SETUP_MS = 5_000;
+const STOP_GRACE_MS = 750;
 const CANNOT_LOAD = "This agent can’t reload the saved conversation.";
 const HISTORY_REQUIRED = "This ACP agent does not support saved history.";
 class MissingHistorySupport extends Error {}
 type Launch = Pick<Parameters<typeof AcpConnection.start>[0], "command" | "args" | "env">;
 type Runtime = CoreRuntime & {
-  opening: Promise<AcpConnection>; sessionId?: string; replay?: AcpText; live?: AcpText;
+  opening: Promise<AcpConnection>; connection?: AcpConnection; sessionId?: string;
+  replay?: { text: AcpText; tools: AcpTools }; live?: AcpText; cancelStop?: () => void;
 };
-type Room = ChatRoom<Runtime, never>;
-type CoreArgs = ConstructorParameters<typeof ChatCore<Runtime, never>>;
+type Permission = { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } };
+const cancelled: Permission = { outcome: { outcome: "cancelled" } };
+const selected = (optionId: string): Permission => ({ outcome: { outcome: "selected", optionId } });
+type Approval = Extract<Ask<Runtime, Permission>, { kind: "approval" }>;
+type Room = ChatRoom<Runtime, Permission> & { acpTools?: AcpTools };
+type CoreArgs = ConstructorParameters<typeof ChatCore<Runtime, Permission>>;
 
-export class AcpChats extends ChatCore<Runtime, never> {
+export class AcpChats extends ChatCore<Runtime, Permission> {
   protected readonly profile = ACP_TEST_PROFILE;
+  private readonly choices = new WeakMap<Approval, { allow?: string; deny: string }>();
 
   constructor(private readonly launch: Launch, ...core: CoreArgs) { super(...core); }
 
   protected available() { return true; }
   protected nativeModeNotice() { return undefined; }
   protected questionAnswer() { return "INVALID_COMMAND" as const; }
-  protected endResult(): never { throw new Error("ACP has no held questions or permissions in this slice"); }
+  protected endResult() { return cancelled; }
   protected viewSettings() { return { models: undefined, selectedModel: undefined, settings: undefined }; }
-  protected savedStepOutput() { return Promise.resolve(undefined); }
+  protected async savedStepOutput(binding: Binding, _cwd: string, key: string) {
+    const room: Room | undefined = this.rooms.get(binding.agentId);
+    if (room?.binding.nativeId === binding.nativeId) return room.acpTools?.output(key);
+  }
   protected hasSavedPrompt() { return Promise.resolve(false); }
   liveTasks() { return undefined; }
   helperDetails(..._args: [unknown, unknown?, unknown?]) { return undefined; }
   canInheritFullAccess(_agentId: string) { return false; }
   configure(_target: unknown) { return { receipt: reject("UNSUPPORTED_OPERATION") }; }
-  async decide(_target: unknown, _allowed?: () => boolean) { return reject("UNSUPPORTED_OPERATION"); }
+  async decide(target: Decide, allowed?: () => boolean) {
+    const space = this.workspace(target);
+    if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return reject("FORBIDDEN");
+    if (allowed?.() === false || this.closed || this.recoveryBlocked?.()) return reject("UNAVAILABLE");
+    const room = this.rooms.get(space.agent.id);
+    const ask = room && this.liveApproval(room, target);
+    const choices = ask && this.choices.get(ask);
+    if (!room || !ask || !choices) return reject("STALE_REQUEST");
+    const allow = target.decision === "allow_once";
+    const optionId = allow ? choices.allow : choices.deny;
+    if (!optionId || target.reason !== undefined) return reject("INVALID_COMMAND");
+    const outcome = allow ? "allowed" : "denied";
+    if (!this.store.write(() => this.store.conversations.settleApproval(room.binding, ask.toolUseID, outcome))) return reject("STALE_REQUEST");
+    this.settle(room, ask, outcome, selected(optionId));
+    return { status: "applied" as const };
+  }
 
   protected async verifiedPeekHistory(binding: Binding) {
     const room = this.rooms.get(binding.agentId);
@@ -52,17 +78,18 @@ export class AcpChats extends ChatCore<Runtime, never> {
     return { entries, before };
   }
 
-  private connect(room: Room, cwd: string, sessionId?: string, replay?: AcpText) {
+  private connect(room: Room, cwd: string, sessionId?: string, replay?: Runtime["replay"]) {
     if (room.runtime) return room.runtime;
     const opening = AcpConnection.start({ ...this.launch, cwd,
       onNotification: (method, params) => this.update(room, runtime, method, params),
-      onRequest: (method, params) => this.refusePermission(room, runtime, method, params),
+      onRequest: (method, params) => this.requestPermission(room, runtime, method, params),
     }).then(async ({ connection, initialization }) => {
       if (record(initialization.agentCapabilities).loadSession !== true) {
         await connection.close();
         throw new MissingHistorySupport();
       }
       runtime.initialized = true;
+      runtime.connection = connection;
       connection.closed.addEventListener("abort", () => {
         runtime.initialized = false;
         if (room.runtime === runtime && !runtime.closing) this.failedLoad(room, "The ACP connection ended. Retry to open it again.");
@@ -82,17 +109,18 @@ export class AcpChats extends ChatCore<Runtime, never> {
         if (room.runtime) await this.release(room, room.runtime);
         if (!this.owns(room)) return;
         const timeline = new Timeline(this.clock.now);
-        const projection = new AcpText(timeline);
+        const projection = { text: new AcpText(timeline), tools: new AcpTools(timeline) };
         const runtime = this.connect(room, cwd, sessionId, projection);
         const connection = await runtime.opening;
         await connection.request("session/load", { sessionId, cwd, mcpServers: [] }, SETUP_MS);
         if (!this.owns(room) || room.runtime !== runtime || runtime.closing) return;
         delete runtime.replay;
-        projection.finish();
+        projection.text.finish();
         timeline.hasSavedHistory = timeline.rows.length > 0;
         const pending = room.timeline.rows.find(({ role, streaming }) => role === "user" && streaming);
         if (pending) timeline.user(pending.id, pending.text, pending.turnId, pending.at, true);
         room.timeline = timeline;
+        room.acpTools = projection.tools;
         room.history = { revision: crypto.randomUUID(), cursors: new Map() };
       }
       room.state = "ready";
@@ -133,6 +161,7 @@ export class AcpChats extends ChatCore<Runtime, never> {
         runtime.sessionId = sessionId;
       }
       runtime.live = new AcpText(room.timeline, turn.id);
+      room.acpTools ??= new AcpTools(room.timeline);
       turn.submitted = true;
       const { stopReason } = record(await connection.request("session/prompt", { sessionId: runtime.sessionId,
         prompt: [{ type: "text", text: target.text }] }));
@@ -146,47 +175,104 @@ export class AcpChats extends ChatCore<Runtime, never> {
     } catch (error) {
       if (!this.active(room, turn) || runtime.closing) return;
       runtime.live?.finish();
+      if (turn.interrupt) {
+        const lost = runtime.connection?.closed.aborted;
+        room.timeline.notice(lost ? "The ACP connection ended before the agent answered Stop."
+          : "The ACP agent ended this prompt without confirming Stop.", turn.id);
+        this.finish(room, "cancelled", uncertain(), lost ? "lost" : "result");
+        return;
+      }
       if (!runtime.sessionId) await this.release(room, runtime);
       if (!this.active(room, turn) || turn.interrupt) return;
       room.timeline.notice(error instanceof MissingHistorySupport ? HISTORY_REQUIRED : "The ACP agent could not complete this message.", turn.id);
       this.finish(room, "failed", turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
-    } finally { delete runtime.live; }
+    } finally {
+      runtime.cancelStop?.();
+      delete runtime.cancelStop;
+      delete runtime.live;
+    }
   }
 
   private update(room: Room, runtime: Runtime, method: string, value: unknown) {
     const { sessionId, update } = record(value);
     if (method !== "session/update" || !runtime.sessionId || sessionId !== runtime.sessionId || runtime.closing) return;
-    if (runtime.replay) { runtime.replay.update(update); return; }
+    const fields = record(update);
+    const isTool = fields.sessionUpdate === "tool_call" || fields.sessionUpdate === "tool_call_update";
+    if (runtime.replay) {
+      if (isTool) {
+        runtime.replay.text.finish();
+        runtime.replay.tools.update(fields);
+      } else runtime.replay.text.update(update);
+      return;
+    }
     const turn = room.turn;
-    if (!turn?.submitted || !this.active(room, turn) || turn.interrupt || !runtime.live?.update(update)) return;
-    if (!turn.delivered) this.confirm(room, turn);
+    if (!turn?.submitted || !this.active(room, turn)) return;
+    if (isTool) {
+      runtime.live?.finish();
+      if (!room.acpTools?.update(fields, turn.id)) return;
+      if (["kind", "rawInput", "content", "locations"].some((key) => key in fields) || fields.status === "completed" || fields.status === "failed") {
+        const key = toolKey(fields.toolCallId);
+        for (const ask of room.asks.values()) if (ask.kind === "approval" && ask.toolUseID === key) this.settle(room, ask, "cancelled");
+      }
+    } else if (turn.interrupt || !runtime.live?.update(update)) return;
+    if (!turn.delivered && !turn.interrupt) this.confirm(room, turn);
     room.revision++;
   }
 
-  private refusePermission(room: Room, runtime: Runtime, method: string, value: unknown) {
+  private requestPermission(room: Room, runtime: Runtime, method: string, value: unknown) {
     if (method !== "session/request_permission") return;
-    const { sessionId, options } = record(value);
+    const { sessionId, options, toolCall } = record(value);
     const turn = room.turn;
-    if (!turn?.submitted || turn.interrupt || sessionId !== runtime.sessionId || !this.active(room, turn) || runtime.closing) {
-      return { outcome: { outcome: "cancelled" } };
-    }
-    room.timeline.notice("Lanehouse refused a permission request because ACP permission cards are unavailable.", turn.id);
-    room.revision++;
-    const choices = Array.isArray(options) ? options.map(record) : [];
-    const rejects = choices.filter(({ kind }) => kind === "reject_once");
-    const optionId = rejects.length === 1 ? rejects[0]?.optionId : undefined;
-    if (typeof optionId === "string" && optionId.length && optionId.length <= 1024 &&
-      choices.filter((option) => option.optionId === optionId).length === 1) return { outcome: { outcome: "selected", optionId } };
-    return { outcome: { outcome: "cancelled" } };
+    if (!turn?.submitted || turn.interrupt || sessionId !== runtime.sessionId || !this.active(room, turn) || runtime.closing || !runtime.connection) return cancelled;
+    const optionsList = Array.isArray(options) && options.length <= 32 ? options.map(record) : [];
+    const once = (kind: string) => {
+      const matching = optionsList.filter((option) => option.kind === kind);
+      const id = matching.length === 1 ? matching[0]?.optionId : undefined;
+      if (typeof id === "string" && id.length && id.length <= 1024 && optionsList.filter((option) => option.optionId === id).length === 1) return id;
+    };
+    const deny = once("reject_once");
+    const allow = once("allow_once");
+    const call = record(toolCall);
+    const key = toolKey(call.toolCallId);
+    const refuse = () => {
+      room.timeline.notice("Lanehouse refused an ACP permission request it could not safely show.", turn.id);
+      room.revision++;
+      return deny ? selected(deny) : cancelled;
+    };
+    if (!deny || !key || room.asks.size >= 4) return refuse();
+    const review = permissionReview(call, !!allow);
+    const body = approvalForBudget(review.body, (candidate) => jsonSize(candidate) <= APPROVAL_BYTES);
+    if (!body) return refuse();
+    const identity = this.requestIdentity(turn, key, room);
+    const reply = Promise.withResolvers<Permission>();
+    const ask: Approval = { ...identity, kind: "approval", fromSubagent: false, toolUseID: key, body,
+      runtime, file: body.reviewable ? review.file : undefined, resolve: reply.resolve, unbind: () => {},
+      row: { ...approvalRow(body.tool, {}, "pending"), requestId: identity.id } };
+    if (!turn.delivered) this.confirm(room, turn);
+    if (this.hold(room, ask, turn, runtime.connection.closed) !== "held") return refuse();
+    this.choices.set(ask, { allow: body.reviewable ? allow : undefined, deny });
+    return reply.promise;
   }
 
   protected stopRuntime(room: Room & { turn: Turn }, turn: Turn, runtime?: Runtime) {
-    room.loadFailed = true;
-    if (runtime) void this.closeInterrupted(room, runtime, turn);
-    else this.finish(room, "cancelled", reject("UNAVAILABLE"));
+    if (!runtime) return this.finish(room, "cancelled", reject("UNAVAILABLE"));
+    if (turn.submitted && runtime.connection && runtime.sessionId && !runtime.connection.closed.aborted) {
+      runtime.cancelStop = this.clock.after(STOP_GRACE_MS, () => {
+        if (!this.active(room, turn) || runtime.closing) return;
+        runtime.live?.finish();
+        room.timeline.notice("The ACP agent did not answer Stop. Lanehouse closed its process.", turn.id);
+        room.loadFailed = true;
+        void this.closeInterrupted(room, runtime, turn);
+      });
+      runtime.connection.notify("session/cancel", { sessionId: runtime.sessionId });
+    } else {
+      room.loadFailed = true;
+      void this.closeInterrupted(room, runtime, turn);
+    }
   }
 
   protected release(room: Room, runtime: Runtime) {
+    runtime.cancelStop?.();
     return runtime.closing ??= runtime.opening.then((connection) => connection.close(), () => {}).then(() => {
       if (room.runtime === runtime) room.runtime = undefined;
     });

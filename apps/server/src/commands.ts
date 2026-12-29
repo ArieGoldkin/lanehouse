@@ -403,9 +403,9 @@ export class CommandService {
     const leadAsks = this.laneCards?.leadActivity() ?? [];
     const restartCuts = this.store.conversations.restartCuts();
     const restartReports = [...this.laneCards?.restartBatches().keys() ?? []];
-    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
+    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? [], ...this.acpChats?.pausedQueues() ?? []];
     return {
-      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
+      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? [], ...this.acpChats?.activity() ?? []],
       ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
       ...(restartCuts.length && { restartCuts }), ...(restartReports.length && { restartReports }),
@@ -1383,7 +1383,9 @@ export class CommandService {
     }
     if (command.op === "approval.decide") {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
-      return this.chats(command.args.agentId)?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
+      const chat = this.chats(command.args.agentId);
+      if (chat instanceof AcpChats && !context.signedInPage) return reject("FORBIDDEN");
+      return chat?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "lane.start") {
       const args = command.args;
