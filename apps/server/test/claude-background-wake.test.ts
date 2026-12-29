@@ -261,6 +261,29 @@ test("paging can match the live notice by either recorded task when a saved page
   expect(page.origin(live)).toEqual({ offset, uuid: second.uuid });
 });
 
+test("a saved helper result gets its notice on the result's page even when the call is earlier", () => {
+  const promptId = crypto.randomUUID();
+  const resultId = crypto.randomUUID();
+  const base = { session_id: session, parent_tool_use_id: null, parent_agent_id: null };
+  const messages = [
+    { ...base, type: "user" as const, uuid: promptId, message: { content: "Check the labels" } },
+    { ...base, type: "assistant" as const, uuid: crypto.randomUUID(), message: { id: "helpers", content: [
+      { type: "tool_use", id: "helper-call", name: "Agent", input: { description: "Count the labels" } },
+    ] } },
+    { ...base, type: "user" as const, uuid: resultId, message: { content: [
+      { type: "tool_result", tool_use_id: "helper-call", content: "There are six labels." },
+    ] }, toolUseResult: { status: "completed", content: "There are six labels." } },
+  ];
+  const binding = { agentId: "fixture", nativeId: session, stopped: 0, stopReason: null, delivered: 1,
+    commandId: promptId, turnId: promptId, outcome: "completed" as const };
+  const page = (start: number, end: number) => projectHistory(messages, 0, binding, Date.now, () => new Map(), false,
+    undefined, undefined, undefined, undefined, { start, end });
+  expect(page(0, 2).rows.map(({ id }) => id)).toEqual([promptId, "tool:helper-call"]);
+  const result = page(2, 3);
+  expect(result.rows.map(({ id, text }) => [id, text])).toEqual([["helper:helper-call", "Count the labels · Finished · There are six labels."]]);
+  expect(result.origin("helper:helper-call")).toEqual({ offset: 2, uuid: resultId });
+});
+
 test("restart rebuilds the monitor notice and its replies once from saved history", async () => {
   const { target, nativeId, view, query, frames } = await open("monitor", 58);
   const history = saved("monitor", nativeId);

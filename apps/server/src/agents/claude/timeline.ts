@@ -41,7 +41,8 @@ export function backgroundTaskNotice(status: unknown, description: string | unde
 
 // The text Lanehouse returns to Claude when the user declines; a saved error result with it was a decline.
 export const DECLINED = "The user declined to answer these questions.";
-export type HistoryAnchor = { offset: number; uuid: string };
+export const INTERRUPTED_WITHOUT_PROMPT = "interrupted-without-prompt:";
+export type HistoryAnchor = { offset: number; uuid: string; interruptMarker?: true };
 type HistoryWindow = { start: number; end: number };
 type ApprovalHistory = (toolUseIds: string[]) => ReadonlyMap<string, ApprovalOutcome>;
 type LiveTools = { turnId: string; running: Map<string, string | undefined>; finished: Set<string> };
@@ -296,6 +297,7 @@ export class Timeline {
   private fullText?: { id: string; blocks: Map<number, string> };
   private readonly seen = new Set<string>();
   private readonly sources = new Map<string, HistoryAnchor>();
+  private readonly historyHelpers = new Map<string, { name?: string; turnId?: string }>();
   private readonly wakeIds = new Map<string, string>();
   historyHead?: HistoryAnchor;
   historySource?: HistoryAnchor;
@@ -313,7 +315,12 @@ export class Timeline {
 
   get rows() { return [...this.entries.values()]; }
   hasRow(id: string) { return this.entries.has(id); }
-  origin(id: string) { return this.sources.get(id); }
+  origin(id: string) {
+    const source = this.sources.get(id);
+    if (source || !id.startsWith(INTERRUPTED_WITHOUT_PROMPT)) return source;
+    const marker = this.sources.get(`interrupted:${id.slice(INTERRUPTED_WITHOUT_PROMPT.length)}`);
+    return marker?.interruptMarker ? marker : undefined;
+  }
 
   runningToolLabel(turnId: string) {
     if (this.liveTools?.turnId !== turnId) return;
@@ -429,9 +436,9 @@ export class Timeline {
   }
 
   interrupted(turnId: string, placement: "after-prompt" | "standalone" = "after-prompt") {
-    const prefix = placement === "after-prompt" ? "interrupted" : "interrupted-without-prompt";
+    const prefix = placement === "after-prompt" ? "interrupted:" : INTERRUPTED_WITHOUT_PROMPT;
     this.put({
-      id: `${prefix}:${turnId}`, role: "notice", turnId, streaming: false,
+      id: `${prefix}${turnId}`, role: "notice", turnId, streaming: false,
       text: "This reply was interrupted. The assistant may have already taken actions.",
     });
   }
@@ -503,22 +510,24 @@ export class Timeline {
       // A result may arrive after its display row has been evicted.
       if (tools?.running.delete(id)) tools.finished.add(id);
       const prior = this.entries.get(id);
+      const failed = block.is_error === true;
+      const saved = this.historyHelpers.get(id);
+      this.historyHelpers.delete(id);
+      const agent = isAgentTool(prior?.tool?.name ?? "");
+      const key = `helper:${block.tool_use_id}`;
+      if ((agent || saved) && detail.status === "completed" && (prior || this.acceptsRow(key))) {
+        const name = helperText(prior?.tool?.inputSummary ?? saved?.name) ?? "Helper";
+        this.savedHelpers.set(key, { id: label(detail.agentId), name, outcome: failed ? "failed" : "completed",
+          prompt: typeof detail.prompt === "string" ? detail.prompt : undefined, result: textContent(detail.content) });
+        this.helperNotice(key, helperResult(name, failed ? "failed" : "completed",
+          helperText(textContent(detail.content))), prior?.turnId ?? saved?.turnId, providerTimestamp(frame.timestamp));
+      }
       if (!prior?.tool) continue;
       const output = textContent(block.content) || preview(block.content);
-      const failed = block.is_error === true;
       const meta = metadata.find(({ id }) => id === block.tool_use_id) ?? {};
       const hook = failed ? hookMessage(output, prior.tool.name)
         ?? (meta.refused_by === "hook" ? "The hook blocked this step." : undefined) : undefined;
       const spill = hook === undefined ? spilledOutput(output, detail) : undefined;
-      const agent = isAgentTool(prior.tool.name);
-      if (agent && detail.status === "completed") {
-        const name = helperText(prior.tool.inputSummary) ?? "Helper";
-        const key = `helper:${block.tool_use_id}`;
-        this.savedHelpers.set(key, { id: label(detail.agentId), name, outcome: failed ? "failed" : "completed",
-          prompt: typeof detail.prompt === "string" ? detail.prompt : undefined, result: textContent(detail.content) });
-        this.helperNotice(key, helperResult(name, failed ? "failed" : "completed",
-          helperText(textContent(detail.content))), prior.turnId, providerTimestamp(frame.timestamp));
-      }
       const legacy = agent || !!prior.question;
       const notice = !legacy && failed && isToolNotice(output);
       const partial = !legacy && !notice && (!!spill || outputTruncated(hook ?? output));
@@ -542,6 +551,10 @@ export class Timeline {
   private toolUse(block: Record<string, unknown>, turnId?: string, at?: string, receivedAt?: string) {
     if (block.type !== "tool_use" || !identifier(block.id) || typeof block.name !== "string" || !block.name) return;
     const id = `tool:${block.id}`;
+    // A helper completion notice belongs to the result, even when the call isn't on that page.
+    if (this.historySource && isAgentTool(block.name)) {
+      this.historyHelpers.set(id, { name: agentToolDescription(record(block.input).description), turnId });
+    }
     if (!this.acceptsRow(id)) return;
     const prior = this.entries.get(id);
     const input = block.input;
@@ -927,7 +940,7 @@ export function projectHistory(
     ? messages.findLastIndex((item) => !internalSavedUser(item) && wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
   const interruptedNotice = () => {
     if (!historyTurn) return;
-    // The notice belongs on the page with the interrupted prompt.
+    // Without a saved marker, the cancelled prompt is the anchor.
     const source = timeline.historySource;
     timeline.historySource = turnSource ?? source;
     timeline.interrupted(historyTurn);
@@ -988,10 +1001,10 @@ export function projectHistory(
       }
       const turnId = cancelled.get(item.uuid);
       if (!turnId && item.uuid !== binding.commandId && interruptMarker(text)) {
-        timeline.historySource = source;
+        timeline.historySource = { ...source, interruptMarker: true };
         if (historyTurn) {
           timeline.stopTools(historyTurn, undefined, !plainStop?.(historyTurn));
-          interruptedNotice();
+          timeline.interrupted(historyTurn);
         }
         else if (safeParse(IdSchema, item.uuid).success) timeline.interrupted(item.uuid, "standalone");
         needsInterruptNotice = false;

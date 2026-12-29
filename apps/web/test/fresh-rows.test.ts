@@ -101,6 +101,24 @@ test.each([false, true])("an older page replaces a retained running step with it
   }
 });
 
+test("a live snapshot cannot turn a saved tool result back into a working step", async () => {
+  const running: ChatEntry = { ...entry("tool:read", "tool", true), tool: { name: "Read", status: "running" } };
+  const saved: ChatEntry = { ...running, streaming: false, tool: { name: "Read", status: "succeeded", output: "Saved output" } };
+  const { current, history, scope, setPage } = setup(view([running]));
+  try {
+    setPage({ type: "chat.page", watchId: "watch", agentId: "agent", sessionId: "session", before: "cursor", gap: false,
+      history: { revision: "rev-1" }, entries: [saved] });
+    await history.loadOlder();
+    expect(history.entries.value).toEqual([saved]);
+    const completed: ChatEntry = { ...saved, tool: { name: "Read", status: "succeeded", output: "Full live output" } };
+    current.value = view([completed]);
+    await nextTick();
+    expect(history.entries.value).toEqual([completed]);
+  } finally {
+    scope.stop();
+  }
+});
+
 test("ids loaded by Load older are never fresh", async () => {
   const { current, history, fresh, scope, setPage } = setup(view([entry("a"), entry("b")]));
   await nextTick();

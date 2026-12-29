@@ -105,18 +105,24 @@ test("a signed-out reading during output holds both queued prompts until a fresh
   expect(nativeStarts()).toBe(3);
 });
 
-test("sign-out reported during thread startup refuses before the first native turn", async () => {
+test("sign-out during thread startup holds the queue until sign-in without starting a native turn", async () => {
   await setAccount({ result: { account: null, requiresOpenaiAuth: true }, atThreadStart: true });
   const { target, driver } = await chat();
   const chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
   const { generation } = await until(view, (v) => v.state === "ready");
   say(chats, target, generation, "draft for later");
+  expect(chats.enqueue({ ...target, generation, text: "held during startup", effort: "default" }, crypto.randomUUID()).status).toBe("applied");
   const refused = await until(view, (v) => !!v.turn && v.turn.outcome !== "running");
   expect(refused.turn?.outcome).toBe("failed");
   expect(refused.auth).toEqual(signedOut);
   expect(refused.entries).toEqual([]);
+  expect(refused.queue).toMatchObject({ paused: true, items: [{ preview: "held during startup" }] });
   expect(nativeStarts()).toBe(0);
+  await logIn();
+  await until(() => chats.view({ ...target, watchId: "sign-in" }),
+    (v) => v.entries.some(({ text }) => text.startsWith("Reply to held during startup")));
+  expect(nativeStarts()).toBe(1);
 });
 
 async function authPausedQueue() {
@@ -144,6 +150,24 @@ test("a non-auth failure after sign-in keeps the queue paused until Resume", asy
   expect(chats.resumeQueue({ ...target, itemId: head!.id, effort: "default" }).status).toBe("applied");
   await until(view, (v) => v.entries.some(({ text }) => text.startsWith("Reply to held")));
   expect(nativeStarts()).toBe(3);
+});
+
+test("an interrupted completion after an auth error keeps the held queue paused on sign-in", async () => {
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in");
+  say(chats, target, generation, "login interrupted");
+  expect(chats.enqueue({ ...target, generation, text: "held after interrupt", effort: "default" }, crypto.randomUUID()).status).toBe("applied");
+  const interrupted = await until(view, (v) => v.turn?.outcome === "cancelled" && v.auth?.state === "signed_out");
+  const itemId = interrupted.queue!.items[0]!.id;
+  await logIn({ type: "chatgpt" });
+  const recovered = await until(() => view("sign-in"), (v) => v.auth?.state === "signed_in");
+  expect(recovered.queue).toMatchObject({ paused: true, items: [{ id: itemId, preview: "held after interrupt" }] });
+  expect(nativeStarts()).toBe(1);
+  expect(chats.resumeQueue({ ...target, itemId, effort: "default" }).status).toBe("applied");
+  await until(view, (v) => v.entries.some(({ text }) => text.startsWith("Reply to held after interrupt")));
+  expect(nativeStarts()).toBe(2);
 });
 
 test.each([

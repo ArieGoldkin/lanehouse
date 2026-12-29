@@ -406,7 +406,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
         (ids) => this.store.conversations.approvals(binding, ids),
         (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding), cwd,
-        { start, end: anchor.offset + 1 });
+        // An interruption marker contributes one notice, already shown before this cursor.
+        { start, end: anchor.offset + (anchor.interruptMarker ? 0 : 1) });
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);

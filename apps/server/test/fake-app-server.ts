@@ -347,6 +347,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     save(saved);
     return;
   }
+  if (text === "login interrupted") {
+    authFailure(turnId, false);
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+    save(saved);
+    return;
+  }
   if (text === "login expired at completion" || text === "account changed" || text === "refused model") {
     if (text === "login expired at completion") finishAuthFailure(turnId);
     else if (text === "account changed") {
