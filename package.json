@@ -43,6 +43,7 @@
     "dev:server": "bun --watch ./apps/server/src/bin.ts --no-open",
     "dev:web": "bun ./apps/web/build.ts --watch",
     "build": "bun ./apps/web/build.ts",
+    "release": "bun --no-env-file ./scripts/release.ts",
     "prepack": "bun run build",
     "start": "bun ./apps/server/src/bin.ts",
     "test": "bun test --isolate",

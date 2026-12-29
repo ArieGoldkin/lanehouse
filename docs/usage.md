@@ -47,6 +47,19 @@ bun run start holder-stop
 
 Include the same `--state-dir` if you used a custom directory.
 
+### Updating Lanehouse
+
+**Settings** shows the running version. If an update is ready, **What’s new** opens its release notes. Dismissing the line
+hides that version in this browser. Turn off **Check for Lanehouse updates** in Settings to stop automatic checks. The
+automatic check asks GitHub about Lanehouse at most once a day and sends no project data or sign-in details.
+
+Keep Lanehouse open and finish working and queued chats and lanes, then run `lanehouse update` from a terminal. If you
+chose a custom state folder, add the same `--state-dir`. The updater refuses checkout changes and won’t go backwards
+from a checkout already ahead of the release. It builds the release before stopping the server, keeps two database
+backups in the state folder, and restarts Lanehouse. Terminals stay in the holder. Run `lanehouse open` or click the
+app icon to reopen it. If the update fails after shutdown, Lanehouse tries to put the previous version back. If recovery
+also fails, follow the commands printed with the backup path.
+
 ### After an uninstall
 
 Uninstall removes only the `lanehouse` command and the app. To remove the rest:
@@ -184,8 +197,8 @@ you let the lead go on.
 After a server start, an agent can look up its lanes and draft work, and can act on lanes once its chat has had a turn.
 When you continue the only cut lane of an idle lead, its next question or report reaches the lead as usual.
 Helpers and commands from cut chats have ended. On a clean stop, a chat with only helpers or commands still running
-also gets the mark. After a hard kill, such a chat may have no mark. If the terminal holder also restarts, a former
-plain shell says “The shell ended when the terminal service restarted.”
+also gets the mark when its last reply was complete, and never after Stop. After a hard kill, such a chat may have no
+mark. If the terminal holder also restarts, a former plain shell says “The shell ended when the terminal service restarted.”
 
 A page left open from an older build reloads. A closed lane stays listed while Lanehouse could still remove its worktree
 (at most 16).
