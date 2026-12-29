@@ -21,7 +21,25 @@ export function storedWidth(name: string, fallback: number) {
   return saved > 0 ? saved : fallback;
 }
 
-export const FULL_ACCESS_DESCRIPTION = "Runs as you: your logins, tools and network. Does not ask first.";
+// One plain line for each mode: what the agent may do and when it asks. Claude and Codex differ in what a mode allows.
+export const FULL_ACCESS_RISK = "A mistake can delete files or reach your accounts.";
+const fullAccess = `Runs as you: your logins, tools and network. Does not ask first. ${FULL_ACCESS_RISK}`;
+const claudeModes: Record<ChatPermissionMode, string> = {
+  default: "Can read. Asks before it changes a file or runs most commands, unless your own rules or hooks allow it.",
+  acceptEdits: "Changes, moves and deletes files in this folder by itself. Asks before most other commands.",
+  plan: "Looks around and writes a plan. Changes your files only after you approve it.",
+  auto: "Works without asking you. Claude checks risky steps itself and can block them.",
+  bypass: fullAccess,
+};
+const codexModes: Record<ChatPermissionMode, string> = {
+  default: "Can read. Asks before it changes a file or goes online.",
+  acceptEdits: "Changes files in this folder by itself. Asks before it works elsewhere or goes online.",
+  plan: "For planning. Can read, and asks before it changes a file or goes online.",
+  auto: "Changes files in this folder by itself. Codex's own review decides about anything beyond that.",
+  bypass: fullAccess,
+};
+export const modeDescription = (mode: ChatPermissionMode, codex: boolean) => (codex ? codexModes : claudeModes)[mode];
+
 export const chatModeChoices = [
   ["bypass", "Full access"], ["default", "Ask permissions"], ["acceptEdits", "Accept edits"], ["plan", "Plan"], ["auto", "Auto"],
 ] as const satisfies readonly (readonly [ChatPermissionMode, string])[];

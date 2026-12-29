@@ -343,11 +343,12 @@ message, or the task file's name.
 ## Chats
 
 **Access mode.** Claude and Codex chats you start default to **Full access**. Use the model and mode menu to
-choose another mode. Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user
-setting turns off bypass, Claude reviews risky steps in Auto and the chat tells you why.
+choose another mode. The menu, **New chat** and **New lane** say in one line what a mode may do and when it asks.
+Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user setting turns off bypass,
+Claude reviews risky steps in Auto and the chat tells you why.
 
-Codex **Ask** uses its built-in read-only mode with approvals on request. The menu describes it as
-“Reads this worktree; asks you before anything else.” **Plan** is read-only.
+Codex **Ask** and **Plan** use its built-in read-only mode with approvals on request: Codex can read, and asks before it
+changes a file or goes online. **Accept edits** uses workspace write and asks you before anything beyond it.
 **Auto** uses workspace write and Codex's automatic review. These built-in limits include restricted network access
 and writes to `.git`. **Full access** uses Codex's unrestricted mode. Lanehouse commits a restricted Codex lane's work
 when it reports DONE.

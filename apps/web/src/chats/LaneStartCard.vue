@@ -5,7 +5,7 @@ import type { ChatModel, ChatProfile, Worktree } from "@lanehouse/contracts";
 import type { ClientRuntime, GitProbe } from "../runtime.ts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, unavailableEffortNote } from "./effort.ts";
 import { cancelCard, cardDefaults, startCard, type LaneCard } from "./lane-cards.ts";
-import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
+import { chatModeChoices, modeDescription } from "./preferences.ts";
 
 // The lead fills this card in its thread, or the user fills it in the New lane
 // dialog, which has the title and the frame.
@@ -157,7 +157,7 @@ defineExpose({ focus: () => task.value?.focus() });
       <div class="lane-card-mode">
         <span class="lane-card-label" aria-hidden="true">Mode</span>
         <span class="lane-card-select lane-card-field">
-          <select v-model="card.mode" aria-label="Mode" :disabled="card.starting" @change="card.modePicked = true">
+          <select v-model="card.mode" aria-label="Mode" :disabled="card.starting" :aria-describedby="`${ids}-mode-note`" @change="card.modePicked = true">
             <option v-for="[mode, label] in chatModeChoices" :key="mode" :value="mode"
               :disabled="card.agent === 'codex' && mode === 'acceptEdits'">{{ label }}</option>
           </select>
@@ -165,7 +165,7 @@ defineExpose({ focus: () => task.value?.focus() });
         </span>
       </div>
     </div>
-    <p v-if="card.mode === 'bypass'" class="lane-card-note">{{ FULL_ACCESS_DESCRIPTION }}</p>
+    <p v-if="card.mode" :id="`${ids}-mode-note`" class="lane-card-note">{{ modeDescription(card.mode, card.agent === "codex") }}</p>
     <div class="lane-card-actions">
       <span class="lane-card-note">{{ card.draftId ? "The lead fills this in; you can edit it. " : "" }}The lane gets only this task.</span>
       <button class="chats-ghost" type="button" :disabled="card.starting || (disabled && !!card.draftId)" @click="cancel">Cancel</button>

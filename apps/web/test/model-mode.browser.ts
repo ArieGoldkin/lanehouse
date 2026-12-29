@@ -305,8 +305,11 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     await menu.waitFor();
     expect((await menu.getByRole("menuitemradio").allTextContents()).map((text) => text.trim())).toEqual([
       "Claude Code's setting", "Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5",
-      "Ask permissionsYour Claude Code rules and hooks can allow a tool without asking.", "Accept edits", "Plan", "Auto",
-      "Full accessRuns as you: your logins, tools and network. Does not ask first.",
+      "Ask permissionsCan read. Asks before it changes a file or runs most commands, unless your own rules or hooks allow it.",
+      "Accept editsChanges, moves and deletes files in this folder by itself. Asks before most other commands.",
+      "PlanLooks around and writes a plan. Changes your files only after you approve it.",
+      "AutoWorks without asking you. Claude checks risky steps itself and can block them.",
+      "Full accessRuns as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts.",
     ]);
     await menu.getByText("These settings apply to this chat only.", { exact: true }).waitFor();
     for (const theme of themes) {

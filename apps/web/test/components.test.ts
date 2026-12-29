@@ -1876,14 +1876,22 @@ test("the composer shows the context alone; a click shows the model, the sign-in
   expect(draw({ auth: { state: "signed_in", label: "Claude Team" } }).querySelector("summary")!.textContent!.trim()).toBe("Chat details");
 });
 
-test("Ask permissions says that Claude Code's own rules and hooks can allow a tool first", async () => {
-  mount(() => h(ChatModelModeMenu, { models: menuModels, settings: {}, disabled: false }));
+test("every mode of a Claude chat says what it may do and when it asks", async () => {
+  mount(() => h(ChatModelModeMenu, { models: menuModels, settings: {}, disabled: false,
+    selectedModel: { id: "default", label: "Default", supportsAutoMode: true } }));
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
   trigger.focus();
   pressKey(trigger, "Enter");
   await settle();
-  const ask = document.querySelector<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')!;
-  expect(ask.querySelector("small")?.textContent).toBe("Your Claude Code rules and hooks can allow a tool without asking.");
+  const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"] .mode-two')]
+    .map((item) => [...item.children].map((part) => part.textContent));
+  expect(modes).toEqual([
+    ["Ask permissions", "Can read. Asks before it changes a file or runs most commands, unless your own rules or hooks allow it."],
+    ["Accept edits", "Changes, moves and deletes files in this folder by itself. Asks before most other commands."],
+    ["Plan", "Looks around and writes a plan. Changes your files only after you approve it."],
+    ["Auto", "Works without asking you. Claude checks risky steps itself and can block them."],
+    ["Full access", "Runs as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts."],
+  ]);
 });
 
 test("a deck action cannot send when the composer changes before the buttons update", () => {
@@ -5003,6 +5011,28 @@ test("a closed lane that moved just now is guarded too, so Remove worktree… ne
   } finally { clock.mockRestore(); }
 });
 
+test("New lane describes the chosen mode of the chosen agent", async () => {
+  const { rows } = laneRoster();
+  const { host } = chats(`#/chat/${id}`, "live", rows, (configured) => {
+    configured.state.chatProfiles = [{ id: "conversation", label: "Claude" }, { id: "codex-chat", label: "Codex" }];
+    configured.probeGit = async () => ({ type: "git.probe.result", probeId: id, state: "repo", ref: "main", commit: "845dc49" });
+  });
+  await nextTick();
+  await chooseFromNewMenu(host, ["New lane in garden…"]);
+  await settleChatDialog();
+  const form = document.querySelector<HTMLElement>(".new-lane")!;
+  const mode = form.querySelector<HTMLSelectElement>('select[aria-label="Mode"]')!;
+  const line = () => document.getElementById(mode.getAttribute("aria-describedby")!)?.textContent;
+  expect(line()).toStartWith("Runs as you:");
+  mode.value = "auto";
+  mode.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await nextTick();
+  expect(line()).toBe("Works without asking you. Claude checks risky steps itself and can block them.");
+  [...form.querySelectorAll("label")].find((label) => label.textContent!.includes("Codex"))!.querySelector("input")!.click();
+  await nextTick();
+  expect(line()).toBe("Changes files in this folder by itself. Codex's own review decides about anything beyond that.");
+});
+
 test("a lead that changes while New lane is open turns \"the lead's folder\" into a New worktree, and the form says so", async () => {
   const { rows } = laneRoster();
   const agents = rows.flatMap((row) => row.entity === "session" ? [{ ...conversation, value: { ...conversation.value,
@@ -5949,11 +5979,29 @@ test("New project shows when the confirmed destination is inside another project
   expect(dialog.textContent).toContain("This place is inside another project. That project will not include the new files.");
 });
 
+test("New chat describes the chosen mode of the chosen agent under the field", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude" }, { id: "codex-chat", label: "Codex" }];
+    runtime.probeGit = async () => ({ state: "not_repo" });
+  });
+  const dialog = await openNewChat(host);
+  const mode = dialog.querySelector<HTMLSelectElement>("#new-chat-mode")!;
+  const line = () => dialog.querySelector(`#${mode.getAttribute("aria-describedby")}`)?.textContent;
+  expect(line()).toStartWith("Runs as you:");
+  mode.value = "plan";
+  mode.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await nextTick();
+  expect(line()).toBe("Looks around and writes a plan. Changes your files only after you approve it.");
+  dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
+  await nextTick();
+  expect(line()).toBe("For planning. Can read, and asks before it changes a file or goes online.");
+});
+
 test("New project describes its default full access before creating a folder", async () => {
   const { host } = chats("#/", "live", [], (runtime) => { runtime.state.projectHome = "/tmp/Projects"; });
   await chooseFromNewMenu(host, ["New project"]);
   const dialog = newChatDialog(host);
-  expect(dialog.textContent).toContain("Full access. Runs as you: your logins, tools and network. Does not ask first.");
+  expect(dialog.textContent).toContain("Full access. Runs as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts.");
   expect(dialog.querySelector("select")).toBeNull();
 });
 
@@ -7148,7 +7196,7 @@ async function openModelMenu() {
   const menu = () => document.querySelector<HTMLElement>('[role="menu"][aria-label="Model and mode"]');
   expect(menu()).not.toBeNull();
   const item = (name: string, within: ParentNode = menu()!) => [...within.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
-    .find((element) => element.textContent?.trim() === name)!;
+    .find((element) => (element.getAttribute("aria-label") ?? element.textContent)?.trim() === name)!;
   const row = () => menu()!.querySelector<HTMLElement>('[role="group"][aria-label^="Effort for "]');
   // Escape from the focused item, as a person would; it must close the menu and return focus to the trigger.
   const close = async () => {
@@ -7243,7 +7291,7 @@ function configureRoom() {
   const trigger = document.querySelector<HTMLButtonElement>(".model-mode-trigger")!;
   const menu = () => document.querySelector<HTMLElement>('[role="menu"][aria-label="Model and mode"]');
   const item = (name: string, within: ParentNode = menu()!) => [...within.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
-    .find((element) => element.textContent?.trim() === name)!;
+    .find((element) => (element.getAttribute("aria-label") ?? element.textContent)?.trim() === name)!;
   const row = () => menu()!.querySelector<HTMLElement>('[role="group"][aria-label^="Effort for "]');
   const checked = () => [...menu()!.querySelectorAll('[role="menuitemradio"][aria-checked="true"]')]
     .map((element) => (element.querySelector(".mode-two > span") ?? element).textContent?.trim());
@@ -8427,10 +8475,11 @@ test("a Codex chat's mode menu offers its saved mode choices", async () => {
   await settle();
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim());
-  expect(modes).toEqual(["AskReads this worktree; asks you before anything else.",
-    "Accept editsEdits this worktree; asks you before anything else.", "PlanReads this worktree.",
-    "AutoEdits this worktree; Codex's own review answers its asks.",
-    "Full accessRuns as you: your logins, tools and network. Does not ask first."]);
+  expect(modes).toEqual(["AskCan read. Asks before it changes a file or goes online.",
+    "Accept editsChanges files in this folder by itself. Asks before it works elsewhere or goes online.",
+    "PlanFor planning. Can read, and asks before it changes a file or goes online.",
+    "AutoChanges files in this folder by itself. Codex's own review decides about anything beyond that.",
+    "Full accessRuns as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts."]);
   setSystemTime();
 });
 
@@ -8483,7 +8532,7 @@ test("the Full access menu names Claude's managed Auto review", async () => {
   pressKey(trigger, "Enter");
   await settle();
   expect(document.querySelector('[role="menu"]')?.textContent).toContain(
-    "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your organization turned off running without checks.");
+    "Runs as you: your logins, tools and network. Claude reviews risky steps itself, because your organization turned off running without checks. A mistake can delete files or reach your accounts.");
   setSystemTime();
 });
 
@@ -8498,7 +8547,7 @@ test("a Claude chat's mode menu shows Full access and offers sandboxed modes", a
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
     .map((item) => item.textContent?.trim() ?? "");
   expect(modes.length).toBeGreaterThan(0);
-  expect(modes).toContain("Full accessRuns as you: your logins, tools and network. Does not ask first.");
+  expect(modes).toContain("Full accessRuns as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts.");
   expect(modes.some((mode) => mode.startsWith("Ask permissions"))).toBe(true);
   setSystemTime();
 });

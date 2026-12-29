@@ -146,7 +146,7 @@ test("New project and New chat fit desktop and phone in both themes", async () =
         const location = width === 1280 && theme === "Light" ? repo : parent;
         await changeParent(project, location);
         await project.getByText(join(location, "Garden Notes"), { exact: true }).waitFor();
-        await project.getByText("Full access. Runs as you: your logins, tools and network. Does not ask first.", { exact: true }).waitFor();
+        await project.getByText("Full access. Runs as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts.", { exact: true }).waitFor();
         if (location === repo) {
           await project.getByText("This place is inside another project. That project will not include the new files.", { exact: true }).waitFor();
         }
