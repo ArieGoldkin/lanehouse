@@ -26,7 +26,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 56: chats interrupted by a server restart wait for the user before resuming.
 // 57: model lists and chat settings support Codex Ultra and Persistent, and model lists show unfamiliar effort names.
 // 58: signed-in project folder creation and folder readiness.
-export const PROTOCOL_VERSION = 58;
+// 59: Claude chat Ultracode setting and availability.
+export const PROTOCOL_VERSION = 59;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -113,6 +114,7 @@ export const CommandSchema = v.variant("op", [
     v.strictObject({ ...ChatGenerationFields, model: LabelSchema }),
     v.strictObject({ ...ChatGenerationFields, mode: ChatPermissionModeSchema }),
     v.strictObject({ ...ChatGenerationFields, effort: SentEffortSchema }),
+    v.strictObject({ ...ChatGenerationFields, ultracode: v.boolean() }),
   ]) }),
   v.strictObject({ ...commandBase, op: v.literal("chat.set_read"), args: v.strictObject({
     sessionId: IdSchema, turnId: IdSchema, seen: v.boolean(), revision: CursorNumberSchema,

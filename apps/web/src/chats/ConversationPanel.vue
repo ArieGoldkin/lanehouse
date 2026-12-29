@@ -879,11 +879,12 @@ async function copy(entry: ChatEntry) {
 }
 
 const SETTINGS_VIEW_WAIT_MS = 5_000;
+type ChatSettingPatch = { model: string } | { mode: ChatPermissionMode } | { effort: EffortLevel | "default" } | { ultracode: boolean };
 
 // Resolves true once the chat view holds the patch (the server stores each choice as sent), false after the bound.
-function viewShows(patch: { model: string } | { mode: ChatPermissionMode } | { effort: EffortLevel | "default" }) {
-  const [key, value] = Object.entries(patch)[0] as ["model" | "mode" | "effort", string];
-  const shown = () => (view.value?.settings?.[key] ?? "default") === value;
+function viewShows(patch: ChatSettingPatch) {
+  const [key, value] = Object.entries(patch)[0] as ["model" | "mode" | "effort" | "ultracode", string | boolean];
+  const shown = () => (view.value?.settings?.[key] ?? (key === "ultracode" ? false : "default")) === value;
   if (shown()) return Promise.resolve(true);
   return new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => { stop(); resolve(false); }, SETTINGS_VIEW_WAIT_MS);
@@ -896,7 +897,7 @@ function viewShows(patch: { model: string } | { mode: ChatPermissionMode } | { e
   });
 }
 
-async function configureChat(patch:{ model: string } | { mode: ChatPermissionMode } | { effort: EffortLevel | "default" }) {
+async function configureChat(patch: ChatSettingPatch) {
   const current = view.value;
   if (!current || current.state !== "ready" || props.readOnly || !props.live || settingsPending.value) return;
   settingsPending.value = true;
@@ -1562,8 +1563,10 @@ const commandStatus = computed(() => {
         <div class="composer-controls">
           <ContextRing v-if="view?.context || details.length" :context="view?.context" :details="details" />
           <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
-            :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
-            @effort="configureChat({ effort: $event })" />
+            :disabled="!live || view?.state !== 'ready'" :pending="settingsPending"
+            :ultracode-available="view?.ultracodeAvailable" :ultracode-refused="view?.ultracodeRefused"
+            @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
+            @effort="configureChat({ effort: $event })" @ultracode="configureChat({ ultracode: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"
             @pointerenter="prepareDictation(runtime)" @focus="prepareDictation(runtime)"
             :disabled="!canDictate || ['unsupported', 'checking', 'installing', 'stopping'].includes(voice.status.value)" @click="focusComposer(); voice.activate(voice.status.value === 'pack')">

@@ -1121,6 +1121,8 @@ test("the model menu comes from Codex's list; configure checks model and effort 
   expect(set({ model: "gpt-unknown" })).toBe("rejected");
   expect(set({ model: "gpt-a" })).toBe("applied");
   expect(set({ effort: "high" })).toBe("rejected");
+  expect(set({ ultracode: true })).toBe("rejected");
+  expect(view().ultracodeAvailable).toBeUndefined();
   expect(set({ effort: "max" })).toBe("applied");
   expect(set({ mode: "auto" })).toBe("applied");
   expect(store.get("session", target.sessionId)?.chatSettings).toEqual({ model: "gpt-a", effort: "max", mode: "auto" });

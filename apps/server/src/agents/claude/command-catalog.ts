@@ -6,6 +6,7 @@ import {
 } from "../../../../../packages/contracts/src/index.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ChatClock, ClaudePort, QueryHandle } from "./port.ts";
+import { readUltracode } from "./settings.ts";
 import { record } from "./timeline.ts";
 
 export const CLAUDE_SETTING_SOURCES = ["user", "project", "local"] as const;
@@ -211,7 +212,7 @@ function jsonBytes(value: unknown) { return Buffer.byteLength(JSON.stringify(val
 
 // settingsModel: the model a fresh CLI in this folder runs with no --model, as it reports it (getContextUsage, no model
 // call): the model Claude Code's settings name, learned without Lanehouse reading a settings file.
-type WorkspaceCatalog = ChatCommandCatalog & { models?: ClaudeModelCatalog; settingsModel?: string };
+type WorkspaceCatalog = ChatCommandCatalog & { models?: ClaudeModelCatalog; settingsModel?: string; ultracodeAvailable?: boolean };
 type CacheEntry = {
   catalog: WorkspaceCatalog;
   updated: number;
@@ -270,6 +271,10 @@ export class WorkspaceCommandCatalog {
   // and local settings differ per folder. None reported: undefined.
   settingsModel(cwd: string) {
     return this.cache.get(cwd)?.catalog.settingsModel;
+  }
+
+  ultracodeAvailable(cwd: string) {
+    return this.cache.get(cwd)?.catalog.ultracodeAvailable;
   }
 
   // The last workspace's list, for a name: which models a workspace may use is models().
@@ -333,8 +338,9 @@ export class WorkspaceCommandCatalog {
     const previous = this.cache.get(cwd);
     // A refresh that cannot learn the settings model keeps the one this folder last reported.
     const previousSettings = previous?.catalog.settingsModel;
+    const previousUltracode = previous?.catalog.ultracodeAvailable;
     if (previous?.catalog.state === "failed" && !previous.catalog.rows.length) {
-      previous.catalog = { ...LOADING_COMMANDS, ...(previousSettings && { settingsModel: previousSettings }) };
+      previous.catalog = { ...LOADING_COMMANDS, settingsModel: previousSettings, ultracodeAvailable: previousUltracode };
     }
     const abort = new AbortController();
     const stopped = Promise.withResolvers<void>();
@@ -352,7 +358,7 @@ export class WorkspaceCommandCatalog {
         // Only a refresh that brings models is newer capability data; an empty list or a deadline changes nothing.
         if (catalog?.models?.latest.length) this.refreshed.set(cwd, this.refreshes(cwd) + 1);
         const settingsModel = catalog?.settingsModel ?? previousSettings;
-        const kept = settingsModel ? { settingsModel } : {};
+        const kept = { settingsModel, ultracodeAvailable: catalog?.ultracodeAvailable ?? previousUltracode };
         if (catalog?.state === "ready") this.save(cwd, { ...catalog, models: catalog.models ?? previous?.catalog.models, ...kept }, 0);
         else {
           const cached = this.cache.get(cwd);
@@ -405,9 +411,10 @@ export class WorkspaceCommandCatalog {
     canStart: () => boolean, verify: () => Promise<boolean>, showModels: (models: ClaudeModelCatalog | null) => void) {
     const deadline = Promise.withResolvers<void>();
     const cancelDeadline = this.clock.after(CATALOG_DISCOVERY_MS, deadline.resolve);
-    const ended = Promise.race([stopped, deadline.promise]);
+    const ended = Promise.race([stopped.then(() => false), deadline.promise.then(() => true)]);
     let handle: QueryHandle | undefined;
     let fallback: WorkspaceCatalog | undefined;
+    let deadlineCatalog: WorkspaceCatalog | undefined;
     let models: ClaudeModelCatalog | undefined;
     let invalidWorkspace = false;
     const verifyCurrent = async () => {
@@ -426,7 +433,7 @@ export class WorkspaceCommandCatalog {
       if (!await Promise.race([verifyCurrent(), ended])) return;
       if (!canStart()) return "deferred" as const;
       const prompt = { async *[Symbol.asyncIterator]() { await ended; } };
-      handle = this.port.query({
+      const query = handle = this.port.query({
         prompt, owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() },
         exited: deadline.resolve,
         options: {
@@ -436,6 +443,13 @@ export class WorkspaceCommandCatalog {
           settings: { disableAllHooks: true, autoMemoryEnabled: false },
         },
       });
+      let ultracodeAvailable: boolean | undefined;
+      let ultracodeLookup: Promise<void> | undefined;
+      // The settings budget starts after Claude answers, while the probe deadline still includes startup.
+      const discoverUltracode = () => {
+        ultracodeLookup ??= readUltracode(query, this.clock)
+          .then(({ available }) => { ultracodeAvailable = available; });
+      };
       const init = Promise.withResolvers<WorkspaceCatalog | undefined>();
       void (async () => {
         let sawInit = false;
@@ -446,6 +460,7 @@ export class WorkspaceCommandCatalog {
             sawInit = true;
             if (!await verifyCurrent()) return;
             fallback = providerCatalog(frame.slash_commands);
+            discoverUltracode();
             init.resolve(fallback);
             // Returning the SDK iterator here could close the query before model metadata arrives.
           }
@@ -453,7 +468,15 @@ export class WorkspaceCommandCatalog {
           init.resolve(fallback);
         }
       })().catch(() => {});
-      const metadata = queryCatalogMetadata(handle);
+      const metadata = queryCatalogMetadata(query);
+      let reportedCommands: ChatCommandCatalog | undefined;
+      const commandLookup = metadata.commands.then(async (commands) => {
+        const catalog = providerCatalog(commands);
+        if (catalog && await verifyCurrent()) {
+          reportedCommands = catalog;
+          discoverUltracode();
+        }
+      });
       const modelLookup = metadata.models.then(async (candidate) => {
         if (candidate && !await verifyCurrent()) return;
         if (abort.signal.aborted || invalidWorkspace) return;
@@ -466,17 +489,23 @@ export class WorkspaceCommandCatalog {
         .then(({ model }) => { settingsModel = typeof model === "string" && model.trim() && model.length <= 200 ? model : undefined; })
         .catch(() => {});
       const withModels = (catalog?: ChatCommandCatalog): WorkspaceCatalog | undefined =>
-        catalog || models ? { ...(catalog ?? FAILED_COMMANDS), models, ...(settingsModel && { settingsModel }) } : undefined;
-      const structured = Promise.all([metadata.commands, modelLookup, settingsLookup]).then(([commands]) => {
-        const catalog = providerCatalog(commands);
-        return withModels(catalog);
+        catalog || models ? { ...(catalog ?? FAILED_COMMANDS), models, settingsModel, ultracodeAvailable } : undefined;
+      const structured = Promise.all([commandLookup, modelLookup, settingsLookup]).then(async () => {
+        await ultracodeLookup;
+        return withModels(reportedCommands);
       }).catch(() => undefined);
       const discovery = structured.then(async (catalog) => {
         if (catalog) return await verifyCurrent() ? catalog : undefined;
-        return init.promise;
+        const initialized = await init.promise;
+        await ultracodeLookup;
+        return withModels(initialized);
       });
-      const result = await Promise.race([discovery, ended.then(() => withModels(fallback))]);
-      return invalidWorkspace ? undefined : result;
+      const result = await Promise.race([discovery, ended.then((keepResults) => {
+        if (keepResults) deadlineCatalog = withModels(reportedCommands ?? fallback);
+        return undefined;
+      })]);
+      if (invalidWorkspace) return;
+      if (result || !deadlineCatalog) return result;
     } catch {
       return fallback;
     } finally {
@@ -485,6 +514,8 @@ export class WorkspaceCommandCatalog {
       abort.abort();
       await handle?.close();
     }
+    // Close the query at the deadline, then check that its workspace still owns the partial result.
+    return await verify().catch(() => false) ? deadlineCatalog : undefined;
   }
 
   private save(cwd: string, catalog: WorkspaceCatalog, retryDelay: number) {

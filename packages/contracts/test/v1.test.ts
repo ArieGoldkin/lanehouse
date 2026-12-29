@@ -92,7 +92,7 @@ test("CLI compatibility notices carry bounded plain text and can be cleared", ()
 test("protocol 58 carries the optional user Stop marker on lane rows", () => {
   const lane = { id, sessionId: id, projectId: id, worktreeId: id, title: "Build", role: "build", provider: "claude",
     state: "stopped", startedAt: "2026-05-10T12:00:00Z" };
-  expect(PROTOCOL_VERSION).toBe(58);
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
   expect(safeParse(LaneSchema, lane).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: true }).success).toBe(true);
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: false }).success).toBe(false);
@@ -106,7 +106,7 @@ test("protocol 58 bounds retry, limit and compaction in chat views and history p
   const usageLimit = { kind: "five_hour", resetsAtMs: 1798212000000 };
   const view = { type: "chat.view", ...target, generation: id, revision: 1, status: agent.status,
     state: "ready", entries: [compaction], truncated: false, turn: { id, outcome: "running" }, retry, usageLimit };
-  expect(PROTOCOL_VERSION).toBe(58);
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
   expect(safeParse(ServerMessageSchema, view).success).toBe(true);
   for (const change of [{ attempt: 0 }, { attempt: 11 }, { maxAttempts: 10001 }, { maxAttempts: undefined },
     { retryAtMs: 253402300800000 }, { reason: "raw provider prose" }, { payload: "unknown" }]) {

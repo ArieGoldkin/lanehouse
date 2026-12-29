@@ -193,6 +193,7 @@ export type Room<R, Res> = {
   configuredModel?: string;
   shownModels?: ChatModel[];
   shownSelectedModel?: ChatModel;
+  shownUltracodeAvailable?: boolean;
   // The last list a live CLI reported, with the count of workspace refreshes completed when it came. It is newer than
   // the workspace list, so it outlives its CLI and wins, for the view and effortGate alike, until another live report
   // or any completed workspace refresh supersedes it. Nothing brings it back.
@@ -374,12 +375,14 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const newWatch = !(room.watchIds ??= new Set()).has(target.watchId);
     room.watchIds.add(target.watchId);
     if (!room.loading || (room.loadFailed && newWatch)) this.startLoad(room, space.cwd);
-    const { models, selectedModel, settings, stillRuns, accessReview } = this.viewSettings(room, space.cwd, target.sessionId,
+    const { models, selectedModel, settings, stillRuns, accessReview, ultracodeAvailable, ultracodeRefused } = this.viewSettings(room, space.cwd, target.sessionId,
       target.watchId === target.agentId ? undefined : newWatch);
     if ((models !== room.shownModels && JSON.stringify(models) !== JSON.stringify(room.shownModels)) ||
-        JSON.stringify(selectedModel) !== JSON.stringify(room.shownSelectedModel)) {
+        JSON.stringify(selectedModel) !== JSON.stringify(room.shownSelectedModel) ||
+        ultracodeAvailable !== room.shownUltracodeAvailable) {
       room.shownModels = models;
       room.shownSelectedModel = selectedModel;
+      room.shownUltracodeAvailable = ultracodeAvailable;
       room.revision++;
     }
     const pending = publicRequests(room);
@@ -420,6 +423,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       settings,
       availableModels: models,
       selectedModel,
+      ultracodeAvailable,
+      ultracodeRefused,
       stillRuns,
       accessReview,
       context: room.context,
@@ -1518,7 +1523,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   // The model and mode the chat shows, with the model list.
   protected abstract viewSettings(room: Room<R, Res>, cwd: string, sessionId: string, newWatch?: boolean):
     { models: ChatView["availableModels"]; selectedModel: ChatView["selectedModel"]; settings: ChatView["settings"];
-      stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"] };
+      stillRuns?: ChatView["stillRuns"]; accessReview?: ChatView["accessReview"]; ultracodeAvailable?: boolean; ultracodeRefused?: true };
   // End the agent's process for this room.
   protected abstract release(room: Room<R, Res>, runtime: R, preserveGeneration?: boolean, unconfirmed?: string): Promise<void>;
   protected abstract nativeModeNotice(mode: ChatSettings["mode"]): string | undefined;

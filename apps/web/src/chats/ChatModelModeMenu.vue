@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
-import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
+import { DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, shownEffort, shownModel, unavailableEffortNote, unlistedModelName } from "./effort.ts";
@@ -12,13 +12,14 @@ import DropdownMenu from "./ui/DropdownMenu.vue";
 // pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
 // that was not sent, and the effort row is the confirmed model's.
 const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
-  pending?: boolean; codex?: boolean;
+  pending?: boolean; codex?: boolean; ultracodeAvailable?: boolean; ultracodeRefused?: true;
   accessReview?: ChatView["accessReview"];
   // On Default, the model or effort Codex still runs because its own default is not known.
   stillRuns?: ChatView["stillRuns"] }>();
-const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"] }>();
+const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"]; ultracode: [boolean] }>();
 const open = ref(false);
 const effortHintId = useId();
+const ultracodeHintId = useId();
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
   ["default", "Ask", "Reads this worktree; asks you before anything else."],
@@ -86,6 +87,14 @@ function selectEffort(event: Event, level: EffortLevel | "default") {
   emit("effort", level);
 }
 
+function turnOffUltracode(event: Event) {
+  event.preventDefault();
+  const menu = document.activeElement?.closest('[role="menu"]');
+  // The action can disappear or be replaced. Move focus before saving changes the row.
+  menu?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus({ preventScroll: true });
+  emit("ultracode", false);
+}
+
 // Up and Down step through every menu item, as elsewhere; Left and Right also move along the effort row.
 function moveInRow(event: KeyboardEvent, step: 1 | -1) {
   const item = event.currentTarget as HTMLElement;
@@ -142,6 +151,20 @@ function leaveWithTab() {
           {{ models === undefined ? "Loading models…" : "Models unavailable" }}
         </p>
       </DropdownMenuRadioGroup>
+      <template v-if="!codex && (ultracodeAvailable || settings?.ultracode)">
+        <DropdownMenuItem v-if="settings?.ultracode && (ultracodeRefused || ultracodeAvailable === false)"
+          class="item ultracode-item" :disabled="pending" aria-label="Turn off Ultracode" :aria-describedby="ultracodeHintId"
+          @select="turnOffUltracode">
+          <span>Ultracode</span><span>Turn off</span>
+        </DropdownMenuItem>
+        <DropdownMenuCheckboxItem v-else class="item ultracode-item" :model-value="settings?.ultracode === true" :disabled="pending"
+          aria-label="Ultracode" :aria-describedby="ultracodeHintId"
+          @select.prevent="emit('ultracode', settings?.ultracode !== true)">
+          <span>Ultracode</span>
+          <span class="ultracode-switch" aria-hidden="true"></span>
+        </DropdownMenuCheckboxItem>
+        <p :id="ultracodeHintId" class="effort-note ultracode-note">Claude can run many helpers by itself for a big task. That can use much more of your limit.</p>
+      </template>
       <DropdownMenuSeparator class="separator" />
       <DropdownMenuRadioGroup :model-value="mode" aria-label="Mode">
         <DropdownMenuLabel class="group-name">Mode</DropdownMenuLabel>
@@ -189,4 +212,17 @@ function leaveWithTab() {
 .effort-level:hover { color: var(--text); }
 .effort-level[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow); }
 .effort-level:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ultracode-item { justify-content: space-between; }
+.ultracode-note { margin-inline-start: 8px; }
+.ultracode-switch {
+  display: inline-flex; flex: none; align-items: center; width: 30px; height: 18px; padding: 2px;
+  border: 1px solid var(--muted); border-radius: 999px;
+}
+.ultracode-switch::before {
+  content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--muted);
+}
+.ultracode-item[aria-checked="true"] .ultracode-switch {
+  justify-content: end; border-color: var(--accent);
+}
+.ultracode-item[aria-checked="true"] .ultracode-switch::before { background: var(--accent); }
 </style>
