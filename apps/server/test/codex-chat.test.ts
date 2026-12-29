@@ -146,6 +146,25 @@ test("a non-auth failure after sign-in keeps the queue paused until Resume", asy
   expect(nativeStarts()).toBe(3);
 });
 
+test.each([
+  ["server exit", "quota fixture workspace lost", true],
+  ["turn start rejection", "reject turn start", false],
+] as const)("%s after sign-in keeps the queue paused on a fresh watch until Resume", async (_failure, text, lost) => {
+  const { target, chats, view, generation } = await authPausedQueue();
+  await logIn({ type: "chatgpt" });
+  say(chats, target, generation, text);
+  const failed = await until(view, (v) => v.turn?.outcome === "failed" && (!lost || v.generation !== generation));
+  const itemId = failed.queue!.items[0]!.id;
+  const reads = accountReads();
+  const reloaded = await until(() => view("reload"), (v) =>
+    v.state === "ready" && v.auth?.state === "signed_in" && accountReads() > reads);
+  expect(reloaded.queue).toMatchObject({ paused: true, items: [{ id: itemId, preview: "held" }] });
+  expect(nativeStarts()).toBe(2);
+  expect(chats.resumeQueue({ ...target, itemId, effort: "default" }).status).toBe("applied");
+  await until(view, (v) => v.entries.some(({ text }) => text.startsWith("Reply to held")));
+  expect(nativeStarts()).toBe(3);
+});
+
 test("an account notice burst during a check schedules just one more read", async () => {
   await setAccount({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true }, notify: true });
   const { target, driver } = await chat();
