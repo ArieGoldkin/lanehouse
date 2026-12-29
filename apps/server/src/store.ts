@@ -67,9 +67,9 @@ export class StateStore {
   private readonly pendingDenialCounts = new Map<string, number>();
   private denialBucket = -1;
 
-  constructor(readonly directory: string, limits: Partial<Limits> = {}) {
+  constructor(readonly directory: string, limits: Partial<Limits> = {}, opened?: () => void) {
     this.limits = { feedCount: 10_000, feedBytes: 8 * 1024 * 1024, feedAgeMs: 2 * DAY_MS, ...limits };
-    this.db = openDatabase(join(directory, "lanehouse.sqlite"));
+    this.db = openDatabase(join(directory, "lanehouse.sqlite"), opened);
     this.conversations = new ConversationState(this.db);
     this.lanes = new LaneState(this.db);
   }
@@ -599,12 +599,13 @@ export class StateStore {
   }
 }
 
-function openDatabase(path: string): Database {
+function openDatabase(path: string, opened?: () => void): Database {
   const paths = [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
   for (const file of paths) privateStateFile(file);
   return privateUmask(() => {
     const db = new Database(path, { create: true, strict: true });
     try {
+      opened?.();
       db.exec("PRAGMA busy_timeout=250; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA auto_vacuum=INCREMENTAL");
       migrate(db);
       db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");

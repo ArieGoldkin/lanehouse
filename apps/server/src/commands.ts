@@ -460,6 +460,13 @@ export class CommandService {
     return this.anyChatBusy(sessionId);
   }
 
+  get updateBusy() {
+    const chats = this.store.conversations;
+    return !!(chats.pending().length || chats.pendingFresh().length || chats.queuedChats().length ||
+      chats.legacyHandoffs().length || this.chatActivity().tasks?.length || this.worktreeWork.size ||
+      this.pushes.size || this.merges.busy);
+  }
+
   // Claude chats only; a Codex chat gets no notice (false).
   chatNotice(target: { sessionId: string; agentId: string }, text: string) {
     return this.chats(target.agentId) === this.conversations && !!this.conversations?.laneNotice(target, text);

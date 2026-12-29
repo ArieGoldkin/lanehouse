@@ -62,8 +62,22 @@ Chats use the agent's own modes and settings. Permission requests reach the sign
 
 ## State of the project
 
-Early: version 0.1.0, used by one person, its author. Expect rough edges and changes that break things. There is no
-release yet; you run it from a checkout.
+Lanehouse is early and runs from a git checkout. Find your running version in **Settings** and changes in the
+[changelog](CHANGELOG.md). When a release is ready, open Lanehouse, finish any working or queued chats, and run
+`lanehouse update`. See [Updating Lanehouse](docs/usage.md#updating-lanehouse) for how backups and restart work.
+
+If your checkout predates the `update` command, do the first update by hand. Stop the server with Ctrl+C in its terminal.
+If you started it from the app icon, send `kill <pid>` to the Lanehouse server PID shown in your state folder’s
+`launch.json`. With the server stopped, keep a private backup of `lanehouse.sqlite` and its `-wal` file if present.
+From a clean Lanehouse checkout on `main`, run:
+
+```sh
+git fetch origin main
+git merge --ff-only FETCH_HEAD
+bun --no-env-file install --frozen-lockfile
+bun --no-env-file ./apps/web/build.ts
+lanehouse
+```
 
 ## More
 

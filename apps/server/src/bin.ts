@@ -1,10 +1,11 @@
 #!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
-import { realpathSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { requireSupportedBun } from "../../../packages/bun-version.ts";
+import { version } from "../../../package.json";
 import { openBrowser } from "./browser.ts";
 import { runAgentCli } from "./lanes/cli.ts";
 import type { CommandOptions } from "./commands.ts";
@@ -41,6 +42,10 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
   });
   const stateDir = resolve(values["state-dir"]);
   const command = positionals.length === 1 ? positionals[0] : undefined;
+  if (command === "update") {
+    const { updateCheckout } = await import("./update.ts");
+    return updateCheckout(realpathSync(workspaceRoot), stateDir, version);
+  }
   if (command === "open" || command === "pair") {
     const print = command === "pair" || values.print;
     const pairing = await discoverPairing(stateDir, { print, command });
@@ -80,6 +85,10 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     preview: stateDir !== defaultStateDir,
     requireHolder: true, commands: { shell: environment.SHELL }, prepareWeb, codexChats: true,
     dictation: import.meta.main ? true : undefined,
+    update: { checkout: realpathSync(workspaceRoot), stopped: (code) => process.exit(code ?? 0), opening() {
+      const marker = process.env.LANEHOUSE_UPDATE_DB_MARKER;
+      if (marker) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+    } },
   }).catch(async (error: unknown) => {
     if (!(error instanceof ServerAlreadyRunning) || noOpen) throw error;
     const pairing = await waitForPairing(stateDir, projectRoot);

@@ -94,6 +94,8 @@ export class RequestMerges {
   private readonly slots = new Map<string, Slot>();
   private readonly merging = new Set<string>();
 
+  get busy() { return this.merging.size > 0; }
+
   expire(hasSession: (session: string) => boolean) {
     for (const [id, slot] of this.slots) if (slot.expires <= performance.now() || !hasSession(slot.session)) this.slots.delete(id);
   }

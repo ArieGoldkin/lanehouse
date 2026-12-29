@@ -2,7 +2,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Page } from "playwright-core";
+import type { Page, WebSocketRoute } from "playwright-core";
+import { version } from "../../../package.json";
 import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
@@ -28,7 +29,7 @@ afterAll(async () => {
   if (webRoot) await rm(webRoot, { recursive: true, force: true });
 });
 
-async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => Promise<void>) {
+async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => Promise<void>, releases?: typeof fetch) {
   if (!webRoot) throw new Error("Browser test build is unavailable");
   const fake = new FakeClaude();
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-experience-")));
@@ -40,6 +41,7 @@ async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => P
     await mkdir(folder);
     ports = await reserveTestPorts();
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      ...(releases && { update: { checkout: folder, fetch: releases } }),
       commands: { claude: fake, chatClock: new FakeClock() } });
     browser = await launchHeadlessBrowser();
     if (!browser) throw new Error("An installed headless browser is required");
@@ -62,12 +64,100 @@ const composerBox = (page: Page) => page.locator(".conversation-composer").first
 });
 
 const announcement = (page: Page) => page.locator(".question-announcement").first().evaluate((node) => node.textContent?.trim() ?? "");
+const releases = Object.assign(async () => Response.json({ tag_name: "v0.2.0", draft: false, prerelease: false }), { preconnect() {} });
+const settingsSwitch = (page: Page) => page.getByRole("switch", { name: "Check for Lanehouse updates" });
+const releaseNotice = (page: Page) => page.locator(".launch-notice").filter({ hasText: "Lanehouse 0.2.0 is ready." });
+
+test("the release notice links to the changelog and remembers the dismissal and Settings switch", async () => {
+  await withPage(async (page) => {
+    const notice = releaseNotice(page);
+    expect(await notice.getByRole("link", { name: "What’s new" }).getAttribute("href")).toBe("https://github.com/ArieGoldkin/lanehouse/releases/tag/v0.2.0");
+    await notice.getByText("lanehouse update", { exact: true }).waitFor();
+    await notice.getByRole("button", { name: "Dismiss" }).click();
+    await page.reload();
+    await waitForLive(page);
+    await openSettings(page);
+    const toggle = settingsSwitch(page);
+    await toggle.locator("i").waitFor({ state: "visible" });
+    const saved = page.waitForResponse((response) => response.request().method() === "PUT" && response.url().includes("/api/release"));
+    await toggle.click();
+    expect((await saved).ok()).toBe(true);
+    await notice.waitFor({ state: "hidden" });
+    await page.reload();
+    await waitForLive(page);
+    await openSettings(page);
+    expect(await settingsSwitch(page).getAttribute("aria-checked")).toBe("false");
+  }, releases);
+}, 25_000);
+
+test("the update switch keeps its value after a failed save and is disabled on disconnect", async () => {
+  await withPage(async (page) => {
+    let connection: WebSocketRoute | undefined;
+    let disconnected = false;
+    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      if (disconnected) socket.close();
+      else { connection = socket; socket.connectToServer(); }
+    });
+    await page.reload();
+    await waitForLive(page);
+    const settings = await openSettings(page);
+    const toggle = settingsSwitch(page);
+    await toggle.locator("i").waitFor({ state: "visible" });
+    await page.route("**/api/release?enabled=*", (route) => route.fulfill({ status: 503 }));
+    expect(await toggle.getAttribute("aria-checked")).toBe("true");
+    await toggle.click();
+    await settings.getByRole("alert").getByText("Could not save the update setting.").waitFor();
+    expect(await toggle.getAttribute("aria-checked")).toBe("true");
+    expect(await toggle.isEnabled()).toBe(true);
+    await settings.getByRole("button", { name: "Close Settings" }).click();
+    await settings.waitFor({ state: "hidden" });
+    const reopened = await openSettings(page);
+    expect(await reopened.getByText("Could not save the update setting.").count()).toBe(0);
+    disconnected = true;
+    expect(connection).toBeDefined();
+    connection!.close({ code: 1012 });
+    await page.locator('.chats-view[data-live="false"]').waitFor();
+    expect(await toggle.isDisabled()).toBe(true);
+    expect(await toggle.getAttribute("aria-checked")).toBe("true");
+  }, releases);
+}, 25_000);
+
+test("the update notice and Settings switch are readable in both themes and at 390px", async () => {
+  await withPage(async (page) => {
+    const pictures = process.env.LANEHOUSE_UPDATE_SCREENSHOTS;
+    if (pictures) await mkdir(pictures, { recursive: true });
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 820 });
+      if (width === 390 && !await page.getByRole("button", { name: "Settings", exact: true }).isVisible()) {
+        await page.getByRole("link", { name: "Projects", exact: true }).first().click();
+      }
+      for (const theme of ["Light", "Dark"]) {
+        const settings = await openSettings(page);
+        await settings.getByRole("radio", { name: theme, exact: true }).check();
+        await settings.getByRole("heading", { name: "Updates" }).waitFor();
+        await settings.getByText(`Lanehouse ${version}`, { exact: true }).waitFor();
+        const track = settingsSwitch(page).locator("i");
+        await track.waitFor({ state: "visible" });
+        expect((await track.boundingBox())?.width).toBeGreaterThanOrEqual(30);
+        if (pictures) await page.screenshot({ path: join(pictures, `settings-${width}-${theme.toLowerCase()}.png`), animations: "disabled" });
+        await settings.getByRole("button", { name: "Close Settings" }).click();
+        await settings.waitFor({ state: "hidden" });
+        const notice = releaseNotice(page);
+        await notice.locator("svg.release-icon").waitFor({ state: "visible" });
+        expect(await notice.locator(".lucide-triangle-alert").count()).toBe(0);
+        expect(await notice.getByRole("link", { name: "What’s new" }).evaluate((link) => getComputedStyle(link).textDecorationLine)).toContain("underline");
+        if (pictures) await page.screenshot({ path: join(pictures, `notice-${width}-${theme.toLowerCase()}.png`), animations: "disabled" });
+      }
+    }
+  }, releases);
+}, 45_000);
 
 test("the empty view opens New chat, and Settings shows the current appearance", async () => {
   await withPage(async (page, _fake, folder) => {
     const settings = await openSettings(page);
     await settings.getByRole("radio", { name: "System", checked: true }).waitFor();
     await settings.getByRole("radio", { name: "Graphite", checked: true }).waitFor();
+    await settings.getByText(`Lanehouse ${version}`, { exact: true }).waitFor();
     await settings.getByRole("button", { name: "Close Settings" }).click();
 
     const empty = page.locator(".home-empty");

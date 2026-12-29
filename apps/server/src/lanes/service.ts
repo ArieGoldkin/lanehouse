@@ -120,6 +120,8 @@ export class LaneService implements AgentVerbs {
     this.wake();
   }
 
+  get updateBusy() { return !!(this.starting.size || this.commits.size || this.owed.size || this.reconciling.size); }
+
   // After a restart, every open lane's last ended turn gets its report.
   async recover() {
     // Reports are read first, all of them; then each one its chat has not heard is passed on below.
@@ -228,7 +230,10 @@ export class LaneService implements AgentVerbs {
 
   async start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply> {
     if (this.laneChangeWaiting(agentId)) return fail("BUSY", RESTART_WAIT);
-    return (await this.startLane(agentId, args, undefined, () => isCurrent?.() !== false && !this.laneChangeWaiting(agentId))).reply;
+    const startId = crypto.randomUUID();
+    this.starting.add(startId);
+    try { return (await this.startLane(agentId, args, undefined, () => isCurrent?.() !== false && !this.laneChangeWaiting(agentId))).reply; }
+    finally { this.starting.delete(startId); }
   }
 
   // Start lane on a card. It is `lane start` by the lead the card belongs to, with the fields as the user left
@@ -242,7 +247,8 @@ export class LaneService implements AgentVerbs {
     // Two open browsers show the same draft: only one start of it runs at a time.
     if (draftId && this.starting.has(draftId)) return { status: "rejected", code: "SESSION_BUSY", detail: "this lane is already starting" };
     if (!task.trim()) return { status: "rejected", code: "INVALID_COMMAND", detail: "the task is empty" };
-    if (draftId) this.starting.add(draftId);
+    const startId = draftId ?? crypto.randomUUID();
+    this.starting.add(startId);
     try {
       const missing = agent === "codex" ? this.commands.chatProfiles().find(({ id }) => id === CODEX_CHAT_PROFILE.id)?.unavailable : undefined;
       if (missing) return { status: "rejected", code: "UNAVAILABLE", detail: missing };
@@ -255,7 +261,7 @@ export class LaneService implements AgentVerbs {
       if (draftId) this.dropDraft(leadId, draftId);
       return { status: "applied", result: { sessionId } };
     } finally {
-      if (draftId) this.starting.delete(draftId);
+      this.starting.delete(startId);
     }
   }
 

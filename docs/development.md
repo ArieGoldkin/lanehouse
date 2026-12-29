@@ -13,6 +13,19 @@ holder check it when they start.
 
 The workspaces include `apps/holder` and `packages/holder-client` alongside the server, web, desktop and shared contracts.
 
+## Publishing a release
+
+Land the version in root `package.json` and finalize its matching changelog heading (for example, `## 0.2.0`) through the
+usual review. From clean `main` at the public `main` commit, a maintainer with GitHub access can preview and publish:
+
+```sh
+bun --no-env-file run release -- 0.2.0 --dry-run
+bun --no-env-file run release -- 0.2.0 --publish
+```
+
+Publishing pushes the version tag and uses the matching changelog entry as the GitHub release notes. Run the publish
+command again if it was interrupted after the tag was pushed. It refuses to move an existing tag to another commit.
+
 ## The state database
 
 The first start of a newer build moves the state database (`<state-dir>/lanehouse.sqlite`) to its schema. Older builds

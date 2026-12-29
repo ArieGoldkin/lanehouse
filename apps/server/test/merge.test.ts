@@ -290,8 +290,10 @@ test("pending polling has a 60-second deadline and sends no second PUT", async (
     const running = run(open);
     const until = performance.now() + 12_000;
     while (!(await tools.calls()).some(({ argv }) => argv.includes("GET")) && performance.now() < until) await Bun.sleep(10);
+    expect(service.updateBusy).toBe(true);
     deadline.abort();
     expect(await running).toEqual({ state: "unknown" });
+    expect(service.updateBusy).toBe(false);
     expect(clock).toHaveBeenCalledWith(60_000);
     expect((await tools.calls()).filter(({ argv }) => argv.includes("GET"))).toHaveLength(1);
     expect(await writes()).toHaveLength(1);

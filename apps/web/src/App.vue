@@ -697,10 +697,35 @@ const pageTitle = computed(() => {
 });
 watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
 const settingsOrigin = ref<HTMLButtonElement>();
+const appVersion = ref<string>();
+const updates = ref<Awaited<ReturnType<typeof props.runtime.releaseState>>>();
+const savingUpdates = ref(false);
+const updatesError = ref("");
+const online = ref(navigator.onLine);
+let releaseRead = 0;
+async function refreshRelease(enabled?: boolean) {
+  if (state.value.connection !== "live" || savingUpdates.value) return;
+  if (enabled !== undefined) {
+    savingUpdates.value = true;
+    updatesError.value = "";
+  }
+  const read = ++releaseRead;
+  const result = await props.runtime.releaseState(enabled);
+  if (read === releaseRead && result) updates.value = result;
+  if (enabled !== undefined) {
+    savingUpdates.value = false;
+    if (!result) updatesError.value = "Could not save the update setting.";
+  }
+}
+watch(() => state.value.connection, (connection) => { if (connection === "live") void refreshRelease(); }, { immediate: true });
+const refreshOnline = () => { online.value = navigator.onLine; if (online.value) void refreshRelease(); };
+const releaseTimer = window.setInterval(() => void refreshRelease(), 30 * 60_000);
 const signOutError = ref("");
 function openSettings(event: MouseEvent) {
   signOutError.value = "";
+  updatesError.value = "";
   settingsOrigin.value = event.currentTarget as HTMLButtonElement;
+  void props.runtime.appVersion().then((version) => { appVersion.value = version; });
 }
 function signOut() {
   void runAction(async () => {
@@ -1396,12 +1421,15 @@ function onViewport() {
 
 const refreshRequests = () => props.runtime.refreshRequests();
 onMounted(() => {
+  for (const event of ["online", "offline"]) window.addEventListener(event, refreshOnline);
   window.addEventListener("focus", refreshRequests);
   phoneQuery.addEventListener("change", onViewport);
   foldQuery.addEventListener("change", onViewport);
   window.addEventListener("keydown", onKey);
 });
 onUnmounted(() => {
+  window.clearInterval(releaseTimer);
+  for (const event of ["online", "offline"]) window.removeEventListener(event, refreshOnline);
   window.removeEventListener("focus", refreshRequests);
   phoneQuery.removeEventListener("change", onViewport);
   foldQuery.removeEventListener("change", onViewport);
@@ -1442,7 +1470,7 @@ onUnmounted(() => {
       <button type="button" class="text-button shell-ghost" @click="pathNoticeDismissed = true">Dismiss</button>
     </div>
 
-    <CliCompatibilityNotice :notices="state.cliNotices" />
+    <CliCompatibilityNotice :notices="state.cliNotices" :release="online ? updates?.release : undefined" />
 
     <div v-if="holderOff || active?.lifecycle === 'unknown'" class="launch-notice service-notice" role="status">
       <TriangleAlert :size="16" aria-hidden="true" />
@@ -1482,6 +1510,8 @@ onUnmounted(() => {
         </template>
       </ChatsList>
       <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+        :app-version="appVersion"
+        :updates-enabled="updates?.enabled" :updates-disabled="!live || savingUpdates" :updates-error="updatesError" @updates="refreshRelease"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
         @dismiss="closeSettings()" @theme="setTheme" @palette="setPalette" @notifications="toggleNotifications"
         @reload="props.runtime.reloadPage()" @sign-out="signOut" />
