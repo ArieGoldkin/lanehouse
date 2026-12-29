@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
+import { get } from "node:http";
 import { dirname, join } from "node:path";
 import { version } from "../../package.json";
 import { PROTOCOL_VERSION, SUBPROTOCOL, type Cursor, type ServerMessage } from "../../packages/contracts/src/index.ts";
 import { discoverPairing } from "../server/src/discovery.ts";
-import { readLiveLaunchState, validateStateDirectory } from "../server/src/state.ts";
+import { readLiveLaunchState, validateStateDirectory, type LaunchEndpoint } from "../server/src/state.ts";
 
 function loopback(url: string) {
   const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/$/.exec(url);
@@ -22,6 +23,19 @@ function start(directory: string, ports: string[]) {
   child.unref();
 }
 
+function healthy(launch: LaunchEndpoint) {
+  return new Promise<boolean>((resolve) => {
+    const request = get(new URL("/api/health", launch.url), {
+      agent: false, signal: AbortSignal.timeout(1200),
+      headers: { authorization: `Bearer ${launch.token}` },
+    }, (response) => {
+      resolve(response.statusCode === 200);
+      response.destroy();
+    });
+    request.once("error", () => resolve(false));
+  });
+}
+
 async function locate(directory: string, ports: string[]) {
   const deadline = performance.now() + 20_000;
   let started = false;
@@ -30,12 +44,9 @@ async function locate(directory: string, ports: string[]) {
     if (launch) {
       if (launch.version !== version) return { error: "Another version of Lanehouse is already running." };
       if (!loopback(launch.url)) break;
-      const response = await fetch(new URL("/api/health", launch.url), {
-        headers: { authorization: `Bearer ${launch.token}` },
-        redirect: "error", signal: AbortSignal.timeout(1200),
-      }).catch(() => undefined);
+      const ready = await healthy(launch);
       const current = await readLiveLaunchState(directory);
-      if (response?.ok && current?.token === launch.token) return { origin: new URL(launch.url).origin };
+      if (ready && current?.token === launch.token) return { origin: new URL(launch.url).origin };
     } else if (!started) {
       started = true;
       start(directory, ports);

@@ -25,6 +25,7 @@ async function verifiedArchive() {
     await Bun.write(path, response);
   }
   if (Bun.CryptoHasher.hash("sha256", await archive.arrayBuffer(), "hex") !== sha256) {
+    await rm(path, { force: true });
     throw new Error("Electron's archive does not match the published SHA-256.");
   }
   return path;
@@ -52,6 +53,9 @@ async function assemble(staging: string, archive: string) {
     CFBundleDisplayName: name,
     NSMicrophoneUsageDescription: "Lanehouse uses your microphone when you dictate a message.",
   })) await run(["plutil", "-replace", key, "-string", value, plist]);
+  for (const key of ["NSCameraUsageDescription", "NSBluetoothAlwaysUsageDescription", "NSBluetoothPeripheralUsageDescription"]) {
+    await run(["plutil", "-remove", key, plist]);
+  }
   await run(["codesign", "--force", "--deep", "--sign", "-", bundle]);
   await run(["codesign", "--verify", "--deep", "--strict", bundle]);
   return bundle;

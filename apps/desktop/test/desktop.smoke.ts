@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication } from "../../web/node_modules/playwright-core/index.js";
 import { assertCleanAddress, createSession, openSettings, waitForLive, visible } from "../../web/test/browser-fixture.ts";
@@ -17,11 +18,13 @@ const bundle = process.env.LANEHOUSE_DESKTOP_BUNDLE;
 const electron = bundle ? join(resolve(bundle), "Contents/MacOS/Lanehouse Preview")
   : join(desktop, "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
 
-function launchDesktop(state: string, args: string[]) {
+type LaunchOptions = { cwd?: string; env?: Record<string, string> };
+
+function launchDesktop(state: string, args: string[], { cwd = root, env }: LaunchOptions = {}) {
   return _electron.launch({
-    executablePath: electron, args: [...(bundle ? [] : [desktop]), "--state-dir", state, ...args], cwd: root,
+    executablePath: electron, args: [...(bundle ? [] : [desktop]), "--state-dir", state, ...args], cwd,
     env: { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
-      LANEHOUSE_DESKTOP_BUN: process.execPath },
+      LANEHOUSE_DESKTOP_BUN: process.execPath, ...env },
   });
 }
 
@@ -55,8 +58,8 @@ async function prepare() {
       });
       return eventually(() => readLiveLaunchState(state), 25_000);
     },
-    async open() {
-      desktopApp = await launchDesktop(state, args);
+    async open(options?: LaunchOptions) {
+      desktopApp = await launchDesktop(state, args, options);
       const page = await desktopApp.firstWindow();
       await waitForLive(page);
       await page.locator("[data-home]").waitFor();
@@ -108,6 +111,40 @@ test("a hidden window reuses the running Lanehouse owner", async () => {
     const owner = await startServer();
     await open();
     expect((await readLiveLaunchState(state))?.pid).toBe(owner.pid);
+  });
+}, 60_000);
+
+test("the desktop health probe never contacts a configured proxy", async () => {
+  await fixture(async ({ open, startServer }) => {
+    const owner = await startServer();
+    const port = await reserveTestPorts();
+    const proxy = createServer((_request, response) => response.writeHead(200).end());
+    let connections = 0;
+    proxy.on("connection", () => { connections++; });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        proxy.once("error", reject);
+        proxy.listen(port.range.portBase, "127.0.0.1", resolve);
+      });
+      const { page } = await open({ env: { http_proxy: `http://127.0.0.1:${port.range.portBase}`, no_proxy: "example.test" } });
+      expect(new URL(page.url()).origin).toBe(new URL(owner.url).origin);
+      expect(connections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      port.release();
+    }
+  });
+}, 60_000);
+
+test("the desktop helper ignores Bun preloads in the caller's working directory", async () => {
+  await fixture(async ({ open, state }) => {
+    const caller = join(state, "caller");
+    await mkdir(caller, { mode: 0o700 });
+    await writeFile(join(caller, "bunfig.toml"), 'preload = ["./preload.ts"]\n', { mode: 0o600 });
+    await writeFile(join(caller, "preload.ts"),
+      'await Bun.write(new URL("preload-ran", import.meta.url), "ran");\n', { mode: 0o600 });
+    await open({ cwd: caller });
+    expect(await Bun.file(join(caller, "preload-ran")).exists()).toBe(false);
   });
 }, 60_000);
 
