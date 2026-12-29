@@ -8813,3 +8813,16 @@ test.each([
   expect(host.querySelector(".restart-notice")).not.toBeNull();
   expect(alert()).toBeNull();
 });
+
+test("a stale Dismiss still explains its refusal on the reports notice", async () => {
+  const { host, runtime, update } = protocolRoom([], "ready");
+  const receipt = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["command"]>>>();
+  runtime.command = mock(() => receipt.promise);
+  await update({ restart: { cut: id, reports: secondId } });
+  named(host, "Dismiss").click();
+  await update({ restart: { reports: secondId } });
+  const detail = "The restart notice changed. Check the chat and try again.";
+  receipt.resolve({ ...chatReceipt(id, { status: "rejected", code: "STALE_REQUEST" }), detail });
+  await until(() => !!host.querySelector(".restart-notice [role=alert]"));
+  expect(host.querySelector(".restart-notice [role=alert]")?.textContent).toBe(detail);
+});

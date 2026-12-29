@@ -89,22 +89,26 @@ async function open(scenario: Scenario) {
   page.setDefaultTimeout(8_000);
   let shown: ChatView | undefined;
   let applied = false;
-  let respond: ((status: "applied" | "rejected") => void) | undefined;
+  let respond: ((status: "applied" | "rejected", showNow?: boolean) => (changes: Partial<ChatView>) => void) | undefined;
   const actions: string[] = [];
+  const firstAction = Promise.withResolvers<void>();
   await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
     const upstream = socket.connectToServer();
     socket.onMessage((message) => {
       const frame = typeof message === "string" ? JSON.parse(message) : undefined;
       if (frame?.op !== "chat.restart") return upstream.send(message);
       actions.push(frame.args.action);
-      respond = (status) => {
-        if (status === "applied") {
+      respond = (status, showNow = true) => {
+        const show = (changes: Partial<ChatView>) => {
           applied = true;
-          socket.send(JSON.stringify({ ...shown!, restart: undefined }));
-        }
+          socket.send(JSON.stringify({ ...shown!, ...changes }));
+        };
+        if (status === "applied" && showNow) show({ restart: undefined });
         socket.send(JSON.stringify({ type: "command.ack", commandId: frame.commandId, requestId: frame.requestId, status,
           ...(status === "rejected" && { code: "UNAVAILABLE", detail: "The chat is busy. Try again." }) }));
+        return show;
       };
+      firstAction.resolve();
     });
     upstream.onMessage((message) => {
       const frame = typeof message === "string" ? JSON.parse(message) as ServerMessage : undefined;
@@ -126,7 +130,8 @@ async function open(scenario: Scenario) {
   if (width === 390) await page.locator("[data-home]").getByRole("link", { name: "Projects", exact: true }).click();
   await sidebar(page).getByRole("link", { name: "Fruit lead", exact: true }).click();
   await page.locator(".room-header").getByRole("heading", { name: "Fruit lead", exact: true }).waitFor();
-  return { page, actions, reject: () => respond!("rejected"), apply: () => respond!("applied") };
+  return { page, actions, reject: () => respond!("rejected"), apply: () => respond!("applied"),
+    acknowledge: async () => { await firstAction.promise; return respond!("applied", false); } };
 }
 
 const notice = (page: Page) => page.locator(".restart-notice");
@@ -222,6 +227,29 @@ async function inReach(control: Locator) {
       ...(!element.contains(target) && { hit: target?.tagName, top, bottom, viewportHeight: innerHeight }) };
   })).toEqual({ visible: true });
 }
+
+test.each(["Continue", "Message"])("keyboard Dismiss moves focus to %s after a late reports view", async (targetName) => {
+  const { page, actions, acknowledge } = await open({ cut: true, reports: 1 });
+  const fresh = targetName === "Message";
+  try {
+    const card = notice(page);
+    const dismiss = card.getByRole("button", { name: "Dismiss", exact: true });
+    await dismiss.focus();
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".restart-notice .chats-ghost")?.disabled);
+    const show = await acknowledge();
+    expect(actions).toEqual(["dismiss"]);
+    await page.waitForFunction(() => {
+      const button = document.querySelector<HTMLButtonElement>(".restart-notice .chats-ghost");
+      return button && !button.disabled && document.activeElement === button;
+    });
+    show({ restart: { reports: lead.sessionId }, ...(fresh && { freshIntentId: crypto.randomUUID() }) });
+    await dismiss.waitFor({ state: "detached" });
+    const target = fresh ? page.getByRole("textbox", { name: "Message", exact: true })
+      : card.getByRole("button", { name: "Continue", exact: true });
+    expect(await target.evaluate((element) => element === document.activeElement)).toBe(true);
+  } finally { await page.close(); }
+}, 20_000);
 
 for (const theme of ["light", "dark"] as const) {
   test(`${theme}: short touch layout keeps the queue, message box and Send in reach`, async () => {

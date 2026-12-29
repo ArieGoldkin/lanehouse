@@ -2309,6 +2309,12 @@ test.each([
     await world.start();
     expect((await view(lead)).restart?.reportLanes).toEqual([lane.agentId]);
   }
+  if (!newer) {
+    const read = await lanehouse(lead, "lane", "read", id);
+    expect(read).toMatchObject({ code: EXIT.ok, err: "" });
+    expect(read.out).toContain(`state: ended_without_status\nheld report: ${expected}`);
+    if (!restartAgain) expect(read.out).toContain(reply);
+  }
 
   const before = world.fake.queries.length;
   await continueChat(lead);

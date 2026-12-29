@@ -1008,13 +1008,18 @@ const restartPending = ref<false | "continue" | "dismiss">(false);
 const restartId = computed(() => view.value?.restart?.cut ?? view.value?.restart?.reports);
 const restartError = ref<{ id: string; text: string }>();
 const unconfirmedRestart = "Could not confirm that this was sent. Check the chat before you continue again.";
-watch(restartId, (id) => {
-  if (!id && !restartPending.value && conversation.value?.querySelector(".restart-notice :focus")) void nextTick(focusComposer);
+const restartContinue = ".restart-notice .solid:not([disabled])";
+watch(restartId, () => {
+  const panel = conversation.value;
+  if (!restartPending.value && panel?.querySelector(".restart-notice :focus")) void nextTick(() => {
+    if (panel.isConnected && props.paneFocused !== false && panel.ownerDocument.activeElement === panel.ownerDocument.body)
+      (panel.querySelector<HTMLButtonElement>(restartContinue) ?? editor.value)?.focus({ preventScroll: true });
+  });
 });
 async function restartChat(action: "continue" | "dismiss") {
   const current = view.value, id = restartId.value;
   if (!current || !id || restartPending.value) return;
-  const panel = conversation.value, document = panel?.ownerDocument, focused = panel?.querySelector(".restart-notice :focus");
+  const panel = conversation.value, document = panel?.ownerDocument, focused = panel?.querySelector<HTMLButtonElement>(".restart-notice :focus");
   restartPending.value = action;
   restartError.value = undefined;
   try {
@@ -1026,7 +1031,7 @@ async function restartChat(action: "continue" | "dismiss") {
       receipt = await props.runtime.commandStatus(request.id);
     }
     if (receipt.status === "outcome_unknown") restartError.value = { id, text: unconfirmedRestart };
-    if (receipt.status === "rejected") restartError.value = { id, text: receipt.detail ??
+    if (receipt.status === "rejected") restartError.value = { id: receipt.code === "STALE_REQUEST" ? restartId.value ?? id : id, text: receipt.detail ??
       (receipt.code === "CAPACITY" ? "All chat slots are in use. Try again when one is free." : "This action could not finish. Check the chat and try again.") };
   } catch {
     restartError.value = { id, text: unconfirmedRestart };
@@ -1034,8 +1039,8 @@ async function restartChat(action: "continue" | "dismiss") {
     restartPending.value = false;
     await nextTick();
     if (focused && panel?.isConnected && props.paneFocused !== false && (document?.activeElement === document?.body || document?.activeElement === focused)) {
-      const target = restartId.value === id && panel.querySelector<HTMLButtonElement>(`.restart-notice .${action === "continue" ? "solid" : "chats-ghost"}:enabled`);
-      (target || editor.value)?.focus({ preventScroll: true });
+      const target = restartId.value === id && focused.isConnected && !focused.disabled && focused;
+      (target || panel.querySelector<HTMLButtonElement>(restartContinue) || editor.value)?.focus({ preventScroll: true });
     }
   }
 }

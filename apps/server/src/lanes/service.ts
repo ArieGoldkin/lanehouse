@@ -590,6 +590,7 @@ export class LaneService implements AgentVerbs {
     // A chat lane is named by its agent: a Codex chat lane is codex, as lane start says.
     const kind = this.store.get("agent", link.agentId)?.profile === CODEX_CHAT_PROFILE.id ? "codex" : "claude";
     const lines = [`lane: ${short(link.agentId)} (${link.role}, ${kind})`, `state: ${state}`,
+      ...(link.restartReports ?? []).flatMap(({ line, heard }) => line && !heard ? [`held report: ${line}`] : []),
       `worktree: ${lane.worktreeRoot}`, ...evidence];
     const active = this.commands.chatTasks(link.agentId)?.active;
     if (active) {
