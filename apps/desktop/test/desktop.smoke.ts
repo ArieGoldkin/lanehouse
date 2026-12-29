@@ -1,16 +1,33 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication } from "../../web/node_modules/playwright-core/index.js";
-import { assertCleanAddress, waitForLive } from "../../web/test/browser-fixture.ts";
+import { assertCleanAddress, createSession, waitForLive, visible } from "../../web/test/browser-fixture.ts";
 import { stopHolder } from "../../server/src/holder-stop.ts";
 import { readLiveLaunchState } from "../../server/src/state.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { eventually } from "../../server/test/real-terminal-fixture.ts";
+import { HolderClient, readHolderLaunch } from "../../../packages/holder-client/src/index.ts";
+import { LaneWorld } from "../../server/test/lane-fixture.ts";
+import { command } from "../../server/test/wire-client.ts";
 
 const root = resolve(import.meta.dir, "../../..");
 const desktop = join(root, "apps/desktop");
 const electron = join(desktop, "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
+
+function launchDesktop(state: string, args: string[]) {
+  return _electron.launch({
+    executablePath: electron, args: [desktop, "--state-dir", state, ...args], cwd: root,
+    env: { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
+      LANEHOUSE_DESKTOP_BUN: process.execPath },
+  });
+}
+
+function reconnect(app: ElectronApplication) {
+  return app.evaluate(({ Menu }) => {
+    Menu.getApplicationMenu().getMenuItemById("reconnect").click();
+  });
+}
 
 async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<void>) {
   const f = await prepare();
@@ -24,21 +41,20 @@ async function fixture(run: (f: Awaited<ReturnType<typeof prepare>>) => Promise<
 async function prepare() {
   const state = await mkdtemp("/tmp/lh-desktop-");
   const ports = await reserveTestPorts();
-  const args = ["--state-dir", state, "--port-base", String(ports.range.portBase), "--port-limit", String(ports.range.portLimit)];
-  const env = { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
-    LANEHOUSE_DESKTOP_BUN: process.execPath };
+  const args = ["--port-base", String(ports.range.portBase), "--port-limit", String(ports.range.portLimit)];
+  const env = { HOME: state, ZDOTDIR: state, PATH: process.env.PATH! };
   let desktopApp: ElectronApplication | undefined;
   let server: Bun.Subprocess | undefined;
   return {
     state,
     async startServer() {
-      server = Bun.spawn([process.execPath, "--no-env-file", "apps/server/src/bin.ts", "--no-open", ...args], {
+      server = Bun.spawn([process.execPath, "--no-env-file", "apps/server/src/bin.ts", "--no-open", "--state-dir", state, ...args], {
         cwd: root, env, stdout: "ignore", stderr: "inherit",
       });
       return eventually(() => readLiveLaunchState(state), 25_000);
     },
     async open() {
-      desktopApp = await _electron.launch({ executablePath: electron, args: [desktop, ...args], cwd: root, env });
+      desktopApp = await launchDesktop(state, args);
       const page = await desktopApp.firstWindow();
       await waitForLive(page);
       await page.locator("[data-home]").waitFor();
@@ -46,6 +62,10 @@ async function prepare() {
       expect(await desktopApp.evaluate(({ BrowserWindow }) =>
         BrowserWindow.getAllWindows().some((win: { isVisible(): boolean }) => win.isVisible()))).toBe(false);
       return { page, app: desktopApp };
+    },
+    async quit() {
+      await desktopApp?.close();
+      desktopApp = undefined;
     },
     async close() {
       try {
@@ -88,3 +108,97 @@ test("a hidden window reuses the running Lanehouse owner", async () => {
     expect((await readLiveLaunchState(state))?.pid).toBe(owner.pid);
   });
 }, 60_000);
+
+test("close and Quit keep the owner alive and reopen retains the browser session and window size", async () => {
+  await fixture(async ({ open, quit, state }) => {
+    const { page, app } = await open();
+    const owner = await readLiveLaunchState(state);
+    await page.evaluate(() => localStorage.setItem("lanehouse.chats.theme", "dark"));
+    const proof = () => localStorage.getItem("lanehouse.page-proof");
+    const originalProof = await page.evaluate(proof);
+    await app.evaluate(({ BrowserWindow }) => {
+      const view = BrowserWindow.getAllWindows()[0];
+      view.setSize(930, 680);
+      view.close();
+    });
+    expect((await readLiveLaunchState(state))?.pid).toBe(owner?.pid);
+    const reopenedWindow = app.waitForEvent("window");
+    await reconnect(app);
+    await waitForLive(await reopenedWindow);
+    await quit();
+    expect((await readLiveLaunchState(state))?.pid).toBe(owner?.pid);
+    const reopened = await open();
+    expect(await reopened.page.evaluate(proof)).toBe(originalProof);
+    expect(await reopened.page.evaluate(() => localStorage.getItem("lanehouse.chats.theme"))).toBe("dark");
+    expect(await reopened.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize())).toEqual([930, 680]);
+  });
+}, 90_000);
+
+test("a renderer crash leaves the server alive and reconnect after a server crash keeps the terminal", async () => {
+  await fixture(async ({ open, state }) => {
+    const { page, app } = await open();
+    const project = join(state, "project");
+    await mkdir(project);
+    await createSession(page, project, "Desktop terminal");
+    await visible(page, "You have control");
+    const owner = (await readLiveLaunchState(state))!;
+    const holder = readHolderLaunch(state);
+    const identity = async () => {
+      const client = await HolderClient.connect(state);
+      try { return (await client.inventory()).terminals[0]?.processIdentity; } finally { client.close(); }
+    };
+    const terminal = await identity();
+    expect(terminal).toBeDefined();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.forcefullyCrashRenderer());
+    await eventually(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length === 0), 10_000);
+    expect((await readLiveLaunchState(state))?.pid).toBe(owner.pid);
+    process.kill(owner.pid, "SIGKILL");
+    await eventually(async () => !(await readLiveLaunchState(state)), 10_000);
+    const recoveredWindow = app.waitForEvent("window");
+    await reconnect(app);
+    await waitForLive(await recoveredWindow);
+    expect((await readLiveLaunchState(state))?.pid).not.toBe(owner.pid);
+    expect(readHolderLaunch(state).pid).toBe(holder.pid);
+    expect(await identity()).toBe(terminal);
+  });
+}, 90_000);
+
+test("Quit records the notice once while an agent continues working", async () => {
+  const world = new LaneWorld();
+  world.webRoot = join(root, "apps/web/dist");
+  await world.setUp("lanehouse-desktop-quit-");
+  let app: ElectronApplication | undefined;
+  try {
+    const chat = await world.openChat();
+    const marker = join(world.dir, "desktop-profile", "quit-notice-shown");
+    app = await launchDesktop(world.dir, []);
+    await waitForLive(await app.firstWindow());
+    await app.close();
+    app = undefined;
+    expect(await Bun.file(marker).exists()).toBe(false);
+
+    await world.wire(async (peer, launchId) => {
+      const view = await world.view(peer, chat);
+      const sent = await peer.command({ ...command("chat.send", { ...chat, generation: view.generation,
+        text: "Stay busy", effort: "default" }), serverLaunchId: launchId });
+      expect(sent.status).toBe("accepted");
+    });
+    const query = await world.fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      app = await launchDesktop(world.dir, []);
+      await waitForLive(await app.firstWindow());
+      await app.close();
+      app = undefined;
+      const info = await stat(marker);
+      expect(info.mode & 0o777).toBe(0o600);
+      expect(query.closed).toBe(false);
+      if (attempt === 0) await Bun.write(marker, "already shown");
+      else expect(await Bun.file(marker).text()).toBe("already shown");
+    }
+  } finally {
+    await app?.close();
+    await world.tearDown();
+  }
+}, 120_000);

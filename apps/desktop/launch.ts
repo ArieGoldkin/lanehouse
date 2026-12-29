@@ -1,8 +1,26 @@
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { version } from "../../package.json";
+import { PROTOCOL_VERSION, SUBPROTOCOL, type Cursor, type ServerMessage } from "../../packages/contracts/src/index.ts";
 import { discoverPairing } from "../server/src/discovery.ts";
 import { readLiveLaunchState, validateStateDirectory } from "../server/src/state.ts";
+
+function loopback(url: string) {
+  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/$/.exec(url);
+  return !!match && Number(match[1]) <= 65535 && Number(match[1]) !== 80;
+}
+
+function start(directory: string, ports: string[]) {
+  const resources = process.env.LANEHOUSE_DESKTOP_RESOURCES ?? dirname(process.execPath);
+  const child = spawn(process.execPath, [
+    "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
+  ], {
+    detached: true, stdio: "ignore", cwd: join(import.meta.dir, "../.."),
+    env: { ...process.env, PATH: resources + ":/usr/bin:/bin:/usr/sbin:/sbin", LANEHOUSE_APP_RESOURCES: resources },
+  });
+  child.on("error", () => {});
+  child.unref();
+}
 
 async function locate(directory: string, ports: string[]) {
   const deadline = performance.now() + 20_000;
@@ -11,8 +29,7 @@ async function locate(directory: string, ports: string[]) {
     const launch = await readLiveLaunchState(directory);
     if (launch) {
       if (launch.version !== version) return { error: "Another version of Lanehouse is already running." };
-      const address = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/$/.exec(launch.url);
-      if (!address || Number(address[1]) > 65535 || Number(address[1]) === 80) break;
+      if (!loopback(launch.url)) break;
       const response = await fetch(new URL("/api/health", launch.url), {
         headers: { authorization: `Bearer ${launch.token}` },
         redirect: "error", signal: AbortSignal.timeout(1200),
@@ -21,15 +38,7 @@ async function locate(directory: string, ports: string[]) {
       if (response?.ok && current?.token === launch.token) return { origin: new URL(launch.url).origin };
     } else if (!started) {
       started = true;
-      const resources = dirname(process.argv0);
-      const child = spawn(process.execPath, [
-        "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
-      ], {
-        detached: true, stdio: "ignore", cwd: join(import.meta.dir, "../.."),
-        env: { ...process.env, PATH: resources + ":/usr/bin:/bin:/usr/sbin:/sbin", LANEHOUSE_APP_RESOURCES: resources },
-      });
-      child.on("error", () => {});
-      child.unref();
+      start(directory, ports);
     }
     await Bun.sleep(150);
   } while (performance.now() < deadline);
@@ -42,11 +51,48 @@ async function pair(directory: string, origin: string | undefined) {
   return { code: new URL(grant.address).pathname.split("/")[2] };
 }
 
+async function working(directory: string) {
+  const launch = await readLiveLaunchState(directory);
+  if (!launch || !loopback(launch.url)) return false;
+  // Read the same live activity frame as the browser, including when no desktop window is open.
+  const BunSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
+  const socket = new BunSocket("ws://" + new URL(launch.url).host + "/ws", {
+    protocols: [SUBPROTOCOL], headers: { authorization: `Bearer ${launch.token}` },
+  });
+  return new Promise<boolean>((resolve) => {
+    let cursor: Cursor | undefined;
+    const finish = (result: boolean) => {
+      clearTimeout(timer);
+      socket.onclose = null;
+      socket.close();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(false), 1800);
+    socket.onclose = socket.onerror = () => finish(false);
+    socket.onopen = () => socket.send(JSON.stringify({ type: "hello", version: PROTOCOL_VERSION }));
+    socket.onmessage = ({ data }) => {
+      if (typeof data !== "string") return;
+      const frame: ServerMessage = JSON.parse(data);
+      if (frame.type === "state.snapshot.begin") cursor = frame.cursor;
+      if (frame.type === "state.snapshot.part") {
+        socket.send(JSON.stringify({ type: "state.snapshot.ack", snapshotId: frame.snapshotId, part: frame.part }));
+      }
+      if (frame.type === "state.snapshot.end" && cursor) {
+        socket.send(JSON.stringify({ type: "state.ack", streamId: cursor.streamId, seq: cursor.afterSeq }));
+      }
+      if (frame.type === "chat.activity") finish(frame.active.length > 0);
+    };
+  });
+}
+
 try {
   const [directory, action, ...args] = Bun.argv.slice(2);
   if (!directory) throw new Error("Missing state directory");
   await validateStateDirectory(directory);
-  const result = action === "pair" ? await pair(directory, args[0]) : await locate(directory, args);
+  let result;
+  if (action === "pair") result = await pair(directory, args[0]);
+  else if (action === "working") result = { working: await working(directory) };
+  else result = await locate(directory, args);
   // This stdout belongs exclusively to the Electron parent's private pipe.
   process.stdout.write(JSON.stringify(result));
 } catch {

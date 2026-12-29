@@ -1,6 +1,6 @@
-const { app, BrowserWindow, dialog, session } = require("electron");
+const { app, BrowserWindow, dialog, Menu, session } = require("electron");
 const { execFile } = require("node:child_process");
-const { lstatSync, mkdirSync, realpathSync } = require("node:fs");
+const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { homedir } = require("node:os");
 const { promisify, parseArgs } = require("node:util");
@@ -28,12 +28,17 @@ const appPath = "/lanehouse/";
 const proofHeader = "x-lanehouse-page-proof";
 const proofKey = "lanehouse.page-proof";
 const run = promisify(execFile);
+let window;
+let opening;
+let quitting = false;
+let checkingQuit = false;
 
 async function broker(action, ...args) {
   const helper = realpathSync(join(__dirname, "launch.ts"));
   const { stdout } = await run(bun, ["--no-env-file", helper, state, action, ...args], {
     timeout: 24_000, maxBuffer: 8192,
-    env: { ...process.env, NO_PROXY: [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(",") },
+    env: { ...process.env, NO_PROXY: [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(","),
+      ...(app.isPackaged && { LANEHOUSE_DESKTOP_RESOURCES: process.resourcesPath }) },
   }).catch(() => { throw new Error("Could not run the Lanehouse Bun launcher."); });
   const result = JSON.parse(stdout);
   if (result.error) throw new Error(result.error);
@@ -74,21 +79,38 @@ function guard(view, origin) {
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
 }
 
-async function openWindow() {
+function windowSize() {
+  try {
+    const { width, height } = JSON.parse(readFileSync(join(profile, "window-size.json"), "utf8"));
+    if (Number.isInteger(width) && width >= 400 && Number.isInteger(height) && height >= 300) return { width, height };
+  } catch {}
+  return { width: 1200, height: 820 };
+}
+
+async function openWindow(hash) {
   const ports = ["port-base", "port-limit"].flatMap((name) => values[name] ? ["--" + name, values[name]] : []);
   const { origin } = await broker("locate", ...ports);
   const storage = session.fromPartition("persist:lanehouse");
   await storage.setProxy({ mode: "direct" });
   storage.setPermissionCheckHandler(() => false);
   storage.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  const view = new BrowserWindow({
-    title: "Lanehouse Preview", width: 1200, height: 820, show: false,
+  const view = window = new BrowserWindow({
+    title: "Lanehouse Preview", ...windowSize(), show: false,
     webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true },
+  });
+  view.on("close", () => {
+    const { width, height } = view.getNormalBounds();
+    writeFileSync(join(profile, "window-size.json"), JSON.stringify({ width, height }), { mode: 0o600 });
+  });
+  view.on("closed", () => { if (window === view) window = undefined; });
+  view.webContents.on("render-process-gone", () => {
+    view.destroy();
+    if (!hidden) dialog.showErrorBox("Lanehouse Preview", "The window closed unexpectedly. Choose File → Reload or Reconnect.");
   });
   guard(view, origin);
   try {
     await signIn(view, origin, storage);
-    await view.loadURL(origin + appPath);
+    await view.loadURL(origin + appPath + hash);
     view.webContents.navigationHistory.clear();
     if (!hidden) view.show();
   } catch {
@@ -97,11 +119,52 @@ async function openWindow() {
   }
 }
 
+function reconnect() {
+  if (opening) return opening;
+  const address = window?.webContents.getURL();
+  const hash = address && URL.canParse(address) ? new URL(address).hash : "";
+  window?.close();
+  opening = openWindow(hash).catch((error) => {
+    if (hidden) console.error(error.message);
+    else dialog.showErrorBox("Lanehouse Preview", error.message);
+  }).finally(() => { opening = undefined; });
+  return opening;
+}
+
+function activate() {
+  if (!window) void reconnect();
+  else if (!hidden && !opening) window.show();
+}
+
+async function noticeOnQuit(marker) {
+  const { working } = await broker("working").catch(() => ({}));
+  if (!working) return;
+  const message = "Your agents keep working. Open Lanehouse again to see them.";
+  if (!hidden) await dialog.showMessageBox({ type: "info", message });
+  writeFileSync(marker, "", { mode: 0o600, flag: "wx" });
+}
+
+const marker = join(profile, "quit-notice-shown");
+app.on("before-quit", (event) => {
+  if (quitting || existsSync(marker)) return;
+  event.preventDefault();
+  if (checkingQuit) return;
+  checkingQuit = true;
+  void noticeOnQuit(marker).catch(() => {}).finally(() => {
+    quitting = true;
+    app.quit();
+  });
+});
+
+app.on("window-all-closed", () => {});
+app.on("activate", activate);
+app.on("second-instance", activate);
+if (!app.requestSingleInstanceLock()) app.exit();
 app.whenReady().then(async () => {
   if (hidden) await app.dock?.hide();
-  await openWindow();
-}).catch((error) => {
-  if (hidden) console.error(error.message);
-  else dialog.showErrorBox("Lanehouse Preview", error.message);
-  app.exit(1);
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: "appMenu" },
+    { label: "File", submenu: [{ id: "reconnect", label: "Reload or Reconnect", accelerator: "Command+R", click: reconnect }, { role: "close" }] },
+  ]));
+  await reconnect();
 });
