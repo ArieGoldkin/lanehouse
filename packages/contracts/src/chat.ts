@@ -313,6 +313,7 @@ export const ChatViewSchema = v.strictObject({
   settings: v.optional(ChatSettingsSchema),
   availableModels: v.optional(v.pipe(v.array(ChatModelSchema), v.maxLength(CHAT_MODEL_LIMIT))),
   selectedModel: v.optional(ChatModelSchema),
+  ultracodeAvailable: v.optional(v.boolean()),
   // A Codex chat on Default whose thread still runs a model or effort named earlier, because Codex's own default is
   // not known. `model` is its label.
   stillRuns: v.optional(v.strictObject({ model: v.optional(LabelSchema), effort: v.optional(LabelSchema) })),

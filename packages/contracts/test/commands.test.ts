@@ -68,7 +68,7 @@ test("protocol 57 distinguishes saved command pages from live reports", () => {
   const page = { type: "chat.commands", watchId: id, agentId: id, sessionId: id, revision: 1,
     page: 0, last: true, state: "ready", overflow: false, rows: [{ name: "plugin:review" }] };
   expect(safeParse(ChatCommandPageSchema, { ...page, source: "saved" }).success).toBe(true);
-  expect(PROTOCOL_VERSION).toBe(57);
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
 });
 
 test("only exact terminal-owned tokens and management forms are refused", () => {
@@ -107,6 +107,19 @@ test("effort crosses the wire as a supported level or default, alone", () => {
   expect(safeParse(ChatSettingsSchema, { model: "opus", mode: "plan", effort: "max" }).success).toBe(true);
   expect(safeParse(ChatSettingsSchema, { model: "gpt-a", effort: "persistent" }).success).toBe(true);
   expect(safeParse(ChatSettingsSchema, { effort: "default" }).success).toBe(false);
+});
+
+test("Ultracode crosses the wire as a chat setting independent of effort", () => {
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(59);
+  const id = crypto.randomUUID();
+  const frame = { type: "command", op: "chat.configure", requestId: id, commandId: id, serverLaunchId: id };
+  const target = { sessionId: id, agentId: id, generation: id };
+  for (const ultracode of [true, false]) {
+    expect(safeParse(CommandSchema, { ...frame, args: { ...target, ultracode } }).success).toBe(true);
+    expect(safeParse(ChatSettingsSchema, { effort: "medium", ultracode }).success).toBe(true);
+  }
+  expect(safeParse(CommandSchema, { ...frame, args: { ...target, ultracode: "on" } }).success).toBe(false);
+  expect(safeParse(CommandSchema, { ...frame, args: { ...target, ultracode: true, effort: "medium" } }).success).toBe(false);
 });
 
 test("a model's effort levels are known levels, listed once", () => {

@@ -6,6 +6,7 @@ import {
 } from "../../../../../packages/contracts/src/index.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ChatClock, ClaudePort, QueryHandle } from "./port.ts";
+import { readUltracode } from "./settings.ts";
 import { record } from "./timeline.ts";
 
 export const CLAUDE_SETTING_SOURCES = ["user", "project", "local"] as const;
@@ -211,7 +212,7 @@ function jsonBytes(value: unknown) { return Buffer.byteLength(JSON.stringify(val
 
 // settingsModel: the model a fresh CLI in this folder runs with no --model, as it reports it (getContextUsage, no model
 // call): the model Claude Code's settings name, learned without Lanehouse reading a settings file.
-type WorkspaceCatalog = ChatCommandCatalog & { models?: ClaudeModelCatalog; settingsModel?: string };
+type WorkspaceCatalog = ChatCommandCatalog & { models?: ClaudeModelCatalog; settingsModel?: string; ultracodeAvailable?: boolean };
 type CacheEntry = {
   catalog: WorkspaceCatalog;
   updated: number;
@@ -270,6 +271,10 @@ export class WorkspaceCommandCatalog {
   // and local settings differ per folder. None reported: undefined.
   settingsModel(cwd: string) {
     return this.cache.get(cwd)?.catalog.settingsModel;
+  }
+
+  ultracodeAvailable(cwd: string) {
+    return this.cache.get(cwd)?.catalog.ultracodeAvailable;
   }
 
   // The last workspace's list, for a name: which models a workspace may use is models().
@@ -352,7 +357,7 @@ export class WorkspaceCommandCatalog {
         // Only a refresh that brings models is newer capability data; an empty list or a deadline changes nothing.
         if (catalog?.models?.latest.length) this.refreshed.set(cwd, this.refreshes(cwd) + 1);
         const settingsModel = catalog?.settingsModel ?? previousSettings;
-        const kept = settingsModel ? { settingsModel } : {};
+        const kept = { settingsModel, ultracodeAvailable: catalog?.ultracodeAvailable };
         if (catalog?.state === "ready") this.save(cwd, { ...catalog, models: catalog.models ?? previous?.catalog.models, ...kept }, 0);
         else {
           const cached = this.cache.get(cwd);
@@ -462,12 +467,16 @@ export class WorkspaceCommandCatalog {
       });
       // This CLI is fresh and has no --model: the model it reports is the one Claude Code's settings name.
       let settingsModel: string | undefined;
+      let ultracodeAvailable: boolean | undefined;
       const settingsLookup = Promise.resolve().then(() => handle!.getContextUsage({ detail: "summary" }))
         .then(({ model }) => { settingsModel = typeof model === "string" && model.trim() && model.length <= 200 ? model : undefined; })
         .catch(() => {});
+      const ultracodeLookup = readUltracode(handle)
+        .then(({ available }) => { ultracodeAvailable = available; }).catch(() => {});
       const withModels = (catalog?: ChatCommandCatalog): WorkspaceCatalog | undefined =>
-        catalog || models ? { ...(catalog ?? FAILED_COMMANDS), models, ...(settingsModel && { settingsModel }) } : undefined;
-      const structured = Promise.all([metadata.commands, modelLookup, settingsLookup]).then(([commands]) => {
+        catalog || models || ultracodeAvailable !== undefined
+          ? { ...(catalog ?? FAILED_COMMANDS), models, settingsModel, ultracodeAvailable } : undefined;
+      const structured = Promise.all([metadata.commands, modelLookup, settingsLookup, ultracodeLookup]).then(([commands]) => {
         const catalog = providerCatalog(commands);
         return withModels(catalog);
       }).catch(() => undefined);

@@ -23,7 +23,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 53: browser-only confirmation of a GitHub pull request merge.
 // 54: helper details expose terminal Stop and command exit status.
 // 55: GitLab merge methods and login source in the shared browser preview.
-export const PROTOCOL_VERSION = 57;
+// 59: Claude chat Ultracode setting and availability.
+export const PROTOCOL_VERSION = 59;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -106,6 +107,7 @@ export const CommandSchema = v.variant("op", [
     v.strictObject({ ...ChatGenerationFields, model: LabelSchema }),
     v.strictObject({ ...ChatGenerationFields, mode: ChatPermissionModeSchema }),
     v.strictObject({ ...ChatGenerationFields, effort: SentEffortSchema }),
+    v.strictObject({ ...ChatGenerationFields, ultracode: v.boolean() }),
   ]) }),
   v.strictObject({ ...commandBase, op: v.literal("chat.set_read"), args: v.strictObject({
     sessionId: IdSchema, turnId: IdSchema, seen: v.boolean(), revision: CursorNumberSchema,

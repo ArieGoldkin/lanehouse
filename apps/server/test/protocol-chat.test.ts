@@ -483,6 +483,9 @@ test("a stored effort level is read back and an unknown one is dropped", () => {
   expect(readStoredChatSettings({ model: "gpt-a", effort: "ultra" })).toEqual({ model: "gpt-a", effort: "ultra" });
   expect(readStoredChatSettings({ model: "opus", effort: "future-level" })).toEqual({ model: "opus" });
   expect(readStoredChatSettings({ effort: "future-level" })).toBeUndefined();
+  expect(readStoredChatSettings({ effort: "medium", ultracode: true })).toEqual({ effort: "medium", ultracode: true });
+  expect(readStoredChatSettings({ ultracode: false })).toEqual({ ultracode: false });
+  expect(readStoredChatSettings({ ultracode: "on" })).toBeUndefined();
 });
 
 test("the live SDK model shortlist retains unknown rows and a hidden older saved model", async () => {
@@ -618,17 +621,22 @@ const effortModels = [
   { value: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "" },
 ];
 
-type EffortPatch = { model: string } | { effort: "default" | "low" | "medium" | "high" | "xhigh" | "max" };
+type EffortPatch = { model: string } | { effort: "default" | "low" | "medium" | "high" | "xhigh" | "max" } | { ultracode: boolean };
 
-async function effortChat() {
+async function effortChat(ultracodeAvailable?: boolean) {
   fake.onProbe = (query) => {
     query.initializationResult = async () => ({
       commands: [], models: [], agents: [], output_style: "default", available_output_styles: [], account: {},
     });
     Object.assign(query, { supportedModels: async () => effortModels });
+    if (ultracodeAvailable !== undefined) {
+      query.getSettings = async () => ultracodeSettings(ultracodeAvailable);
+    }
   };
   const chat = await create();
-  if (!chat.ready.availableModels?.length) await view(chat.peer, (frame) => !!frame.availableModels?.length);
+  const ready = (frame: View) => !!frame.availableModels?.length &&
+    (ultracodeAvailable === undefined || frame.ultracodeAvailable === ultracodeAvailable);
+  if (!ready(chat.ready)) await view(chat.peer, ready);
   const configure = async (patch: EffortPatch) => {
     const { generation } = await watch(chat.peer, chat.target);
     return chat.peer.command({
@@ -660,6 +668,146 @@ async function effortChat() {
   };
   return { ...chat, configure, turn, send };
 }
+
+function ultracodeSettings(available: boolean, enabled = false, requested = enabled) {
+  return { applied: { ultracode: enabled, ultracodeAvailable: available, ultracodeRequested: requested } };
+}
+
+test("Ultracode: a cold chat starts off before its workspace reports availability", async () => {
+  const { peer, send } = await create();
+  expect((await peer.command(send("Keep Ultracode off"))).status).toBe("accepted");
+  const query = await nextQuery();
+  expect(query.options.settings).toHaveProperty("ultracode", false);
+  expect((await query.nextPrompt())?.message.content).toBe("Keep Ultracode off");
+});
+
+test("Ultracode: the first prompt waits for readback of the choice sent with the effort ceiling", async () => {
+  const readback = Promise.withResolvers<unknown>();
+  fake.onQuery = (query) => { query.getSettings = () => readback.promise; };
+  const { peer, configure, send } = await effortChat(true);
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  expect((await peer.command(await send("Wait for Ultracode"))).status).toBe("accepted");
+  const query = await nextQuery(0);
+  let delivered = false;
+  const prompt = query.nextPrompt().then((value) => { delivered = true; return value; });
+  await drain();
+  expect(delivered).toBe(false);
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium", ultracode: true }]);
+  readback.resolve(ultracodeSettings(true, true));
+  expect((await prompt)?.message.content).toBe("Wait for Ultracode");
+});
+
+test("Ultracode: a refusal shows the switch off and the message still sends", async () => {
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, false, true); };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Send even if Ultracode is off", () => nextQuery(0));
+  const done = await watch(peer, target);
+  expect(query.flagChanges).toEqual([{ ultracode: true }]);
+  expect(done.settings?.ultracode).toBe(false);
+  expect(notices(done)).toContain("Claude did not turn on Ultracode.");
+});
+
+test("Ultracode: a warm retry verifies the setting again after an unconfirmed enable", async () => {
+  const { peer, configure, send, turn } = await effortChat(true);
+  const query = await turn("Start with Ultracode off", () => nextQuery(0));
+  const apply = query.applyFlagSettings.bind(query);
+  query.applyFlagSettings = async (settings) => {
+    if (settings.ultracode === false) throw new Error("Could not turn Ultracode off");
+    await apply(settings);
+  };
+  query.getSettings = async () => query.flagChanges.length === 1
+    ? { applied: { ultracodeAvailable: true } } : ultracodeSettings(true, true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const first = await send("Hold while Ultracode is unconfirmed");
+  expect((await peer.command(first)).status).toBe("accepted");
+  expect((await settle(peer, first.commandId)).status).toBe("rejected");
+
+  await turn("Confirm Ultracode before retry", query);
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: true }]);
+});
+
+test("Ultracode: a warm model switch can reveal availability on its own CLI", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => ultracodeSettings(query.modelChanges.includes("claude-sonnet-5-5"));
+  };
+  const { peer, target, configure, turn } = await effortChat(false);
+  const query = await turn("Ultracode unavailable", () => nextQuery(0));
+  expect((await watch(peer, target)).ultracodeAvailable).toBe(false);
+  expect((await configure({ ultracode: true })).status).toBe("rejected");
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  await turn("Model with Ultracode", query);
+  const shown = await watch(peer, target);
+  expect(shown.ultracodeAvailable).toBe(true);
+  expect(fake.queries).toHaveLength(1);
+});
+
+test("Ultracode: changing it during a reply affects the queued message at delivery", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => ultracodeSettings(true, query.flagChanges.at(-1)?.ultracode === true);
+  };
+  const { peer, target, configure, send, welcome } = await effortChat(true);
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const request = await send("First reply");
+  expect((await peer.command(request)).status).toBe("accepted");
+  const query = await nextQuery(0);
+  const first = (await query.nextPrompt())!;
+  query.init();
+  query.echo(first);
+  const queued = command("chat.queue", { ...target, generation: request.args.generation, effort: "medium", text: "Queued reply" });
+  expect((await peer.command({ ...queued, serverLaunchId: welcome.serverLaunchId })).status).toBe("applied");
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium", ultracode: true }]);
+  query.result();
+  expect((await query.nextPrompt())?.message.content).toBe("Queued reply");
+  expect(query.flagChanges).toEqual([
+    { effortLevel: "medium", maxEffortLevel: "medium", ultracode: true },
+    { ultracode: false },
+  ]);
+});
+
+test("Ultracode: the saved choice reaches a new model, a fresh context and a restarted server", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => ultracodeSettings(true, query.flagChanges.at(-1)?.ultracode === true);
+  };
+  const { peer, target, configure, turn, welcome } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const first = await turn("Start with Ultracode", () => nextQuery(0));
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  expect((await configure({ effort: "high" })).status).toBe("applied");
+  await turn("Change model and effort", first);
+  expect(first.modelChanges).toContain("claude-sonnet-5-5");
+  expect(first.flagChanges).toEqual([{ ultracode: true }, { effortLevel: "high", maxEffortLevel: "high", ultracode: true }]);
+
+  expect((await peer.command(freshAction(welcome, await watch(peer, target)))).status).toBe("applied");
+  const armed = await view(peer, (frame) => !!frame.freshIntentId);
+  const clear = freshSend(welcome, armed, "Fresh context with Ultracode");
+  clear.args.effort = "high";
+  expect((await peer.command(clear)).status).toBe("accepted");
+  const fresh = await nextQuery(1);
+  const prompt = (await fresh.nextPrompt())!;
+  expect(prompt.message.content).toBe("Fresh context with Ultracode");
+  expect(fresh.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high", ultracode: true }]);
+  fresh.init();
+  fresh.echo(prompt);
+  fresh.result();
+  await view(peer, (frame) => frame.generation !== armed.generation && frame.turn?.outcome === "completed");
+  fake.save(fresh.options.sessionId!, root, []);
+  peer.socket.close();
+  await launch.stop();
+  await start();
+  const restarted = await connect();
+  const restored = await watch(restarted.peer, target);
+  expect(restored.settings?.ultracode).toBe(true);
+  const resumed = { ...command("chat.send", { ...target, generation: restored.generation, text: "After restart", effort: "default" }),
+    serverLaunchId: restarted.welcome.serverLaunchId };
+  expect((await restarted.peer.command(resumed)).status).toBe("accepted");
+  const query = await nextQuery(2);
+  expect((await query.nextPrompt())?.message.content).toBe("After restart");
+  expect(query.flagChanges).toEqual([{ ultracode: true }]);
+});
 
 test("effort: a chosen level applies its ceiling live, and Default sends neither", async () => {
   const { configure, turn } = await effortChat();
@@ -3685,14 +3833,14 @@ test("compaction is set to 80% of the model's reported window on open and resume
   const usage = { "claude-haiku-5-5": { contextWindow: 200_000 }, "claude-opus-5-5": { contextWindow: 1_000_000 } };
 
   const first = await turn(0, "claude-opus-5-5", usage);
-  expect(first.options.settings).toEqual({});
+  expect(first.options.settings).toEqual({ ultracode: false });
   const measured = await view(peer, (frame) => frame.context?.window !== undefined);
   expect(measured.context).toEqual({ used: 57_856, limit: 400_000, window: 1_000_000, compactAt: 367_000, model: "default" });
   await release(first);
 
   const resumed = await turn(1, "claude-opus-5-5");
   expect(resumed.options.resume).toBe(first.options.sessionId);
-  expect(resumed.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(resumed.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   // A result without modelUsage keeps the window already measured for this model.
   await view(peer, (frame) => frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
   await view(peer, (frame) => !!frame.availableModels?.length);
@@ -3701,10 +3849,10 @@ test("compaction is set to 80% of the model's reported window on open and resume
   await release(resumed);
   const changed = await turn(2, "claude-sonnet-test", { "claude-sonnet-test": { contextWindow: 200_000 } });
   expect(changed.options.model).toBe("opus");
-  expect(changed.options.settings).toEqual({});
+  expect(changed.options.settings).toEqual({ ultracode: false });
   await release(changed, (frame) => frame.context?.window === 200_000);
 
-  expect((await turn(3, "claude-sonnet-test")).options.settings).toEqual({ autoCompactWindow: 160_000 });
+  expect((await turn(3, "claude-sonnet-test")).options.settings).toEqual({ ultracode: false, autoCompactWindow: 160_000 });
 });
 
 test("the meter has no compaction point when Claude Code reports auto-compact off", async () => {
@@ -3728,7 +3876,7 @@ test("compaction matches another modelUsage spelling and ignores windows measure
   await release(first, (frame) => frame.context?.window === 1_000_000);
   // This CLI starts with the window, so the sends below stay on it.
   const live = await turn(1, "claude-opus-5-5");
-  expect(live.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(live.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   await view(peer, (frame) => frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
 
   const warm = async (text: string, model?: string, modelUsage?: Record<string, { contextWindow: number }>) => {
@@ -3747,7 +3895,7 @@ test("compaction matches another modelUsage spelling and ignores windows measure
   await release(live);
 
   // The 200,000 window measured on /model haiku is not stored under the chat's default choice.
-  expect((await turn(2, "claude-opus-5-5")).options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect((await turn(2, "claude-opus-5-5")).options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
 });
 
 // A running CLI reads autoCompactWindow only at start (CLI 2.1.337), so once the window is
@@ -3760,7 +3908,7 @@ test("the next send restarts a running chat with the window its first turn measu
   };
   const { peer, target, send, turn, generation } = await compactionChat();
   const first = await turn(0, "claude-opus-5-5", { "claude-opus-5-5": { contextWindow: 1_000_000 } });
-  expect(first.options.settings).toEqual({});
+  expect(first.options.settings).toEqual({ ultracode: false });
   await view(peer, (frame) => frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
   fake.save(first.options.sessionId!, root, []);
   fake.onQuery = (query) => {
@@ -3776,7 +3924,7 @@ test("the next send restarts a running chat with the window its first turn measu
   const restarted = await nextQuery(1);
   expect(first.closed).toBe(true);
   expect(restarted.options.resume).toBe(first.options.sessionId);
-  expect(restarted.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(restarted.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   expect(restarted.options.effort).toBe("high");
   const prompt = (await restarted.nextPrompt())!;
   expect(restarted.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
@@ -3853,14 +4001,14 @@ test("a new chat starts its CLI with the window another chat measured for the sa
   };
   const first = await compactionChat();
   const measured = await first.turn(0, "claude-opus-5-5", { "claude-opus-5-5": { contextWindow: 1_000_000 } });
-  expect(measured.options.settings).toEqual({});
+  expect(measured.options.settings).toEqual({ ultracode: false });
   await view(first.peer, (frame) => frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
   await view(first.peer, (frame) => !!frame.availableModels?.length);
 
   const other = await create();
   expect(await other.peer.command(other.send("Hi"))).toMatchObject({ status: "accepted" });
   const started = await nextQuery(1);
-  expect(started.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(started.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   const prompt = (await started.nextPrompt())!;
   started.emit({ type: "system", subtype: "init", cwd: root, model: "claude-opus-5-5" });
   started.echo(prompt);
@@ -3922,7 +4070,7 @@ test("a restart for a new window waits until the CLI's background tasks have set
   const restarted = await nextQuery(1);
   expect(query.closed).toBe(true);
   expect(restarted.options.resume).toBe(query.options.sessionId);
-  expect(restarted.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(restarted.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
 });
 
 // Warm sends on one chat, answered on the CLI that takes the prompt.
@@ -4034,7 +4182,7 @@ test("a restart for a new window waits while the CLI runs its own turn", async (
   await sendText("Turn 3");
   const restarted = await nextQuery(1);
   expect(query.closed).toBe(true);
-  expect(restarted.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(restarted.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
 });
 
 // A [1m] variant and a standard variant of one model keep separate windows, so chats on
@@ -4059,7 +4207,7 @@ test("a 1M variant and a 200k standard variant of one model keep separate store-
   fake.save(measuring.options.sessionId!, root, []);
   const a1 = await a.sendText("A1");
   const live = await nextQuery(1);
-  expect(live.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(live.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   await a.answer(live, "a1", a1, wide);
   await view(first.peer, (frame) => !!frame.availableModels?.length);
 
@@ -4071,7 +4219,7 @@ test("a 1M variant and a 200k standard variant of one model keep separate store-
   const b0 = await b.sendText("B0");
   const standard = await nextQuery(2);
   // The 1M window belongs to the [1m] variant only.
-  expect(standard.options.settings).toEqual({});
+  expect(standard.options.settings).toEqual({ ultracode: false });
   await b.answer(standard, "b0", b0, { "claude-opus-5-5": { contextWindow: 200_000 } });
 
   // Chat A keeps its window: the same CLI takes the next prompt.
@@ -4096,19 +4244,19 @@ test("a store-wide window belongs to the account it was measured under", async (
   fake.signIn = { state: "signed_in", label: "Signed in", account: "account-a" };
   const first = await compactionChat();
   const measured = await first.turn(0, "claude-opus-5-5", { "claude-opus-5-5": { contextWindow: 1_000_000 } });
-  expect(measured.options.settings).toEqual({});
+  expect(measured.options.settings).toEqual({ ultracode: false });
   await view(first.peer, (frame) => frame.turn?.outcome === "completed" && frame.context?.window === 1_000_000);
   await view(first.peer, (frame) => !!frame.availableModels?.length);
 
   fake.signIn = { state: "signed_in", label: "Signed in", account: "account-b" };
   const other = await create();
   expect(await other.peer.command(other.send("Hi"))).toMatchObject({ status: "accepted" });
-  expect((await nextQuery(1)).options.settings).toEqual({});
+  expect((await nextQuery(1)).options.settings).toEqual({ ultracode: false });
 
   fake.signIn = { state: "signed_in", label: "Signed in", account: "account-a" };
   const third = await create();
   expect(await third.peer.command(third.send("Hi"))).toMatchObject({ status: "accepted" });
-  expect((await nextQuery(2)).options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect((await nextQuery(2)).options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
 });
 
 // When the CLI does not confirm its exit for the restart, the send says so and stops.
@@ -4156,10 +4304,10 @@ test("compaction keeps Claude Code's default when the window is missing or too s
   await release(first);
 
   const second = await turn(1, "claude-small", { "claude-small": { contextWindow: 120_000 } });
-  expect(second.options.settings).toEqual({});
+  expect(second.options.settings).toEqual({ ultracode: false });
   await release(second, (frame) => frame.context?.window === 120_000);
   // 80% of 120,000 is under Claude Code's 100,000 minimum.
-  expect((await turn(2, "claude-small")).options.settings).toEqual({});
+  expect((await turn(2, "claude-small")).options.settings).toEqual({ ultracode: false });
 });
 
 test("compaction leaves the window to the user's own autoCompactWindow setting", async () => {
@@ -4179,26 +4327,26 @@ test("compaction leaves the window to the user's own autoCompactWindow setting",
   await writeFile(join(home, ".claude", "settings.json"),
     JSON.stringify({ modelSettings: { "claude-opus-5-5": { autoCompactWindow: 500_000 } } }));
   const second = await turn(1, "claude-opus-5-5[1m]");
-  expect(second.options.settings).toEqual({});
+  expect(second.options.settings).toEqual({ ultracode: false });
   await release(second);
 
   // A setting for another model only: Lanehouse's 80% applies again.
   await writeFile(join(home, ".claude", "settings.json"),
     JSON.stringify({ modelSettings: { "claude-sonnet-5-5": { autoCompactWindow: 500_000 } } }));
   const third = await turn(2, "claude-opus-5-5[1m]");
-  expect(third.options.settings).toEqual({ autoCompactWindow: 800_000 });
+  expect(third.options.settings).toEqual({ ultracode: false, autoCompactWindow: 800_000 });
   await release(third);
 
   await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ autoCompactWindow: 400_000 }));
   const fourth = await turn(3, "claude-opus-5-5[1m]");
-  expect(fourth.options.settings).toEqual({});
+  expect(fourth.options.settings).toEqual({ ultracode: false });
   await release(fourth);
 
   // Any explicit setting wins, also the project's own local settings for the chat's workspace.
   await rm(join(home, ".claude", "settings.json"));
   await mkdir(join(root, ".claude"), { recursive: true });
   await writeFile(join(root, ".claude", "settings.local.json"), JSON.stringify({ autoCompactWindow: 400_000 }));
-  expect((await turn(4, "claude-opus-5-5[1m]")).options.settings).toEqual({});
+  expect((await turn(4, "claude-opus-5-5[1m]")).options.settings).toEqual({ ultracode: false });
 });
 
 test("reports tool summaries, model and usage on the active chat", async () => {

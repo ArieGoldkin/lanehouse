@@ -4,7 +4,7 @@ import { ClientMessageSchema, PROTOCOL_VERSION, ServerMessageSchema } from "../s
 
 test("request reads use protocol 57, with no client control over the destination", () => {
   const laneId = crypto.randomUUID();
-  expect(PROTOCOL_VERSION).toBe(57);
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh" }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId }).success).toBe(true);
   expect(safeParse(ClientMessageSchema, { type: "worktree.requests.refresh", laneId, host: "example.invalid" }).success).toBe(false);

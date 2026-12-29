@@ -93,6 +93,7 @@ test("a running Codex chat explains a refused mode change and keeps its selectio
     await page.getByRole("button", { name: "Allow once", exact: true }).waitFor();
     await picker.click();
     const menu = page.getByRole("menu", { name: "Model and mode" });
+    expect(await menu.getByRole("menuitemcheckbox", { name: "Ultracode" }).count()).toBe(0);
     await menu.getByRole("menuitemradio", { name: /^Ask/ }).click();
     const refusal = page.locator(".conversation-composer").getByText("Wait for the chat to finish before changing access.", { exact: true });
     await refusal.waitFor();
@@ -653,3 +654,54 @@ test("one visit to the model menu sets model, effort and mode; a click outside c
     await rm(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("Claude's model menu switches Ultracode on and off beside effort", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-ultracode-browser-")));
+  const ports = await reserveTestPorts();
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  try {
+    const fake = new FakeClaude();
+    fake.onProbe = (query) => {
+      Object.assign(query, { supportedModels: async () => effortModels });
+      query.getSettings = async () => ({ applied: { ultracodeAvailable: true, ultracode: false, ultracodeRequested: false } });
+    };
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      commands: { claude: fake, claudeChatDefaults: {} } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    for (const width of widths) {
+      for (const colorScheme of themes) {
+        const projectRoot = join(dir, `Ultracode-${width}-${colorScheme}`);
+        await mkdir(projectRoot);
+        const page = await browser.newPage({ viewport: { width: 1280, height }, colorScheme });
+        try {
+          page.setDefaultTimeout(8_000);
+          await page.goto(await pairingLink(dir));
+          await waitForLive(page);
+          await openNewChatDialog(page);
+          await page.getByLabel("Folder", { exact: true }).fill(projectRoot);
+          await page.getByRole("button", { name: "Start chat", exact: true }).click();
+          await page.setViewportSize({ width, height });
+          const picker = page.getByRole("button", { name: /^Model and mode:/ }).and(page.locator(":enabled"));
+          await picker.click();
+          const menu = page.getByRole("menu", { name: "Model and mode" });
+          const setting = (checked: boolean) => menu.getByRole("menuitemcheckbox", { name: "Ultracode", exact: true, checked });
+          await setting(false).waitFor();
+          await menu.getByText("Claude can run many helpers by itself for a big task. That can use much more of your limit.", { exact: true }).waitFor();
+          await setting(false).click();
+          await setting(true).waitFor();
+          await setting(true).click();
+          await setting(false).waitFor();
+        } finally {
+          await page.close();
+        }
+      }
+    }
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 90_000);

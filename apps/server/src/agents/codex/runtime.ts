@@ -734,6 +734,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // Model, effort or mode for the chat's next turns. A model must be in Codex's list; an effort must be one
   // the chat's model takes.
   configure(target: Configure): { receipt: Receipt; dispatch?: () => void } {
+    if ("ultracode" in target) return { receipt: reject("UNSUPPORTED_OPERATION") };
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);

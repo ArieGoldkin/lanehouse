@@ -7,7 +7,7 @@ const frame = { type: "worktree.merge", projectId: id, laneId: id, worktreeId: i
 const shown = { previewId: id, commit: "a".repeat(40) };
 
 test("protocol 57 carries only the browser merge actions with server-owned destination and identity", () => {
-  expect(PROTOCOL_VERSION).toBe(57);
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
   expect(safeParse(ClientMessageSchema, { ...frame, action: "preview" }).success).toBe(true);
   for (const action of ["confirm", "check"]) {
     const input = { ...frame, ...shown, action };

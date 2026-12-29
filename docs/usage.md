@@ -366,6 +366,11 @@ the first message after a switch to a model with another window restarts Claude,
 compaction point. Until that message, the context ring in the composer still shows the old model's reading and says "new
 model applies from your next message". Click the ring for the model, the sign-in and the token counts.
 
+**Ultracode.** When Claude offers it, the model and mode menu has an **Ultracode** switch beside effort. Claude can run
+many helpers by itself for a big task. That can use much more of your limit. The switch starts off in each new chat,
+including lanes. Changes take effect from the next message. A queued message uses the chat's setting when it starts.
+The chat remembers your choice and tells you if Claude did not turn it on.
+
 Codex chats and lanes show the effort levels their selected model reports. **Ultra** thinks the most, and hands parts of
 the work to helpers by itself. **Persistent** keeps working on long tasks. You can also pick them with
 `lane start --agent codex --effort ultra` or `--effort persistent` on a model that offers the level. Before going back to

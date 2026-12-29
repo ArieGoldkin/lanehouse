@@ -3,6 +3,8 @@ import {
   ChatPermissionModeSchema, EffortLevelSchema, LabelSchema, type ChatModel, type ChatPermissionMode, type ChatSettings,
   type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
+import type { QueryHandle } from "./port.ts";
+import { record } from "./timeline.ts";
 
 // The ordinary permission modes the SDK accepts by the same name.
 export function sdkPermissionMode(mode: unknown): Exclude<ChatPermissionMode, "bypass"> {
@@ -22,6 +24,19 @@ export function readStoredChatSettings(value: unknown): ChatSettings | undefined
   const mode = "mode" in value && value.mode !== undefined ? (is(ChatPermissionModeSchema, value.mode) ? value.mode : "default") : undefined;
   // An unknown level is dropped so the chat can fall back to the provider's own setting.
   const effort = "effort" in value && is(EffortLevelSchema, value.effort) ? value.effort : undefined;
-  if (model === undefined && mode === undefined && effort === undefined) return;
-  return { model, mode, ...(effort && { effort }) };
+  const ultracode = "ultracode" in value && typeof value.ultracode === "boolean" ? value.ultracode : undefined;
+  if (model === undefined && mode === undefined && effort === undefined && ultracode === undefined) return;
+  return { model, mode, ...(effort && { effort }), ...(ultracode !== undefined && { ultracode }) };
+}
+
+export function appliedUltracode(settings: unknown) {
+  const applied = record(record(settings).applied);
+  return {
+    available: typeof applied.ultracodeAvailable === "boolean" ? applied.ultracodeAvailable : undefined,
+    enabled: typeof applied.ultracode === "boolean" ? applied.ultracode : undefined,
+  };
+}
+
+export async function readUltracode(handle: QueryHandle) {
+  return appliedUltracode(await handle.getSettings?.());
 }

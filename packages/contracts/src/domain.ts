@@ -51,6 +51,7 @@ export const EffortLevelSchema = v.picklist([...ClaudeEffortLevelSchema.options,
 export const SentEffortSchema = v.union([EffortLevelSchema, v.literal("default")]);
 export const ChatSettingsSchema = v.strictObject({
   model: v.optional(LabelSchema), mode: v.optional(ChatPermissionModeSchema), effort: v.optional(EffortLevelSchema),
+  ultracode: v.optional(v.boolean()),
 });
 export const SessionSchema = v.strictObject({
   id: IdSchema, projectId: IdSchema, worktreeId: IdSchema, title: LabelSchema,

@@ -21,7 +21,7 @@ import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { knownClaudeMessage } from "./sdk-messages.ts";
 import { claudeRetry, claudeUsageLimit, compactionCounts, isRetryProgress } from "./waiting.ts";
 import { DECLINED, heldQuestions, replyAnswers } from "./requests.ts";
-import { chatPermissionMode, sdkPermissionMode } from "./settings.ts";
+import { appliedUltracode, chatPermissionMode, readUltracode, sdkPermissionMode } from "./settings.ts";
 import { APPROVAL_BYTES, APPROVAL_REFUSAL, approvalDenial, approvalExcerpt, approvalForBudget, approvalReview, approvalRow, approvalSubagent, approvalToolName,
   fallback, hasInlinePlan, PLAN_EXIT_TOOL, type ApprovalBody } from "./approvals.ts";
 import { isPlanChild, planHash, readPlanFile } from "./plan-file.ts";
@@ -55,6 +55,7 @@ export const STARTUP_MS = 300_000;
 const STARTUP_EXIT = "The chat process exited before it was ready.";
 const STARTUP_FAILED = "Claude could not start the chat. Your draft was kept.";
 const SETTINGS_REFUSED = "Claude could not apply this chat’s model, effort and mode. Your draft was kept.";
+const ULTRACODE_REFUSED = "Claude did not turn on Ultracode.";
 const TURN_IDLE_MS = 600_000;
 // A warm or freshly initialized provider must show delivery evidence for a prompt this soon.
 const DELIVERY_MS = 15_000;
@@ -134,6 +135,11 @@ type Runtime = {
   // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
   effortNeedsApply?: boolean;
+  ultracode?: boolean | "unconfirmed";
+  // Null means the live query has already been asked but did not report availability.
+  ultracodeAvailable?: boolean | null;
+  ultracodeRefusedFor?: string;
+  ultracodeRead?: ReturnType<typeof readUltracode>;
   // The model the last reply came from, cleared by a typed /model until a reply names the new one.
   answeredModel?: string;
   // Background tasks of this CLI: the latest background_tasks_changed level, and backgrounded tasks not yet
@@ -261,8 +267,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const selectedSettings = preview ? { ...savedSettings, mode: preview } : savedSettings?.mode === "auto"
       ? { ...savedSettings, mode: chatPermissionMode(savedSettings, selectedModel) } : savedSettings;
-    const settings = !preview && wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
-    return { models, selectedModel, settings, accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
+    let settings = !preview && wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
+    if (settings?.ultracode && room.runtime?.ultracodeRefusedFor === (sdkModel(settings) ?? "default")) {
+      settings = { ...settings, ultracode: false };
+    }
+    return { models, selectedModel, settings, ultracodeAvailable: this.ultracodeAvailable(room, cwd),
+      accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
+  }
+
+  private ultracodeAvailable(room: Room, cwd: string) {
+    return room.runtime?.ultracodeAvailable ?? this.catalogs.ultracodeAvailable(cwd);
   }
 
   protected questionAnswer(ask: Extract<Ask, { kind: "question" }>, reply: Exclude<Answer["reply"], { kind: "decline" }>, lead?: boolean) {
@@ -694,6 +708,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private discoverLiveCatalog(room: Room, runtime: Runtime, cwd: string) {
     if (!runtime.handle) return;
     const current = () => room.runtime === runtime && !runtime.closing;
+    if (runtime.ultracodeAvailable === undefined) this.discoverLiveUltracode(room, runtime);
     const metadata = queryCatalogMetadata(runtime.handle);
     let modelsSettled = false;
     let commandsSettled = false;
@@ -736,6 +751,18 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     });
   }
 
+  private discoverLiveUltracode(room: Room, runtime: Runtime) {
+    const read = runtime.ultracodeRead = readUltracode(runtime.handle!);
+    void read.then(({ available, enabled }) => {
+      if (room.runtime === runtime && !runtime.closing && runtime.ultracodeRead === read) {
+        runtime.ultracodeAvailable = available ?? null;
+        runtime.ultracode = enabled ?? runtime.ultracode;
+      }
+    }).catch(() => {}).finally(() => {
+      if (runtime.ultracodeRead === read) runtime.ultracodeRead = undefined;
+    });
+  }
+
   // The existing optional array is absent during discovery and empty after a failed lookup.
   private emptyModelChoices(room: Room, cwd: string) {
     if (room.binding.stopped || room.state === "error" || this.recoveryBlocked?.()) return NO_MODELS;
@@ -769,6 +796,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       else if (!selectedProviderModel(catalog, settings.model)?.effortLevels?.includes(target.effort)) {
         return { receipt: reject("INVALID_COMMAND") };
       } else settings.effort = target.effort;
+    } else if ("ultracode" in target) {
+      if (target.ultracode && !this.ultracodeAvailable(room, space.cwd)) return { receipt: reject("INVALID_COMMAND") };
+      settings.ultracode = target.ultracode;
     } else {
       if (target.mode === "auto" && !selectedProviderModel(catalog, settings.model)?.supportsAutoMode) {
         return { receipt: reject("INVALID_COMMAND") };
@@ -788,7 +818,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const before = session.chatSettings?.mode;
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } },
       settings.mode === "plan" && before !== "plan" ? { mode: before ?? "default" } : undefined);
-    return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+    return { receipt: { status: "applied" }, dispatch: () => {
+      if ("ultracode" in target && room.runtime) room.runtime.ultracodeRefusedFor = undefined;
+      room.revision++;
+    } };
   }
 
   private waitingPlan(room: Room) {
@@ -1067,7 +1100,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const settled = this.settledSettings(room, cwd, target.sessionId);
       if (settled?.model !== CLAUDE_CHAT_DEFAULT.model) {
         if (turn.effort === sent.effort) turn.effort = "default";
-        turn.settings = settled;
+        turn.settings = { ...settled, ultracode: sent.ultracode };
       }
     }
     if (room.state === "error" || !this.workspace(target) || !await this.verifyWorkspace(cwd)) {
@@ -1181,7 +1214,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (!await this.confirmAccess(room, runtime, turn, cwd)) return;
         room.checkAccess = false;
       }
-      const setupFailure = turn.effort === "default" ? undefined : await this.confirmInitialEffort(room, runtime, turn, turn.effort);
+      const effort = turn.effort === "default" ? undefined : turn.effort;
+      const ultracode = turn.settings?.ultracode ?? (runtime.ultracode === true ? false : undefined);
+      const setupFailure = effort === undefined && ultracode === undefined ? undefined
+        : await this.confirmInitialFlags(room, runtime, turn, effort, ultracode);
       if (!this.active(room, turn) || turn.interrupt) return;
       const failure = runtime.closing ? undefined : setupFailure;
       if (!runtime.closing) {
@@ -1217,7 +1253,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
   }
 
-  private async confirmInitialEffort(room: Room, runtime: Runtime, turn: Turn, effort: EffortLevel) {
+  private async confirmInitialFlags(room: Room, runtime: Runtime, turn: Turn, effort?: EffortLevel, ultracode?: boolean) {
     let notice = STARTUP_FAILED;
     const unavailable = Promise.withResolvers<{ notice: string; checkExit?: true } | undefined>();
     const timedOut = () => unavailable.resolve({ notice });
@@ -1234,7 +1270,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       notice = SETTINGS_REFUSED;
       cancel();
       cancel = this.clock.after(CONFIGURE_MS, timedOut);
-      await this.applyEffort(runtime, effort);
+      await this.applyFlags(room, runtime, turn, effort, ultracode);
       return undefined;
     };
     try {
@@ -1255,8 +1291,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const fullAccess = turn.settings?.mode === "bypass";
     const configure = async () => {
       if (fullAccess) {
-        review = fullAccessReview(await runtime.handle!.getSettings?.());
+        runtime.ultracodeRead = undefined;
+        runtime.ultracodeAvailable ??= null;
+        const settings = await runtime.handle!.getSettings?.();
+        review = fullAccessReview(settings);
         if (!this.active(room, turn) || turn.interrupt || runtime.closing) throw new Error("Claude is closing");
+        const { available, enabled } = appliedUltracode(settings);
+        runtime.ultracodeAvailable = available ?? null;
+        runtime.ultracode = enabled ?? runtime.ultracode;
         if (review && selected && !selected.supportsAutoMode) throw new Error("Auto is unavailable for this model");
       }
       const mode = fullAccess ? review ? "auto" : "bypassPermissions" : sdkPermissionMode(chatPermissionMode(turn.settings, selected));
@@ -1320,8 +1362,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       turn.submitted = true;
       turn.promptText = text;
       runtime.lastUsed = this.clock.now();
-      if (/^\/model(?:\s|$)/u.test(text.trimStart())) {
+      if (isModelCommand(text)) {
         runtime.modelNeedsApply = true;
+        runtime.ultracode = undefined;
+        runtime.ultracodeAvailable = undefined;
+        runtime.ultracodeRead = undefined;
+        runtime.ultracodeRefusedFor = undefined;
         runtime.window = runtime.windowModel = undefined;
         runtime.answeredModel = undefined;
       }
@@ -1371,12 +1417,39 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.push(room, runtime, turn, text);
   }
 
-  private async applyEffort(runtime: Runtime, effort: EffortLevel) {
-    if (!is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
+  private async applyFlags(room: Room, runtime: Runtime, turn: Turn, effort?: EffortLevel, ultracode?: boolean) {
+    if (effort !== undefined && !is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
+    const handle = runtime.handle!;
+    if (ultracode !== undefined) runtime.ultracodeRead = undefined;
     // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
-    await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
-    runtime.effort = effort;
-    runtime.effortNeedsApply = false;
+    await handle.applyFlagSettings({
+      ...(effort !== undefined && { effortLevel: effort, maxEffortLevel: effort }),
+      ...(ultracode !== undefined && { ultracode }),
+    });
+    if (effort !== undefined) {
+      runtime.effort = effort;
+      runtime.effortNeedsApply = false;
+    }
+    if (ultracode === undefined || !this.active(room, turn) || turn.interrupt || runtime.closing) return;
+    // After an accepted enable, require a later off request even if this readback or its fallback fails.
+    if (ultracode) runtime.ultracode = "unconfirmed";
+    const read = () => readUltracode(handle).catch(() => undefined);
+    let applied = await read();
+    if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+    let expectOff = !ultracode;
+    if (ultracode && applied?.enabled === undefined) {
+      // A CLI without a usable readback must not run a prompt at an unconfirmed setting.
+      await handle.applyFlagSettings({ ultracode: false });
+      applied = await read();
+      expectOff = true;
+    }
+    if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+    runtime.ultracode = applied?.enabled === true;
+    if (expectOff && runtime.ultracode) throw new Error(SETTINGS_REFUSED);
+    runtime.ultracodeAvailable = applied?.available ?? null;
+    runtime.ultracodeRefusedFor = ultracode && !runtime.ultracode ? sdkModel(turn.settings) ?? "default" : undefined;
+    if (runtime.ultracodeRefusedFor !== undefined) room.timeline.notice(ULTRACODE_REFUSED, turn.id);
+    room.revision++;
   }
 
   private async applySettings(room: Room, runtime: Runtime, turn: Turn, cwd: string) {
@@ -1394,7 +1467,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // the one the prompt was sent with, never worked out again from a catalog.
     const effort = turn.effort === "default" ? undefined : turn.effort;
     const updateEffort = effort !== undefined && (updateModel || runtime.effortNeedsApply || runtime.effort !== effort);
-    if (!updateMode && !updateEffort) return;
+    const ultracode = turn.settings?.ultracode ?? false;
+    const usesUltracode = turn.settings?.ultracode !== undefined || runtime.ultracode === true || runtime.ultracode === "unconfirmed" ||
+      this.ultracodeAvailable(room, cwd) === true;
+    const alreadyRefused = ultracode && runtime.ultracode === false && runtime.ultracodeRefusedFor === (model ?? "default");
+    const updateUltracode = usesUltracode && (updateModel || updateEffort || (!alreadyRefused && runtime.ultracode !== ultracode));
+    if (!updateMode && !updateEffort && !updateUltracode) return;
     // Back to Claude Code's own model always restarts (restartFor); setModel with none would run another model.
     if (updateModel && model === undefined && runtime.model !== undefined) throw new Error("Claude Code's own model needs a restart");
     const deadline = Promise.withResolvers<void>();
@@ -1407,16 +1485,19 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         runtime.modelNeedsApply = true;
         runtime.effortNeedsApply = true;
         runtime.permissionMode = undefined;
+        runtime.ultracodeAvailable = undefined;
+        runtime.ultracodeRead = undefined;
         await runtime.handle!.setModel(model);
         if (runtime.model !== model) runtime.window = runtime.windowModel = undefined;
         runtime.model = model;
         runtime.modelNeedsApply = false;
       }
       if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
-      if (updateEffort) {
-        await this.applyEffort(runtime, effort);
+      if (updateEffort || updateUltracode) {
+        await this.applyFlags(room, runtime, turn, updateEffort ? effort : undefined, updateUltracode ? ultracode : undefined);
         if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
       }
+      if (updateModel && !updateUltracode) this.discoverLiveUltracode(room, runtime);
       if (!updateMode) return;
       runtime.permissionMode = undefined;
       const effective = await runtime.handle!.setPermissionMode(permissionMode);
@@ -1447,7 +1528,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),
       backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
-      model, permissionMode: fullAccess ? undefined : permissionMode, fullAccess, bypassEnabled,
+      model, permissionMode: fullAccess ? undefined : permissionMode, fullAccess, bypassEnabled, ultracode: false,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
     const id = room.binding.nativeId;
@@ -1478,7 +1559,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           ...(bypassEnabled && { allowDangerouslySkipPermissions: true }),
           // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
           systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
-          settings: { ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }) },
+          settings: { ultracode: false, ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }) },
           hooks: {
             UserPromptSubmit: [{ hooks: [this.promptHook(room, runtime)] }],
             SessionStart: [{ matcher: "compact", hooks: [this.compactHook(room, runtime)] }],
@@ -2203,6 +2284,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         return;
       }
       this.contextUsage(room, runtime);
+      if (turn.promptText && isModelCommand(turn.promptText)) this.discoverLiveUltracode(room, runtime);
       this.idle(room, runtime);
       room.revision++;
       this.advance(room);
@@ -2700,6 +2782,10 @@ function trackActivity(runtime: Runtime, frame: Record<string, unknown>, now: nu
 // A typed /model with no chat model: the CLI runs a model the menu does not name.
 function typedModel(runtime: Runtime, turn: Pick<Turn, "settings">) {
   return runtime.modelNeedsApply && !turn.settings?.model;
+}
+
+function isModelCommand(text: string) {
+  return /^\/model(?:\s|$)/u.test(text.trimStart());
 }
 
 function fullAccessReview(value: unknown): ChatView["accessReview"] {
