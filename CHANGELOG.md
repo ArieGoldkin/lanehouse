@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Lanehouse ignores Bun settings in the folder it starts in, so a cloned project can’t run code through them.
 - Your place in a chat stays put while new text arrives and you read earlier replies.
 - Codex tells you when it is signed out and keeps the message you were trying to send.
 - Lanehouse keeps your shell’s search path when the shell is slow or fails.
