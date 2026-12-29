@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { chmod, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication, type Page } from "../../web/node_modules/playwright-core/index.js";
 import { BROWSER_SESSION_PATH, SUBPROTOCOL } from "../../../packages/contracts/src/index.ts";
 import { assertCleanAddress, createSession, openSettings, waitForLive, visible } from "../../web/test/browser-fixture.ts";
 import { stopHolder } from "../../server/src/holder-stop.ts";
+import { migrations } from "../../server/src/migrations.ts";
 import { readLiveLaunchState, writeLaunchState } from "../../server/src/state.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { eventually } from "../../server/test/real-terminal-fixture.ts";
@@ -195,6 +197,64 @@ test("a hidden window reuses the running Lanehouse owner", async () => {
     expect((await readLiveLaunchState(state))?.pid).toBe(owner.pid);
   });
 }, 60_000);
+
+test("desktop database updates require approval and preserve a private copy of the old schema", async () => {
+  await fixture(async ({ launch, state }) => {
+    const path = join(state, "lanehouse.sqlite");
+    await writeFile(path, "", { mode: 0o600 });
+    const old = migrations.slice(0, -1);
+    {
+      using db = new Database(path);
+      db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL) STRICT");
+      for (const [index, migration] of old.entries()) {
+        db.exec(migration.sql);
+        const checksum = Bun.CryptoHasher.hash("sha256", migration.sql, "hex");
+        db.run("INSERT INTO schema_migrations VALUES (?, ?, ?)", [index + 1, migration.name, checksum]);
+      }
+      db.exec("CREATE TABLE fixture_note (message TEXT); INSERT INTO fixture_note VALUES ('A scratch note')");
+    }
+    for (const name of [".zprofile", ".bash_profile", ".profile"]) {
+      await writeFile(join(state, name), "sleep 2\n", { mode: 0o600 });
+    }
+    const app = await launch();
+    await app.evaluate(({ BrowserWindow, dialog }) => {
+      const prompts: unknown[] = [];
+      Reflect.set(globalThis, "desktopUpdatePrompts", prompts);
+      const original = dialog.showMessageBox;
+      dialog.showMessageBox = async (options: { buttons?: string[]; message: string; cancelId?: number }) => {
+        if (!options.buttons?.includes("Update")) return original(options);
+        prompts.push({ ...options, windows: BrowserWindow.getAllWindows().length });
+        return { response: prompts.length === 1 ? 1 : 0 };
+      };
+    });
+    const prompts = () => app.evaluate((): unknown[] => Reflect.get(globalThis, "desktopUpdatePrompts"));
+    const backups = async () => (await readdir(state)).filter((name) => name.startsWith("desktop-backup-"));
+    const inspect = (file: string) => {
+      using db = new Database(file, { readonly: true });
+      return { ledger: db.query("SELECT COUNT(*) AS count FROM schema_migrations").get(), note: db.query("SELECT message FROM fixture_note").get() };
+    };
+    const prompt = {
+      message: "Lanehouse needs to update your data for this version. Older versions cannot open it afterwards.",
+      type: "warning", buttons: ["Update", "Cancel"], defaultId: 1, cancelId: 1, windows: 0,
+    };
+    expect(await eventually(async () => (await prompts()).length === 1 ? prompts() : undefined, 15_000)).toEqual([prompt]);
+    expect(await backups()).toEqual([]);
+    expect(await readLiveLaunchState(state)).toBeUndefined();
+    expect(inspect(path).ledger).toEqual({ count: old.length });
+
+    await reconnect(app);
+    await waitForLive(await mainPage(app, undefined, 25_000));
+    expect(await prompts()).toEqual([prompt, prompt]);
+    const [folder] = await backups();
+    expect(await backups()).toHaveLength(1);
+    const backupDirectory = join(state, folder!);
+    const backup = join(backupDirectory, "lanehouse.sqlite");
+    expect((await stat(backupDirectory)).mode & 0o777).toBe(0o700);
+    expect((await stat(backup)).mode & 0o777).toBe(0o600);
+    expect(inspect(backup)).toEqual({ ledger: { count: old.length }, note: { message: "A scratch note" } });
+    expect(inspect(path)).toEqual({ ledger: { count: migrations.length }, note: { message: "A scratch note" } });
+  });
+}, 65_000);
 
 test("the desktop health probe never contacts a configured proxy", async () => {
   await fixture(async ({ open, startServer }) => {

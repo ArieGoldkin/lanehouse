@@ -63,6 +63,7 @@ async function locate(directory: string, ports: string[]) {
     } else if (!launchLockHeld(directory)) {
       if (!child) child = start(directory, ports, log);
       else if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        if (child.exitCode === 3) return { updateRequired: true };
         return { error: `Lanehouse could not start. See ${log} for the reason.` };
       }
     }
@@ -123,7 +124,7 @@ try {
   let result;
   if (action === "pair") result = await pair(directory, args[0]);
   else if (action === "working") result = { working: await working(directory) };
-  else result = await locate(directory, args);
+  else result = await locate(directory, ["--desktop-update", "check", ...args]);
   // This stdout belongs exclusively to the Electron parent's private pipe.
   process.stdout.write(JSON.stringify(result));
 } catch (error) {

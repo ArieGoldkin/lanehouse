@@ -31,7 +31,7 @@ app.setPath("userData", profile);
 app.setPath("sessionData", profile);
 
 if (hidden) {
-  dialog.showMessageBox = async () => ({ response: 0 });
+  dialog.showMessageBox = async ({ cancelId }) => ({ response: cancelId ?? 0 });
   systemPreferences.askForMediaAccess = async () => false;
 }
 const preview = app.isPackaged ? require("./preview.json") : undefined;
@@ -216,7 +216,14 @@ function reconnect() {
     if (starting && !starting.isDestroyed()) starting.destroy();
   };
   const ports = ["port-base", "port-limit"].flatMap((name) => values[name] ? ["--" + name, values[name]] : []);
-  opening = broker("locate", ...ports).then(({ origin }) => {
+  opening = broker("locate", ...ports).then(async ({ origin, updateRequired }) => {
+    if (updateRequired) {
+      dismiss();
+      const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Update", "Cancel"], defaultId: 1, cancelId: 1,
+        message: "Lanehouse needs to update your data for this version. Older versions cannot open it afterwards." });
+      if (response !== 0) return;
+      ({ origin } = await broker("locate", ...ports, "--desktop-update", "approved"));
+    }
     const contents = window?.webContents;
     const address = URL.parse(contents?.getURL() ?? "");
     if (address?.origin === origin && address.pathname === appPath && !contents.isCrashed() && pageStatus.get(contents) !== 401) {

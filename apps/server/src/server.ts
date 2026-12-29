@@ -45,6 +45,7 @@ interface ServerOptions {
   commands?: CommandOptions;
   prepareWeb?: () => Promise<void>;
   storeLimits?: ConstructorParameters<typeof StateStore>[1];
+  desktopUpdate?: string;
   browserSessionNow?: () => number;
   dictation?: true | (() => Promise<readonly string[] | undefined>);
   update?: { checkout: string; stopped?: (code?: number) => void; opening?: () => void; fetch?: typeof fetch };
@@ -61,7 +62,7 @@ function takeLaunchLock(stateDir: string) {
 export async function startServer({
   stateDir, webRoot, portBase: requestedBase, portLimit: requestedLimit, preview = true,
   holder, loginShellPath, terminalEnvironment, pathFallback, requireHolder, commands, storeLimits, prepareWeb, codexChats,
-  browserSessionNow = Date.now, dictation, update,
+  browserSessionNow = Date.now, dictation, update, desktopUpdate,
 }: ServerOptions) {
   const portBase = requestedBase ?? DEFAULT_PORT;
   const portLimit = requestedLimit ?? portBase + PORT_COUNT - 1;
@@ -91,7 +92,7 @@ export async function startServer({
     await cleanupPushDirectories(stateDir);
     await prepareWeb?.();
     removeStalePairingRedirects(stateDir);
-    store = new StateStore(stateDir, storeLimits, update?.opening);
+    store = new StateStore(stateDir, storeLimits, update?.opening, desktopUpdate);
     store.maintain(Date.now(), browserSessionNow());
     const auth = new LaunchAuth(store, stateDir, (session) => hub.revokeSession(session), pathFallback, browserSessionNow, preview);
     const projection = new HolderProjection(store, holder);
