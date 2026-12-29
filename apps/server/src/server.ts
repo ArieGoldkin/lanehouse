@@ -22,6 +22,7 @@ import { LaneService } from "./lanes/service.ts";
 import { ClaudeProcesses } from "./agents/claude/process.ts";
 import { codexChatOptions } from "./agents/codex/options.ts";
 import { cleanupPushDirectories } from "./push.ts";
+import { releaseCheck } from "./release-check.ts";
 
 export const DEFAULT_PORT = 47200;
 const PORT_COUNT = 20;
@@ -46,6 +47,7 @@ interface ServerOptions {
   storeLimits?: ConstructorParameters<typeof StateStore>[1];
   browserSessionNow?: () => number;
   dictation?: true | (() => Promise<readonly string[] | undefined>);
+  update?: { checkout: string; stopped?: () => void; opening?: () => void; fetch?: typeof fetch };
 }
 
 function takeLaunchLock(stateDir: string) {
@@ -59,7 +61,7 @@ function takeLaunchLock(stateDir: string) {
 export async function startServer({
   stateDir, webRoot, portBase: requestedBase, portLimit: requestedLimit, preview = true,
   holder, loginShellPath, terminalEnvironment, pathFallback, requireHolder, commands, storeLimits, prepareWeb, codexChats,
-  browserSessionNow = Date.now, dictation,
+  browserSessionNow = Date.now, dictation, update,
 }: ServerOptions) {
   const portBase = requestedBase ?? DEFAULT_PORT;
   const portLimit = requestedLimit ?? portBase + PORT_COUNT - 1;
@@ -89,7 +91,7 @@ export async function startServer({
     await cleanupPushDirectories(stateDir);
     await prepareWeb?.();
     removeStalePairingRedirects(stateDir);
-    store = new StateStore(stateDir, storeLimits);
+    store = new StateStore(stateDir, storeLimits, update?.opening);
     store.maintain(Date.now(), browserSessionNow());
     const auth = new LaunchAuth(store, stateDir, (session) => hub.revokeSession(session), pathFallback, browserSessionNow, preview);
     const projection = new HolderProjection(store, holder);
@@ -144,8 +146,20 @@ export async function startServer({
     const savedPort = explicitRange ? null : store.appPort();
     const lanes = new LaneService(store, service, auth.launchId, commands?.chatClock, true);
     service.laneCards = lanes;
+    const checkRelease = update && releaseCheck(stateDir, version, update.fetch);
     const http = createHttp(webRoot, auth, hub, service, (request, listener) =>
-      agentApi(request, identities, lanes, () => listener.timeout(request, 0)));
+      agentApi(request, identities, lanes, () => listener.timeout(request, 0)), checkRelease,
+    update && ((request) => {
+      if (!auth.isLauncher(request) || request.headers.get("x-lanehouse-checkout") !== encodeURIComponent(update.checkout)) {
+        return message(403, "This launcher does not own the running server");
+      }
+      if (service.updateBusy || lanes.updateBusy) return message(409, "A chat or lane is working or queued. Finish it before updating.");
+      if (request.method === "GET") return message(200, "Idle");
+      if (request.method !== "POST") return message(405, "Method not allowed");
+      ready = false;
+      void launch.stop().then(update.stopped, (error) => console.error(error));
+      return message(202, "Stopping");
+    }));
     let ready = false;
     const listener = listen(portBase, portLimit, savedPort,
       (request, listener) => ready ? http(request, listener) : message(503, "Server starting"), hub.handlers);
@@ -157,11 +171,10 @@ export async function startServer({
     store.saveAppPort(listener.port!);
     const url = listener.url.href;
     const token = auth.token;
-    ready = true;
     const stateFile = await writeLaunchState(stateDir, { url, token, pid: process.pid, version, protocol: PROTOCOL_VERSION });
     const database = store;
     let stopping: Promise<void> | undefined;
-    return {
+    const launch = {
       url,
       token,
       port: Number(listener.port),
@@ -169,6 +182,7 @@ export async function startServer({
         return stopping ??= (async () => {
           try {
             await close();
+            await new Promise<void>((resolve) => setImmediate(resolve));
             await stopListener(listener);
             const current = await readLiveLaunchState(stateDir);
             if (current?.pid === process.pid && current.token === token) await rm(stateFile, { force: true });
@@ -182,6 +196,8 @@ export async function startServer({
         })();
       },
     };
+    ready = true;
+    return launch;
   } catch (error) {
     try {
       await closeRuntime?.();
@@ -231,7 +247,8 @@ function listen(
 }
 
 function createHttp(webRoot: string, auth: LaunchAuth, hub: ConnectionHub, commands: CommandService,
-  agents: (request: Request, server: Bun.Server<SocketData>) => Promise<Response>) {
+  agents: (request: Request, server: Bun.Server<SocketData>) => Promise<Response>,
+  release?: ReturnType<typeof releaseCheck>, update?: (request: Request) => Response) {
   const startedAt = performance.now();
   return (request: Request, server: Bun.Server<SocketData>) => {
     if (!auth.active) return message(503, "Server stopped");
@@ -294,6 +311,13 @@ function createHttp(webRoot: string, auth: LaunchAuth, hub: ConnectionHub, comma
           return message(303, "", { location: used ? "/pair/?used" : "/pair/" });
         }
         return unauthorized;
+      }
+      if (path === "/api/update" && update) return update(request);
+      if (path === "/api/release" && release && ["GET", "PUT"].includes(request.method)) {
+        const enabled = url.searchParams.get("enabled");
+        if (request.method === "PUT" && enabled !== "true" && enabled !== "false") return message(400, "Choose true or false");
+        return release(request.method === "PUT" ? enabled === "true" : undefined)
+          .then((state) => Response.json(state, { headers: RESPONSE_HEADERS }), () => message(503, "Release check unavailable"));
       }
       if (request.method !== "GET" && request.method !== "HEAD") {
         return message(405, "Method not allowed", { allow: "GET, HEAD" });

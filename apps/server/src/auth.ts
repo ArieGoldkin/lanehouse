@@ -87,6 +87,8 @@ export class LaunchAuth {
     return message(401, "Unauthorized", UNAUTHORIZED);
   }
 
+  isLauncher(request: Request) { return this.bearerPrincipal(request) === "cli"; }
+
   hasSession(session: string): boolean {
     const known = this.sessions.get(session);
     return known !== undefined && known.expiresAt > this.browserSessionNow();

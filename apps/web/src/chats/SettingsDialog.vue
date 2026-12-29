@@ -6,8 +6,8 @@ import Dialog from "./ui/Dialog.vue";
 import { PALETTES, THEMES, paletteWord, themeWord, type PaletteChoice, type ThemeChoice } from "./theme.ts";
 
 defineProps<{ theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
-  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string }>();
-const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: [] }>();
+  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string; updatesEnabled?: boolean }>();
+const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: []; updates: [boolean] }>();
 const id = useId();
 </script>
 
@@ -61,7 +61,11 @@ const id = useId();
           <p v-if="signOutError" class="sign-out-error" role="alert">{{ signOutError }}</p>
         </div>
       </section>
-      <p v-if="appVersion">Lanehouse {{ appVersion }}</p>
+      <div v-if="appVersion || updatesEnabled !== undefined" class="settings-box settings-row">
+        <strong v-if="appVersion">Lanehouse {{ appVersion }}</strong>
+        <label v-if="updatesEnabled !== undefined"><input type="checkbox" :checked="updatesEnabled"
+          @change="emit('updates', ($event.target as HTMLInputElement).checked)"> Check for Lanehouse updates</label>
+      </div>
     </DialogContent>
   </Dialog>
 </template>

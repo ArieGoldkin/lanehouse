@@ -29,7 +29,7 @@ afterAll(async () => {
   if (webRoot) await rm(webRoot, { recursive: true, force: true });
 });
 
-async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => Promise<void>) {
+async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => Promise<void>, releases?: typeof fetch) {
   if (!webRoot) throw new Error("Browser test build is unavailable");
   const fake = new FakeClaude();
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-experience-")));
@@ -41,6 +41,7 @@ async function withPage(run: (page: Page, fake: FakeClaude, folder: string) => P
     await mkdir(folder);
     ports = await reserveTestPorts();
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
+      ...(releases && { update: { checkout: folder, fetch: releases } }),
       commands: { claude: fake, chatClock: new FakeClock() } });
     browser = await launchHeadlessBrowser();
     if (!browser) throw new Error("An installed headless browser is required");
@@ -63,6 +64,26 @@ const composerBox = (page: Page) => page.locator(".conversation-composer").first
 });
 
 const announcement = (page: Page) => page.locator(".question-announcement").first().evaluate((node) => node.textContent?.trim() ?? "");
+
+test("the release notice links to the changelog and remembers the dismissal and Settings switch", async () => {
+  await withPage(async (page) => {
+    const notice = page.locator(".launch-notice").filter({ hasText: "Lanehouse 0.2.0 is ready." });
+    expect(await notice.getByRole("link", { name: "What’s new" }).getAttribute("href")).toBe("https://github.com/ArieGoldkin/lanehouse/releases/tag/v0.2.0");
+    await notice.getByText("lanehouse update", { exact: true }).waitFor();
+    await notice.getByRole("button", { name: "Dismiss" }).click();
+    await page.reload();
+    await waitForLive(page);
+    const settings = await openSettings(page);
+    const toggle = settings.getByRole("checkbox", { name: "Check for Lanehouse updates" });
+    const saved = page.waitForResponse((response) => response.request().method() === "PUT" && response.url().includes("/api/release"));
+    await toggle.uncheck();
+    expect((await saved).ok()).toBe(true);
+    await notice.waitFor({ state: "hidden" });
+    await page.reload();
+    await waitForLive(page);
+    expect(await (await openSettings(page)).getByRole("checkbox", { name: "Check for Lanehouse updates" }).isChecked()).toBe(false);
+  }, Object.assign(async () => Response.json({ tag_name: "v0.2.0", draft: false, prerelease: false }), { preconnect() {} }));
+}, 25_000);
 
 test("the empty view opens New chat, and Settings shows the current appearance", async () => {
   await withPage(async (page, _fake, folder) => {

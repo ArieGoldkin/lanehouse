@@ -4,7 +4,7 @@ import { TriangleAlert } from "lucide-vue-next";
 import type { CliCompatibilityNotice } from "@lanehouse/contracts";
 import { readPreference, writePreference } from "./preferences.ts";
 
-const props = defineProps<{ notices?: readonly CliCompatibilityNotice[] }>();
+const props = defineProps<{ notices?: readonly CliCompatibilityNotice[]; release?: { version: string; url: string } | null }>();
 const preference = "cli-compatibility-dismissed:";
 const dismissedHere = ref(new Set<string>());
 const storageRevision = ref(0);
@@ -12,9 +12,14 @@ const refreshDismissals = () => { storageRevision.value++; };
 onMounted(() => window.addEventListener("storage", refreshDismissals));
 onUnmounted(() => window.removeEventListener("storage", refreshDismissals));
 
-const current = computed(() => {
+const visible = computed(() => {
   void storageRevision.value;
-  return props.notices?.find(({ id }) => !dismissedHere.value.has(id) && readPreference(preference + id) !== "true");
+  const shown = (id: string) => !dismissedHere.value.has(id) && readPreference(preference + id) !== "true";
+  const current = props.notices?.find(({ id }) => shown(id));
+  const release = props.release;
+  const id = `release:${release?.version}`;
+  return [...current ? [{ ...current, url: undefined }] : [],
+    ...release && shown(id) ? [{ id, message: `Lanehouse ${release.version} is ready.`, url: release.url }] : []];
 });
 
 function dismiss(id: string) {
@@ -24,9 +29,10 @@ function dismiss(id: string) {
 </script>
 
 <template>
-  <div v-if="current" class="launch-notice cli-compatibility-notice">
+  <div v-for="current in visible" :key="current.id" class="launch-notice cli-compatibility-notice">
     <TriangleAlert :size="16" :stroke-width="1.75" aria-hidden="true" />
-    <p role="status">{{ current.message }}</p>
+    <p role="status">{{ current.message }} <template v-if="current.url"><a :href="current.url" target="_blank" rel="noreferrer">What’s new</a>
+      · <code>lanehouse update</code></template></p>
     <button type="button" class="text-button shell-ghost" @click="dismiss(current.id)">Dismiss</button>
   </div>
 </template>

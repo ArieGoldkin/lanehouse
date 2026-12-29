@@ -30,6 +30,7 @@ export class LaneWorld {
   codexTerminalStop = true;
   // The built page, for a browser test.
   webRoot?: string;
+  updateEnabled = false;
   requestEnvironment?: Record<string, string>;
   chatWorkspaceGate?: (root: string) => boolean | Promise<boolean>;
   // What a new Claude chat starts on: none by default here (these tests are about lanes, not the new-chat default);
@@ -52,6 +53,7 @@ export class LaneWorld {
   async start() {
     this.launch = await startServer({
       stateDir: this.dir, webRoot: this.webRoot ?? this.dir, holder: this.holder, ...this.ports.range,
+      ...(this.updateEnabled && { update: { checkout: this.root } }),
       commands: { claude: this.fake, chatClock: this.clock, workspaceAllowed: () => true,
         chatWorkspaceGate: this.chatWorkspaceGate,
         requestEnvironment: this.requestEnvironment ?? { PATH: "" },

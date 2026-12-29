@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { BROWSER_PROOF_HEADER, BROWSER_SESSION_PATH } from "@lanehouse/contracts";
 import { Database, SQLiteError } from "bun:sqlite";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { get } from "node:http";
 import { createConnection } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -91,6 +92,22 @@ function checkHealth(url: URL, token = launch!.token) {
     headers: { authorization: `Bearer ${token}`, connection: "close" },
   });
 }
+
+test("only the matching launcher can request an idle stop for update", async () => {
+  const stopped = Promise.withResolvers<void>();
+  launch = await startServer({ stateDir, webRoot: directory, ...ports.range,
+    update: { checkout: directory, stopped: stopped.resolve,
+      opening() { expect(existsSync(join(stateDir, "lanehouse.sqlite"))).toBe(true); } } });
+  const ask = (method: string, checkout: string, token?: string) => fetch(new URL("/api/update", launch!.url), {
+    method, headers: { "x-lanehouse-checkout": encodeURIComponent(checkout), ...(token && { authorization: `Bearer ${token}` }) },
+  });
+  expect((await ask("POST", directory)).status).toBe(401);
+  expect((await ask("POST", "/other-checkout", launch.token)).status).toBe(403);
+  expect((await ask("GET", directory, launch.token)).status).toBe(200);
+  expect((await ask("POST", directory, launch.token)).status).toBe(202);
+  await stopped.promise;
+  expect(await readLiveLaunchState(stateDir)).toBeUndefined();
+});
 
 test("authenticated health reports the app version and uptime", async () => {
   const { health, authorization } = await start();

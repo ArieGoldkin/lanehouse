@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
+import { CommandService } from "../src/commands.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { fakeRecords } from "./fake-app-server-log.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -13,6 +14,7 @@ import { command, WireClient } from "./wire-client.ts";
 let world: LaneWorld;
 beforeEach(async () => {
   world = new LaneWorld();
+  world.updateEnabled = true;
   await world.setUp("lanehouse-codex-lanes-");
 });
 afterEach(async () => { await world.tearDown(); });
@@ -29,6 +31,27 @@ async function leadChat() {
   await world.setLead(lead, null);
   return lead;
 }
+
+test("the updater refuses while a CLI lane is checking its Codex account before its first turn", async () => {
+  const lead = await leadChat();
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  const account = spyOn(CommandService.prototype, "codexLaneSignedOut").mockImplementation(() => {
+    entered.resolve();
+    return resume.promise;
+  });
+  const pending = lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "work");
+  try {
+    await Promise.race([entered.promise, pending.then(() => { throw new Error("Lane never reached account check"); })]);
+    const response = await fetch(new URL("/api/update", world.launch.url), { method: "POST", headers: {
+      authorization: `Bearer ${world.launch.token}`, "x-lanehouse-checkout": encodeURIComponent(world.root),
+    } });
+    expect(response.status).toBe(409);
+  } finally {
+    resume.resolve(false);
+    await pending;
+    account.mockRestore();
+  }
+}, 15_000);
 
 test("a signed-out Codex lane tells its lead how to sign in before it starts", async () => {
   const lead = await leadChat();

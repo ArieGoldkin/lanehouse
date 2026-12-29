@@ -42,6 +42,7 @@ afterEach(async () => {
 async function start() {
   launch = await startServer({
     stateDir: dir, webRoot: dir, holder: new FakeHolder(), ...ports.range,
+    update: { checkout: root },
     commands: { claude: fake, chatClock: clock, workspaceAllowed: () => true, chatWorkspaceGate: (root) => gate(root) },
   });
 }
@@ -810,4 +811,16 @@ test("a typed message whose delivery is unknown when it ends holds the queue pau
   await tab.until((frame) => frame.turn?.id === a.result!.turnId && frame.turn?.outcome !== "running" && same(frame, ["B"], true));
   expect((await tab.remove(crypto.randomUUID())).code).toBe("NOT_FOUND"); // one more round trip
   expect(next.taken()).toBeUndefined();
+});
+
+test("an authenticated update refuses to stop a chat with work running or queued", async () => {
+  const tab = await client(await openChat());
+  expect((await tab.send("First")).status).toBe("accepted");
+  await cli();
+  const ask = (method: string) => fetch(new URL("/api/update", launch.url), { method, headers: {
+    authorization: `Bearer ${launch.token}`, "x-lanehouse-checkout": encodeURIComponent(root),
+  } });
+  expect((await ask("GET")).status).toBe(409);
+  expect((await tab.queue("Second")).status).toBe("applied");
+  expect((await ask("POST")).status).toBe(409);
 });

@@ -30,6 +30,7 @@ export type RuntimeState = {
   startingProject?: string;
 };
 export type TerminalFrame = Extract<ServerMessage, { type: `terminal.${string}` | "error" }>;
+export type ReleaseState = { enabled: boolean; release: { version: string; url: string } | null };
 
 export type Socket = Pick<WebSocket, "binaryType" | "onopen" | "onmessage" | "onclose" | "send" | "close">;
 
@@ -155,14 +156,25 @@ export class ClientRuntime {
   async appVersion(): Promise<string | undefined> {
     if (!this.session) return;
     try {
-      const response = await this.dependencies.fetch(new URL("/api/health", this.dependencies.origin).href, {
-        headers: { authorization: `Bearer ${this.session}` }, cache: "no-store", redirect: "error",
-        signal: AbortSignal.timeout(2000),
-      });
+      const response = await this.appRequest("/api/health");
       if (!response.ok) return;
       const health = await response.json();
       if (typeof health?.version === "string") return health.version;
     } catch { /* Settings can still open when the server is unavailable. */ }
+  }
+
+  async releaseState(enabled?: boolean): Promise<ReleaseState | undefined> {
+    if (!this.session) return;
+    try {
+      const response = await this.appRequest(enabled === undefined ? "/api/release" : `/api/release?enabled=${enabled}`,
+        enabled === undefined ? "GET" : "PUT");
+      if (response.ok) return await response.json();
+    } catch { /* An unavailable release check is silent. */ }
+  }
+
+  private appRequest(path: string, method = "GET") {
+    return this.dependencies.fetch(new URL(path, this.dependencies.origin).href, { method,
+      headers: { authorization: `Bearer ${this.session}` }, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3500) });
   }
 
   // The server gives each connection one conversation and one terminal subscription.
