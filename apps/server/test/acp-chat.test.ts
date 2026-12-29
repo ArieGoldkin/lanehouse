@@ -190,6 +190,25 @@ test("history paging reaches the oldest held row and keeps consecutive idless us
   expect(page.history).toEqual({ revision: ready.history!.revision });
 }, 12_000);
 
+test("history paging keeps the notice of a stopped reply", async () => {
+  const { boot } = await fixture();
+  const { chat, view } = await openChat(await boot());
+  await chat.send(view.generation, "stop");
+  const asked = await chat.until(({ approvals }) => !!approvals?.length);
+  expect((await chat.interrupt(asked)).status).toBe("applied");
+  let latest = await chat.until(({ turn }) => turn?.outcome === "cancelled");
+  for (const mark of ["a", "b", "c", "d"]) {
+    const { result } = await chat.send(latest.generation, mark.repeat(15_000));
+    latest = await chat.until(({ turn }) => turn?.id === result?.turnId && turn?.outcome === "completed");
+  }
+  const notice = { role: "notice", text: expect.stringContaining("This reply was interrupted") };
+  expect(latest.entries).not.toContainEqual(expect.objectContaining(notice));
+  const older = await chat.page(latest.history!.before!);
+  expect(older.gap).toBe(false);
+  expect(older.entries).toContainEqual(expect.objectContaining({ role: "user", text: "stop" }));
+  expect(older.entries).toContainEqual(expect.objectContaining(notice));
+}, 12_000);
+
 test.each(["live", "replay"])("%s retains a STATUS line past the display limit", (source) => {
   const timeline = new Timeline(Date.now);
   const turn = crypto.randomUUID();
