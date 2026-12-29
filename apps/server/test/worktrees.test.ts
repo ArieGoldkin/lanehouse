@@ -683,6 +683,17 @@ test("the git probe respects the folder allow-list", async () => {
   expect(await service.probeFolder(repo)).toEqual({ state: "unavailable" });
 });
 
+test("the git probe withholds a copy from an empty repository or an untracked subfolder", async () => {
+  const empty = join(dir, "empty");
+  const untracked = join(repo, "local");
+  await mkdir(empty);
+  await mkdir(untracked);
+  git(empty, "init", "-q");
+  expect(await service.probeFolder(empty)).toEqual({ state: "not_repo", reason: "no_commit", root: empty });
+  expect(await service.probeFolder(untracked)).toEqual({ state: "not_repo", reason: "untracked", root: untracked });
+  expect(await service.probeFolder(join(repo, "pkg"))).toMatchObject({ state: "repo", root: join(repo, "pkg") });
+});
+
 test("shutdown waits for a running git worktree add and lets it finish", async () => {
   await hook("#!/bin/sh\nsleep 0.5\n");
   const commandId = Bun.randomUUIDv7();

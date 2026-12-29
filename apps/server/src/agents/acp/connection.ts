@@ -179,7 +179,7 @@ export class AcpConnection {
       if (!validId) {
         try { this.options.onNotification?.(method, params); }
         catch { this.end(new AcpError("ACP notification handler failed")); }
-      }
+      } else if (this.closeTimer) return;
       else if (this.incoming.has(id)) throw new AcpError("Duplicate ACP request ID");
       else if (this.incoming.size >= ACP_PENDING_LIMIT) this.end(new AcpError("Too many ACP requests from the agent"));
       else void this.answer(id, method, params);

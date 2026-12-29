@@ -1,6 +1,7 @@
 import { CONTINUE_CUT, CONTINUE_REPORTS } from "./roles/texts.ts";
 import { createHash } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
 import { safeParse } from "valibot";
 import {
@@ -15,6 +16,9 @@ import { accountLoginShell, loginShell } from "./terminal-environment.ts";
 import { signInShell } from "./sign-in-shell.ts";
 import { createSession, isWithinWorkspace } from "./workspace.ts";
 import {
+  canonicalDirectory, createProjectDirectory, destinationError, initializeProjectGit, missingProjectFolder, projectDestination,
+} from "./project-folders.ts";
+import {
   checkWorktreeFolders, createWorktree, gitSafeArgs, keptWorktreeDetail, probeGit, readChanges, readReview, recoverWorktrees, removeWorktreeFolder, rollbackWorktree,
   WorktreeError,
   type CreatedWorktree, type GitProbe,
@@ -22,6 +26,7 @@ import {
 import { ClaudeChats } from "./agents/claude/runtime.ts";
 import { compatibilityNotice } from "./agents/claude/compatibility.ts";
 import { CodexChats, type CodexOptions } from "./agents/codex/runtime.ts";
+import { AcpChats, ACP_TEST_PROFILE } from "./agents/acp/runtime.ts";
 import type { LaneService } from "./lanes/service.ts";
 import { laneState } from "./lanes/report.ts";
 import { countPushCommits, pushDestinationKey, readPushPreview, requestTarget, runPush, type PushPreview, type PushResult } from "./push.ts";
@@ -47,6 +52,7 @@ type Live = Exclude<Command, Durable | Removal>;
 type RecoverableAnswer = Extract<Live, { op: "question.answer" }>;
 type Workspace = { projectRoot: string; worktreeRoot: string };
 type TerminalLaunch = { name: string; role: string; profile: string; argv: readonly string[]; path?: string; identity?: boolean };
+type ProjectCreation = { workspace: Workspace } | { receipt: Receipt };
 type TerminalPlan = Pick<SpawnSpec, "argv" | "path"> & { agent?: Agent; identity?: boolean };
 type Attempt = {
   receipt: Receipt; target?: Terminal; intent?: "start" | "stop"; spawn?: SpawnSpec;
@@ -83,6 +89,7 @@ export interface CommandOptions {
   // A Codex chat runs on its own app server (agents/codex); absent, Codex chats are not offered.
   // `unavailable` says why Codex cannot run a chat here ("Codex not found", a version not supported yet).
   codexChat?: Omit<CodexOptions, "supported"> & { unavailable(): string | undefined };
+  acpTest?: ConstructorParameters<typeof AcpChats>[0];
   chatClock?: ChatClock;
   chatRecoveryBlocked?(): boolean;
   // Tests only: runs before every chat workspace check, so a test can hold the check open or refuse it.
@@ -128,7 +135,8 @@ export class CommandService {
   private readonly unholder: () => void;
   private readonly conversations?: ClaudeChats;
   private readonly codexChats?: CodexChats;
-  // At most one New worktree run per command ID, with the args it was started with.
+  private readonly acpChats?: AcpChats;
+  // At most one folder operation per command ID, with the args it was started with.
   private readonly worktreeWork = new Map<string, { signature: string; done: Promise<Receipt> }>();
   // Aborts running git worktree commands once the shutdown grace has passed.
   private readonly gitAbort = new AbortController();
@@ -142,11 +150,13 @@ export class CommandService {
   private readonly removingSessions = new Set<string>();
   // Worktree folders being removed or rolled back; no chat opens on or under them meanwhile.
   private readonly removingFolders = new Set<string>();
+  private readonly stateRoot: string;
 
   constructor(
     private readonly store: StateStore, private readonly holder: HolderProjection,
     private readonly launchId: string, private readonly options: CommandOptions = {},
   ) {
+    this.stateRoot = realpathSync(store.directory);
     const env = options.requestEnvironment ?? options.pushEnvironment ?? process.env;
     this.requests = new RequestStates(store.directory, env, () => store.lanes.rows().flatMap((lane) => {
       const tree = store.get("worktree", lane.worktreeId);
@@ -165,6 +175,9 @@ export class CommandService {
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
       () => this.laneCards?.settle());
+    if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
+      async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
     this.unholder = holder.subscribe(() => this.resumeStops());
     this.resumeStops();
     this.unobserve = options.agent?.observe?.((id, generation, status) => {
@@ -184,7 +197,7 @@ export class CommandService {
     await Promise.allSettled([...this.pushes.values()].map(({ result }) => result));
     await this.settleWorktreeWork();
     // Side by side, so their time limits do not add up.
-    await Promise.all([this.codexChats?.close(), this.conversations?.close()]);
+    await Promise.all([this.codexChats?.close(), this.conversations?.close(), this.acpChats?.close()]);
   }
 
   /**
@@ -203,7 +216,7 @@ export class CommandService {
   }
 
   async recover() {
-    await Promise.all([this.conversations?.recover(), this.codexChats?.recover(),
+    await Promise.all([this.conversations?.recover(), this.codexChats?.recover(), this.acpChats?.recover(),
       recoverWorktrees(this.store, this.claimFolder).then(() => checkWorktreeFolders(this.store)).catch(() => undefined)]);
     await Promise.all(this.store.conversations.legacyHandoffs().map(({ agentId }) => {
       const agent = this.store.get("agent", agentId);
@@ -312,9 +325,10 @@ export class CommandService {
     return notices;
   }
 
-  // The driver a chat runs on: Codex for a Codex chat, Claude for the rest.
   private chats(agentId: string | undefined) {
-    return agentId && this.store.get("agent", agentId)?.profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.conversations;
+    const profile = agentId && this.store.get("agent", agentId)?.profile;
+    if (profile === ACP_TEST_PROFILE) return this.acpChats;
+    return profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.conversations;
   }
 
   // The slash-command catalog and /clear are Claude's; a Codex chat has neither, so neither reaches Claude.
@@ -324,7 +338,7 @@ export class CommandService {
   }
 
   private anyChatBusy(sessionId: string) {
-    return !!(this.conversations?.busy(sessionId) || this.codexChats?.busy(sessionId));
+    return !!(this.conversations?.busy(sessionId) || this.codexChats?.busy(sessionId) || this.acpChats?.busy(sessionId));
   }
 
   chatView(target: { sessionId: string; agentId: string; watchId: string }): ChatView | undefined {
@@ -401,9 +415,9 @@ export class CommandService {
     const leadAsks = this.laneCards?.leadActivity() ?? [];
     const restartCuts = this.store.conversations.restartCuts();
     const restartReports = [...this.laneCards?.restartBatches().keys() ?? []];
-    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
+    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? [], ...this.acpChats?.pausedQueues() ?? []];
     return {
-      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
+      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? [], ...this.acpChats?.activity() ?? []],
       ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
       ...(restartCuts.length && { restartCuts }), ...(restartReports.length && { restartReports }),
@@ -500,6 +514,10 @@ export class CommandService {
     if (command.op !== "chat.retry_legacy_terminal" && "agentId" in command.args &&
         "sessionId" in command.args && this.store.conversations.handoff(command.args.agentId)) return reject("SESSION_BUSY");
     if (this.pageAccessChoice(command) && (!context.signedInPage || context.isActive?.() === false)) return reject("FORBIDDEN");
+    if (command.op === "session.open" && command.args.workspace?.kind === "new_project") {
+      if (!context.signedInPage || context.isActive?.() !== true) return reject("FORBIDDEN");
+      if (command.serverLaunchId !== this.launchId) return reject("WRONG_LAUNCH");
+    }
     try {
       if (command.op === "worktree.remove") return await this.tracked(command, id, () => this.removeWorktree(command, id, issued, context.laneCloser));
       if (command.op === "question.answer" && (this.store.receipt(id) || this.chats(command.args.agentId)?.hasRecoveredQuestion(command.args))) {
@@ -515,7 +533,7 @@ export class CommandService {
   }
 
   private async runDurable(command: Durable | RecoverableAnswer, id: string, issued: number, context: CommandContext): Promise<Receipt> {
-    if (command.op !== "session.open" || command.args.workspace?.kind !== "new_worktree") {
+    if (command.op !== "session.open" || !command.args.workspace || command.args.workspace.kind === "local") {
       return this.reserveDurable(command, id, issued, context);
     }
     // A run with the same args waits for the one in flight and then reads its receipt. Other args are
@@ -540,7 +558,13 @@ export class CommandService {
 
   private async reserveDurable(command: Durable | RecoverableAnswer, id: string, issued: number, context: CommandContext): Promise<Receipt> {
     const signature = fingerprint(command);
-    let prepared = command.op === "session.open" ? await prepareWorkspace(command.args) : undefined;
+    const project = command.op === "session.open" && command.args.workspace?.kind === "new_project" && !this.store.receipt(id)
+      ? await this.newProject(command, id, issued, context) : undefined;
+    const createdFolder = project && "workspace" in project ? project.workspace : undefined;
+    const keptProject = createdFolder || (project && "receipt" in project && project.receipt.result?.projectRoot);
+    const withCreatedFolder = (receipt: Receipt): Receipt => createdFolder && receipt.status === "rejected"
+      ? { ...receipt, result: { projectRoot: createdFolder.projectRoot } } : receipt;
+    let prepared = project ? createdFolder : command.op === "session.open" ? await prepareWorkspace(command.args) : undefined;
     let made: CreatedWorktree | Receipt | undefined;
     if (command.op === "session.open" && command.args.workspace?.kind === "new_worktree" && !this.store.receipt(id)) {
       // Refuse what the reservation would refuse before git runs, so no worktree is made for it.
@@ -562,7 +586,7 @@ export class CommandService {
       const expired = this.admission(id, issued);
       if (expired) return reject(expired);
     }
-    if (this.closed) return this.undoWorktree(made, prepared, reject("UNAVAILABLE"));
+    if (this.closed) return this.undoWorktree(made, prepared, withCreatedFolder(reject("UNAVAILABLE")));
     // Nothing new starts in a chat whose folder Remove worktree is deleting.
     if (command.op !== "session.close" && "sessionId" in command.args &&
         typeof command.args.sessionId === "string" && this.removingSessions.has(command.args.sessionId)) {
@@ -570,7 +594,7 @@ export class CommandService {
     }
     // Nor does a chat open on that folder, even when the worktree's own chat is already closed.
     if (command.op === "session.open" && !this.store.receipt(id) && this.removingFolder(prepared)) {
-      return this.undoWorktree(made, prepared, reject("SESSION_BUSY"));
+      return this.undoWorktree(made, prepared, withCreatedFolder(reject("SESSION_BUSY")));
     }
     if (command.op === "project.set_lead" && context.isActive?.() === false) return reject("NOT_READY");
     // Publish chat view changes alongside their committed roster updates.
@@ -584,11 +608,15 @@ export class CommandService {
       if (full) return { receipt: reject("CAPACITY") };
       const refused = (command.op === "chat.configure" || command.op === "chat.restart" || this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
         context.isActive?.() === false ? "FORBIDDEN" : context.admit?.();
-      if (refused) return { receipt: reject(refused) };
-      const attempt: Attempt = command.op === "question.answer"
+      // A page that goes away after an explicit create can reconnect and learn that the folder was kept.
+      if (refused && !keptProject) return { receipt: reject(refused) };
+      const attempt: Attempt = project && "receipt" in project ? project
+        : refused ? { receipt: reject(refused) }
+        : command.op === "question.answer"
         ? this.chats(command.args.agentId)?.reserveRecoveredAnswer(command.args, id, recoveredAnswer) ?? { receipt: reject("UNSUPPORTED_OPERATION") }
         : made && !("worktree" in made) ? { receipt: made }
         : this.reserve(command, prepared, terminal, fresh, context);
+      attempt.receipt = withCreatedFolder(attempt.receipt);
       // A terminal session (Claude Code, a Codex lane) is opened when its spawn is accepted.
       const opened = attempt.receipt.status === "applied" ||
         (command.op === "session.open" && attempt.receipt.status === "accepted" && !!attempt.receipt.result?.sessionId);
@@ -613,13 +641,13 @@ export class CommandService {
     } catch {
       // A write that throws (a lane's link insert, say) rolled back, so the chat never opened
       // in the folder this command made; undo it like any refused open, then report the failure as before.
-      return this.undoWorktree(made, prepared, reject("INTERNAL"));
+      return this.undoWorktree(made, prepared, withCreatedFolder(reject("INTERNAL")));
     }
     if (result.intent && result.target) {
       this.schedule(id, result.intent, result.target, result.spawn);
     }
     if (!dispatchOnCommit) result.dispatch?.();
-    const receipt = await this.undoWorktree(made, prepared, result.receipt);
+    const receipt = await this.undoWorktree(made, prepared, withCreatedFolder(result.receipt));
     if (receipt !== result.receipt) this.store.write(() => {
       const saved = this.store.receipt(id);
       if (saved?.fingerprint === signature && saved.receipt.status === "rejected") this.store.saveReceipt({ ...saved, receipt });
@@ -627,6 +655,7 @@ export class CommandService {
     if (command.op === "session.close" && result.receipt.status === "applied") {
       await this.conversations?.forget(command.args.sessionId);
       await this.codexChats?.forget(command.args.sessionId);
+      await this.acpChats?.forget(command.args.sessionId);
     }
     return receipt;
   }
@@ -638,6 +667,29 @@ export class CommandService {
     const { time, full } = this.store.write(() => this.store.admitReceipt(Date.now()));
     if (issued > time + FUTURE_MS || issued + DAY_MS <= time) return "COMMAND_ID_EXPIRED";
     if (full) return "CAPACITY";
+  }
+
+  private async newProject(command: Extract<Durable, { op: "session.open" }>, id: string, issued: number,
+    context: CommandContext): Promise<ProjectCreation> {
+    const { projectRoot, workspace, profile } = command.args;
+    if (workspace?.kind !== "new_project") return { receipt: reject("INVALID_COMMAND") };
+    const destination = await projectDestination(projectRoot, this.projectDestinationAllowed);
+    if (destination.reason) return { receipt: reject(destinationError[destination.reason]) };
+    if (destination.root !== workspace.confirmedRoot) return { receipt: reject("PROJECT_PATH_CHANGED") };
+    const prepared = { projectRoot: destination.root, worktreeRoot: destination.root };
+    const existing = this.store.receipt(id);
+    if (existing) return { receipt: existing.fingerprint === fingerprint(command) ? existing.receipt : reject("COMMAND_ID_CONFLICT") };
+    const early = this.admission(id, issued) ?? (this.removingFolder(prepared) ? "SESSION_BUSY" : undefined) ?? context.admit?.();
+    if (early) return { receipt: reject(early) };
+    if (!context.signedInPage || context.isActive?.() !== true) return { receipt: reject("FORBIDDEN") };
+    const unavailable = this.conversationAdmission(profile);
+    if (unavailable) return { receipt: reject(unavailable) };
+    const problem = await createProjectDirectory(destination.root);
+    if (problem) return { receipt: reject(problem) };
+    if (!await initializeProjectGit(destination.root, this.gitAbort.signal).catch(() => false)) {
+      return { receipt: { ...reject("PROJECT_SETUP_FAILED"), result: { projectRoot: destination.root } } };
+    }
+    return { workspace: prepared };
   }
 
   /** The worktree is made when Start chat is pressed, before the chat's receipt is written. */
@@ -769,6 +821,7 @@ export class CommandService {
     for (const session of open) {
       await this.conversations?.forget(session.id);
       await this.codexChats?.forget(session.id);
+      await this.acpChats?.forget(session.id);
     }
     return receipt;
   }
@@ -787,12 +840,28 @@ export class CommandService {
       isWithinWorkspace(folder, workspace.projectRoot) || isWithinWorkspace(folder, workspace.worktreeRoot));
   }
 
+  private readonly projectDestinationAllowed = (root: string) => {
+    if (isWithinWorkspace(this.stateRoot, root) || !this.workspaceAllowed({ projectRoot: root, worktreeRoot: root })) return false;
+    return ![...this.store.ownedWorktrees(), ...this.store.creatingWorktrees()]
+      .some((tree) => tree.origin === "lanehouse" && isWithinWorkspace(tree.checkout ?? tree.root, root));
+  };
+
   /** Read-only answer for the New chat dialog. Uses the same folder checks as session.open; no git state changes. */
-  async probeFolder(projectRoot: string, signal = this.gitAbort.signal): Promise<GitProbe & { root?: string }> {
+  async probeFolder(projectRoot: string, signal = this.gitAbort.signal, offerCreation = false, projectFolder = false): Promise<
+    (GitProbe & { root?: string }) | { state: "unavailable"; reason: "forbidden" } | Awaited<ReturnType<typeof missingProjectFolder>>> {
     if (this.closed || !safeParse(RootSchema, projectRoot).success) return { state: "unavailable" };
-    const workspace = await prepareWorkspace({ projectRoot }).catch(() => undefined);
-    if (!workspace || typeof workspace === "string" || !this.workspaceAllowed(workspace)) return { state: "unavailable" };
-    const result = await probeGit(workspace.projectRoot, signal).catch(() => ({ state: "unavailable" as const }));
+    if (projectFolder) {
+      return offerCreation ? missingProjectFolder(projectRoot, this.projectDestinationAllowed) : { state: "unavailable" };
+    }
+    const workspace = await prepareWorkspace({ projectRoot });
+    if (typeof workspace === "string") {
+      if (!offerCreation) return { state: "unavailable" };
+      return missingProjectFolder(projectRoot, this.projectDestinationAllowed);
+    }
+    if (!this.workspaceAllowed(workspace)) {
+      return offerCreation ? { state: "unavailable", reason: "forbidden" } : { state: "unavailable" };
+    }
+    const result = await probeGit(workspace.projectRoot, signal);
     return { ...result, root: workspace.projectRoot };
   }
 
@@ -1066,9 +1135,9 @@ export class CommandService {
     workspace: Workspace | ErrorCode | undefined, signedInPage?: boolean): Attempt {
     if (typeof workspace === "string") return { receipt: reject(workspace) };
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
-    if (profile === CONVERSATION_PROFILE.id || profile === CODEX_CHAT_PROFILE.id) {
+    if (profile === CONVERSATION_PROFILE.id || profile === CODEX_CHAT_PROFILE.id || (profile === ACP_TEST_PROFILE && this.acpChats)) {
       return this.openConversation(workspace, cleanChatTitle(title ?? "") || CONVERSATION_PLACEHOLDER_TITLE, profile,
-        mode ?? (signedInPage ? "bypass" : undefined));
+        profile === ACP_TEST_PROFILE ? undefined : mode ?? (signedInPage ? "bypass" : undefined));
     }
     if (profile !== undefined) return { receipt: reject("UNSUPPORTED_OPERATION") };
     if (this.store.sessionCount() >= CAPACITY) return { receipt: reject("CAPACITY") };
@@ -1076,15 +1145,23 @@ export class CommandService {
     return { receipt: applied({ sessionId: session.id }) };
   }
 
-  private openConversation(workspace: Workspace, name: string, profile: string, mode: ChatSettings["mode"]): Attempt {
+  private conversationAdmission(profile?: string): ErrorCode | undefined {
     const codex = profile === CODEX_CHAT_PROFILE.id;
-    if (!(codex ? this.codexChats : this.conversations)) return { receipt: reject("UNSUPPORTED_OPERATION") };
-    if (codex ? this.options.codexChat?.unavailable() : !this.options.claude?.available()) return { receipt: reject("UNAVAILABLE") };
-    if (this.store.sessionCount() >= CAPACITY) return { receipt: reject("CAPACITY") };
+    const acp = profile === ACP_TEST_PROFILE;
+    if (!(acp ? this.acpChats : codex ? this.codexChats : profile === CONVERSATION_PROFILE.id && this.conversations)) return "UNSUPPORTED_OPERATION";
+    if (!acp && (codex ? this.options.codexChat?.unavailable() : !this.options.claude?.available())) return "UNAVAILABLE";
+    if (this.store.sessionCount() >= CAPACITY) return "CAPACITY";
+  }
+
+  private openConversation(workspace: Workspace, name: string, profile: string, mode: ChatSettings["mode"]): Attempt {
+    const refused = this.conversationAdmission(profile);
+    if (refused) return { receipt: reject(refused) };
+    const codex = profile === CODEX_CHAT_PROFILE.id;
+    const acp = profile === ACP_TEST_PROFILE;
     // A new Claude chat starts on Lanehouse's own default model and level; a Codex chat on Codex's.
     // Not when a known model list lacks the default model (another provider's ids): Claude Code's own then.
     const defaults = this.claudeChatDefaults();
-    const usable = !codex && !!Object.keys(defaults).length &&
+    const usable = !acp && !codex && !!Object.keys(defaults).length &&
       !(defaults.model !== undefined && this.conversations?.modelUnlisted(workspace.worktreeRoot, defaults.model));
     const settings = { ...(usable && defaults), ...(mode !== undefined && { mode }) };
     const session = createSession(this.store, workspace.projectRoot, workspace.worktreeRoot, name,
@@ -1395,7 +1472,9 @@ export class CommandService {
     }
     if (command.op === "approval.decide") {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
-      return this.chats(command.args.agentId)?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
+      const chat = this.chats(command.args.agentId);
+      if (chat instanceof AcpChats && !context.signedInPage) return reject("FORBIDDEN");
+      return chat?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "lane.start") {
       const args = command.args;
@@ -1500,12 +1579,6 @@ async function prepareWorkspace(args: Extract<Durable, { op: "session.open" }>["
   } catch {
     return "NOT_FOUND";
   }
-}
-
-async function canonicalDirectory(path: string) {
-  const canonical = await realpath(path);
-  if (!(await stat(canonical)).isDirectory() || !safeParse(RootSchema, canonical).success) throw new Error("Invalid directory");
-  return canonical;
 }
 
 async function commonGitDir(cwd: string) {

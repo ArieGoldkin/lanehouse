@@ -26,6 +26,10 @@ export type CurrentBinding = Binding & {
   freshStart: number;
   freshIntentId: string | null;
 };
+export function acpSessionId(binding: Binding) {
+  const prefix = `acp:${binding.agentId}:`;
+  return binding.nativeId.startsWith(prefix) ? binding.nativeId.slice(prefix.length) : undefined;
+}
 export type ArchivedBinding = Omit<CurrentBinding, "stopped" | "stopReason" | "freshIntentId" | "freshStart">;
 type FreshReservation = { agentId: string; turnId: string; commandId: string };
 
@@ -263,6 +267,11 @@ export class ConversationState {
       WHERE agent_id = ? AND native_id = ? AND turn_id = ? AND delivered = 0 AND stopped = 0
         AND NOT EXISTS (SELECT 1 FROM protocol_chat_segments WHERE native_id = ?)`,
     [nativeId, binding.agentId, binding.nativeId, binding.turnId, nativeId]).changes === 1;
+  }
+
+  bindAcpSession(binding: Binding, sessionId: string) {
+    const nativeId = `acp:${binding.agentId}:${sessionId}`;
+    if (!acpSessionId(binding) && this.replaceEmptyNativeId(binding, nativeId)) return nativeId;
   }
 
   saveUsage(agentId: string, turnId: string, usage: ChatUsage) {

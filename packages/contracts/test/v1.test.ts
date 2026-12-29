@@ -89,7 +89,7 @@ test("CLI compatibility notices carry bounded plain text and can be cleared", ()
     .toBe(false);
 });
 
-test("protocol 57 carries the optional user Stop marker on lane rows", () => {
+test("protocol 58 carries the optional user Stop marker on lane rows", () => {
   const lane = { id, sessionId: id, projectId: id, worktreeId: id, title: "Build", role: "build", provider: "claude",
     state: "stopped", startedAt: "2026-05-10T12:00:00Z" };
   expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
@@ -98,7 +98,7 @@ test("protocol 57 carries the optional user Stop marker on lane rows", () => {
   expect(safeParse(LaneSchema, { ...lane, stoppedByUser: false }).success).toBe(false);
 });
 
-test("protocol 57 bounds retry, limit and compaction in chat views and history pages", () => {
+test("protocol 58 bounds retry, limit and compaction in chat views and history pages", () => {
   const target = { watchId: id, agentId: id, sessionId: id };
   const compaction = { id: "compact:1", role: "notice", text: "Conversation compacted", streaming: false,
     compaction: { beforeTokens: 768002, afterTokens: 0 } };
@@ -121,7 +121,7 @@ test("protocol 57 bounds retry, limit and compaction in chat views and history p
   }
 });
 
-test("protocol 57 advertises on-device dictation and bounds speech socket frames", () => {
+test("protocol 58 advertises on-device dictation and bounds speech socket frames", () => {
   expect(safeParse(ClientMessageSchema, { type: "dictation.prepare" }).success).toBe(true);
   expect(safeParse(ServerMessageSchema, { type: "dictation.available" }).success).toBe(true);
   expect(safeParse(DictationFrameSchema, { text: "a revised phrase" }).success).toBe(true);

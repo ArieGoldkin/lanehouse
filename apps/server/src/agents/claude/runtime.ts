@@ -416,17 +416,19 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       const anchor = "entryId" in cut.at ? await this.resolveHistoryAnchor(binding, cut.at.entryId, cwd) : cut.at;
       if (!anchor) return;
       const start = Math.max(0, anchor.offset - HISTORY_MESSAGES);
-      const saved = await displayMessages(this.port, binding.nativeId, cwd, info.cwd, { offset: start, limit: anchor.offset - start + 1 });
-      const last = saved.at(-1);
+      const saved = await displayMessages(this.port, binding.nativeId, cwd, info.cwd);
+      const last = saved[anchor.offset];
       if (last?.uuid !== anchor.uuid || last.session_id !== binding.nativeId) return;
-      const page = projectHistory(saved, start, binding, this.clock.now,
+      const page = projectHistory(saved, 0, binding, this.clock.now,
         (ids) => this.store.conversations.interrupted(binding.agentId, ids), false,
         (ids) => this.store.conversations.approvals(binding, ids),
-        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding), cwd);
+        (key) => this.rooms.get(binding.agentId)?.timeline.wakeAlias(key), this.plainStop(binding), cwd,
+        // An interruption marker contributes one notice, already shown before this cursor.
+        { start, end: anchor.offset + (anchor.interruptMarker ? 0 : 1) });
       const boundary = start === 0 ? segmentBoundary(binding) : undefined;
       const rendered = viewEntries(page, VIEW_BYTES, binding, boundary);
       const first = earliestOrigin(page, rendered.entries, binding);
-      const next = first && first.offset < anchor.offset ? first : saved[0] && { offset: start, uuid: saved[0].uuid };
+      const next = first && first.offset < anchor.offset ? first : saved[start] && { offset: start, uuid: saved[start].uuid };
       return { entries: rendered.entries, before: next && next.offset > 0 ? { ordinal: binding.ordinal, at: next }
         : beforeSegment(binding, rendered.entries) };
     } catch {

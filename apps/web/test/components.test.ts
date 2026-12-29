@@ -431,19 +431,10 @@ function submitNewChat(dialog: HTMLDialogElement) {
   dialog.querySelector("form")!.dispatchEvent(new window.Event("submit", { cancelable: true }));
 }
 
-// + opens the New menu; with no project chosen yet, an agent row (or New worktree…) opens the New chat dialog.
-async function openNewChat(host: Element, keepWhere = false) {
-  await chooseFromNewMenu(host, ["New worktree…"]);
+async function openNewChat(host: Element) {
+  await chooseFromNewMenu(host, ["Chat in another folder…"]);
   await settleChatDialog();
-  const dialog = newChatDialog(host);
-  // The dialog opens with New worktree picked; these tests start from Local, the dialog's own default.
-  const local = dialog.querySelector<HTMLInputElement>("input[name=new-chat-where][value=local]");
-  if (!keepWhere && local && !local.checked) {
-    local.checked = true;
-    local.dispatchEvent(new window.Event("change", { bubbles: true }));
-    await nextTick();
-  }
-  return dialog;
+  return newChatDialog(host);
 }
 
 async function chooseFromNewMenu(host: Element, labels: string[]) {
@@ -584,7 +575,7 @@ test("New chat rejects a relative folder without sending a command", async () =>
   expect(command).not.toHaveBeenCalled();
 });
 
-test("the + menu’s New worktree… opens the dialog, which starts only a typed session on submit", async () => {
+test("the + menu’s Chat in another folder… opens the dialog, which starts only a typed session on submit", async () => {
   const otherProject = { ...project, value: { id: secondId, root: "/tmp/studio" } };
   const { host, runtime } = chats("#/project/" + id, "live", [project, worktree, session, otherProject], (runtime) => {
     runtime.command = async () => openedChat;
@@ -632,7 +623,7 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   });
   const command = spyOn(runtime, "command");
   const items = await newMenuItems(host);
-  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New worktree…", "New terminal", "New Claude terminal"]);
+  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New project", "Chat in another folder…", "New terminal", "New Claude terminal"]);
   items[1]!.click();
   await settleChatDialog();
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
@@ -5917,49 +5908,190 @@ function whereChoice(dialog: HTMLDialogElement, value: "local" | "new_worktree")
   return dialog.querySelector<HTMLInputElement>(`input[name=new-chat-where][value=${value}]`)!;
 }
 
-test("New chat starts in Local and sends New worktree only when chosen, remembering it per folder", async () => {
+const readyCopy = { state: "repo", ref: "main", commit: "34fca75" } as const;
+const probeWait = () => new Promise<void>((resolve) => setTimeout(resolve, 320));
+
+test("New project skips managed worktree projects and preserves spaces in the selected parent", async () => {
+  const baseProject: Entity = { ...project, value: { ...project.value, root: "/tmp/Projects /Garden" } };
+  const managedProject: Entity = { ...project, value: { id: secondId, root: lanehouseTree.value.root } };
+  const { host } = chats("#/project/" + secondId, "live", [baseProject, lanehouseTree, managedProject], (runtime) => {
+    runtime.probeGit = async (root) => ({ state: "missing", root });
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Field Notes");
+  await probeWait();
+  expect(dialog.querySelector("output")?.textContent).toBe("/tmp/Projects /Field Notes");
+});
+
+test("New project defaults beside the known enclosing project", async () => {
+  const outer: Entity = { ...project, value: { ...project.value, root: "/tmp/Projects/Garden" } };
+  const inner: Entity = { ...project, value: { id: secondId, root: "/tmp/Projects/Garden/Notes" } };
+  const { host } = chats("#/project/" + secondId, "live", [outer, inner], (runtime) => {
+    runtime.probeGit = async (root) => ({ state: "missing", root });
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Field Notes");
+  await probeWait();
+  expect(dialog.querySelector("output")?.textContent).toBe("/tmp/Projects/Field Notes");
+});
+
+test("New project shows when the confirmed destination is inside another project", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.projectHome = "/tmp/Projects";
+    runtime.probeGit = async (root) => ({ state: "missing", root, insideProject: true });
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Field Notes");
+  await probeWait();
+  expect(dialog.textContent).toContain("This place is inside another project. That project will not include the new files.");
+});
+
+test("New project describes its default full access before creating a folder", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => { runtime.state.projectHome = "/tmp/Projects"; });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(dialog.textContent).toContain("Full access. Runs as you: your logins, tools and network. Does not ask first.");
+  expect(dialog.querySelector("select")).toBeNull();
+});
+
+test.each(["quick submit", "unavailable"] as const)("remembered separate copy never submits in the real folder on %s", async (when) => {
+  const root = project.value.root;
+  browser.localStorage.setItem(preferences + "where", JSON.stringify({ [root]: "new_worktree" }));
+  const pending = Promise.withResolvers<undefined>();
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async () => when === "quick submit" ? pending.promise : { state: "unavailable" };
+  });
+  const dialog = await openNewChat(host);
+  if (when === "unavailable") await probeWait();
+  submitNewChat(dialog);
+  pending.resolve(undefined);
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  expect(dialog.textContent).toContain("Lanehouse couldn’t check whether this folder supports a separate copy.");
+  named(dialog, "Use this folder").click();
+  await nextTick();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root });
+  expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
+});
+
+test("New chat rechecks a folder kept after setup failed and can start in it", async () => {
+  const root = project.value.root;
+  const alias = "/tmp/shortcut-to-garden";
+  let kept = false;
+  const command = mock<ClientRuntime["command"]>(async (frame) => {
+    if (frame.op === "session.open" && frame.args.workspace?.kind === "new_project") {
+      kept = true;
+      return { ...openedChat, status: "rejected", code: "PROJECT_SETUP_FAILED", result: { projectRoot: root } };
+    }
+    return openedChat;
+  });
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (path) => kept && path === root ? { state: "not_repo", root } : { state: "missing", root };
+  });
+  const dialog = await openNewChat(host);
+  const folder = dialog.querySelector<HTMLInputElement>("#new-chat-folder")!;
+  fill(folder, alias);
+  await probeWait();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  named(dialog, "Create folder and start chat").click();
+  await probeWait();
+  expect(dialog.textContent).toContain("Lanehouse couldn’t save its first version.");
+  expect(dialog.textContent).not.toContain("Create folder and start chat");
+  expect(named(dialog, "Start chat")).toBeDefined();
+  expect(folder.value).toBe(root);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls.map(([frame]) => frame.op === "session.open" && frame.args.workspace?.kind))
+    .toEqual(["new_project", undefined]);
+  expect(command.mock.calls[1]?.[0].args).toMatchObject({ projectRoot: root });
+});
+
+test("New chat refreshes a missing folder on refusal and requires an explicit create click", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
+  let gone = false;
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (root) => gone ? { state: "missing", root } : readyCopy;
+  });
+  const dialog = await openNewChat(host);
+  await probeWait();
+  gone = true;
+  submitNewChat(dialog);
+  await probeWait();
+  const create = named(dialog, "Create folder and start chat");
+  expect(dialog.querySelector("output")?.textContent).toBe(project.value.root);
+  submitNewChat(dialog);
+  create.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 2 }));
+  await settleChatDialog();
+  expect(command.mock.calls).toHaveLength(1);
+  create.click();
+  await settleChatDialog();
+  expect(command.mock.calls[1]?.[0].args).toMatchObject({ workspace: { kind: "new_project", confirmedRoot: project.value.root } });
+});
+
+test("New chat offers a separate copy only after the folder probe and remembers it", async () => {
   let release!: () => void;
   const command = mock<ClientRuntime["command"]>(async (request) =>
     request.op === "session.open" && "workspace" in request.args
       ? new Promise((resolve) => { release = () => resolve(openedChat); }) : openedChat);
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.command = command;
+    runtime.probeGit = async (root) => root === project.value.root ? readyCopy : { state: "not_repo" };
   });
   let dialog = await openNewChat(host);
+  expect(whereChoice(dialog, "new_worktree")).toBeNull();
+  await probeWait();
   expect(whereChoice(dialog, "local").checked).toBe(true);
-  expect(dialog.textContent).not.toContain("current commit");
   whereChoice(dialog, "new_worktree").click();
   await nextTick();
-  expect(dialog.textContent).toContain("A new branch from the folder's current commit, in its own folder.");
+  expect(dialog.textContent).toContain("A separate copy lets you try changes without changing this folder.");
   fill(dialog.querySelector<HTMLInputElement>("#new-chat-name")!, "Fix login");
   submitNewChat(dialog);
   await nextTick();
-  expect(dialog.querySelector("[type=submit]")!.textContent).toBe("Creating worktree…");
+  expect(dialog.querySelector("[type=submit]")!.textContent).toBe("Creating separate copy…");
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: {
     projectRoot: project.value.root, profile: "conversation", mode: "bypass", title: "Fix login", workspace: { kind: "new_worktree" },
   } }]]);
   release();
   await settleChatDialog();
-  dialog = await openNewChat(host, true);
+  dialog = await openNewChat(host);
+  await probeWait();
   expect(whereChoice(dialog, "new_worktree").checked).toBe(true);
-  // New worktree… in the + menu is a choice made for this chat, so another folder keeps it.
   fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, "/tmp/elsewhere");
-  await nextTick();
-  expect(whereChoice(dialog, "new_worktree").checked).toBe(true);
+  await probeWait();
+  expect(whereChoice(dialog, "new_worktree")).toBeNull();
+  expect(dialog.textContent).toContain("Separate copies need a Git project with a saved version.");
 });
 
-test("New worktree… with no project open keeps New worktree for the folder typed next", async () => {
+test("New chat ignores a late positive probe for a previously typed folder", async () => {
   const command = mock<ClientRuntime["command"]>(async () => openedChat);
-  const { host } = chats("#/", "live", [], (runtime) => { runtime.command = command; });
-  const dialog = await openNewChat(host, true);
-  expect(whereChoice(dialog, "new_worktree").checked).toBe(true);
-  fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, "/tmp/garden");
-  await nextTick();
-  expect(whereChoice(dialog, "new_worktree").checked).toBe(true);
+  const old = Promise.withResolvers<typeof readyCopy>();
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = async (root) => root === "/tmp/old" ? old.promise : { state: "not_repo" };
+  });
+  const dialog = await openNewChat(host);
+  const input = dialog.querySelector<HTMLInputElement>("#new-chat-folder")!;
+  fill(input, "/tmp/old");
+  await probeWait();
+  fill(input, "/tmp/current");
+  await probeWait();
+  old.resolve(readyCopy);
+  await settleChatDialog();
+  expect(whereChoice(dialog, "new_worktree")).toBeNull();
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command.mock.calls[0]?.[0]).toMatchObject({ op: "session.open",
-    args: { projectRoot: "/tmp/garden", workspace: { kind: "new_worktree" } } });
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: "/tmp/current" });
+  expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
 });
 
 test("chat mode follows the resolved project folder and saves an explicit choice there", async () => {
@@ -5995,11 +6127,11 @@ test.each(["new_worktree", "local"] as const)("a folder's saved Where applies un
   browser.localStorage.setItem(preferences + "where", JSON.stringify({ "/tmp/saved": "new_worktree" }));
   const start = mock(() => {});
   const host = mount(() => h(NewChatDialog, { initialFolder: "", folders: [], folderWasDisclosed: () => true,
-    canStart: true, busy: false, onStart: start }));
+    canStart: true, busy: false, onStart: start, probe: async () => readyCopy }));
   const dialog = newChatDialog(host);
   const folder = async (path: string) => {
     fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, path);
-    await nextTick();
+    await probeWait();
   };
   await folder("/tmp/saved");
   expect(whereChoice(dialog, "new_worktree").checked).toBe(true);
@@ -6017,8 +6149,8 @@ test.each(["new_worktree", "local"] as const)("a folder's saved Where applies un
 });
 
 test.each([
-  ["UNSUPPORTED_OPERATION", undefined, "New worktree is not available here. The folder may not be a git repository. Choose Local to chat here."],
-  ["WORKTREE_FAILED", "fatal: invalid reference: main", "Could not create the worktree."],
+  ["UNSUPPORTED_OPERATION", undefined, "Separate copies need a Git project with a saved version."],
+  ["WORKTREE_FAILED", "fatal: invalid reference: main", "Could not create the separate copy."],
   ["UNAVAILABLE", "Worktree kept at /tmp/lanehouse/worktrees/example.", "Could not create the session. The terminal service is reconnecting. Try again in a moment."],
 ] as const)("New worktree shows %s in the dialog", async (code, detail, message) => {
   const command = mock<ClientRuntime["command"]>(async () => ({
@@ -6026,15 +6158,17 @@ test.each([
   }));
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.command = command;
+    runtime.probeGit = async () => readyCopy;
   });
   const dialog = await openNewChat(host);
+  await probeWait();
   whereChoice(dialog, "new_worktree").click();
   submitNewChat(dialog);
   await settleChatDialog();
   expect(dialog.isConnected).toBe(true);
   expect(dialog.querySelector("[role=alert]")?.textContent).toBe(message);
   expect(dialog.querySelector("details code")?.textContent).toBe(code);
-  expect(dialog.querySelector("details .detail")?.textContent).toBe(detail);
+  expect(dialog.querySelector("details .detail:not([data-where-base])")?.textContent).toBe(detail);
 });
 
 test("a worktree chat shows its branch in Chat details and in its row", async () => {
@@ -6061,22 +6195,19 @@ test("a Local chat shows no branch line even when its folder has a branch", asyn
 
 // Git probe lines, Remove worktree…, Worktree missing.
 
-const probeWait = () => new Promise<void>((resolve) => setTimeout(resolve, 320));
-
 test.each([
-  [{ state: "repo", ref: "main", commit: "34fca75" }, "from main @ 34fca75"],
-  [{ state: "repo", ref: "HEAD", commit: "34fca75" }, "from detached HEAD @ 34fca75"],
-  [undefined, "A new branch from the folder's current commit, in its own folder."],
-] as const)("New chat shows the git probe line under New worktree (%o)", async (result, line) => {
+  [readyCopy, "Worktree from main @ 34fca75"],
+  [{ state: "repo", ref: "HEAD", commit: "34fca75" }, "Worktree from detached HEAD @ 34fca75"],
+  [{ state: "not_repo", reason: "no_commit" }, "The repository has no commit."],
+  [{ state: "not_repo", reason: "untracked" }, "The current commit does not contain this subfolder."],
+] as const)("New chat puts the Git probe result in Technical details (%o)", async (result, line) => {
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.probeGit = async () => result;
   });
   const dialog = await openNewChat(host);
   await probeWait();
-  expect(dialog.querySelector("[data-where-base]")).toBeNull();
-  whereChoice(dialog, "new_worktree").click();
-  await nextTick();
-  expect(dialog.querySelector("[data-where-base]")?.textContent).toBe(line);
+  expect(dialog.querySelector("details [data-where-base]")?.textContent).toBe(line);
+  expect(!!whereChoice(dialog, "new_worktree")).toBe(result.state === "repo");
 });
 
 test("New chat on a folder that is not a git repository shows Local only and sends a Local chat", async () => {
@@ -6089,7 +6220,7 @@ test("New chat on a folder that is not a git repository shows Local only and sen
   const dialog = await openNewChat(host);
   await probeWait();
   expect(probes).toEqual([project.value.root]);
-  expect(dialog.querySelector("[data-where-not-repo]")?.textContent).toBe("Local · not a git repository");
+  expect(dialog.querySelector("[data-where-note]")?.textContent).toBe("Separate copies need a Git project with a saved version.");
   expect(dialog.querySelector("input[name=new-chat-where]")).toBeNull();
   submitNewChat(dialog);
   await settleChatDialog();

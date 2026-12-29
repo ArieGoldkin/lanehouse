@@ -91,16 +91,17 @@ test("a new chat puts the cursor in the message box, and it stays there", async 
   await launch(wide, async (page) => {
     await sidebar(page).getByRole("link", { name: "Garden lead", exact: true }).click();
     await page.getByRole("heading", { name: "Garden lead", exact: true }).waitFor();
-    // The menu fades out slowly here, so the new chat is there first.
-    await page.evaluate(() => {
+    // Hold the menu exit until the new chat has focused its composer.
+    const holdExit = await page.evaluate(() => {
       const sheet = document.styleSheets[0]!;
-      sheet.insertRule('.new-chat-menu[data-state="closed"] { animation-duration: 1s !important; }', sheet.cssRules.length);
+      return sheet.insertRule('.new-chat-menu[data-state="closed"] { animation-play-state: paused !important; }', sheet.cssRules.length);
     });
     await plus(page).click();
     await page.getByRole("menuitem", { name: /^Claude Code/u }).click();
     await inBox(page);
     expect(await page.locator(".new-chat-menu").count()).toBe(1);
     // The menu gives the focus back to its button as it leaves.
+    await page.evaluate((rule) => document.styleSheets[0]!.deleteRule(rule), holdExit);
     await page.locator(".new-chat-menu").waitFor({ state: "detached" });
     await inBox(page);
     await page.keyboard.type("hello");
@@ -157,7 +158,7 @@ test("on Home, + offers New lane for each project with a lead and opens that pro
     await sidebar(page).getByRole("link", { name: "Shed notes", exact: true }).click();
     await page.getByRole("heading", { name: "Shed notes", exact: true }).waitFor();
     await plus(page).click();
-    await page.getByRole("menuitem", { name: "New worktree…" }).waitFor();
+    await page.getByRole("menuitem", { name: "Chat in another folder…" }).waitFor();
     expect(await menuItems(page).count()).toBe(0);
   });
 }, 60_000);

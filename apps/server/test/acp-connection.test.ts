@@ -73,16 +73,34 @@ test("stops queuing writes when the agent stops reading", async () => {
   expect(connection.closed.reason?.message).toBe("ACP write limit exceeded");
 });
 
+test("completed pipe writes free the budget for more data", async () => {
+  const { connection } = await open();
+  const text = "x".repeat(4 * 1024 * 1024);
+  for (let index = 0; index < 5; index++) {
+    expect(await connection.request("count-write", { text }, 3_000)).toBe(text.length);
+  }
+  expect(connection.closed.aborted).toBe(false);
+});
+
 test("ignores blank lines and late answers and reuses a timed-out slot", async () => {
   const late = Promise.withResolvers<void>();
   const { connection } = await open("normal", { onNotification: (method) => { if (method === "late-arrived") late.resolve(); } });
   expect(await connection.request("blank", {}, 2_000)).toBe("ok");
   const waiting = Promise.allSettled(Array.from({ length: ACP_PENDING_LIMIT - 1 }, () => connection.request("hold")));
   await expect(connection.request("late", {}, 20)).rejects.toThrow("timed out");
+  expect(await connection.request("blank", {}, 2_000)).toBe("ok");
+  connection.notify("release-late");
   await late.promise;
   expect(await connection.request("blank", {}, 2_000)).toBe("ok");
   await connection.close();
   expect((await waiting).every(({ status }) => status === "rejected")).toBe(true);
+});
+
+test("refuses a duplicate ID while the original agent request remains outstanding", async () => {
+  let calls = 0;
+  const { connection } = await open("normal", { onRequest: () => { calls++; return new Promise(() => {}); } });
+  await expect(connection.request("duplicate", {}, 2_000)).rejects.toThrow("Invalid ACP message");
+  expect(calls).toBe(1);
 });
 
 test("limits unanswered agent requests", async () => {
@@ -110,6 +128,22 @@ test("reports a missing program and lets an agent save after stdin closes", asyn
   const { connection, cwd } = await open("save-on-close");
   await connection.close();
   expect(await readFile(join(cwd, "saved"), "utf8")).toBe("stdin closed");
+});
+
+test("does not dispatch an agent request during the close grace period", async () => {
+  const methods: string[] = [];
+  const { connection, cwd } = await open("ask-on-close", { onRequest: (method) => methods.push(method) });
+  await connection.close();
+  expect(await readFile(join(cwd, "saved"), "utf8")).toBe("stdin closed");
+  expect(methods).toEqual([]);
+});
+
+test.each(["early-request", "early-notification"])("rejects %s before initialization completes", async (scenario) => {
+  const methods: string[] = [];
+  await expect(open(scenario, {
+    onRequest: (method) => methods.push(method), onNotification: (method) => methods.push(method),
+  })).rejects.toThrow("Invalid ACP message");
+  expect(methods).toEqual([]);
 });
 
 test("rejects a wrong protocol version and times out startup", async () => {

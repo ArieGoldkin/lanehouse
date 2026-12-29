@@ -389,7 +389,14 @@ function reducedMotion() {
 
 function mergeEntries(...lists: ReadonlyArray<readonly ChatEntry[]>) {
   const byId = new Map<string, ChatEntry>();
-  for (const rows of lists) for (const row of rows) byId.set(row.id, row);
+  for (const rows of lists) for (const row of rows) {
+    // A definitive result survives older snapshots, including the currently displayed live view.
+    if (row.tool?.status === "running" || row.tool?.status === "unknown") {
+      const prior = byId.get(row.id)?.tool?.status;
+      if (prior === "succeeded" || prior === "failed") continue;
+    }
+    byId.set(row.id, row);
+  }
   return [...byId.values()];
 }
 
