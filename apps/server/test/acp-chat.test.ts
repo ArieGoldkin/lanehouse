@@ -3,6 +3,9 @@ import { mkdtemp, readFile, realpath, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatView } from "../../../packages/contracts/src/index.ts";
+import { AcpText } from "../src/agents/acp/timeline.ts";
+import { Timeline } from "../src/agents/claude/timeline.ts";
+import { parseReport } from "../src/lanes/report.ts";
 import { startServer } from "../src/server.ts";
 import { FakeClaude } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
@@ -25,10 +28,10 @@ async function fixture(scenario = "chat") {
     if (error.code !== "ENOENT") throw error;
     return [];
   });
-  const boot = async (inject = true) => {
+  const boot = async (inject = true, agentScenario = scenario) => {
     const server = await startServer({ stateDir: join(dir, "state"), webRoot: dir, holder: new FakeHolder(), ...ports.range,
       commands: { claude: new FakeClaude(), ...(inject && { acpTest: {
-        command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "fake-acp.ts"), scenario, events, history], env: {},
+        command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "fake-acp.ts"), agentScenario, events, history], env: {},
       } }) },
     });
     cleanup.push(() => server.stop());
@@ -46,9 +49,21 @@ async function fixture(scenario = "chat") {
       const send = (generation: string, text: string) => peer.command({
         ...command("chat.send", { ...target, generation, text, effort: "default" }), serverLaunchId: welcome.serverLaunchId,
       });
-      return { until, send };
+      const interrupt = (view: ChatView) => peer.command({
+        ...command("chat.interrupt", { ...target, generation: view.generation, turnId: view.turn!.id }), serverLaunchId: welcome.serverLaunchId,
+      });
+      const queue = (view: ChatView, text: string) => peer.command({ ...command("chat.queue", {
+        ...target, generation: view.generation, text, effort: "default" }), serverLaunchId: welcome.serverLaunchId });
+      const resume = (itemId: string) => peer.command({ ...command("chat.queue_resume", { ...target, itemId, effort: "default" }),
+        serverLaunchId: welcome.serverLaunchId });
+      const page = (before: string) => {
+        peer.send({ type: "chat.history", watchId, before });
+        return peer.take("chat.page");
+      };
+      return { until, send, interrupt, queue, resume, page };
     };
-    return { open, watch, peer, stop: () => server.stop() };
+    const closeSession = (sessionId: string) => peer.command(command("session.close", { sessionId }));
+    return { open, watch, peer, closeSession, stop: () => server.stop() };
   };
   return { boot, log, history };
 }
@@ -84,6 +99,104 @@ test("streams text once and replays only when watched after restart", async () =
   expect(await log()).toEqual([...prior, "initialize", "session/load"]);
 });
 
+async function waitForLog(log: () => Promise<string[]>, event: string, count = 1) {
+  const deadline = performance.now() + 3_000;
+  while (performance.now() < deadline) {
+    if ((await log()).filter((method) => method === event).length >= count) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`The fake agent did not receive ${event}`);
+}
+
+async function openChat(launch: Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>["boot"]>>) {
+  const { result, status } = await launch.open();
+  expect(status).toBe("applied");
+  const target = { sessionId: result!.sessionId!, agentId: result!.agentId! };
+  const chat = launch.watch(target);
+  const view = await chat.until(({ state }) => state === "ready");
+  return { target, chat, view };
+}
+
+test.each(["send", "new watch", "resume"])("%s works after a Stop forces the ACP process to close", async (method) => {
+  const { boot, log } = await fixture("close-window");
+  const launch = await boot();
+  const { target, chat, view } = await openChat(launch);
+  const sent = await chat.send(view.generation, "left waiting");
+  const working = await chat.until(({ turn }) => turn?.id === sent.result?.turnId && turn?.outcome === "running");
+  await waitForLog(log, "session/prompt");
+  const item = method === "resume" ? await chat.queue(working, "after Stop") : undefined;
+  const stop = chat.interrupt(working);
+  await waitForLog(log, "closing");
+  const next = method === "send" ? chat : launch.watch(target);
+  if (next !== chat) await next.until(() => true);
+  expect((await stop).status).toBe("applied");
+  const stopped = await next.until(({ turn }) => turn?.id === working.turn?.id && turn?.outcome === "cancelled");
+  if (item) expect((await next.resume(item.result!.entryId!)).status).toBe("applied");
+  else expect((await next.send(stopped.generation, "after Stop")).status).toBe("accepted");
+  const completed = await next.until(({ turn, entries }) => turn?.outcome !== "running" && entries.some(({ text }) => text === "after Stop"));
+  expect(completed.turn?.outcome).toBe("completed");
+  expect((await log()).filter((event) => event === "session/new" || event === "session/load")).toEqual(["session/new", "session/load"]);
+}, 12_000);
+
+test.each(["stop", "close"])("%s during history loading leaves no history failure or prompt", async (action) => {
+  const { boot, log } = await fixture();
+  const first = await boot();
+  const { target, chat, view } = await openChat(first);
+  await chat.send(view.generation, "one saved prompt");
+  await chat.until(({ turn }) => turn?.outcome === "completed");
+  await first.stop();
+
+  const next = await boot(true, "slow-load");
+  const loading = next.watch(target);
+  const opened = await loading.until(({ state }) => state === "loading");
+  await waitForLog(log, "session/load");
+  if (action === "close") expect((await next.closeSession(target.sessionId)).status).toBe("applied");
+  else {
+    const sent = await loading.send(opened.generation, "stop before sending");
+    const working = await loading.until(({ turn }) => turn?.id === sent.result?.turnId && turn?.outcome === "running");
+    expect((await loading.interrupt(working)).status).toBe("applied");
+    const stopped = await loading.until(({ turn }) => turn?.id === working.turn?.id && turn?.outcome === "cancelled");
+    expect(stopped.message ?? "").not.toContain("reload the saved conversation");
+    expect(stopped.state).toBe("ready");
+  }
+  expect((await log()).filter((method) => method === "session/prompt")).toHaveLength(1);
+}, 12_000);
+
+test("history paging reaches the oldest held row and keeps consecutive idless users separate", async () => {
+  const { boot, history } = await fixture();
+  const first = await boot();
+  const { target, chat, view } = await openChat(first);
+  await chat.send(view.generation, "bind the session");
+  await chat.until(({ turn }) => turn?.outcome === "completed");
+  await first.stop();
+  const update = (role: string, text: string) => ({ method: "session/update", params: { sessionId: "fake-session", update: {
+    sessionUpdate: `${role}_message_chunk`, content: { type: "text", text },
+  } } });
+  await Bun.write(history, JSON.stringify([update("user", "first"), update("user", "second"), update("agent", "x".repeat(17_000))]));
+  const next = await boot();
+  const replay = next.watch(target);
+  const ready = await replay.until(({ state }) => state === "ready");
+  expect(ready.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["first", "second"]);
+  expect(ready.history?.before).toBeString();
+  const page = await replay.page(ready.history!.before!);
+  expect(page.gap).toBe(false);
+  expect(page.entries).toEqual([]);
+  expect(page.history).toEqual({ revision: ready.history!.revision });
+}, 12_000);
+
+test.each(["live", "replay"])("%s retains a STATUS line past the display limit", (source) => {
+  const timeline = new Timeline(Date.now);
+  const turn = crypto.randomUUID();
+  const projection = new AcpText(timeline, source === "live" ? turn : undefined);
+  projection.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(140_000) } });
+  projection.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\nSTATUS: DONE Ready" } });
+  projection.finish();
+  const reply = timeline.lastReply();
+  expect(reply?.text).toHaveLength(16_000);
+  expect(reply?.full.length).toBeLessThanOrEqual(128 * 1024);
+  expect(parseReport(turn, reply?.full).line).toBe("STATUS: DONE Ready");
+});
+
 test("a failed history load is visible and never replaces the saved session", async () => {
   const { boot, log, history } = await fixture();
   const first = await boot();
@@ -99,6 +212,7 @@ test("a failed history load is visible and never replaces the saved session", as
   const reopened = second.watch(target);
   const failed = await reopened.until(({ state }) => state === "error");
   expect(failed.message).toContain("reload the saved conversation");
+  expect(failed.message).toContain("Start a new chat");
   const sent = await reopened.send(failed.generation, "try again");
   expect((await settle(second.peer, sent.commandId)).status).toBe("rejected");
   expect((await log()).filter((method) => method === "session/new" || method === "session/prompt"))

@@ -6,8 +6,9 @@ const scenario = process.argv[2];
 const send = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
 const write = (frame: object) => process.stdout.write(send(frame));
 const input = createInterface({ input: process.stdin });
+let lateId: number | undefined;
 
-if (scenario === "chat" || scenario === "no-history") {
+if (["chat", "no-history", "close-window", "slow-load"].includes(scenario ?? "")) {
   const [, , , log, history] = process.argv as [string, string, string, string, string];
   const sessionId = "fake-session";
   const update = (role: string, text: string, session = sessionId) => ({ method: "session/update", params: {
@@ -30,9 +31,13 @@ if (scenario === "chat" || scenario === "no-history") {
   for await (const line of input) {
     const { method, id, params, result } = JSON.parse(line);
     appendFileSync(log, `${method ?? result?.outcome?.optionId ?? "answer"}\n`, { mode: 0o600 });
-    if (method === "initialize") write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario === "chat" } } });
+    if (method === "initialize") write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== "no-history" } } });
     if (method === "session/new") write({ id, result: { sessionId } });
     if (method === "session/load") {
+      if (scenario === "slow-load") {
+        await new Promise<void>((resolve) => input.once("close", resolve));
+        break;
+      }
       try {
         if (params.sessionId !== sessionId || params.cwd !== process.cwd()) throw new Error("wrong session or folder");
         for (const frame of JSON.parse(readFileSync(history, "utf8"))) write(frame);
@@ -84,6 +89,10 @@ if (scenario === "chat" || scenario === "no-history") {
       write(update("agent", "late text"));
     }
   }
+  if (scenario === "close-window") {
+    appendFileSync(log, "closing\n");
+    await Bun.sleep(400);
+  }
 }
 
 for await (const line of input) {
@@ -92,6 +101,8 @@ for await (const line of input) {
   if (method === "initialize") {
     if (scenario === "silent") continue;
     if (params.protocolVersion !== 1) process.exit(2);
+    if (scenario === "early-request") write({ method: "known", id: "early" });
+    if (scenario === "early-notification") write({ method: "unexpected" });
     const initialization = send({ id, result: { protocolVersion: scenario === "version" ? 2 : 1,
       cwd: process.cwd(), marker: process.env.ACP_MARKER, inherited: process.env.ACP_TEST_PARENT } });
     process.stdout.write(initialization + (scenario === "version" ? send({ method: "unexpected" }) : ""));
@@ -115,7 +126,15 @@ for await (const line of input) {
   } else if (method === "blank") {
     process.stdout.write("\n\r\n" + send({ id, result: "ok" }));
   } else if (method === "late") {
-    setTimeout(() => { write({ id, result: "too late" }); write({ method: "late-arrived" }); }, 100);
+    lateId = id;
+  } else if (method === "release-late") {
+    write({ id: lateId, result: "too late" });
+    write({ method: "late-arrived" });
+  } else if (method === "count-write") {
+    write({ id, result: params.text.length });
+  } else if (method === "duplicate") {
+    const ask = { method: "held", id: "same" };
+    process.stdout.write(send(ask) + send(ask));
   } else if (method === "flood" || method === "one-more") {
     const count = method === "flood" ? 32 : 1;
     for (let index = 0; index < count; index++) write({ method: "held", id: `${method}-${index}` });
@@ -142,4 +161,8 @@ for await (const line of input) {
     write({ method: "answered", params: { id, result, error } });
   }
 }
-if (scenario === "save-on-close") writeFileSync("saved", "stdin closed", { mode: 0o600 });
+if (scenario === "save-on-close" || scenario === "ask-on-close") {
+  if (scenario === "ask-on-close") write({ method: "known", id: "closing" });
+  await Bun.sleep(100);
+  writeFileSync("saved", "stdin closed", { mode: 0o600 });
+}

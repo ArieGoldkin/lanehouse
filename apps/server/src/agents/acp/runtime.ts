@@ -8,8 +8,9 @@ import { Timeline } from "../claude/timeline.ts";
 
 export const ACP_TEST_PROFILE = "acp-test";
 const SETUP_MS = 5_000;
+const LOAD_MS = 20_000;
 const STOP_GRACE_MS = 750;
-const CANNOT_LOAD = "This agent can’t reload the saved conversation.";
+const CANNOT_LOAD = "This agent can’t reload the saved conversation. Start a new chat to continue.";
 const HISTORY_REQUIRED = "This ACP agent does not support saved history.";
 class MissingHistorySupport extends Error {}
 type Launch = Pick<Parameters<typeof AcpConnection.start>[0], "command" | "args" | "env">;
@@ -72,7 +73,7 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
     if (!rows || !cut.at || !("entryId" in cut.at)) return;
     const id = cut.at.entryId;
     const index = rows.findIndex((row) => row.id === id);
-    if (index <= 0) return;
+    if (index < 0) return;
     const { entries, truncated } = viewEntries({ rows: rows.slice(0, index), truncated: false }, VIEW_BYTES, binding);
     const before = truncated && entries[0] ? { ordinal: binding.ordinal, at: { entryId: entries[0].id } } : undefined;
     return { entries, before };
@@ -92,7 +93,9 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
       runtime.connection = connection;
       connection.closed.addEventListener("abort", () => {
         runtime.initialized = false;
-        if (room.runtime === runtime && !runtime.closing) this.failedLoad(room, "The ACP connection ended. Retry to open it again.");
+        if (room.runtime === runtime && !runtime.closing && !runtime.replay) {
+          this.failedLoad(room, "The ACP connection ended. Retry to open it again.");
+        }
       }, { once: true });
       return connection;
     });
@@ -102,17 +105,21 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
 
   protected async load(room: Room, cwd: string) {
     const sessionId = acpSessionId(room.binding);
+    let loading: Runtime | undefined;
     try {
       if (!await this.verifyWorkspace(cwd)) throw new Error("Workspace unavailable");
       if (!this.owns(room)) return;
-      if (sessionId && !room.runtime?.initialized) {
-        if (room.runtime) await this.release(room, room.runtime);
+      const previous = room.runtime;
+      if (sessionId && (!previous?.initialized || previous.closing)) {
+        if (previous) await this.release(room, previous);
         if (!this.owns(room)) return;
         const timeline = new Timeline(this.clock.now);
         const projection = { text: new AcpText(timeline), tools: new AcpTools(timeline) };
         const runtime = this.connect(room, cwd, sessionId, projection);
+        loading = runtime;
         const connection = await runtime.opening;
-        await connection.request("session/load", { sessionId, cwd, mcpServers: [] }, SETUP_MS);
+        if (runtime.closing) return;
+        await connection.request("session/load", { sessionId, cwd, mcpServers: [] }, LOAD_MS);
         if (!this.owns(room) || room.runtime !== runtime || runtime.closing) return;
         delete runtime.replay;
         projection.text.finish();
@@ -127,8 +134,10 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
       room.message = room.timeline.hasEarlierRows ? "Older ACP history is unavailable here." : undefined;
       room.revision++;
     } catch {
-      if (room.runtime) await this.release(room, room.runtime);
-      if (this.owns(room)) this.failedLoad(room, sessionId ? CANNOT_LOAD : "The ACP workspace is unavailable.");
+      if (loading?.closing) return;
+      const turn = room.turn;
+      if (loading) await this.release(room, loading);
+      if (this.owns(room) && !turn?.interrupt) this.failedLoad(room, sessionId ? CANNOT_LOAD : "The ACP workspace is unavailable.");
     }
   }
 
@@ -267,6 +276,10 @@ export class AcpChats extends ChatCore<Runtime, Permission> {
       runtime.connection.notify("session/cancel", { sessionId: runtime.sessionId });
     } else {
       room.loadFailed = true;
+      if (runtime.replay) {
+        room.state = "ready";
+        room.message = undefined;
+      }
       void this.closeInterrupted(room, runtime, turn);
     }
   }
