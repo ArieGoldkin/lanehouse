@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
+import { closeSync, constants, fchmodSync, fstatSync, openSync } from "node:fs";
 import { get } from "node:http";
 import { dirname, join } from "node:path";
 import { version } from "../../package.json";
 import { PROTOCOL_VERSION, SUBPROTOCOL, type Cursor, type ServerMessage } from "../../packages/contracts/src/index.ts";
 import { discoverPairing } from "../server/src/discovery.ts";
+import { launchLockHeld } from "../server/src/owner.ts";
 import { readLiveLaunchState, validateStateDirectory, type LaunchEndpoint } from "../server/src/state.ts";
 
 function loopback(url: string) {
@@ -11,16 +13,25 @@ function loopback(url: string) {
   return !!match && Number(match[1]) <= 65535 && Number(match[1]) !== 80;
 }
 
-function start(directory: string, ports: string[]) {
+function start(directory: string, ports: string[], log: string) {
   const resources = dirname(process.execPath);
-  const child = spawn(process.execPath, [
-    "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
-  ], {
-    detached: true, stdio: "ignore", cwd: join(import.meta.dir, "../.."),
-    env: { ...process.env, PATH: resources + ":/usr/bin:/bin:/usr/sbin:/sbin", LANEHOUSE_APP_RESOURCES: resources },
-  });
-  child.on("error", () => {});
-  child.unref();
+  const fd = openSync(log, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.()) throw new Error(`Use a private regular file for ${log}.`);
+    fchmodSync(fd, 0o600);
+    const child = spawn(process.execPath, [
+      "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
+    ], {
+      detached: true, stdio: ["ignore", fd, fd], cwd: join(import.meta.dir, "../.."),
+      env: { ...process.env, PATH: resources + ":/usr/bin:/bin:/usr/sbin:/sbin", LANEHOUSE_APP_RESOURCES: resources },
+    });
+    child.on("error", () => {});
+    child.unref();
+    return child;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function healthy(launch: LaunchEndpoint) {
@@ -38,22 +49,24 @@ function healthy(launch: LaunchEndpoint) {
 
 async function locate(directory: string, ports: string[]) {
   const deadline = performance.now() + 20_000;
-  let started = false;
+  const log = join(directory, "app-launch.log");
+  let child: ReturnType<typeof start> | undefined;
   do {
     const launch = await readLiveLaunchState(directory);
     if (launch) {
-      if (launch.version !== version) return { error: "Another version of Lanehouse is already running." };
+      if (launch.version !== version) return { error: "Another version of Lanehouse is already running. Close its server, then choose Reload or Reconnect." };
       if (!loopback(launch.url)) break;
       const ready = await healthy(launch);
       const current = await readLiveLaunchState(directory);
       if (ready && current?.token === launch.token) return { origin: new URL(launch.url).origin };
-    } else if (!started) {
-      started = true;
-      start(directory, ports);
+    } else if (!child) {
+      child = start(directory, ports, log);
+    } else if ((!child.pid || child.exitCode !== null || child.signalCode !== null) && !launchLockHeld(directory)) {
+      return { error: `Lanehouse could not start. See ${log} for the reason.` };
     }
     await Bun.sleep(150);
   } while (performance.now() < deadline);
-  return { error: "Lanehouse did not become ready. Check the server and try Reload or Reconnect." };
+  return { error: `Lanehouse did not become ready. See ${log} and try Reload or Reconnect.` };
 }
 
 async function pair(directory: string, origin: string | undefined) {
@@ -106,6 +119,6 @@ try {
   else result = await locate(directory, args);
   // This stdout belongs exclusively to the Electron parent's private pipe.
   process.stdout.write(JSON.stringify(result));
-} catch {
-  process.stdout.write(JSON.stringify({ error: "Could not contact Lanehouse. Check its private state directory and try again." }));
+} catch (error) {
+  process.stdout.write(JSON.stringify({ error: error instanceof Error ? error.message : "Could not contact Lanehouse." }));
 }

@@ -1,8 +1,5 @@
 {
   "name": "@lanehouse/desktop",
   "private": true,
-  "main": "main.cjs",
-  "devDependencies": {
-    "electron": "45.8.2"
-  }
+  "main": "main.cjs"
 }

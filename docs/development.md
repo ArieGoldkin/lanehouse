@@ -10,8 +10,9 @@ holder check it when they start.
 - `LANEHOUSE_SMOKE_SCREENSHOTS=state/screenshots bun run smoke` also saves desktop and phone screenshots.
 - `bun run smoke:fake` checks browser pairing and terminal protocol behavior with a fake holder.
 - `bun test ./apps/server/test/terminal-restart.soak.ts` runs the 60-second WebSocket restart test with 20 real shells.
+- The [desktop smoke suite](../apps/desktop/README.md) exercises a packaged Lanehouse Preview in hidden windows on Apple Silicon.
 
-The workspaces include `apps/holder` and `packages/holder-client` alongside the server, web, desktop and shared contracts.
+The workspaces include `apps/holder` and `packages/holder-client` alongside the server, web and shared contracts.
 
 ## Publishing a release
 

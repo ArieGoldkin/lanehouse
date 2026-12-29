@@ -40,6 +40,8 @@ your `PATH`, the installer says so: add it, then open a new terminal. To remove 
 checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
 a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
 
+For a native window on Apple Silicon, build the [Lanehouse Preview app](apps/desktop/README.md).
+
 `bun install` also downloads the
 [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) from npm. It is Anthropic's software
 under Anthropic's own terms, not under this repository's licence.

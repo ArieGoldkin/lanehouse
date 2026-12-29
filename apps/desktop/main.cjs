@@ -1,6 +1,6 @@
-const { app, BrowserWindow, dialog, Menu, session, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, dialog, Menu, powerMonitor, session, shell, systemPreferences } = require("electron");
 const { execFile } = require("node:child_process");
-const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
+const { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { homedir } = require("node:os");
 const { promisify, parseArgs } = require("node:util");
@@ -12,17 +12,25 @@ const { values } = parseArgs({ args: process.argv.slice(1), strict: false, allow
 } });
 const state = resolve(values["state-dir"]);
 const profile = join(state, "desktop-profile");
-for (const directory of [state, profile]) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const stat = lstatSync(directory);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
-    throw new Error("Lanehouse needs a private state directory and desktop profile (mode 0700).");
+const hidden = process.env.LANEHOUSE_DESKTOP_HIDDEN === "1";
+function tell(message) {
+  if (hidden) console.error(message);
+  else dialog.showErrorBox("Lanehouse Preview", message);
+}
+try {
+  for (const directory of [state, profile]) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) throw new Error();
   }
+} catch {
+  tell(`Make the Lanehouse state folder and desktop profile private (mode 0700): ${state}`);
+  process.exit(1);
 }
 app.setPath("userData", profile);
 app.setPath("sessionData", profile);
 
-const hidden = process.env.LANEHOUSE_DESKTOP_HIDDEN === "1";
+if (hidden) dialog.showMessageBox = async () => ({ response: 0 });
 const preview = app.isPackaged ? require("./preview.json") : undefined;
 const checkout = preview?.root ?? resolve(__dirname, "../..");
 const bun = preview?.bun ?? (process.env.LANEHOUSE_DESKTOP_BUN || "bun");
@@ -36,16 +44,21 @@ let quitting = false;
 let checkingQuit = false;
 
 async function broker(action, ...args) {
-  const helper = realpathSync(join(checkout, "apps/desktop/launch.ts"));
+  const reinstall = "Run scripts/install-desktop.ts again from the checkout.";
+  const helper = join(checkout, "apps/desktop/launch.ts");
+  if (!existsSync(helper)) throw new Error(reinstall);
   const { stdout } = await run(bun, ["--no-env-file", helper, state, action, ...args], {
     cwd: checkout, timeout: 24_000, maxBuffer: 8192,
-  }).catch(() => { throw new Error("Could not run the Lanehouse Bun launcher."); });
+  }).catch((error) => {
+    throw new Error(error.code === "ENOENT" || error.code === "EACCES" ? reinstall :
+      "The Lanehouse Bun launcher did not complete. Choose Reload or Reconnect to try again.");
+  });
   const result = JSON.parse(stdout);
   if (result.error) throw new Error(result.error);
   return result;
 }
 
-async function signIn(view, origin, storage) {
+async function signIn(view, origin, storage, signal) {
   await view.loadURL(origin + appPath + "signed-out");
   const status = await view.webContents.executeJavaScript(`
     fetch(${JSON.stringify(appPath + "session")}, {
@@ -56,8 +69,9 @@ async function signIn(view, origin, storage) {
   if (status === 200) return;
   if (status !== 401) throw new Error("The Lanehouse server could not check the sign-in.");
   const { code } = await broker("pair", origin);
+  signal.throwIfAborted();
   const reply = await storage.fetch(origin + appPath + "session", {
-    method: "POST", redirect: "error", credentials: "include",
+    method: "POST", redirect: "error", credentials: "include", signal,
     headers: { origin, authorization: `Bearer ${code}` },
   });
   const proof = reply.headers.get(proofHeader);
@@ -68,7 +82,7 @@ async function signIn(view, origin, storage) {
   await storage.cookies.flushStore();
 }
 
-function guard(view, origin, storage) {
+function guard(view, origin) {
   const contents = view.webContents;
   const allowed = (address) => address.startsWith(origin + "/");
   const external = (address) => {
@@ -90,9 +104,11 @@ function guard(view, origin, storage) {
     external(url);
     return { action: "deny" };
   });
+}
+function restrictRequests(storage, origin) {
   const socketOrigin = origin.replace(/^http:/, "ws:");
   storage.webRequest.onBeforeRequest(({ url }, callback) => {
-    callback({ cancel: !allowed(url) && !url.startsWith(socketOrigin + "/") && !url.startsWith("data:") });
+    callback({ cancel: !url.startsWith(origin + "/") && !url.startsWith(socketOrigin + "/") && !url.startsWith("data:") });
   });
 }
 
@@ -123,13 +139,11 @@ function windowSize() {
   return { width: 1200, height: 820 };
 }
 
-async function openWindow(hash) {
-  const ports = ["port-base", "port-limit"].flatMap((name) => values[name] ? ["--" + name, values[name]] : []);
-  const { origin } = await broker("locate", ...ports);
+async function openWindow(origin, previousAddress) {
   const storage = session.fromPartition("persist:lanehouse");
   await storage.setProxy({ mode: "direct" });
-  const view = window = new BrowserWindow({
-    title: "Lanehouse Preview", ...windowSize(), show: false,
+  const view = new BrowserWindow({
+    title: "Lanehouse Preview", ...(window?.getNormalBounds() ?? windowSize()), show: false,
     webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
   });
   view.on("close", () => {
@@ -137,32 +151,49 @@ async function openWindow(hash) {
     writeFileSync(join(profile, "window-size.json"), JSON.stringify({ width, height }), { mode: 0o600 });
   });
   view.on("closed", () => { if (window === view) window = undefined; });
+  const abort = new AbortController();
+  const crashMessage = "The Lanehouse window closed unexpectedly. Choose Reload or Reconnect.";
   view.webContents.on("render-process-gone", () => {
-    view.destroy();
-    if (!hidden) dialog.showErrorBox("Lanehouse Preview", "The window closed unexpectedly. Choose File → Reload or Reconnect.");
+    if (window === view) {
+      view.destroy();
+      tell(crashMessage);
+    } else abort.abort(new Error(crashMessage));
   });
-  guard(view, origin, storage);
+  guard(view, origin);
+  restrictRequests(storage, origin);
   permissions(view, origin, storage);
+  const timer = setTimeout(() => abort.abort(new Error("Lanehouse timed out opening the page. Choose Reload or Reconnect to try again.")), 20_000);
   try {
-    await signIn(view, origin, storage);
-    await view.loadURL(origin + appPath + hash);
+    await Promise.race([
+      signIn(view, origin, storage, abort.signal).then(() => view.loadURL(origin + appPath + (previousAddress?.hash ?? ""))),
+      new Promise((_, reject) => abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true })),
+    ]);
     view.webContents.navigationHistory.clear();
     if (!hidden) view.show();
-  } catch {
-    view.destroy();
-    throw new Error("Lanehouse could not open the signed-in page.");
+    const previous = window;
+    window = view;
+    previous?.close();
+  } catch (error) {
+    if (!view.isDestroyed()) view.destroy();
+    if (window && previousAddress) {
+      restrictRequests(storage, previousAddress.origin);
+      permissions(window, previousAddress.origin, storage);
+    }
+    throw abort.signal.reason ?? error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 function reconnect() {
   if (opening) return opening;
-  const address = window?.webContents.getURL();
-  const hash = address && URL.canParse(address) ? new URL(address).hash : "";
-  window?.close();
-  opening = openWindow(hash).catch((error) => {
-    if (hidden) console.error(error.message);
-    else dialog.showErrorBox("Lanehouse Preview", error.message);
-  }).finally(() => { opening = undefined; });
+  const ports = ["port-base", "port-limit"].flatMap((name) => values[name] ? ["--" + name, values[name]] : []);
+  opening = broker("locate", ...ports).then(({ origin }) => {
+    const contents = window?.webContents;
+    const address = URL.parse(contents?.getURL() ?? "");
+    if (address?.origin === origin && address.pathname === appPath && !contents.isCrashed()) contents.reload();
+    else return openWindow(origin, address);
+  }).catch((error) => tell(error.message)).finally(() => { opening = undefined; });
   return opening;
 }
 
@@ -173,9 +204,9 @@ function activate() {
 
 async function noticeOnQuit(marker) {
   const { working } = await broker("working").catch(() => ({}));
-  if (!working) return;
+  if (!working || quitting) return;
   const message = "Your agents keep working. Open Lanehouse again to see them.";
-  if (!hidden) await dialog.showMessageBox({ type: "info", message });
+  await dialog.showMessageBox({ type: "info", message });
   writeFileSync(marker, "", { mode: 0o600, flag: "wx" });
 }
 
@@ -196,6 +227,7 @@ app.on("activate", activate);
 app.on("second-instance", activate);
 if (!app.requestSingleInstanceLock()) app.exit();
 app.whenReady().then(async () => {
+  powerMonitor.on("shutdown", () => { quitting = true; });
   if (hidden) await app.dock?.hide();
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { role: "appMenu" },
