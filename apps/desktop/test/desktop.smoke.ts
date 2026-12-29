@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication, type Page } from "../../web/node_modules/playwright-core/index.js";
@@ -18,6 +18,7 @@ import { command } from "../../server/test/wire-client.ts";
 const root = resolve(import.meta.dir, "../../..");
 const bundle = resolve(process.env.LANEHOUSE_DESKTOP_BUNDLE ?? join(root, ".develop/Lanehouse Preview.app"));
 const electron = join(bundle, "Contents/MacOS/Lanehouse Preview");
+const cachedElectron = ".develop/electron/electron-v45.8.2-darwin-arm64.zip";
 
 type LaunchOptions = { cwd?: string; env?: Record<string, string> };
 
@@ -68,6 +69,7 @@ async function prepare() {
   let server: Bun.Subprocess | undefined;
   return {
     state,
+    port: ports.range.portBase,
     async startServer(port?: number) {
       const range = port ? ["--port-base", String(port), "--port-limit", String(port)] : args;
       server = Bun.spawn([process.execPath, "--no-env-file", "apps/server/src/bin.ts", "--no-open", "--state-dir", state, ...range], {
@@ -127,7 +129,7 @@ test("a hidden window starts Lanehouse and opens signed-in Home", async () => {
 }, 60_000);
 
 test("a slow login shows the starting window and reaches Home after 20 seconds", async () => {
-  await fixture(async ({ launch, state }) => {
+  await fixture(async ({ launch, port, state }) => {
     for (const name of [".zprofile", ".bash_profile", ".profile"]) {
       await writeFile(join(state, name), ': > "$HOME/login-started"\nsleep 21\n', { mode: 0o600 });
     }
@@ -177,6 +179,23 @@ test("a slow login shows the starting window and reaches Home after 20 seconds",
       await starting.emulateMedia({ reducedMotion: "reduce" });
       expect(await starting.locator(".prompt").evaluateAll((prompts) =>
         prompts.map((prompt) => getComputedStyle(prompt).animationName))).toEqual(["none", "none"]);
+      await app.evaluate(({ BrowserWindow }) => {
+        const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+        contents.once("will-navigate", (event: { defaultPrevented: boolean }) => {
+          Reflect.set(globalThis, "desktopStartingNavigationBlocked", event.defaultPrevented);
+        });
+      });
+      await starting.evaluate((url) => {
+        const link = document.createElement("a");
+        link.href = url;
+        link.textContent = "Fixture navigation";
+        document.body.append(link);
+      }, `http://127.0.0.1:${port}/fixture-navigation`);
+      const link = starting.getByRole("link", { name: "Fixture navigation" });
+      await link.click({ noWaitAfter: true });
+      expect(await eventually(() => app.evaluate((): boolean | undefined =>
+        Reflect.get(globalThis, "desktopStartingNavigationBlocked")))).toBe(true);
+      expect(starting.url()).toStartWith("data:text/html");
       const page = await mainPage(app, undefined, 33_000);
       await waitForLive(page);
       expect(await Bun.file(join(state, "login-started")).exists()).toBe(true);
@@ -216,18 +235,29 @@ test("desktop database updates require approval and preserve a private copy of t
     for (const name of [".zprofile", ".bash_profile", ".profile"]) {
       await writeFile(join(state, name), "sleep 2\n", { mode: 0o600 });
     }
-    const app = await launch();
-    await app.evaluate(({ BrowserWindow, dialog }) => {
-      const prompts: unknown[] = [];
-      Reflect.set(globalThis, "desktopUpdatePrompts", prompts);
-      const original = dialog.showMessageBox;
-      dialog.showMessageBox = async (options: { buttons?: string[]; message: string; cancelId?: number }) => {
-        if (!options.buttons?.includes("Update")) return original(options);
-        prompts.push({ ...options, windows: BrowserWindow.getAllWindows().length });
-        return { response: prompts.length === 1 ? 1 : 0 };
-      };
-    });
-    const prompts = () => app.evaluate((): unknown[] => Reflect.get(globalThis, "desktopUpdatePrompts"));
+    const launchForUpdate = async (response: number) => {
+      const app = await launch();
+      await app.evaluate(({ app: electronApp, BrowserWindow, dialog }, response) => {
+        const prompts: unknown[] = [];
+        const updateSplashIds: number[] = [];
+        Reflect.set(globalThis, "desktopUpdatePrompts", prompts);
+        Reflect.set(globalThis, "desktopUpdateSplashIds", updateSplashIds);
+        electronApp.on("browser-window-created", (_event: unknown, view: {
+          id: number; webContents: { once(event: string, callback: () => void): void; getURL(): string };
+        }) => {
+          if (prompts.length) view.webContents.once("did-finish-load", () => {
+            if (view.webContents.getURL().startsWith("data:text/html")) updateSplashIds.push(view.id);
+          });
+        });
+        const original = dialog.showMessageBox;
+        dialog.showMessageBox = async (options: { buttons?: string[]; message: string; cancelId?: number }) => {
+          if (!options.buttons?.includes("Update")) return original(options);
+          prompts.push({ ...options, windows: BrowserWindow.getAllWindows().length });
+          return { response };
+        };
+      }, response);
+      return { app, prompts: () => app.evaluate((): unknown[] => Reflect.get(globalThis, "desktopUpdatePrompts")) };
+    };
     const backups = async () => (await readdir(state)).filter((name) => name.startsWith("desktop-backup-"));
     const inspect = (file: string) => {
       using db = new Database(file, { readonly: true });
@@ -237,14 +267,26 @@ test("desktop database updates require approval and preserve a private copy of t
       message: "Lanehouse needs to update your data for this version. Older versions cannot open it afterwards.",
       type: "warning", buttons: ["Update", "Cancel"], defaultId: 1, cancelId: 1, windows: 0,
     };
-    expect(await eventually(async () => (await prompts()).length === 1 ? prompts() : undefined, 15_000)).toEqual([prompt]);
+    const waitForPrompt = (prompts: () => Promise<unknown[]>) => eventually(async () => {
+      const result = await prompts();
+      if (result.length) return result;
+    }, 15_000);
+    const cancelled = await launchForUpdate(1);
+    expect(await waitForPrompt(cancelled.prompts)).toEqual([prompt]);
     expect(await backups()).toEqual([]);
     expect(await readLiveLaunchState(state)).toBeUndefined();
     expect(inspect(path).ledger).toEqual({ count: old.length });
+    expect(await quitMessage(cancelled.app)).toBe("");
+    expect(await Bun.file(join(state, "desktop-profile", "quit-notice-shown")).exists()).toBe(false);
 
-    await reconnect(app);
+    const { app, prompts } = await launchForUpdate(0);
+    expect(await waitForPrompt(prompts)).toEqual([prompt]);
     await waitForLive(await mainPage(app, undefined, 25_000));
-    expect(await prompts()).toEqual([prompt, prompt]);
+    expect(await app.evaluate(({ BrowserWindow }) => {
+      const ids: number[] = Reflect.get(globalThis, "desktopUpdateSplashIds");
+      return ids.map((id) => BrowserWindow.fromId(id) === null);
+    })).toEqual([true]);
+    expect(await prompts()).toEqual([prompt]);
     const [folder] = await backups();
     expect(await backups()).toHaveLength(1);
     const backupDirectory = join(state, folder!);
@@ -818,23 +860,77 @@ test("startup reports a nonprivate state folder and exits with status one", asyn
   }
 }, 20_000);
 
-test("the installer removes a wrong-checksum archive before unpacking", async () => {
-  const scratch = await mkdtemp("/tmp/lh-desktop-checksum-");
+type InstallerResult = { exitCode: number; stderr: Buffer };
+
+async function withInstallerFixture(run: (scratch: string, invoke: (...args: string[]) => InstallerResult) => Promise<void>) {
+  const scratch = await mkdtemp("/tmp/lh-desktop-installer-");
   try {
-    for (const dir of ["scripts", "packages", ".develop/electron"]) await mkdir(join(scratch, dir), { recursive: true });
-    for (const file of ["scripts/install-desktop.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json"]) {
+    for (const dir of ["scripts", "packages", "apps/server/src", ".develop/electron"]) await mkdir(join(scratch, dir), { recursive: true });
+    for (const file of ["scripts/install-desktop.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json",
+      "apps/server/src/state.ts", "apps/server/src/owner.ts"]) {
       await copyFile(join(root, file), join(scratch, file));
     }
-    const archive = Bun.file(join(scratch, ".develop/electron/electron-v45.8.2-darwin-arm64.zip"));
+    await run(scratch, (...args) => Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", ...args], {
+      cwd: scratch, env: desktopEnvironment(scratch), stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    }));
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+test("the installer removes a wrong-checksum archive before unpacking", async () => {
+  await withInstallerFixture(async (scratch, invoke) => {
+    const archive = Bun.file(join(scratch, cachedElectron));
     await Bun.write(archive, "invalid cached Electron archive");
-    const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", "--output", "preview.app"], { cwd: scratch });
+    const result = invoke("--output", "preview.app");
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
     expect(await archive.exists()).toBe(false);
     expect(await Bun.file(join(scratch, "preview.app/Contents/Info.plist")).exists()).toBe(false);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  });
+});
+
+test("the installer blocks a running checkout using only the default launch record", async () => {
+  await withInstallerFixture(async (scratch, invoke) => {
+    const state = join(scratch, ".lanehouse");
+    await mkdir(state, { mode: 0o700 });
+    const launch = { pid: process.pid, version: "0.1.0" as const, token: "d".repeat(43), url: "http://127.0.0.1:47283/" };
+    const archive = Bun.file(join(scratch, cachedElectron));
+    await Bun.write(archive, "invalid cached Electron archive");
+    for (const checkout of [await realpath(scratch), undefined]) {
+      await writeLaunchState(state, { ...launch, checkout });
+      const stopped = invoke();
+      expect(stopped.exitCode).toBe(1);
+      expect(stopped.stderr.toString().trim()).toBe("Stop the running Lanehouse server before building Lanehouse Preview.");
+      expect(await archive.exists()).toBe(true);
+      expect(await readdir(state)).toEqual(["launch.json"]);
+    }
+    expect(invoke("--output", "scratch.app").stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
+    await writeLaunchState(state, { ...launch, checkout: "/another-checkout" });
+    await Bun.write(archive, "invalid cached Electron archive");
+    expect(invoke().stderr.toString()).toContain("Electron's archive does not match the published SHA-256");
+  });
+});
+
+test("the installer refuses writable-by-others and symlinked default Applications folders", async () => {
+  await withInstallerFixture(async (scratch, invoke) => {
+    const parent = join(scratch, "Applications");
+    const alternate = join(scratch, "elsewhere");
+    const archive = Bun.file(join(scratch, cachedElectron));
+    await Bun.write(archive, "invalid cached Electron archive");
+    await mkdir(parent);
+    await chmod(parent, 0o775);
+    const expected = "Use a real, user-owned Applications folder that only you can write";
+    expect(invoke().stderr.toString()).toContain(expected);
+    expect(invoke("uninstall").stderr.toString()).toContain(expected);
+    await rm(parent, { recursive: true });
+    await mkdir(alternate);
+    await symlink(alternate, parent);
+    expect(invoke().stderr.toString()).toContain(expected);
+    expect(invoke("uninstall").stderr.toString()).toContain(expected);
+    expect(await readdir(alternate)).toEqual([]);
+    expect(await archive.exists()).toBe(true);
+  });
 });
 
 test("the installer keeps unrelated directories and does not follow an app symlink", async () => {
@@ -867,6 +963,7 @@ test("the installer uninstalls its own signed app and keeps neighboring state", 
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", "uninstall", "--output", app], { cwd: root });
       expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString().trim()).toBe(attempt === 0 ? `Removed ${app}` : `No Lanehouse Preview app at ${app}.`);
       expect(await readdir(scratch)).toEqual(["sample-state"]);
       expect(await Bun.file(state).text()).toBe("scratch data");
     }
@@ -874,3 +971,28 @@ test("the installer uninstalls its own signed app and keeps neighboring state", 
     await rm(scratch, { recursive: true, force: true });
   }
 }, 25_000);
+
+test("the installer replaces its own app with a newly signed bundle", async () => {
+  const scratch = await mkdtemp("/tmp/lh-desktop-replace-");
+  try {
+    expect(await Bun.file(join(root, cachedElectron)).exists()).toBe(true);
+    const app = join(scratch, "Lanehouse Preview.app");
+    const home = join(scratch, "home");
+    await mkdir(home, { mode: 0o700 });
+    expect(Bun.spawnSync(["ditto", bundle, app]).exitCode).toBe(0);
+    const previous = await stat(app);
+    const old = join(app, "Contents/Resources/old-build");
+    await writeFile(old, "old build");
+    const result = Bun.spawn([process.execPath, "--no-env-file", "scripts/install-desktop.ts", "--output", app], {
+      cwd: root, env: desktopEnvironment(home), stdout: "pipe", stderr: "pipe",
+    });
+    const [code, stdout, stderr] = await Promise.all([result.exited, new Response(result.stdout).text(), new Response(result.stderr).text()]);
+    if (code !== 0) throw new Error(stdout + stderr);
+    expect((await stat(app)).ino).not.toBe(previous.ino);
+    expect(await Bun.file(old).exists()).toBe(false);
+    expect((await readdir(scratch)).sort()).toEqual(["Lanehouse Preview.app", "home"]);
+    expect(Bun.spawnSync(["codesign", "--verify", "--deep", "--strict", app]).exitCode).toBe(0);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 120_000);

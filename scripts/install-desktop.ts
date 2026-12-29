@@ -1,9 +1,10 @@
-import { constants, lstatSync, renameSync, rmSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import { constants, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { access, copyFile, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { requireSupportedBun } from "../packages/bun-version.ts";
 import { BUN_RUNTIME_ARGS } from "../packages/bun-runtime.ts";
+import { readLiveLaunchState } from "../apps/server/src/state.ts";
 
 const root = resolve(import.meta.dir, "..");
 const version = "45.8.2";
@@ -12,14 +13,16 @@ const sha256 = "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e
 const name = "Lanehouse Preview";
 const ownerFile = "Contents/Resources/desktop-install-owner";
 
+function userDirectory(path: string) {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  return entry?.isDirectory() && entry.uid === process.getuid?.() && (entry.mode & 0o022) === 0;
+}
+
 async function ownedApp(path: string) {
   const current = lstatSync(path, { throwIfNoEntry: false });
   if (!current) return;
-  const directory = (entry: typeof current | undefined) =>
-    entry?.isDirectory() && entry.uid === process.getuid?.() && (entry.mode & 0o022) === 0;
   const refuse = () => new Error(`Lanehouse kept the existing app at ${path}. Choose another location or move it aside.`);
-  if (!directory(current) || !["Contents", "Contents/Resources"].every((part) =>
-    directory(lstatSync(join(path, part), { throwIfNoEntry: false })))) throw refuse();
+  if (!userDirectory(path) || !["Contents", "Contents/Resources"].every((part) => userDirectory(join(path, part)))) throw refuse();
   const marker = await open(join(path, ownerFile), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     .catch(() => { throw refuse(); });
   try {
@@ -96,21 +99,39 @@ if (uninstall) args.shift();
 const [option, path, extra] = args;
 if (option && (option !== "--output" || !path || extra)) throw new Error("Usage: install-desktop.ts [uninstall] [--output path]");
 const output = resolve(path ?? join(homedir(), "Applications", name + ".app"));
+const parent = dirname(output);
+if (!path && !uninstall) {
+  // Older servers do not record their checkout. Protect those launches too.
+  const live = await readLiveLaunchState(join(homedir(), ".lanehouse"), { recordOnly: true });
+  if (live && (!live.checkout || live.checkout === realpathSync(root))) {
+    console.error("Stop the running Lanehouse server before building Lanehouse Preview.");
+    process.exit(1);
+  }
+}
+const parentError = () => new Error(`Use a real, user-owned Applications folder that only you can write: ${parent}`);
+if (!path && (lstatSync(parent, { throwIfNoEntry: false }) || !uninstall)) {
+  if (!lstatSync(parent, { throwIfNoEntry: false })) await mkdir(parent, { recursive: true, mode: 0o700 });
+  if (!userDirectory(parent)) throw parentError();
+  await access(parent, constants.W_OK | constants.X_OK).catch(() => { throw parentError(); });
+}
 const existing = await ownedApp(output);
 if (uninstall) {
   if (existing) {
+    if (!path && !userDirectory(parent)) throw parentError();
     rmSync(output, { recursive: true });
     console.log(`Removed ${output}`);
-  }
+  } else console.log(`No Lanehouse Preview app at ${output}.`);
 } else {
-  await mkdir(dirname(output), { recursive: true, mode: 0o700 });
+  if (path) await mkdir(parent, { recursive: true, mode: 0o700 });
   const archive = await verifiedArchive();
   await run([process.execPath, ...BUN_RUNTIME_ARGS, "run", "build"]);
-  const staging = await mkdtemp(join(dirname(output), ".lanehouse-preview-"));
+  if (!path && !userDirectory(parent)) throw parentError();
+  const staging = await mkdtemp(join(parent, ".lanehouse-preview-"));
   const previous = join(staging, "previous.app");
   let keepBackup = false;
   try {
     const candidate = await assemble(staging, archive);
+    if (!path && !userDirectory(parent)) throw parentError();
     if (await ownedApp(output)) {
       renameSync(output, previous);
       keepBackup = true;

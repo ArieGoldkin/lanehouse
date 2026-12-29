@@ -80,7 +80,8 @@ async function pair(directory: string, origin: string | undefined) {
 
 async function working(directory: string) {
   const launch = await readLiveLaunchState(directory);
-  if (!launch || !loopback(launch.url)) return null;
+  if (!launch) return false;
+  if (!loopback(launch.url)) return null;
   const version = launch.protocol ?? PROTOCOL_VERSION;
   // Protocol 55 shares the hello, snapshot acknowledgments and activity frames used here.
   if (version !== 55 && version !== PROTOCOL_VERSION) return null;

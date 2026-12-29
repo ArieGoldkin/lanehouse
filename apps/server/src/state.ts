@@ -15,6 +15,7 @@ export interface LaunchEndpoint {
 interface LaunchState extends LaunchEndpoint {
   pid: number;
   version: AppVersion;
+  checkout?: string;
   // The agent API's PROTOCOL_VERSION; absent in a record from before it.
   protocol?: number;
 }
@@ -90,7 +91,7 @@ export async function writePrivateStateFile(directory: string, name: string, con
   }
 }
 
-export async function readLiveLaunchState(directory: string): Promise<LaunchState | undefined> {
+export async function readLiveLaunchState(directory: string, { recordOnly = false } = {}): Promise<LaunchState | undefined> {
   const path = join(directory, LAUNCH_RECORD);
   let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -110,10 +111,11 @@ export async function readLiveLaunchState(directory: string): Promise<LaunchStat
     } catch {
       return;
     }
-    if (!launchLockHeld(directory)) return;
+    if (!recordOnly && !launchLockHeld(directory)) return;
     const current = await lstat(path);
     if (current.dev !== info.dev || current.ino !== info.ino) return;
     return { url: launch.url, token: launch.token, pid: launch.pid, version: launch.version,
+      ...(typeof launch.checkout === "string" && { checkout: launch.checkout }),
       ...(typeof launch.protocol === "number" && { protocol: launch.protocol }) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

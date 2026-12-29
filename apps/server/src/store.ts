@@ -1,5 +1,5 @@
 import { Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
-import { mkdtempSync } from "node:fs";
+import { closeSync, fsyncSync, mkdtempSync, openSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { is, parse } from "valibot";
 import {
@@ -610,9 +610,7 @@ function openDatabase(path: string, opened?: () => void, desktopUpdate?: string)
       opened?.();
       if (desktopUpdate && existing && pendingMigrations(db).length) {
         if (desktopUpdate !== "approved") throw new DesktopMigrationRequired("The desktop must approve this database update.");
-        const backup = join(mkdtempSync(join(dirname(path), "desktop-backup-")), "lanehouse.sqlite");
-        db.run("VACUUM INTO ?", [backup]);
-        privateStateFile(backup, true);
+        backupForDesktopUpdate(db, dirname(path));
       }
       db.exec("PRAGMA busy_timeout=250; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA auto_vacuum=INCREMENTAL");
       migrate(db);
@@ -628,6 +626,22 @@ function openDatabase(path: string, opened?: () => void, desktopUpdate?: string)
       throw error;
     }
   });
+}
+
+function backupForDesktopUpdate(db: Database, state: string) {
+  const folder = mkdtempSync(join(state, "desktop-backup-"));
+  const backup = join(folder, "lanehouse.sqlite");
+  try {
+    db.run("VACUUM INTO ?", [backup]);
+    privateStateFile(backup, true);
+    for (const path of [backup, folder, state]) {
+      const fd = openSync(path, "r");
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+    }
+  } catch (error) {
+    rmSync(folder, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function metadataFields(row: Exclude<Entity, { entity: "lane" }>, body: string): Record<string, SQLQueryBindings> {

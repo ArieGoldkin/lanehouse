@@ -202,6 +202,7 @@ function showStartingWindow() {
     webPreferences: { partition: "lanehouse-starting", javascript: false, sandbox: true },
   });
   if (!hidden) view.once("ready-to-show", () => view.show());
+  view.webContents.on("will-navigate", (event) => event.preventDefault());
   void view.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(page)).catch(() => {});
   return view;
 }
@@ -222,6 +223,7 @@ function reconnect() {
       const { response } = await dialog.showMessageBox({ type: "warning", buttons: ["Update", "Cancel"], defaultId: 1, cancelId: 1,
         message: "Lanehouse needs to update your data for this version. Older versions cannot open it afterwards." });
       if (response !== 0) return;
+      if (!window) starting = showStartingWindow();
       ({ origin } = await broker("locate", ...ports, "--desktop-update", "approved"));
     }
     const contents = window?.webContents;

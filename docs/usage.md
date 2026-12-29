@@ -6,7 +6,12 @@ How the app behaves today, in detail. [README](../README.md) has the short versi
 
 Open **Lanehouse Preview** from `~/Applications` to use Lanehouse in its own window. It shows the same chats as the
 browser. Use **File → Reload or Reconnect** (Cmd+R) to reload the view. Closing the window or quitting leaves the server,
-agents and terminals running. Quitting discards a half-written message. Your theme, window size and sign-in are saved.
+agents and terminals running. Closing the window or quitting discards a half-written message. Your theme, window size and
+sign-in are saved.
+
+If you choose **Update** when the app asks to update your data, it saves a copy of the database before changing it.
+Look for a `desktop-backup-…` folder in your state folder (`~/.lanehouse` by default). The copy holds all your chats.
+You can delete it when you no longer need it.
 
 ## Start, stop and sign in
 
@@ -42,6 +47,12 @@ directory. An existing state directory must be owned by you and have mode `0700`
 The server binds to `127.0.0.1` and tries ports `47200` through `47219` in order on the first launch. To sign in another
 browser profile on the same machine, run `lanehouse pair` and paste the printed link into that profile within five
 minutes. It works once. Bookmark the clean address after signing in.
+
+### Stop the server
+
+Press Ctrl+C in the terminal where you started Lanehouse. If you started it from the app, open `~/.lanehouse/launch.json`
+in a text editor and find the number next to `pid`. Open Terminal and run `kill <pid>`, replacing `<pid>` with that
+number. Wait for `launch.json` to disappear before building again. If you chose a custom state folder, use its launch record.
 
 Stopping the server leaves the holder and its terminals running. Restart with the same state directory to reconnect and
 replay terminal output. A running server replaces a holder after its endpoint disappears and its lock becomes free. To
@@ -81,8 +92,7 @@ lanehouse
 
 Uninstall removes only the `lanehouse` command and the app. To remove the rest:
 
-1. Stop the server: Ctrl+C in the terminal that runs it. If you started it with the app icon, it has no terminal: run
-   `kill <pid>` with the `pid` from `~/.lanehouse/launch.json`.
+1. [Stop the server](#stop-the-server).
 2. Stop the terminals: run `bun run start holder-stop` in the checkout. Whatever still runs in them ends.
 3. Look in `~/.lanehouse/worktrees` for lane work that is not committed. Then delete `~/.lanehouse` by hand. Your chats'
    names, queued messages and those worktrees go with it. The conversations stay in Claude Code's and Codex's own

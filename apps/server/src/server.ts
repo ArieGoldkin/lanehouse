@@ -175,7 +175,9 @@ export async function startServer({
     store.saveAppPort(listener.port!);
     const url = listener.url.href;
     const token = auth.token;
-    const stateFile = await writeLaunchState(stateDir, { url, token, pid: process.pid, version, protocol: PROTOCOL_VERSION });
+    const stateFile = await writeLaunchState(stateDir, {
+      url, token, pid: process.pid, version, protocol: PROTOCOL_VERSION, checkout: update?.checkout,
+    });
     const database = store;
     let stopping: Promise<void> | undefined;
     const launch = {

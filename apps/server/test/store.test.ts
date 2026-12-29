@@ -1,12 +1,13 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationState } from "../src/agents/conversation-state.ts";
-import { migrate, migrations } from "../src/migrations.ts";
+import { DesktopMigrationRequired, migrate, migrations } from "../src/migrations.ts";
 import { acquireOwnerLock } from "../src/owner.ts";
 import { StateStore } from "../src/store.ts";
 import type { Entity } from "../../../packages/contracts/src/index.ts";
@@ -210,6 +211,82 @@ test("fresh StateStore startup applies every migration", () => {
   using inspect = new Database(join(dir, "lanehouse.sqlite"), { readonly: true });
   expect(inspect.query(ledgerSql).all()).toEqual(migrationHistory);
   expect(inspect.query("SELECT 1 FROM protocol_interrupted_turns").all()).toEqual([]);
+});
+
+test("ordinary updates run the updater's opened hook before migrating", () => {
+  const path = join(dir, "lanehouse.sqlite");
+  const previous = migrationHistory.slice(0, -1);
+  createHistoricalDatabase(path, previous.length);
+  const ledger = () => {
+    using inspect = new Database(path, { readonly: true });
+    return inspect.query(ledgerSql).all();
+  };
+  let ledgerAtOpen: unknown;
+  new StateStore(dir, {}, () => { ledgerAtOpen = ledger(); }).close();
+  expect(ledgerAtOpen).toEqual(previous);
+  expect(ledger()).toEqual(migrationHistory);
+  expect(readdirSync(dir).some((name) => name.startsWith("desktop-backup-"))).toBe(false);
+});
+
+test("desktop migration check refuses an old database without changing its ledger", () => {
+  const path = join(dir, "lanehouse.sqlite");
+  const previous = migrationHistory.slice(0, -1);
+  createHistoricalDatabase(path, previous.length);
+  expect(() => new StateStore(dir, {}, undefined, "check").close()).toThrow(DesktopMigrationRequired);
+  using inspect = new Database(path, { readonly: true });
+  expect(inspect.query(ledgerSql).all()).toEqual(previous);
+  expect(readdirSync(dir)).toEqual(["lanehouse.sqlite"]);
+});
+
+test("desktop migration approval syncs a complete private backup before migrating", () => {
+  const path = join(dir, "lanehouse.sqlite");
+  const previous = migrationHistory.slice(0, -1);
+  createHistoricalDatabase(path, previous.length);
+  const sync = fs.fsyncSync;
+  const syncedModes: number[] = [];
+  const syncing = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+    using inspect = new Database(path, { readonly: true });
+    expect(inspect.query(ledgerSql).all()).toEqual(previous);
+    syncedModes.push(fs.fstatSync(fd).mode & 0o777);
+    sync(fd);
+  });
+  try {
+    new StateStore(dir, {}, undefined, "approved").close();
+  } finally {
+    syncing.mockRestore();
+  }
+  expect(syncedModes).toEqual([0o600, 0o700, 0o700]);
+  const backups = readdirSync(dir).filter((name) => name.startsWith("desktop-backup-"));
+  expect(backups).toHaveLength(1);
+  const folder = join(dir, backups[0]!);
+  const backup = join(folder, "lanehouse.sqlite");
+  expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+  expect(lstatSync(backup).mode & 0o777).toBe(0o600);
+  using saved = new Database(backup, { readonly: true });
+  using live = new Database(path, { readonly: true });
+  expect(saved.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  expect(saved.query(ledgerSql).all()).toEqual(previous);
+  expect(live.query(ledgerSql).all()).toEqual(migrationHistory);
+  for (const table of ["projects", "sessions", "protocol_chats"]) {
+    const rows = saved.query(`SELECT * FROM ${table}`).all();
+    expect(rows).toHaveLength(1);
+    expect(live.query(`SELECT * FROM ${table}`).all()[0]).toMatchObject(rows[0] as object);
+  }
+});
+
+test("desktop migration removes an unsynced backup and leaves the old schema", () => {
+  const path = join(dir, "lanehouse.sqlite");
+  const previous = migrationHistory.slice(0, -1);
+  createHistoricalDatabase(path, previous.length);
+  const syncing = spyOn(fs, "fsyncSync").mockImplementationOnce(() => { throw new Error("Scratch sync failed"); });
+  try {
+    expect(() => new StateStore(dir, {}, undefined, "approved").close()).toThrow("Scratch sync failed");
+  } finally {
+    syncing.mockRestore();
+  }
+  expect(readdirSync(dir)).toEqual(["lanehouse.sqlite"]);
+  using inspect = new Database(path, { readonly: true });
+  expect(inspect.query(ledgerSql).all()).toEqual(previous);
 });
 
 test("the restart migration leaves old completed and cancelled chats unmarked", () => {
