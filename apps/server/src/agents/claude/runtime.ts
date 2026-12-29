@@ -1,10 +1,10 @@
-import type { CanUseTool, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, EffortLevel as ClaudeEffortLevel, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { is } from "valibot";
 import type {
   ChatAuth, ChatModel, ChatPeekSummary, ChatTurnOutcome, ChatUsage, ChatView,
   ChatCommandCatalog, ChatHelpers, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
 } from "../../../../../packages/contracts/src/index.ts";
-import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, ClaudeEffortLevelSchema, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import { isWorkspaceCwd } from "../../workspace.ts";
 import type { Binding, BindingStopReason, CurrentBinding } from "../conversation-state.ts";
@@ -130,7 +130,7 @@ type Runtime = {
   // The autoCompactWindow this CLI was started with. A running CLI does not take a new one (CLI 2.1.337).
   compactWindow?: number;
   // The effort level this CLI last acknowledged. Undefined: no Lanehouse ceiling has been acknowledged.
-  effort?: EffortLevel;
+  effort?: ClaudeEffortLevel;
   // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
   effortNeedsApply?: boolean;
@@ -613,7 +613,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     { settings: ChatSettings; models?: ClaudeModelCatalog } | string {
     const named = (value: string | undefined) => value === undefined || value === "default" ? undefined : value;
     const model = named(wanted.model);
-    const effort = named(wanted.effort) as EffortLevel | undefined;
+    const effort = wanted.effort === "default" ? undefined : wanted.effort;
     const catalog = this.laneModels(leadAgentId);
     if ((model !== undefined || effort !== undefined) && !catalog) {
       // Lanehouse's own default pair needs no list: a Start a lane card names it as it starts.
@@ -1372,6 +1372,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   private async applyEffort(runtime: Runtime, effort: EffortLevel) {
+    if (!is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
     await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
     runtime.effort = effort;
@@ -1441,6 +1442,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const permissionMode = fullAccess ? "default" : sdkPermissionMode(chatPermissionMode(settings, selected));
     // Exactly the level the prompt was sent with; Default starts with no flag (Claude Code's own setting).
     const effort = sent === "default" ? undefined : sent;
+    if (effort !== undefined && !is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),

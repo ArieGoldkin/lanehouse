@@ -1,9 +1,10 @@
 import { is } from "valibot";
 import {
-  CHAT_COMMAND_DESCRIPTION_BYTES, CHAT_COMMAND_HINT_BYTES, CHAT_COMMAND_NAME_BYTES, CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema, LabelSchema,
+  CHAT_COMMAND_DESCRIPTION_BYTES, CHAT_COMMAND_HINT_BYTES, CHAT_COMMAND_NAME_BYTES, CHAT_MODEL_LIMIT, ChatModelSchema, ClaudeEffortLevelSchema, LabelSchema,
   CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, COMMAND_NAME, slashCommandTreatment,
   type ChatCommandCatalog, type ChatCommandPage, type ChatCommandRow, type ChatModel, type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
+import { reportedEfforts } from "../effort.ts";
 import type { ChatClock, ClaudePort, QueryHandle } from "./port.ts";
 import { record } from "./timeline.ts";
 
@@ -90,14 +91,6 @@ function modelLabel(id: unknown, displayName: unknown, version: ModelVersion | u
   return `${label} ${version.major}${version.minor === undefined ? "" : "." + version.minor}`;
 }
 
-// The levels a model takes, as the SDK lists them (supportsEffort + supportedEffortLevels). Unknown levels
-// and repeats are dropped; an empty list means the model takes none.
-function reportedEffortLevels(supportsEffort: unknown, levels: unknown): EffortLevel[] | undefined {
-  if (supportsEffort === false || !Array.isArray(levels)) return;
-  const known = [...new Set(levels.filter((level): level is EffortLevel => is(EffortLevelSchema, level)))];
-  return known.length ? known : undefined;
-}
-
 function reportedModel(entry: unknown): ReportedModel | undefined {
   const { value: id, displayName, resolvedModel: resolved, supportsAutoMode, supportsEffort, supportedEffortLevels } = record(entry);
   if (!is(LabelSchema, id)) return;
@@ -105,8 +98,10 @@ function reportedModel(entry: unknown): ReportedModel | undefined {
   const version = idVersion(resolvedModel) ?? idVersion(id) ??
     parseModelVersion(typeof displayName === "string" ? displayName.trim().match(modelLabelVersion) : undefined);
   const label = modelLabel(id, displayName, version);
-  const effortLevels = reportedEffortLevels(supportsEffort, supportedEffortLevels);
-  const model = { id, label, ...(typeof supportsAutoMode === "boolean" && { supportsAutoMode }), ...(effortLevels && { effortLevels }) };
+  const levels = supportsEffort !== false && Array.isArray(supportedEffortLevels)
+    ? reportedEfforts(supportedEffortLevels, (level): level is EffortLevel => is(ClaudeEffortLevelSchema, level))
+    : undefined;
+  const model = { id, label, ...(typeof supportsAutoMode === "boolean" && { supportsAutoMode }), ...levels };
   // The SDK makes both fields optional: an explicit false wins, a list (even empty) is authoritative, and only a
   // row with neither inherits.
   const effortReported = supportsEffort === false || Array.isArray(supportedEffortLevels);
@@ -165,8 +160,9 @@ export function selectedProviderModel(catalog: ClaudeModelCatalog | undefined, i
   const levelsFrom = canonical?.effortReported ? canonical : aliases.find(({ effortReported }) => effortReported);
   const fill = (entry: ReportedModel, model = entry.model): ChatModel => {
     const supportsAutoMode = model.supportsAutoMode ?? autoMode;
-    const effortLevels = entry.effortReported ? model.effortLevels : levelsFrom?.model.effortLevels;
-    return { ...model, ...(supportsAutoMode !== undefined && { supportsAutoMode }), ...(effortLevels && { effortLevels }) };
+    const { effortLevels, unavailableEffortLevels } = (entry.effortReported ? model : levelsFrom?.model) ?? {};
+    return { ...model, ...(supportsAutoMode !== undefined && { supportsAutoMode }), ...(effortLevels && { effortLevels }),
+      ...(unavailableEffortLevels && { unavailableEffortLevels }) };
   };
   if (exact) return fill(exact);
   const alias = aliases.find(({ model }) => model.supportsAutoMode !== undefined) ?? aliases[0];

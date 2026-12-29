@@ -1,4 +1,4 @@
-import { CLAUDE_CHAT_DEFAULT, isClaudeChatDefault, type ChatModel, type ChatProfile, type ChatSettings, type EffortLevel, type SentEffort } from "@lanehouse/contracts";
+import { CLAUDE_CHAT_DEFAULT, UNAVAILABLE_EFFORT_OVERFLOW, isClaudeChatDefault, type ChatModel, type ChatProfile, type ChatSettings, type EffortLevel, type SentEffort } from "@lanehouse/contracts";
 import type { Chat } from "./model.ts";
 
 // A Claude chat's "Default" is Claude Code's own model setting, which Lanehouse does not read; it is named
@@ -8,8 +8,22 @@ export const CLAUDE_CODE_MODEL = "Claude Code's model";
 // A Codex chat with no chosen model runs Codex's own default.
 export const CODEX_MODEL = "Codex default";
 
-// Short labels. Which levels show comes from the SDK, per model.
-export const effortLabels: Record<EffortLevel, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "X-high", max: "Max" };
+// Short labels. Which levels show comes from the provider, per model.
+export const effortLabels: Record<EffortLevel, string> = {
+  low: "Low", medium: "Medium", high: "High", xhigh: "X-high", max: "Max", ultra: "Ultra", persistent: "Persistent",
+};
+export const effortHints: Partial<Record<SentEffort, string>> = {
+  ultra: "Thinks the most, and hands parts of the work to helpers by itself.",
+  persistent: "Keeps working on long tasks.",
+};
+
+export function unavailableEffortNote(model: ChatModel | undefined, provider: string) {
+  const names = model?.unavailableEffortLevels;
+  if (names?.length) {
+    const listed = names.map((name) => name === UNAVAILABLE_EFFORT_OVERFLOW ? "other levels" : `“${name}”`).join(", ");
+    return `${provider} also offers ${listed}, which this version of Lanehouse cannot use yet.`;
+  }
+}
 
 // A chat's model and effort in a list, in the menu's words. Its profile's list only names the model; without it the id shows.
 // Nothing for a terminal, whose model Lanehouse does not know.

@@ -4,6 +4,7 @@ import * as v from "valibot";
 import type { ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
 import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
+import { reportedEfforts } from "../effort.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
 import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
   type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
@@ -160,6 +161,11 @@ const record = (value: unknown): Record<string, unknown> =>
 
 // A model or effort as Codex names it. Only allow plain words.
 const word = (value: unknown) => typeof value === "string" && /^\w[\w.:/-]{0,127}$/u.test(value) ? value : undefined;
+
+function rejectsEffort(model: ChatModel | undefined, effort: SentEffort | undefined) {
+  return effort !== undefined && effort !== "default" && model &&
+    (model.id !== "default" || model.effortLevels || model.unavailableEffortLevels) && !model.effortLevels?.includes(effort);
+}
 const isAuthFailure = (error: unknown) => record(error).codexErrorInfo === "unauthorized" ||
   Object.values(record(record(error).codexErrorInfo)).some((info) => record(info).httpStatusCode === 401);
 
@@ -481,6 +487,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   protected async send(room: Room, target: Target & { text: string }, cwd: string, turn: Turn) {
+    // A CLI lane admitted before discovery can send its first prompt with the effort it asked for.
+    const listed = this.models;
     if (!room.loading || room.loadFailed) this.startLoad(room, cwd);
     await room.loading;
     if (!this.active(room, turn)) return;
@@ -498,6 +506,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return this.finish(room, "failed", { ...reject("SIGN_IN_REQUIRED"), detail: SIGNED_OUT.hint });
     }
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
+    // Queued prompts keep their effort even when the chat changes model before they start.
+    const modelId = named.model ?? runtime.thread.model ?? runtime.config.model ?? "default";
+    const model = listed?.find(({ id }) => id === modelId);
+    if (model && rejectsEffort(model, turn.effort)) {
+      return this.finish(room, "failed", { ...reject("INVALID_COMMAND"),
+        detail: `${model.label} does not take ${turn.effort} effort. Check the effort in the menu, then send again. Your draft was kept.` });
+    }
     runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
     const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
     runtime.fullAccess = sandbox === "danger-full-access";
@@ -755,8 +770,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return `--model ${model} is not in Codex's model list (${listed.filter(({ id }) => id !== "default").map(({ id }) => id).join(", ") || "none listed"})`;
     }
     // With no model named, a default whose efforts the list does not say is left to Codex.
-    const known = chosen && (model !== undefined || chosen.effortLevels);
-    if (effort !== undefined && known && !chosen.effortLevels?.includes(effort)) {
+    if (chosen && rejectsEffort(chosen, effort)) {
       return `${chosen.label} does not take --effort ${effort} (it takes ${chosen.effortLevels?.join(", ") || "no level"})`;
     }
     return { settings: { ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) } };
@@ -785,9 +799,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         const effort = word(entry.defaultReasoningEffort);
         if (effort) this.defaults.efforts.set(entry.id, effort);
         const levels = (Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
-          .map((level) => record(level).reasoningEffort).filter((level): level is EffortLevel => v.is(EffortLevelSchema, level));
+          .map((level) => record(level).reasoningEffort);
         const model: ChatModel = { id: entry.id, label: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName : entry.id,
-          supportsAutoMode: true, ...(levels.length && { effortLevels: [...new Set(levels)].slice(0, 5) }) };
+          supportsAutoMode: true, ...reportedEfforts(levels, (level): level is EffortLevel => v.is(EffortLevelSchema, level)) };
         // Every browser gets this list: one row its contract refuses would cut them all off.
         if (!v.is(ChatModelSchema, model)) continue;
         if (entry.isDefault === true) {
@@ -797,7 +811,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         models.push(model);
       }
       const defaults: ChatModel = { id: "default", label: "Default", supportsAutoMode: true,
-        ...(fallback?.effortLevels && { effortLevels: fallback.effortLevels }) };
+        ...(fallback?.effortLevels && { effortLevels: fallback.effortLevels }),
+        ...(fallback?.unavailableEffortLevels && { unavailableEffortLevels: fallback.unavailableEffortLevels }) };
       this.models = [defaults, ...models].slice(0, CHAT_MODEL_LIMIT);
     } catch {
       // No list: the menus show no models, and a configured model is refused until one is read.

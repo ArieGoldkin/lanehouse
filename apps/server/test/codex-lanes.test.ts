@@ -106,6 +106,26 @@ test("a Codex lane takes --effort; an unknown --model is refused once Codex's li
   expect(refused.err).toContain("--model gpt-nope is not in Codex's model list (gpt-a)");
 });
 
+test.each(["ultra", "persistent"])("a Codex lane sends --effort %s unchanged and refuses it for a model without it", async (effort) => {
+  const supportedReasoningEfforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    .map((reasoningEffort) => ({ reasoningEffort }));
+  await writeFile(join(world.dir, "codex-models.json"), JSON.stringify([
+    { id: "gpt-a", displayName: "GPT A", isDefault: true, supportedReasoningEfforts },
+    { id: "gpt-b", displayName: "GPT B", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+  ]));
+  const lead = await leadChat();
+  const start = (model: string) => lanehouse(lead, "lane", "start", "--role", "build", "--here",
+    "--agent", "codex", "--model", model, "--effort", effort, "--message", "go");
+  const started = await start("gpt-a");
+  expect(started).toMatchObject({ code: EXIT.ok, err: "" });
+  const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+  expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "20")).out).toContain("DONE");
+  expect(fakeRecords(join(world.dir, "fake-codex-state.json"), "model").at(-1)).toEqual({ model: "gpt-a", effort });
+  const refused = await start("gpt-b");
+  expect(refused.code).not.toBe(EXIT.ok);
+  expect(refused.err).toContain(`GPT B does not take --effort ${effort} (it takes low)`);
+});
+
 test("a Codex lane starts in a new worktree, the default", async () => {
   await Bun.$`git -C ${world.root} init -q -b main && git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init`;
   const lead = await leadChat();

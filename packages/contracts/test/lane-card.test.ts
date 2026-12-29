@@ -13,11 +13,11 @@ const view = (laneDrafts: unknown) => ({
 
 test("lane.start carries the card's fields; a card opened by hand has no draft", () => {
   for (const args of [{ ...card }, { ...card, draftId: id }, { ...card, worktree: "here" }, { ...card, worktree: "/tmp/wt", agent: "claude" },
-    { ...card, model: "gpt-a", effort: "high" }, { ...card, mode: "bypass" }]) {
+    { ...card, model: "gpt-a", effort: "ultra" }, { ...card, model: "gpt-a", effort: "persistent" }, { ...card, mode: "bypass" }]) {
     expect(safeParse(CommandSchema, command("lane.start", { leadSessionId: id, ...args })).success).toBe(true);
   }
   for (const args of [{ ...card, task: "" }, { ...card, task: "x".repeat(16001) }, { ...card, agent: "other" }, { ...card, worktree: "relative" },
-    { ...card, role: undefined }, { ...card, model: "" }, { ...card, effort: "ultra" }]) {
+    { ...card, role: undefined }, { ...card, model: "" }, { ...card, effort: "future-level" }]) {
     expect(safeParse(CommandSchema, command("lane.start", { leadSessionId: id, ...args })).success).toBe(false);
   }
   expect(safeParse(CommandSchema, command("lane.start", card)).success).toBe(false);

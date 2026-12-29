@@ -480,8 +480,9 @@ test("an alias that says it takes no effort does not inherit its canonical model
 test("a stored effort level is read back and an unknown one is dropped", () => {
   expect(readStoredChatSettings({ model: "opus", effort: "xhigh" })).toEqual({ model: "opus", effort: "xhigh" });
   expect(readStoredChatSettings({ effort: "max" })).toEqual({ effort: "max" });
-  expect(readStoredChatSettings({ model: "opus", effort: "ultra" })).toEqual({ model: "opus" });
-  expect(readStoredChatSettings({ effort: "ultra" })).toBeUndefined();
+  expect(readStoredChatSettings({ model: "gpt-a", effort: "ultra" })).toEqual({ model: "gpt-a", effort: "ultra" });
+  expect(readStoredChatSettings({ model: "opus", effort: "future-level" })).toEqual({ model: "opus" });
+  expect(readStoredChatSettings({ effort: "future-level" })).toBeUndefined();
 });
 
 test("the live SDK model shortlist retains unknown rows and a hidden older saved model", async () => {

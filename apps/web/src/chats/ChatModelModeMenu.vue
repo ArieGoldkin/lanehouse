@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, ref, useId } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
-import { CLAUDE_CODE_SETTING, effortLabels, shownEffort, shownModel, unlistedModelName } from "./effort.ts";
+import { CLAUDE_CODE_SETTING, effortHints, effortLabels, shownEffort, shownModel, unavailableEffortNote, unlistedModelName } from "./effort.ts";
 import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
 import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
@@ -18,6 +18,7 @@ const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; set
   stillRuns?: ChatView["stillRuns"] }>();
 const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: [EffortLevel | "default"] }>();
 const open = ref(false);
+const effortHintId = useId();
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = [
   ["default", "Ask", "Reads this worktree; asks you before anything else."],
@@ -59,6 +60,8 @@ const effortLevels = computed(() => selected.value?.effortLevels ?? []);
 // A saved level the model does not take runs as Claude Code's own setting, so it shows as Default. A send
 // carries this same value (shownEffort).
 const effort = computed(() => shownEffort(props.settings, props.selectedModel, props.models));
+const effortHint = computed(() => effortHints[effort.value]);
+const unavailableEffort = computed(() => unavailableEffortNote(selected.value, props.codex ? "Codex" : "Claude"));
 const effortChoices = computed(() => [
   { id: "default" as const, label: "Default" },
   ...effortLevels.value.map((id) => ({ id, label: effortLabels[id] })),
@@ -126,12 +129,14 @@ function leaveWithTab() {
           </DropdownMenuRadioItem>
           <!-- The chosen model's effort levels, as a compact row under it; none when it takes none. -->
           <DropdownMenuRadioGroup v-if="choice.id === model && effortLevels.length" :model-value="effort"
-            :aria-label="`Effort for ${modelLabel}`" class="effort-row">
+            :aria-label="`Effort for ${modelLabel}`" :aria-describedby="effortHint ? effortHintId : undefined" class="effort-row">
             <DropdownMenuRadioItem v-for="level in effortChoices" :key="level.id" :value="level.id" class="effort-level" :disabled="pending"
               @select="selectEffort($event, level.id)" @keydown.left="moveInRow($event, -1)" @keydown.right="moveInRow($event, 1)">
               {{ level.label }}
             </DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
+          <p v-if="choice.id === model && effortHint" :id="effortHintId" class="effort-note">{{ effortHint }}</p>
+          <p v-if="choice.id === model && unavailableEffort" class="effort-note">{{ unavailableEffort }}</p>
         </template>
         <p v-if="!models?.length" class="group-name" role="status">
           {{ models === undefined ? "Loading models…" : "Models unavailable" }}
@@ -172,12 +177,15 @@ function leaveWithTab() {
 .mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
 /* The segmented row on the chats tokens. */
 .effort-row {
-  display: flex; gap: 2px; width: fit-content; max-width: calc(100% - 28px); box-sizing: border-box;
+  display: flex; flex-wrap: wrap; gap: 2px; width: fit-content; max-width: calc(100% - 28px); box-sizing: border-box;
   margin: 2px 0 6px 28px; padding: 2px; border-radius: var(--chats-radius-control); background: var(--hover);
 }
 .effort-level {
-  padding: 6px 7px; border-radius: var(--chats-radius-control); color: var(--muted); font: 500 12px/1 var(--sans); white-space: nowrap; cursor: pointer;
+  box-sizing: border-box; min-width: 32px; padding: 6px 7px; border-radius: var(--chats-radius-control);
+  color: var(--muted); font: 500 12px/1 var(--sans); text-align: center; white-space: nowrap; cursor: pointer;
 }
+.effort-note { margin: 2px 8px 6px 28px; color: var(--muted); font-size: var(--chats-text-meta); overflow-wrap: anywhere; }
+@media (max-width: 700px) { .effort-level { padding-block: 11px; } }
 .effort-level:hover { color: var(--text); }
 .effort-level[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow); }
 .effort-level:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

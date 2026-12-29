@@ -152,7 +152,7 @@ test("real sockets deliver snapshot, ordered changes and duplicate-free cursor r
   expect((await resumed.take("state.change")).seq).toBe(third.seq + 1);
 });
 
-test.each([16, 44])("a version-%d peer receives a version refusal before roster sync", async (version) => {
+test.each([16, 44, 56])("a version-%d peer receives a version refusal before roster sync", async (version) => {
   const peer = new WireClient(launch);
   sockets.add(peer);
   await peer.upgraded();
