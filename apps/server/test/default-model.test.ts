@@ -208,7 +208,7 @@ test("Claude reports unfamiliar effort names alongside its supported levels, inc
   });
 });
 
-test("many unfamiliar effort names leave a bounded list with a visible overflow marker", async () => {
+test("a model shows its first eight unfamiliar effort names", async () => {
   const unfamiliar = Array.from({ length: 12 }, (_, index) => `future-${index}-${"é".repeat(24)}`);
   offer(cliModels.map((model) => model.value === "opus"
     ? { ...model, supportedEffortLevels: ["high", ...unfamiliar] }
@@ -216,7 +216,7 @@ test("many unfamiliar effort names leave a bounded list with a visible overflow 
   const chat = await create();
   const { selectedModel } = await chat.listed();
   expect(selectedModel?.effortLevels).toEqual(["high"]);
-  expect(selectedModel?.unavailableEffortLevels).toEqual([...unfamiliar.slice(0, 3), "…"]);
+  expect(selectedModel?.unavailableEffortLevels).toEqual(unfamiliar.slice(0, 8));
 });
 
 test("in a fresh project whose model list has not loaded, the default medium is sent, not refused", async () => {

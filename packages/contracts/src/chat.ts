@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { ChatPermissionModeSchema, ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LABEL_MAX_LENGTH, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
+import { ChatPermissionModeSchema, ChatSettingsSchema, CursorNumberSchema, EffortLevelSchema, IdSchema, KeySchema, LabelSchema, RootSchema, SentEffortSchema, StatusSchema, TimestampSchema } from "./domain.ts";
 
 export const CHAT_APPROVAL_FILE_BYTES = 256 * 1024;
 export const CHAT_APPROVAL_PAGE_UNITS = 8192;
@@ -23,14 +23,12 @@ export const ChatWatchFields = { ...ChatTargetFields, watchId: IdSchema };
 // A chat agent the + menu offers. `unavailable` is why it cannot start a chat here (shown greyed), when it cannot.
 export const CHAT_MODEL_LIMIT = 32;
 export const UNAVAILABLE_EFFORT_LIMIT = 8;
-export const UNAVAILABLE_EFFORT_OVERFLOW = "…";
 export const ChatModelSchema = v.strictObject({
   id: LabelSchema, label: LabelSchema, supportsAutoMode: v.optional(v.boolean()),
   // The effort levels the SDK reports for this model, in its order; absent when the model takes none.
   effortLevels: v.optional(v.pipe(v.array(EffortLevelSchema), v.minLength(1), v.maxLength(EffortLevelSchema.options.length),
     v.check((levels) => new Set(levels).size === levels.length))),
-  unavailableEffortLevels: v.optional(v.pipe(v.array(LabelSchema), v.minLength(1), v.maxLength(UNAVAILABLE_EFFORT_LIMIT),
-    v.check((levels) => levels.join("").length <= LABEL_MAX_LENGTH + UNAVAILABLE_EFFORT_OVERFLOW.length))),
+  unavailableEffortLevels: v.optional(v.pipe(v.array(LabelSchema), v.minLength(1), v.maxLength(UNAVAILABLE_EFFORT_LIMIT))),
 });
 export type ChatModel = v.InferOutput<typeof ChatModelSchema>;
 // `models`: Codex's list, for the Start a lane card; absent until its first chat has read it.

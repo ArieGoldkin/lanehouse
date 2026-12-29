@@ -1,4 +1,4 @@
-import { CLAUDE_CHAT_DEFAULT, UNAVAILABLE_EFFORT_OVERFLOW, isClaudeChatDefault, type ChatModel, type ChatProfile, type ChatSettings, type EffortLevel, type SentEffort } from "@lanehouse/contracts";
+import { CLAUDE_CHAT_DEFAULT, isClaudeChatDefault, type ChatModel, type ChatProfile, type ChatSettings, type EffortLevel, type SentEffort } from "@lanehouse/contracts";
 import type { Chat } from "./model.ts";
 
 // A Claude chat's "Default" is Claude Code's own model setting, which Lanehouse does not read; it is named
@@ -20,7 +20,7 @@ export const effortHints: Partial<Record<SentEffort, string>> = {
 export function unavailableEffortNote(model: ChatModel | undefined, provider: string) {
   const names = model?.unavailableEffortLevels;
   if (names?.length) {
-    const listed = names.map((name) => name === UNAVAILABLE_EFFORT_OVERFLOW ? "other levels" : `“${name}”`).join(", ");
+    const listed = names.map((name) => `“${name}”`).join(", ");
     return `${provider} also offers ${listed}, which this version of Lanehouse cannot use yet.`;
   }
 }

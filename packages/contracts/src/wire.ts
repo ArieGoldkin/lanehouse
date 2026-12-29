@@ -23,6 +23,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 53: browser-only confirmation of a GitHub pull request merge.
 // 54: helper details expose terminal Stop and command exit status.
 // 55: GitLab merge methods and login source in the shared browser preview.
+// 56: chats interrupted by a server restart wait for the user before resuming.
+// 57: model lists and chat settings support Codex Ultra and Persistent, and model lists show unfamiliar effort names.
 // 59: Claude chat Ultracode setting and availability.
 export const PROTOCOL_VERSION = 59;
 export const DICTATION_PATH = "/api/dictation";

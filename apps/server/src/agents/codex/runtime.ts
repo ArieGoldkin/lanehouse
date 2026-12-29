@@ -487,7 +487,6 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   protected async send(room: Room, target: Target & { text: string }, cwd: string, turn: Turn) {
-    // A CLI lane admitted before discovery can send its first prompt with the effort it asked for.
     const listed = this.models;
     if (!room.loading || room.loadFailed) this.startLoad(room, cwd);
     await room.loading;
@@ -506,10 +505,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return this.finish(room, "failed", { ...reject("SIGN_IN_REQUIRED"), detail: SIGNED_OUT.hint });
     }
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
-    // Queued prompts keep their effort even when the chat changes model before they start.
-    const modelId = named.model ?? runtime.thread.model ?? runtime.config.model ?? "default";
-    const model = listed?.find(({ id }) => id === modelId);
-    if (model && rejectsEffort(model, turn.effort)) {
+    // The saved effort was either checked when chosen or left to Codex before discovery.
+    // A queued prompt can still carry a different effort after the chat changes model.
+    const model = listed?.find(({ id }) => id === (turn.settings?.model ?? "default"));
+    if (turn.effort !== turn.settings?.effort && model && rejectsEffort(model, turn.effort)) {
       return this.finish(room, "failed", { ...reject("INVALID_COMMAND"),
         detail: `${model.label} does not take ${turn.effort} effort. Check the effort in the menu, then send again. Your draft was kept.` });
     }
