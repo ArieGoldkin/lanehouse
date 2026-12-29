@@ -1632,7 +1632,7 @@ export function publicRequests(room: AnyRoom, question?: ChatQuestionRequest, ap
   };
 }
 
-export function viewEntries(timeline: Timeline, budget: number, binding: CurrentBinding,
+export function viewEntries(timeline: Pick<Timeline, "rows" | "truncated">, budget: number, binding: CurrentBinding,
   boundary?: ChatEntry, limit = 100) {
   const entries: ChatEntry[] = [];
   let bytes = 0;
