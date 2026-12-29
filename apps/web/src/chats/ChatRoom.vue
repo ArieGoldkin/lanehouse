@@ -41,7 +41,7 @@ const props = defineProps<{
   pushLabel?: (chat: Chat) => string | undefined;
 }>();
 const emit = defineEmits<{
-  navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; openTerminal: []; stopTerminal: [terminal: Terminal];
+  navigate: [hash: string]; openChat: [id: string]; answer: [chat: Chat]; openTerminal: [signIn?: true]; stopTerminal: [terminal: Terminal];
   openAgent: [agent: Agent]; peek: [id: string, origin: HTMLElement]; selectTerminal: [id: string]; toggleTower: []; togglePanel: [pressed: boolean]; toggleExpand: [];
   closeLegacy: []; handledQuestionTarget: []; handledWriteTo: []; closePane: []; focusOther: []; toggleSplitExpand: [];
   action: [id: string, action: ChatActionId]; removeLaneWorktree: [laneId: string];
@@ -265,14 +265,14 @@ function terminalAgent(terminal: Terminal) {
   return props.chat?.agents.find(({ id }) => id === terminal.agentId);
 }
 
-async function requestTerminal() {
+async function requestTerminal(signIn?: true) {
   if (blockedLegacy.value) return;
   leadPanel.value = "conversation";
   if (activeShell.value) {
     await nextTick();
     terminalView.value?.focus();
   } else {
-    emit("openTerminal");
+    emit("openTerminal", signIn);
   }
 }
 
@@ -392,7 +392,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         <List :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="(showConversation || (showTerminal && shell?.lifecycle === 'running')) && !phoneTower" class="chats-ghost" type="button" aria-label="Open terminal"
-        title="Open terminal" :aria-pressed="showTerminal && showChatBody" :disabled="!live || busy" @click="requestTerminal">
+        title="Open terminal" :aria-pressed="showTerminal && showChatBody" :disabled="!live || busy" @click="requestTerminal()">
         <PanelBottom :size="16" :stroke-width="1.75" aria-hidden="true" />
       </button>
       <button v-if="canOpenShell && !phoneTower" class="solid chats-ghost" type="button" aria-label="Open shell" title="Open shell"
@@ -469,6 +469,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"
         :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane"
+        :sign-in-terminal="{ open: activeShell, disabled: !live || busy }" @sign-in="requestTerminal(true)"
         @open-lane="emit('openChat', $event)" @helpers="(origin, id) => emit('helpers', origin, id)">
         <template v-if="laneCards.length" #cards>
           <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"

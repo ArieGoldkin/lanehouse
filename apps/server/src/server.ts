@@ -115,6 +115,7 @@ export async function startServer({
       codexChat: commands?.codexChat ?? (!codexChats ? undefined : codexChatOptions(stateDir, terminalEnvironment ?? process.env, (agentId) => identities.environment(agentId),
         serverUrl)),
       claudeTerminal: commands?.claudeTerminal ?? (() => installed.terminalLaunch(terminalCwd, terminalEnvironment)),
+      resolveClaudeExecutable: commands?.resolveClaudeExecutable ?? (commands?.claude ? undefined : () => installed.resolveExecutable()),
       chatRecoveryBlocked: () => processes.blocked,
       worktreesRoot: commands?.worktreesRoot ?? join(stateDir, "worktrees"),
       pushEnvironment: commands?.pushEnvironment ?? terminalEnvironment,
