@@ -53,6 +53,8 @@ const MIN_COMPACT_WINDOW = 100_000;
 // chat shows "working" and Stop stays available. A started lifecycle frame ends this budget early.
 export const STARTUP_MS = 300_000;
 const STARTUP_EXIT = "The chat process exited before it was ready.";
+const STARTUP_FAILED = "Claude could not start the chat. Your draft was kept.";
+const SETTINGS_REFUSED = "Claude could not apply this chat’s model, effort and mode. Your draft was kept.";
 const TURN_IDLE_MS = 600_000;
 // A warm or freshly initialized provider must show delivery evidence for a prompt this soon.
 const DELIVERY_MS = 15_000;
@@ -127,7 +129,7 @@ type Runtime = {
   windowModel?: string;
   // The autoCompactWindow this CLI was started with. A running CLI does not take a new one (CLI 2.1.337).
   compactWindow?: number;
-  // The effort level this CLI was started with or last took live. Undefined: Claude Code's own setting.
+  // The effort level this CLI last acknowledged. Undefined: no Lanehouse ceiling has been acknowledged.
   effort?: EffortLevel;
   // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
@@ -1129,6 +1131,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (this.active(room, turn)) this.finish(room, "failed", { ...reject("FORBIDDEN"), detail: "The workspace is unavailable." });
         return;
       }
+      let recheckEffort = false;
       const resumeCatalogs = startFresh && this.catalogs.pause();
       try {
         while (true) {
@@ -1143,6 +1146,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
             // From here to the launch below nothing awaits, so the list checked is the one the launch meets.
             const refusal = this.sendGate(room, cwd, turn);
             if (refusal) return this.refuseTurn(room, turn, refusal);
+            // A send admitted without a list keeps the default pair it showed when sent.
+            recheckEffort = turn.effort !== "default" && !!this.availableModels(room, cwd);
             startFresh?.();
             break;
           }
@@ -1176,16 +1181,29 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         if (!await this.confirmAccess(room, runtime, turn, cwd)) return;
         room.checkAccess = false;
       }
-      // A notice added for a CLI that then refused the prompt was never heard: add it again on this attempt.
-      turn.roleTold = turn.roleBase = undefined;
-      this.push(room, runtime, turn, target.text);
-      if (!await runtime.startup.exited.promise) return;
+      const setupFailure = turn.effort === "default" ? undefined : await this.confirmInitialEffort(room, runtime, turn, turn.effort);
+      if (!this.active(room, turn) || turn.interrupt) return;
+      const failure = runtime.closing ? undefined : setupFailure;
+      if (!runtime.closing) {
+        const refusal = failure?.notice ?? (recheckEffort ? this.sendGate(room, cwd, turn) : undefined);
+        if (refusal) {
+          // A rejected SDK request can precede process exit. Closing drains the final startup diagnostics.
+          void this.release(room, runtime, true);
+          if (!failure?.checkExit) return this.refuseTurn(room, turn, refusal);
+        } else {
+          // A notice added for a CLI that then refused the prompt was never heard: add it again on this attempt.
+          turn.roleTold = turn.roleBase = undefined;
+          this.push(room, runtime, turn, target.text);
+        }
+      }
+      if (!failure && !await runtime.startup.exited.promise) return;
       await runtime.closing;
       if (!this.active(room, turn) || turn.interrupt) return;
 
       const { stderr, missing } = runtime.startup;
       const diagnostic = resume ? missingConversation(id) : `Error: Session ID ${id} is already in use.`;
       const refused = (resume && missing) || stderr.split(/\r?\n/u).includes(diagnostic);
+      if (failure && !refused) return this.refuseTurn(room, turn, failure.notice);
       // A failed resume must preserve the conversation after a confirmed delivery.
       // For an undelivered chat, rotate only after NEW was refused, then RESUME reported no conversation.
       if (room.runtime === runtime || !refused || (resume && (room.binding.delivered || turn.resumeOnly)) ||
@@ -1196,6 +1214,36 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       }
       turn.submitted = false;
       resume = !resume;
+    }
+  }
+
+  private async confirmInitialEffort(room: Room, runtime: Runtime, turn: Turn, effort: EffortLevel) {
+    let notice = STARTUP_FAILED;
+    const unavailable = Promise.withResolvers<{ notice: string; checkExit?: true } | undefined>();
+    const timedOut = () => unavailable.resolve({ notice });
+    const stop = () => unavailable.resolve(undefined);
+    let cancel = this.clock.after(STARTUP_MS, timedOut);
+    const { signal } = runtime.abort;
+    signal.addEventListener("abort", stop, { once: true });
+    void runtime.startup.exited.promise.then((exited) => { if (exited) stop(); });
+    const configure = async () => {
+      // The SDK snapshots supportedModels() in its initialize response. Let Claude build that list
+      // from its own settings before applying our ceiling. The SDK reuses the response for discovery.
+      await runtime.handle!.initializationResult?.();
+      if (!this.active(room, turn) || turn.interrupt || runtime.closing) return undefined;
+      notice = SETTINGS_REFUSED;
+      cancel();
+      cancel = this.clock.after(CONFIGURE_MS, timedOut);
+      await this.applyEffort(runtime, effort);
+      return undefined;
+    };
+    try {
+      return await Promise.race([configure(), unavailable.promise]);
+    } catch {
+      return { notice, checkExit: true as const };
+    } finally {
+      cancel();
+      signal.removeEventListener("abort", stop);
     }
   }
 
@@ -1302,7 +1350,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (!this.active(room, turn) || turn.interrupt) return;
       if (runtime.fullAccessMode === "auto") this.refuseTurn(room, turn, AUTO_REFUSED);
       else {
-        room.timeline.notice("Claude could not apply this chat’s model, effort and mode. Your draft was kept.", turn.id);
+        room.timeline.notice(SETTINGS_REFUSED, turn.id);
         this.finish(room, "failed", reject("UNAVAILABLE"));
       }
       if (room.runtime === runtime && !runtime.closing) this.idle(room, runtime, false);
@@ -1321,6 +1369,13 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     runtime.fullAccess = turn.settings?.mode === "bypass";
     if (!runtime.fullAccess) runtime.fullAccessMode = undefined;
     this.push(room, runtime, turn, text);
+  }
+
+  private async applyEffort(runtime: Runtime, effort: EffortLevel) {
+    // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
+    await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
+    runtime.effort = effort;
+    runtime.effortNeedsApply = false;
   }
 
   private async applySettings(room: Room, runtime: Runtime, turn: Turn, cwd: string) {
@@ -1358,11 +1413,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       }
       if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
       if (updateEffort) {
-        // A refusal applies nothing (SDK applyFlagSettings), so the CLI keeps the level it had. The level is also the
-        // ceiling (maxEffortLevel), so a skill's own `effort:` cannot raise the turn above it.
-        await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
-        runtime.effort = effort;
-        runtime.effortNeedsApply = false;
+        await this.applyEffort(runtime, effort);
         if (!this.active(room, turn) || turn.interrupt || runtime.closing || runtime.wake) return;
       }
       if (!updateMode) return;
@@ -1394,7 +1445,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),
       backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
-      model, permissionMode: fullAccess ? undefined : permissionMode, effort, fullAccess, bypassEnabled,
+      model, permissionMode: fullAccess ? undefined : permissionMode, fullAccess, bypassEnabled,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
     const id = room.binding.nativeId;
@@ -1425,9 +1476,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           ...(bypassEnabled && { allowDangerouslySkipPermissions: true }),
           // Only the flag layer of this CLI: no settings file changes. A running CLI keeps its window.
           systemPrompt: { type: "preset", preset: "claude_code", append: LANEHOUSE_CONTRACT },
-          settings: { ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }),
-            // The chosen level is a ceiling too, as live (applySettings); Default sends none.
-            ...(effort !== undefined && { maxEffortLevel: effort }) },
+          settings: { ...(compactWindow !== undefined && { autoCompactWindow: compactWindow }) },
           hooks: {
             UserPromptSubmit: [{ hooks: [this.promptHook(room, runtime)] }],
             SessionStart: [{ matcher: "compact", hooks: [this.compactHook(room, runtime)] }],
@@ -1536,6 +1585,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
           runtime.initialized = true;
           runtime.startup.exited.resolve(false);
           runtime.startup.stderr = "";
+          runtime.startup.missing = false;
           runtime.unanswered = Array.isArray(frame.capabilities) && frame.capabilities.includes("ask_user_question_unanswered_v1");
           room.configuredModel = label(frame.model);
           room.revision++;
@@ -2277,10 +2327,9 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   // The only place that refuses a prompt for its effort. A prompt goes out at exactly the effort the chat showed
-  // when it was sent (turn.effort), never one worked out again here. Every route calls this where the prompt is
-  // handed to a CLI or a CLI is launched for it, with no await between the check and that handoff, so the model
-  // list it reads is the one delivery meets: sendWarm before and after its setters, sendCold before the launch,
-  // and fresh context before it releases the old CLI. `runtime` is the warm CLI that would take the prompt.
+  // when it was sent (turn.effort), never one worked out again here. Warm sends and cold sends validated against
+  // a model list recheck after setters. Fresh context checks before releasing the old CLI. `runtime` is the warm
+  // CLI that would take the prompt.
   private effortGate(room: Room, cwd: string, turn: Pick<Turn, "effort" | "settings">, runtime?: Runtime) {
     const warm = runtime && !runtime.closing ? runtime : undefined;
     if (turn.effort === "default") {
