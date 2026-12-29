@@ -119,9 +119,11 @@ async function open(scenario: Scenario) {
       if (frame?.type === "state.snapshot.part") {
         return socket.send(JSON.stringify({ ...frame, rows: frame.rows.flatMap((row) => rowsFor(row, scenario)) }));
       }
-      if (frame?.type === "chat.activity" && (scenario.cards || scenario.cutCards)) {
+      if (frame?.type === "chat.activity" && (scenario.cards || scenario.cutCards || scenario.reports !== undefined)) {
         const ids = [...lanes.values()].map(({ chat }) => chat.agentId);
-        return socket.send(JSON.stringify({ ...frame, restartCuts: (scenario.cutCards ?? [0]).map((index) => ids[index]!) }));
+        return socket.send(JSON.stringify({ ...frame,
+          ...((scenario.cards || scenario.cutCards) && { restartCuts: (scenario.cutCards ?? [0]).map((index) => ids[index]!) }),
+          ...(scenario.reports !== undefined && !scenario.cut && { restartReports: [lead.agentId] }) }));
       }
       socket.send(message);
     });
@@ -158,6 +160,20 @@ test("two held reports from one lane name that lane once", async () => {
   const { page } = await open({ reports: 1, held: [0, 0] });
   try {
     expect(await notice(page).locator('[role="status"] p').textContent()).toBe("A report of Count plums");
+  } finally { await page.close(); }
+}, 20_000);
+
+test("the waiting report phrase fits the lead row at the default sidebar width", async () => {
+  const { page } = await open({ reports: 2 });
+  try {
+    const list = sidebar(page);
+    const leadRow = list.getByRole("link", { name: "Fruit lead", exact: true });
+    const phrase = leadRow.locator(".row-phrase");
+    await phrase.getByText("Waiting since a restart", { exact: true }).waitFor();
+    expect((await list.boundingBox())!.width).toBe(272);
+    expect(await leadRow.locator(".row-phrase, .row-extra").evaluateAll((items) =>
+      items.every((item) => item.scrollWidth <= item.clientWidth))).toBe(true);
+    await capture(page, "waiting-sidebar-default");
   } finally { await page.close(); }
 }, 20_000);
 
@@ -227,6 +243,32 @@ async function inReach(control: Locator) {
       ...(!element.contains(target) && { hit: target?.tagName, top, bottom, viewportHeight: innerHeight }) };
   })).toEqual({ visible: true });
 }
+
+test.each([[1280, 800], [390, 844], [1280, 460], [390, 460]])("the notice leaves 8 px before the queue at %i × %i", async (width, height) => {
+  const { page } = await open({ cut: true, reports: 4, queue: true, width, height });
+  try {
+    const card = notice(page);
+    const queue = page.getByRole("region", { name: "Queued messages, paused" });
+    const composer = page.locator(".conversation-composer");
+    const editor = composer.getByRole("textbox", { name: "Message", exact: true });
+    const resume = queue.getByRole("button", { name: "Resume queue" });
+    await editor.fill("My next message");
+    await queue.getByText("Queue paused · 3", { exact: true }).waitFor();
+    const [noticeBox, queueBox, composerBox, resumeBox] = await Promise.all(
+      [card.boundingBox(), queue.boundingBox(), composer.boundingBox(), resume.boundingBox()]);
+    expect(queueBox!.y - (noticeBox!.y + noticeBox!.height)).toBeCloseTo(8, 1);
+    expect(noticeBox!.y).toBeGreaterThanOrEqual(0);
+    expect(resumeBox!.y + resumeBox!.height).toBeLessThanOrEqual(queueBox!.y + queueBox!.height);
+    expect(queueBox!.y + queueBox!.height).toBeLessThanOrEqual(composerBox!.y);
+    expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(height);
+    await inReach(card.getByRole("button", { name: "Continue", exact: true }));
+    await inReach(card.getByRole("button", { name: "Dismiss", exact: true }));
+    await inReach(resume);
+    await inReach(editor);
+    await inReach(composer.getByRole("button", { name: "Send", exact: true }));
+    if (width === 390 && height === 460) await capture(page, "notice-queue-390x460");
+  } finally { await page.close(); }
+}, 20_000);
 
 test.each(["Continue", "Message"])("keyboard Dismiss moves focus to %s after a late reports view", async (targetName) => {
   const { page, actions, acknowledge } = await open({ cut: true, reports: 1 });

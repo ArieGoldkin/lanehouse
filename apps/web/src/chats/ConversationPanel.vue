@@ -1693,6 +1693,7 @@ const commandStatus = computed(() => {
 }
 .conversation-composer:focus-within { border-color: var(--compose-focus); }
 .conversation-question { margin-block: 0 var(--chats-space-4); }
+.conversation-question.restart-notice { margin-block-end: var(--chats-space-8); }
 .conversation-question:is(.question-deck, .approval-card) {
   flex: 0 1 auto;
   min-height: 120px;
@@ -1714,6 +1715,9 @@ const commandStatus = computed(() => {
   margin-block-end: var(--chats-space-4);
 }
 @media (max-height: 520px) {
+  .conversation:has(> .restart-notice + .queue-strip) > .conversation-thread { padding-block: 0; }
+  .conversation > .restart-notice + .queue-strip[data-paused] { min-height: 84px; }
+  .restart-notice + .queue-strip[data-paused] :deep(.queue-head > span) { order: 1; flex-basis: 100%; }
   .restart-notice ~ .conversation-activity-row:not(:has([data-turn-activity], button)) { display: none; }
 }
 .question-notice { color: var(--muted); font-size: var(--chats-text-small); }

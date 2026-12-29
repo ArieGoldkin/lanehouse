@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Command, ServerMessage } from "../../../packages/contracts/src/index.ts";
+import { ClaudeChats } from "../src/agents/claude/runtime.ts";
 import { CommandService } from "../src/commands.ts";
 import type { FakeQuery } from "./fake-claude.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -235,6 +236,41 @@ test("a clean stop marks a completed reply with a helper still working", async (
   const query = await world.fake.liveQuery(resumed);
   query.init();
   expect((await query.nextPrompt())!.message.content).toContain(continueText);
+});
+
+test("a Claude turn stopped by the user stays unmarked when a helper is still active at shutdown", async () => {
+  const reply = await streaming("A partial reply");
+  reply.query.emit({ type: "system", subtype: "task_started", task_id: "helper", run_id: "helper",
+    is_backgrounded: true, task_type: "local_agent", description: "Read the shelf" });
+  savesWhenInterrupted(reply, "A partial reply");
+  const turnId = await world.wire(async (peer, serverLaunchId) => {
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.activity" }> =>
+      !(frame instanceof Uint8Array) && frame.type === "chat.activity" &&
+      !!frame.tasks?.some(({ agentId, helpers }) => agentId === reply.chat.agentId && helpers === 1));
+    const { generation, turn } = await world.view(peer, reply.chat);
+    expect((await peer.command({ ...command("chat.interrupt", { ...reply.chat, generation, turnId: turn!.id }),
+      serverLaunchId })).status).toBe("applied");
+    return turn!.id;
+  }, true);
+  expect(outcome(reply.chat)).toBe("cancelled");
+
+  // Claude closes its transport on Stop. Keep the helper summary visible to exercise shutdown with a lingering task.
+  const liveTasks = ClaudeChats.prototype.liveTasks;
+  const lingering = spyOn(ClaudeChats.prototype, "liveTasks").mockImplementation(function (this: ClaudeChats, agentId) {
+    return agentId === reply.chat.agentId ? { active: { helpers: 1, commands: 0, names: ["Read the shelf"] }, lastEnd: 0, graceUntil: 0 }
+      : liveTasks.call(this, agentId);
+  });
+  try {
+    await world.launch.stop();
+  } finally { lingering.mockRestore(); }
+  await world.start();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, turn, restart } = await world.view(peer, reply.chat);
+    expect(turn?.outcome).toBe("cancelled");
+    expect(restart).toBeUndefined();
+    expect(await peer.command({ ...command("chat.restart", { ...reply.chat, generation, id: turnId, action: "continue" }),
+      serverLaunchId })).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
+  }, true);
 });
 
 test("several chats stream and two agents never answer the interrupt: the others keep their text, and the stop ends within its limit", async () => {

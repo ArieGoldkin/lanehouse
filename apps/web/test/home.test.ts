@@ -543,7 +543,7 @@ test("Home puts a cut chat and a report-only recipient in Needs you", async () =
   expect(needs?.textContent).toContain("Interrupted lane");
   expect(needs?.textContent).toContain("Cut off by a restart");
   expect(needs?.textContent).toContain("Idle recipient");
-  expect(needs?.textContent).toContain("Lane report waiting since restart");
+  expect(needs?.textContent).toContain("Waiting since a restart");
 });
 
 test.each([["working", "Working"], ["waiting_approval", "Asks for your approval"], ["waiting_question", "Asks you a question"]] as const)(

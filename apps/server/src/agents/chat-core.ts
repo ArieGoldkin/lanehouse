@@ -1129,7 +1129,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     await this.endReplies();
     this.store.write(() => {
       for (const [id, { binding, turn }] of this.rooms) {
-        if (!turn && binding.turnId && this.liveTasks(id)?.active) this.store.conversations.markRestart(id, binding.turnId);
+        if (!turn && !binding.stopped && binding.outcome === "completed" && binding.turnId && this.liveTasks(id)?.active)
+          this.store.conversations.markRestart(id, binding.turnId);
       }
     });
     this.closed = true;

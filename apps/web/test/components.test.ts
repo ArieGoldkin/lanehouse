@@ -8771,6 +8771,13 @@ test("Continue leaves the draft and the separate paused queue intact", async () 
   expect(host.textContent).toContain("Queued text");
 });
 
+test.each(["conversation", "codex-chat"])("a stopped %s turn without a restart mark offers no Continue", async (profile) => {
+  const { host, update } = protocolRoom([], "ready", profile);
+  await update({ turn: { id, outcome: "cancelled" } });
+  expect(host.querySelector(".restart-notice")).toBeNull();
+  expect([...host.querySelectorAll("button")].some(({ textContent }) => textContent?.trim() === "Continue")).toBe(false);
+});
+
 test("an armed fresh context hides Continue while keeping the cut notice", () => {
   const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
     openSocket: () => { throw new Error("Unexpected socket"); } });
