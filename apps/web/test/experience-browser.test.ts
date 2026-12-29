@@ -64,14 +64,15 @@ const composerBox = (page: Page) => page.locator(".conversation-composer").first
 });
 
 const announcement = (page: Page) => page.locator(".question-announcement").first().evaluate((node) => node.textContent?.trim() ?? "");
-const releases = Object.assign(async () => Response.json({ tag_name: "v0.2.0", draft: false, prerelease: false }), { preconnect() {} });
+// Far ahead, so that it stays newer than the running version at each release.
+const releases = Object.assign(async () => Response.json({ tag_name: "v999.0.0", draft: false, prerelease: false }), { preconnect() {} });
 const settingsSwitch = (page: Page) => page.getByRole("switch", { name: "Check for Lanehouse updates" });
-const releaseNotice = (page: Page) => page.locator(".launch-notice").filter({ hasText: "Lanehouse 0.2.0 is ready." });
+const releaseNotice = (page: Page) => page.locator(".launch-notice").filter({ hasText: "Lanehouse 999.0.0 is ready." });
 
 test("the release notice links to the changelog and remembers the dismissal and Settings switch", async () => {
   await withPage(async (page) => {
     const notice = releaseNotice(page);
-    expect(await notice.getByRole("link", { name: "What’s new" }).getAttribute("href")).toBe("https://github.com/ArieGoldkin/lanehouse/releases/tag/v0.2.0");
+    expect(await notice.getByRole("link", { name: "What’s new" }).getAttribute("href")).toBe("https://github.com/ArieGoldkin/lanehouse/releases/tag/v999.0.0");
     await notice.getByText("lanehouse update", { exact: true }).waitFor();
     await notice.getByRole("button", { name: "Dismiss" }).click();
     await page.reload();
