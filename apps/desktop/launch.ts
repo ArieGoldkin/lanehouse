@@ -48,7 +48,7 @@ function healthy(launch: LaunchEndpoint) {
 }
 
 async function locate(directory: string, ports: string[]) {
-  const deadline = performance.now() + 20_000;
+  const deadline = performance.now() + 60_000;
   const log = join(directory, "app-launch.log");
   let child: ReturnType<typeof start> | undefined;
   do {
@@ -59,10 +59,11 @@ async function locate(directory: string, ports: string[]) {
       const ready = await healthy(launch);
       const current = await readLiveLaunchState(directory);
       if (ready && current?.token === launch.token) return { origin: new URL(launch.url).origin };
-    } else if (!child) {
-      child = start(directory, ports, log);
-    } else if ((!child.pid || child.exitCode !== null || child.signalCode !== null) && !launchLockHeld(directory)) {
-      return { error: `Lanehouse could not start. See ${log} for the reason.` };
+    } else if (!launchLockHeld(directory)) {
+      if (!child) child = start(directory, ports, log);
+      else if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        return { error: `Lanehouse could not start. See ${log} for the reason.` };
+      }
     }
     await Bun.sleep(150);
   } while (performance.now() < deadline);

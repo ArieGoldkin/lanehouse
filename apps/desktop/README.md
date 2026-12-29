@@ -6,7 +6,7 @@ Run this from the checkout on an Apple Silicon Mac with Bun 1.4.5 or newer, afte
 bun --no-env-file scripts/install-desktop.ts
 ```
 
-Open `.develop/Lanehouse Preview.app` from Finder. It uses this checkout and the Bun path found during setup. To rebuild, including after `git pull`, remove the old preview bundle and rerun the command above.
+Open `.develop/Lanehouse Preview.app` from Finder. It uses this checkout and the Bun path found during setup. After `git pull`, run `bun install`, then remove the old preview bundle and rerun the build command above.
 
 The preview shares the Lanehouse server and state with the browser and keeps its own profile alongside that state. Theme, window size, and sign-in persist across Quit. Reloading preserves half-written messages. Closing the window or quitting discards them. The server and agents continue to run when you close or quit the preview.
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication, type Page } from "../../web/node_modules/playwright-core/index.js";
@@ -19,12 +19,21 @@ const electron = join(bundle, "Contents/MacOS/Lanehouse Preview");
 
 type LaunchOptions = { cwd?: string; env?: Record<string, string> };
 
+function desktopEnvironment(state: string) {
+  return { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
+    LANEHOUSE_DESKTOP_BUN: process.execPath };
+}
+
 function launchDesktop(state: string, args: string[], { cwd = root, env }: LaunchOptions = {}) {
   return _electron.launch({
     executablePath: electron, args: ["--state-dir", state, ...args], cwd,
-    env: { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
-      LANEHOUSE_DESKTOP_BUN: process.execPath, ...env },
+    env: { ...desktopEnvironment(state), ...env },
   });
+}
+
+function mainPage(app: ElectronApplication, previous?: Page, timeout = 20_000) {
+  return eventually(() => app.windows().find((page) =>
+    page !== previous && !page.isClosed() && page.url().startsWith("http://127.0.0.1:")), timeout);
 }
 
 function reconnect(app: ElectronApplication) {
@@ -57,15 +66,20 @@ async function prepare() {
   let server: Bun.Subprocess | undefined;
   return {
     state,
-    async startServer() {
-      server = Bun.spawn([process.execPath, "--no-env-file", "apps/server/src/bin.ts", "--no-open", "--state-dir", state, ...args], {
+    async startServer(port?: number) {
+      const range = port ? ["--port-base", String(port), "--port-limit", String(port)] : args;
+      server = Bun.spawn([process.execPath, "--no-env-file", "apps/server/src/bin.ts", "--no-open", "--state-dir", state, ...range], {
         cwd: root, env, stdout: "ignore", stderr: "inherit",
       });
       return eventually(() => readLiveLaunchState(state), 25_000);
     },
+    async launch(options?: LaunchOptions) {
+      desktopApp = await launchDesktop(state, args, options);
+      return desktopApp;
+    },
     async open(options?: LaunchOptions) {
       desktopApp = await launchDesktop(state, args, options);
-      const page = await desktopApp.firstWindow();
+      const page = await mainPage(desktopApp);
       await waitForLive(page);
       await page.locator("[data-home]").waitFor();
       await assertCleanAddress(page);
@@ -83,7 +97,7 @@ async function prepare() {
         const active = await readLiveLaunchState(state);
         if (active) {
           process.kill(active.pid, "SIGTERM");
-          await eventually(async () => !(await readLiveLaunchState(state)), 10_000);
+          await eventually(async () => !(await readLiveLaunchState(state)) || undefined, 10_000);
         }
         await server?.exited;
         await stopHolder(state);
@@ -109,6 +123,35 @@ test("a hidden window starts Lanehouse and opens signed-in Home", async () => {
     }
   });
 }, 60_000);
+
+test("a slow login shows the starting window and reaches Home after 20 seconds", async () => {
+  await fixture(async ({ launch, state }) => {
+    for (const name of [".zprofile", ".bash_profile", ".profile"]) {
+      await writeFile(join(state, name), ': > "$HOME/login-started"\nsleep 21\n', { mode: 0o600 });
+    }
+    const began = performance.now();
+    const app = await launch();
+    const serverReady = eventually(() => readLiveLaunchState(state), 32_000).catch(() => undefined);
+    try {
+      const starting = await eventually(() => app.windows().find((page) => page.url().startsWith("data:text/html")), 7000);
+      expect(decodeURIComponent(starting.url())).toContain("<p>Starting Lanehouse…</p>");
+      expect(await app.evaluate(({ BrowserWindow, session }) => {
+        const view = BrowserWindow.getAllWindows().find((win: { webContents: { getURL(): string } }) =>
+          win.webContents.getURL().startsWith("data:text/html"));
+        return [view.isVisible(), view.webContents.getLastWebPreferences().javascript,
+          view.webContents.session === session.fromPartition("persist:lanehouse")];
+      })).toEqual([false, false, false]);
+      const page = await mainPage(app, undefined, 33_000);
+      await waitForLive(page);
+      expect(await Bun.file(join(state, "login-started")).exists()).toBe(true);
+      expect(performance.now() - began).toBeGreaterThan(20_000);
+      await eventually(() => starting.isClosed() || undefined, 4000);
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+    } finally {
+      await serverReady;
+    }
+  });
+}, 65_000);
 
 test("a hidden window reuses the running Lanehouse owner", async () => {
   await fixture(async ({ open, startServer, state }) => {
@@ -161,7 +204,7 @@ async function withDraft(run: (app: ElectronApplication, page: Page, directory: 
   try {
     const chat = await world.openChat("Draft fixture");
     app = await launchDesktop(world.dir, []);
-    const page = await app.firstWindow();
+    const page = await mainPage(app);
     await waitForLive(page);
     await page.getByRole("link", { name: "Draft fixture" }).first().click();
     await page.locator("#conversation-message").fill(draftText);
@@ -194,7 +237,49 @@ test("a version mismatch leaves the existing composer and draft in place", async
   });
 }, 60_000);
 
-test("a stalled or crashed replacement keeps the old window and allows a retry", async () => {
+test("Cmd+R signs back in after a 401 at the main page URL", async () => {
+  await fixture(async ({ open }) => {
+    const { app, page } = await open();
+    await app.evaluate(({ session }) => session.fromPartition("persist:lanehouse").clearStorageData({ storages: ["cookies"] }));
+    expect((await page.goto(new URL("/lanehouse/", page.url()).href))?.status()).toBe(401);
+    const replacement = mainPage(app, page, 10_000);
+    await reconnect(app);
+    const home = await replacement;
+    await waitForLive(home);
+    await home.locator("[data-home]").waitFor();
+    await eventually(() => page.isClosed() || undefined, 4000);
+  });
+}, 45_000);
+
+test("reconnect on a new origin replaces the old window after sign-in", async () => {
+  await fixture(async ({ open, state, startServer }) => {
+    const { app, page } = await open();
+    const old = (await readLiveLaunchState(state))!;
+    const port = await reserveTestPorts();
+    try {
+      process.kill(old.pid, "SIGTERM");
+      await eventually(async () => !(await readLiveLaunchState(state)) || undefined, 10_000);
+      const next = await startServer(port.range.portBase);
+      await reconnect(app);
+      const replacement = await mainPage(app, page, 10_000);
+      await waitForLive(replacement);
+      expect(new URL(replacement.url()).origin).toBe(new URL(next.url).origin);
+      await eventually(() => page.isClosed() || undefined, 4000);
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+    } finally {
+      port.release();
+    }
+  });
+}, 55_000);
+
+async function duplicateLaunch(state: string) {
+  const child = Bun.spawn([electron, "--state-dir", state], {
+    cwd: root, env: desktopEnvironment(state), stdout: "ignore", stderr: "ignore", signal: AbortSignal.timeout(8000),
+  });
+  expect(await child.exited).toBe(0);
+}
+
+test("a stalled or crashed replacement keeps the old window, accepts a second launch, and allows a retry", async () => {
   await fixture(async ({ open, state }) => {
     const { app, page } = await open();
     const launch = (await readLiveLaunchState(state))!;
@@ -214,6 +299,17 @@ test("a stalled or crashed replacement keeps the old window and allows a retry",
       await writeLaunchState(state, { ...launch, url: otherOrigin + "/" });
       await reconnect(app);
       await eventually(() => requested || undefined, 10_000);
+      await app.evaluate(({ BrowserWindow }) => {
+        const old = BrowserWindow.getAllWindows().find((view: { webContents: { getURL(): string } }) =>
+          URL.parse(view.webContents.getURL())?.pathname === "/lanehouse/");
+        Reflect.set(globalThis, "foregroundRequests", 0);
+        old.show = () => Reflect.set(globalThis, "foregroundRequests", Reflect.get(globalThis, "foregroundRequests") + 1);
+      });
+      await duplicateLaunch(state);
+      const foreground = () => app.evaluate((): number => Reflect.get(globalThis, "foregroundRequests"));
+      await eventually(async () => (await foreground()) === 1 || undefined, 4000);
+      await app.evaluate(({ app }) => app.emit("activate"));
+      expect(await foreground()).toBe(2);
       await eventually(() => messages().includes("Lanehouse timed out opening the page") || undefined, 25_000);
       expect(page.isClosed()).toBe(false);
       expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
@@ -274,9 +370,8 @@ test("close and Quit keep the owner alive and reopen retains the browser session
       view.close();
     });
     expect((await readLiveLaunchState(state))?.pid).toBe(owner?.pid);
-    const reopenedWindow = app.waitForEvent("window");
     await reconnect(app);
-    await waitForLive(await reopenedWindow);
+    await waitForLive(await mainPage(app, page));
     await quit();
     expect((await readLiveLaunchState(state))?.pid).toBe(owner?.pid);
     const reopened = await open();
@@ -302,13 +397,12 @@ test("a renderer crash leaves the server alive and reconnect after a server cras
     const terminal = await identity();
     expect(terminal).toBeDefined();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.forcefullyCrashRenderer());
-    await eventually(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length === 0), 10_000);
+    await eventually(async () => (await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length === 0)) || undefined, 10_000);
     expect((await readLiveLaunchState(state))?.pid).toBe(owner.pid);
     process.kill(owner.pid, "SIGKILL");
-    await eventually(async () => !(await readLiveLaunchState(state)), 10_000);
-    const recoveredWindow = app.waitForEvent("window");
+    await eventually(async () => !(await readLiveLaunchState(state)) || undefined, 10_000);
     await reconnect(app);
-    await waitForLive(await recoveredWindow);
+    await waitForLive(await mainPage(app, page));
     expect((await readLiveLaunchState(state))?.pid).not.toBe(owner.pid);
     expect(readHolderLaunch(state).pid).toBe(holder.pid);
     expect(await identity()).toBe(terminal);
@@ -337,7 +431,7 @@ test("Quit asks for the notice text only once while an agent continues working",
     const chat = await world.openChat();
     const marker = join(world.dir, "desktop-profile", "quit-notice-shown");
     app = await launchDesktop(world.dir, []);
-    await waitForLive(await app.firstWindow());
+    await waitForLive(await mainPage(app));
     expect(await quitMessage(app)).toBe("");
     app = undefined;
     expect(await Bun.file(marker).exists()).toBe(false);
@@ -355,7 +449,7 @@ test("Quit asks for the notice text only once while an agent continues working",
       [true, ""], [false, "Your agents keep working. Open Lanehouse again to see them."], [false, ""],
     ] as const) {
       app = await launchDesktop(world.dir, []);
-      await waitForLive(await app.firstWindow());
+      await waitForLive(await mainPage(app));
       expect(await quitMessage(app, shutdown)).toBe(expected);
       app = undefined;
       if (shutdown) expect(await Bun.file(marker).exists()).toBe(false);
@@ -396,7 +490,7 @@ test("only Lanehouse loads in the window and safe links go to the browser", asyn
   });
 }, 60_000);
 
-test("the page request filter and the redirect guard each block a load", async () => {
+test("the page request filter, subframe guard and redirect guard each block a load", async () => {
   await fixture(async ({ open }) => {
     const port = await reserveTestPorts();
     let requests = 0;
@@ -422,23 +516,43 @@ test("the page request filter and the redirect guard each block a load", async (
       expect(requested).toBe(false);
       expect(requests).toBe(0);
 
-      const home = page.url();
+      const parent = new URL("/fixture-frame", page.url()).href;
       await app.evaluate(({ BrowserWindow }, targetUrl) => {
         const contents = BrowserWindow.getAllWindows()[0].webContents;
         const storage = contents.session;
         storage.webRequest.onBeforeRequest(null);
         storage.protocol.handle("http", (request: Request) => {
-          if (new URL(request.url).pathname === "/fixture-redirect") return Response.redirect(targetUrl);
+          const pathname = new URL(request.url).pathname;
+          if (pathname === "/fixture-redirect") return Response.redirect(targetUrl);
+          if (pathname === "/fixture-frame") return new Response("<!doctype html><iframe title='Fixture frame'></iframe>", {
+            headers: { "content-type": "text/html" },
+          });
           return storage.fetch(request, { bypassCustomProtocolHandlers: true });
         });
         contents.on("will-redirect", (event: { url: string; defaultPrevented: boolean }) => {
           if (event.url === targetUrl) Reflect.set(globalThis, "desktopRedirectBlocked", event.defaultPrevented);
         });
+        contents.on("will-frame-navigate", (event: { url: string; isMainFrame: boolean; defaultPrevented: boolean }) => {
+          if (!event.isMainFrame && event.url === targetUrl) Reflect.set(globalThis, "desktopSubframeBlocked", event.defaultPrevented);
+        });
       }, targetUrl);
+      await page.goto(parent);
+      await page.evaluate((url) => {
+        const frame = document.querySelector("iframe")!.contentDocument!;
+        const link = frame.createElement("a");
+        link.href = url;
+        link.textContent = "Open fixture target";
+        frame.body.append(link);
+      }, targetUrl);
+      await page.frameLocator("iframe").getByRole("link", { name: "Open fixture target" }).click();
+      const subframeBlocked = () => app.evaluate((): boolean | undefined => Reflect.get(globalThis, "desktopSubframeBlocked"));
+      expect(await eventually(subframeBlocked, 5000)).toBe(true);
+      expect(requests).toBe(0);
+
       await page.evaluate(() => { location.assign("/fixture-redirect"); });
       const blocked = () => app.evaluate((): boolean | undefined => Reflect.get(globalThis, "desktopRedirectBlocked"));
       expect(await eventually(blocked, 5000)).toBe(true);
-      expect(page.url()).toBe(home);
+      expect(page.url()).toBe(parent);
       expect(requests).toBe(0);
     } finally {
       target.closeAllConnections();
@@ -450,8 +564,8 @@ test("the page request filter and the redirect guard each block a load", async (
 
 test("the window grants only the expected capabilities to its signed-in top frame", async () => {
   await fixture(async ({ open }) => {
-    const { app } = await open();
-    await app.evaluate(({ BrowserWindow, session }) => {
+    const { app, page } = await open();
+    await app.evaluate(({ BrowserWindow, session, systemPreferences }) => {
       const storage = session.fromPartition("persist:lanehouse");
       const install = storage.setPermissionCheckHandler.bind(storage);
       storage.setPermissionCheckHandler = (handler: unknown) => {
@@ -463,11 +577,16 @@ test("the window grants only the expected capabilities to its signed-in top fram
         Reflect.set(globalThis, "desktopPermissionRequest", handler);
         installRequest(handler);
       };
+      const consentRequests: string[] = [];
+      Reflect.set(globalThis, "desktopConsentRequests", consentRequests);
+      systemPreferences.askForMediaAccess = async (kind: string) => {
+        consentRequests.push(kind);
+        return true;
+      };
       BrowserWindow.getAllWindows()[0].destroy();
     });
-    const newWindow = app.waitForEvent("window");
     await reconnect(app);
-    await waitForLive(await newWindow);
+    await waitForLive(await mainPage(app, page));
     const result = await app.evaluate(({ BrowserWindow, Menu }) => {
       const contents = BrowserWindow.getAllWindows()[0].webContents;
       const testPermission = Reflect.get(globalThis, "desktopPermissionCheck");
@@ -481,19 +600,71 @@ test("the window grants only the expected capabilities to its signed-in top fram
       const menus = Menu.getApplicationMenu().items.flatMap((item: { submenu?: { items: { role: string }[] } }) =>
         item.submenu?.items.map(({ role }) => role) || []);
       return Promise.all([request("notifications"), request("notifications", false),
-        request("media", true, ["video"]), request("clipboard-sanitized-write"), request("clipboard-read"),
+        request("media", true, ["audio"]), request("media", true, ["video"]), request("media", true, ["audio", "video"]),
+        request("clipboard-sanitized-write"), request("clipboard-read"),
         request("notifications", true, [], "https://example.test/")]).then((requests) => ({
         permissions: [check("media", "audio"), check("media", "video"), check("display-capture"),
           check("notifications"), check("clipboard-sanitized-write"), check("clipboard-read"),
           check("media", "audio", false), check("media", "audio", true, "https://example.test")],
-        menus, requests,
+        menus, requests, consentRequests: Reflect.get(globalThis, "desktopConsentRequests"),
       }));
     });
     expect(result.permissions).toEqual([true, false, false, true, true, false, false, false]);
-    expect(result.requests).toEqual([true, false, false, true, false, false]);
+    expect(result.requests).toEqual([true, false, true, false, false, true, false, false]);
+    expect(result.consentRequests).toEqual(["microphone"]);
     expect(result.menus).toEqual(expect.arrayContaining(["copy", "paste", "zoomin", "zoomout", "resetzoom"]));
   });
 }, 60_000);
+
+async function startupDiagnostic(executable: string, state: string, message: string, exitCode?: number) {
+  const child = Bun.spawn([executable, "--state-dir", state, "--port-base", "0"], {
+    cwd: root, env: desktopEnvironment(state), stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
+  let stderr = "";
+  const output = child.stderr.pipeTo(new WritableStream({ write(chunk) { stderr += Buffer.from(chunk).toString(); } }));
+  try {
+    await eventually(() => stderr.includes(message) || undefined, 8000);
+    if (exitCode !== undefined) {
+      expect(await eventually(() => child.exitCode ?? undefined, 3000)).toBe(exitCode);
+      expect(stderr).not.toContain("Unhandled");
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await child.exited;
+    await output;
+  }
+}
+
+for (const [field, problem] of [["bun", "missing Bun"], ["root", "a moved checkout"]] as const) {
+  test(`startup explains how to fix ${problem}`, async () => {
+    const scratch = await mkdtemp("/tmp/lh-desktop-diagnostic-");
+    try {
+      const preview = join(scratch, "Lanehouse Preview.app");
+      expect(Bun.spawnSync(["ditto", bundle, preview]).exitCode).toBe(0);
+      const config = join(preview, "Contents/Resources/app/preview.json");
+      const missing = join(scratch, "absent");
+      if (field === "root") await mkdir(missing);
+      await Bun.write(config, JSON.stringify({ ...await Bun.file(config).json(), [field]: missing }));
+      expect(Bun.spawnSync(["codesign", "--force", "--sign", "-", preview]).exitCode).toBe(0);
+      await startupDiagnostic(join(preview, "Contents/MacOS/Lanehouse Preview"), join(scratch, "state"),
+        "Run scripts/install-desktop.ts again from the checkout.");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }, 35_000);
+}
+
+test("startup reports a nonprivate state folder and exits with status one", async () => {
+  const scratch = await mkdtemp("/tmp/lh-desktop-private-");
+  try {
+    const state = join(scratch, "state");
+    await mkdir(state);
+    await chmod(state, 0o755);
+    await startupDiagnostic(electron, state, "Make the Lanehouse state folder and desktop profile private", 1);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test("the installer removes a wrong-checksum archive before unpacking", async () => {
   const scratch = await mkdtemp("/tmp/lh-desktop-checksum-");

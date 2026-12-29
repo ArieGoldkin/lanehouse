@@ -30,7 +30,10 @@ try {
 app.setPath("userData", profile);
 app.setPath("sessionData", profile);
 
-if (hidden) dialog.showMessageBox = async () => ({ response: 0 });
+if (hidden) {
+  dialog.showMessageBox = async () => ({ response: 0 });
+  systemPreferences.askForMediaAccess = async () => false;
+}
 const preview = app.isPackaged ? require("./preview.json") : undefined;
 const checkout = preview?.root ?? resolve(__dirname, "../..");
 const bun = preview?.bun ?? (process.env.LANEHOUSE_DESKTOP_BUN || "bun");
@@ -38,6 +41,7 @@ const appPath = "/lanehouse/";
 const proofHeader = "x-lanehouse-page-proof";
 const proofKey = "lanehouse.page-proof";
 const run = promisify(execFile);
+const pageStatus = new WeakMap();
 let window;
 let opening;
 let quitting = false;
@@ -48,7 +52,7 @@ async function broker(action, ...args) {
   const helper = join(checkout, "apps/desktop/launch.ts");
   if (!existsSync(helper)) throw new Error(reinstall);
   const { stdout } = await run(bun, ["--no-env-file", helper, state, action, ...args], {
-    cwd: checkout, timeout: 24_000, maxBuffer: 8192,
+    cwd: checkout, timeout: action === "locate" ? 64_000 : 24_000, maxBuffer: 8192,
   }).catch((error) => {
     throw new Error(error.code === "ENOENT" || error.code === "EACCES" ? reinstall :
       "The Lanehouse Bun launcher did not complete. Choose Reload or Reconnect to try again.");
@@ -125,8 +129,7 @@ function permissions(view, origin, storage) {
     const audioOnly = details.mediaTypes?.length === 1 && details.mediaTypes[0] === "audio";
     const allowed = permits(sender, name, details, audioOnly);
     if (allowed && name === "media") {
-      if (hidden) callback(false);
-      else void systemPreferences.askForMediaAccess("microphone").then(callback, () => callback(false));
+      void systemPreferences.askForMediaAccess("microphone").then(callback, () => callback(false));
     } else callback(allowed);
   });
 }
@@ -146,6 +149,9 @@ async function openWindow(origin, previousAddress) {
     title: "Lanehouse Preview", ...(window?.getNormalBounds() ?? windowSize()), show: false,
     webPreferences: { session: storage, nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: false },
   });
+  if (hidden) view.show = () => {};
+  const contents = view.webContents;
+  contents.on("did-navigate", (_event, _url, status) => pageStatus.set(contents, status));
   view.on("close", () => {
     const { width, height } = view.getNormalBounds();
     writeFileSync(join(profile, "window-size.json"), JSON.stringify({ width, height }), { mode: 0o600 });
@@ -169,7 +175,7 @@ async function openWindow(origin, previousAddress) {
       new Promise((_, reject) => abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true })),
     ]);
     view.webContents.navigationHistory.clear();
-    if (!hidden) view.show();
+    view.show();
     const previous = window;
     window = view;
     previous?.close();
@@ -185,21 +191,40 @@ async function openWindow(origin, previousAddress) {
   }
 }
 
+function showStartingWindow() {
+  const view = new BrowserWindow({
+    title: "Lanehouse Preview", width: 340, height: 120, resizable: false, show: !hidden,
+    webPreferences: { partition: "lanehouse-starting", javascript: false, sandbox: true },
+  });
+  const page = "<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy content=\"default-src 'none'\">" +
+    "<title>Starting Lanehouse…</title><p>Starting Lanehouse…</p>";
+  void view.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(page)).catch(() => {});
+  return view;
+}
+
 function reconnect() {
   if (opening) return opening;
+  let starting;
+  const timer = setTimeout(() => { if (!window) starting = showStartingWindow(); }, 1000);
+  const dismiss = () => {
+    clearTimeout(timer);
+    if (starting && !starting.isDestroyed()) starting.destroy();
+  };
   const ports = ["port-base", "port-limit"].flatMap((name) => values[name] ? ["--" + name, values[name]] : []);
   opening = broker("locate", ...ports).then(({ origin }) => {
     const contents = window?.webContents;
     const address = URL.parse(contents?.getURL() ?? "");
-    if (address?.origin === origin && address.pathname === appPath && !contents.isCrashed()) contents.reload();
+    if (address?.origin === origin && address.pathname === appPath && !contents.isCrashed() && pageStatus.get(contents) !== 401) {
+      contents.reload();
+    }
     else return openWindow(origin, address);
-  }).catch((error) => tell(error.message)).finally(() => { opening = undefined; });
+  }).then(dismiss, (error) => { dismiss(); tell(error.message); }).finally(() => { opening = undefined; });
   return opening;
 }
 
 function activate() {
   if (!window) void reconnect();
-  else if (!hidden && !opening) window.show();
+  else window.show();
 }
 
 async function noticeOnQuit(marker) {
