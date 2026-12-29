@@ -87,6 +87,7 @@ function harness(startingProject?: string, tabStorage: Map<string, string> | nul
           });
       }
       if (url.endsWith("/sign-out")) return new Response(null, { status: signOutStatus });
+      if (url.endsWith("/api/health")) return Response.json({ version: "0.1.0", uptime: 2 });
       return Response.json({ ticket: "one-use-ticket" }, { status: ticketStatus });
     },
     openSocket() {
@@ -156,6 +157,15 @@ async function startLive({ runtime, open }: ReturnType<typeof harness>) {
     unsubscribe();
   }
 }
+
+test("Settings reads the running version using the signed-in browser's bearer", async () => {
+  const fixture = harness();
+  expect(await fixture.runtime.appVersion()).toBeUndefined();
+  await startLive(fixture);
+  expect(await fixture.runtime.appVersion()).toBe("0.1.0");
+  expect(fixture.requests.at(-1)).toEqual({ url: "http://127.0.0.1:47260/api/health", bearer: "Bearer session-token" });
+  fixture.runtime.stop();
+});
 
 test("opening and real use refresh the cookie, while ping and reconnect only carry launch credentials", async () => {
   const { runtime, uses, storage, clock, setRefreshAfter, open, fireTimer, setTicketStatus } = harness();

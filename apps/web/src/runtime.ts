@@ -152,6 +152,19 @@ export class ClientRuntime {
     return () => { this.listeners.delete(listener); };
   }
 
+  async appVersion(): Promise<string | undefined> {
+    if (!this.session) return;
+    try {
+      const response = await this.dependencies.fetch(new URL("/api/health", this.dependencies.origin).href, {
+        headers: { authorization: `Bearer ${this.session}` }, cache: "no-store", redirect: "error",
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!response.ok) return;
+      const health = await response.json();
+      if (typeof health?.version === "string") return health.version;
+    } catch { /* Settings can still open when the server is unavailable. */ }
+  }
+
   // The server gives each connection one conversation and one terminal subscription.
   openBeside() {
     const runtime = new ClientRuntime(this.dependencies, this);

@@ -697,10 +697,12 @@ const pageTitle = computed(() => {
 });
 watch(pageTitle, (title) => { document.title = title; }, { immediate: true });
 const settingsOrigin = ref<HTMLButtonElement>();
+const appVersion = ref<string>();
 const signOutError = ref("");
 function openSettings(event: MouseEvent) {
   signOutError.value = "";
   settingsOrigin.value = event.currentTarget as HTMLButtonElement;
+  void props.runtime.appVersion().then((version) => { appVersion.value = version; });
 }
 function signOut() {
   void runAction(async () => {
@@ -1482,6 +1484,7 @@ onUnmounted(() => {
         </template>
       </ChatsList>
       <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+        :app-version="appVersion"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
         @dismiss="closeSettings()" @theme="setTheme" @palette="setPalette" @notifications="toggleNotifications"
         @reload="props.runtime.reloadPage()" @sign-out="signOut" />

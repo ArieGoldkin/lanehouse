@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
+import { version } from "../../../package.json";
 import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
@@ -68,6 +69,7 @@ test("the empty view opens New chat, and Settings shows the current appearance",
     const settings = await openSettings(page);
     await settings.getByRole("radio", { name: "System", checked: true }).waitFor();
     await settings.getByRole("radio", { name: "Graphite", checked: true }).waitFor();
+    await settings.getByText(`Lanehouse ${version}`, { exact: true }).waitFor();
     await settings.getByRole("button", { name: "Close Settings" }).click();
 
     const empty = page.locator(".home-empty");

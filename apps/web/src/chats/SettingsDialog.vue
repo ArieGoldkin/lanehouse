@@ -6,7 +6,7 @@ import Dialog from "./ui/Dialog.vue";
 import { PALETTES, THEMES, paletteWord, themeWord, type PaletteChoice, type ThemeChoice } from "./theme.ts";
 
 defineProps<{ theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
-  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean }>();
+  connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string }>();
 const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: [] }>();
 const id = useId();
 </script>
@@ -61,6 +61,7 @@ const id = useId();
           <p v-if="signOutError" class="sign-out-error" role="alert">{{ signOutError }}</p>
         </div>
       </section>
+      <p v-if="appVersion">Lanehouse {{ appVersion }}</p>
     </DialogContent>
   </Dialog>
 </template>
