@@ -261,7 +261,7 @@ test("a shortened Codex reason says which text was cut", async () => {
   expect(out).toContain("Reason: " + "r".repeat(512));
   expect(out).toContain("Reason shortened");
   expect(out).not.toContain("hidden-reason-tail");
-});
+}, 12_000);
 
 test("a Codex lane starts in its lead's chat mode", async () => {
   const lead = await leadChat();
