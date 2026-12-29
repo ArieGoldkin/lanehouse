@@ -2,6 +2,12 @@
 
 How the app behaves today, in detail. [README](../README.md) has the short version.
 
+## The app window
+
+Open **Lanehouse Preview** from `~/Applications` to use Lanehouse in its own window. It shows the same chats as the
+browser. Use **File → Reload or Reconnect** (Cmd+R) to reload the view. Closing the window or quitting leaves the server,
+agents and terminals running. Quitting discards a half-written message. Your theme, window size and sign-in are saved.
+
 ## Start, stop and sign in
 
 The installer keeps a `lanehouse` launcher that came from somewhere else, and says so. Uninstall works only from the

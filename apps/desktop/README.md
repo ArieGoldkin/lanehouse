@@ -1,20 +1,21 @@
-# Lanehouse Preview for macOS
+# Desktop development
 
-Run this from the checkout on an Apple Silicon Mac with Bun 1.4.5 or newer, after installing the checkout dependencies with `bun install`.
+Build a scratch copy from the checkout on Apple Silicon, with Bun 1.4.5 and the workspace dependencies installed.
 
 ```sh
-bun --no-env-file scripts/install-desktop.ts
+scratch=$(mktemp -d)
+bun --no-env-file scripts/install-desktop.ts --output "$scratch/Lanehouse Preview.app"
 ```
 
-Open `.develop/Lanehouse Preview.app` from Finder. It uses this checkout and the Bun path found during setup. After `git pull`, run `bun install`, then remove the old preview bundle and rerun the build command above.
-
-The preview shares the Lanehouse server and state with the browser and keeps its own profile alongside that state. Theme, window size, and sign-in persist across Quit. Reloading preserves half-written messages. Closing the window or quitting discards them. The server and agents continue to run when you close or quit the preview.
-
-The preview verifies the Electron 45.8.2 arm64 archive against its published SHA-256 before unpacking and uses local ad hoc signing.
+The app uses this checkout and the Bun path found during setup. The installer verifies the Electron 45.8.2 arm64
+archive before unpacking and signs the bundle ad hoc. The app keeps its profile alongside the server state. Theme,
+window size and sign-in persist across Quit. Reloading preserves a half-written message. Quitting discards it.
 
 The smoke suite uses the installed Playwright dependency and the packaged executable. It uses hidden windows, scratch profiles and state, and ports from the assigned range.
 
 ```sh
-LANEHOUSE_TEST_PORT_RANGE=47283-47285 LANEHOUSE_DESKTOP_BUNDLE=".develop/Lanehouse Preview.app" \
+LANEHOUSE_TEST_PORT_RANGE=47283-47285 LANEHOUSE_DESKTOP_BUNDLE="$scratch/Lanehouse Preview.app" \
   bun --no-env-file test --isolate ./apps/desktop/test/desktop.smoke.ts
 ```
+
+For startup screenshots, also set `LANEHOUSE_DESKTOP_STARTING_PICTURES` to the output directory and select the slow-login test.

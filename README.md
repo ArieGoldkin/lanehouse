@@ -2,8 +2,13 @@
 
 # Lanehouse
 
-Lanehouse runs several coding agents side by side on your Mac, in one web page. It uses the Claude Code or Codex you
+Lanehouse runs several coding agents side by side on your Mac, in an app window or your browser. It uses the Claude Code or Codex you
 already have installed, with your own login.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/desktop-dark.png">
+  <img src="docs/brand/desktop-light.png" alt="Lanehouse Preview with a sample coding chat">
+</picture>
 
 ## The problem
 
@@ -28,6 +33,25 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 
 ## Install
 
+### Desktop app
+
+Lanehouse Preview is a Mac app for Apple Silicon. The app and the browser show the same Lanehouse and the same chats.
+Closing the app stops nothing. The server, agents and terminals keep running. There is no download yet because that
+needs a signed app.
+
+Run these commands from your Lanehouse checkout.
+
+```sh
+bun install
+bun --no-env-file scripts/install-desktop.ts
+```
+
+Open `~/Applications/Lanehouse Preview.app` in Finder. You can drag its icon to the Dock. To update, pull the latest code
+and run the two commands again in the same checkout. To remove the app, run `bun --no-env-file scripts/install-desktop.ts uninstall`
+from that checkout. Your chats and running agents stay.
+
+### Command line and browser
+
 ```sh
 git clone https://github.com/ArieGoldkin/lanehouse.git
 cd lanehouse
@@ -40,11 +64,13 @@ your `PATH`, the installer says so: add it, then open a new terminal. To remove 
 checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
 a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
 
-For a native window on Apple Silicon, build the [Lanehouse Preview app](apps/desktop/README.md).
-
 `bun install` also downloads the
 [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) from npm. It is Anthropic's software
 under Anthropic's own terms, not under this repository's licence.
+
+### Sign in to an agent
+
+Install Claude Code or Codex. Run `claude auth login` for Claude Code or `codex login` for Codex.
 
 ## Run
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication, type Page } from "../../web/node_modules/playwright-core/index.js";
@@ -836,3 +836,41 @@ test("the installer removes a wrong-checksum archive before unpacking", async ()
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("the installer keeps unrelated directories and does not follow an app symlink", async () => {
+  const scratch = await mkdtemp("/tmp/lh-desktop-foreign-");
+  const target = join(scratch, "Other.app");
+  try {
+    await mkdir(target);
+    const note = join(target, "keep");
+    await Bun.write(note, "another app");
+    const alias = join(scratch, "Alias.app");
+    await symlink(target, alias);
+    for (const args of [["--output", target], ["uninstall", "--output", target], ["uninstall", "--output", alias]]) {
+      const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", ...args], { cwd: root });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain("Lanehouse kept the existing app");
+      expect(await Bun.file(note).text()).toBe("another app");
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("the installer uninstalls its own signed app and keeps neighboring state", async () => {
+  const scratch = await mkdtemp("/tmp/lh-desktop-uninstall-");
+  try {
+    const app = join(scratch, "Lanehouse Preview.app");
+    expect(Bun.spawnSync(["ditto", bundle, app]).exitCode).toBe(0);
+    const state = join(scratch, "sample-state");
+    await Bun.write(state, "scratch data");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = Bun.spawnSync([process.execPath, "--no-env-file", "scripts/install-desktop.ts", "uninstall", "--output", app], { cwd: root });
+      expect(result.exitCode).toBe(0);
+      expect(await readdir(scratch)).toEqual(["sample-state"]);
+      expect(await Bun.file(state).text()).toBe("scratch data");
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 25_000);
