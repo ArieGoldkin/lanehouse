@@ -57,7 +57,7 @@ async function openChat(peer: WireClient, root: string, profile?: string) {
   return opened.result!.sessionId!;
 }
 
-async function prompt(spec: SpawnSpec, expected: string, press: "\r" | "\x04") {
+async function prompt(spec: SpawnSpec, product: string, expected: string, press: "\r" | "\x03" | "\x04") {
   let screen = "";
   const proc = Bun.spawn([...spec.argv], {
     cwd: spec.cwd, detached: true, env: { PATH: "/bin" },
@@ -65,9 +65,11 @@ async function prompt(spec: SpawnSpec, expected: string, press: "\r" | "\x04") {
   });
   try {
     const ready = performance.now() + 1500;
-    while (!screen.includes("Press Enter to sign in") && proc.exitCode === null && performance.now() < ready) await Bun.sleep(10);
-    expect(screen).toContain(expected);
-    expect(screen).toContain("Press Enter to sign in");
+    const skip = "Ctrl+D skips this and opens the shell.";
+    while (!screen.includes(skip) && proc.exitCode === null && performance.now() < ready) await Bun.sleep(10);
+    expect(screen.split(/\r?\n/u).slice(0, 3)).toEqual([
+      `Press Enter to sign in to ${product}.`, `Runs: ${expected}`, skip,
+    ]);
     expect(screen).not.toContain("Started");
     proc.terminal!.write(press);
     const finished = performance.now() + 1500;
@@ -86,9 +88,9 @@ async function prompt(spec: SpawnSpec, expected: string, press: "\r" | "\x04") {
 }
 
 test.each([
-  ["conversation", "claude auth login", "auth login"],
-  ["codex-chat", "codex login", "login"],
-])("a paired page stages %s, waits for Enter and then returns to the normal shell", async (profile, display, args) => {
+  ["conversation", "Claude Code", "claude auth login", "auth login"],
+  ["codex-chat", "Codex", "codex login", "login"],
+])("a paired page stages %s, waits for Enter and then returns to the normal shell", async (profile, product, display, args) => {
   await fixture(async ({ page, token, holder, root }) => {
     const sessionId = await openChat(page, root, profile);
     const request = command("terminal.open", { sessionId, grid, signIn: true });
@@ -100,21 +102,22 @@ test.each([
       status: "applied", result: { terminalId: opened.result!.terminalId },
     });
     expect(holder.spawnSpecs).toHaveLength(1);
-    const screen = await prompt(holder.spawnSpecs[0]!, display, "\r");
+    const screen = await prompt(holder.spawnSpecs[0]!, product, display, "\r");
     expect(screen).toContain(`Started [${args}]`);
   });
 });
 
-test("Ctrl+D at the sign-in prompt continues to the normal shell without starting the CLI", async () => {
-  await fixture(async ({ page, holder, root }) => {
-    const sessionId = await openChat(page, root, "conversation");
-    const request = command("terminal.open", { sessionId, grid, signIn: true });
-    await page.command(request);
-    await settle(page, request.commandId);
-    const screen = await prompt(holder.spawnSpecs[0]!, "claude auth login", "\x04");
-    expect(screen).not.toContain("Started");
+test.each([["Ctrl+D", "\x04"], ["Ctrl+C", "\x03"]] as const)(
+  "%s at the sign-in prompt continues to the normal shell without starting the CLI", async (_key, press) => {
+    await fixture(async ({ page, holder, root }) => {
+      const sessionId = await openChat(page, root, "conversation");
+      const request = command("terminal.open", { sessionId, grid, signIn: true });
+      await page.command(request);
+      await settle(page, request.commandId);
+      const screen = await prompt(holder.spawnSpecs[0]!, "Claude Code", "claude auth login", press);
+      expect(screen).not.toContain("Started");
+    });
   });
-});
 
 test("sign-in refuses plain sessions and preserves a chat's already starting shell", async () => {
   await fixture(async ({ page, holder, root }) => {

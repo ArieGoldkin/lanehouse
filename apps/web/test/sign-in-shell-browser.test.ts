@@ -20,7 +20,9 @@ let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
 class SignInFixtureHolder extends FakeHolder {
   override async spawn(spec: SpawnSpec) {
     const terminal = await super.spawn(spec);
-    this.output(terminal.terminalId, Buffer.from("claude auth login\r\nPress Enter to sign in.\r\n"));
+    this.output(terminal.terminalId, Buffer.from(
+      "Press Enter to sign in to Claude Code.\r\nRuns: claude auth login\r\nCtrl+D skips this and opens the shell.\r\n",
+    ));
     return terminal;
   }
 }
@@ -111,12 +113,13 @@ test.each([1280, 390])("sign-in opens a terminal in the chat at %i px and keeps 
     await signIn.click();
     const terminal = page.locator(".room-terminal");
     const screen = terminal.locator(".xterm-rows");
-    await screen.getByText("claude auth login", { exact: true }).waitFor();
-    await screen.getByText("Press Enter to sign in", { exact: false }).waitFor();
+    await screen.getByText("Press Enter to sign in to Claude Code.", { exact: true }).waitFor();
+    await screen.getByText("Runs: claude auth login", { exact: true }).waitFor();
+    await screen.getByText("Ctrl+D skips this and opens the shell.", { exact: true }).waitFor();
     expect(await screen.getByText("Unexpected sign-in", { exact: true }).count()).toBe(0);
     await pictures(page, "terminal");
     await signIn.click();
-    expect(await screen.getByText("claude auth login", { exact: true }).count()).toBe(1);
+    expect(await screen.getByText("Runs: claude auth login", { exact: true }).count()).toBe(1);
     await banner.getByText("claude auth login", { exact: true }).waitFor();
     fake.signIn = { state: "signed_in", label: "Signed in" };
     clock.advance(10_000);
@@ -128,7 +131,7 @@ test.each([1280, 390])("sign-in opens a terminal in the chat at %i px and keeps 
     await page.getByRole("button", { name: "New chat", exact: true }).first().click();
     const install = page.getByRole("menuitem", { name: "Install Codex", exact: true });
     await install.waitFor();
-    expect(await install.getAttribute("href")).toBe("https://learn.chatgpt.com/docs/codex/cli#install-codex");
+    expect(await install.getAttribute("href")).toBe("https://learn.chatgpt.com/docs/codex/cli");
     expect(await page.getByRole("menuitem", { name: /Codex.*not found/iu }).getAttribute("aria-disabled")).toBe("true");
     await pictures(page, "menu");
   });
@@ -146,7 +149,7 @@ test("signing in from the beside pane opens only that chat's shell", async () =>
     expect(pane).toMatch(/^[01]$/u);
     const room = page.locator(`.room-content[data-chat-pane="${pane}"]`);
     await room.getByRole("button", { name: "Sign in", exact: true }).click();
-    await room.locator(".room-terminal .xterm-rows").getByText("claude auth login", { exact: true }).waitFor();
+    await room.locator(".room-terminal .xterm-rows").getByText("Runs: claude auth login", { exact: true }).waitFor();
     expect(await page.locator(`.room-content:not([data-chat-pane="${pane}"]) .room-terminal`).count()).toBe(0);
   });
 }, 45_000);

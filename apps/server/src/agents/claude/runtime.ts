@@ -1892,7 +1892,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         now - (room.signInCheckedAt ?? now) < SIGN_IN_POLL_MS) return;
     const { agentId } = room.binding;
     const current = () => !this.closed && this.rooms.get(agentId) === room && room.state === "ready" &&
-      !room.turn && room.auth === previous && this.workspace({ agentId, sessionId })?.cwd === cwd;
+      !room.turn && room.auth === previous && !!room.watchIds?.size && this.workspace({ agentId, sessionId })?.cwd === cwd;
     room.signInCheckedAt = now;
     room.checkingSignIn = true;
     void this.verifyWorkspace(cwd).then((verified) => verified && current() ? this.port.auth(cwd) : undefined).then((auth) => {
