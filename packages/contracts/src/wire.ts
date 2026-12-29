@@ -82,7 +82,9 @@ export const CommandSchema = v.variant("op", [
   v.strictObject({ ...commandBase, op: v.literal("project.set_lead"), args: v.strictObject({
     projectId: IdSchema, sessionId: v.nullable(IdSchema), expectedSessionId: v.nullable(IdSchema),
   }) }),
-  v.strictObject({ ...commandBase, op: v.literal("terminal.open"), args: v.strictObject(terminalOpen) }),
+  v.strictObject({ ...commandBase, op: v.literal("terminal.open"), args: v.strictObject({
+    ...terminalOpen, signIn: v.optional(v.literal(true)),
+  }) }),
   v.strictObject({ ...commandBase, op: v.literal("agent.start"), args: v.strictObject({
     ...terminalOpen, role: KeySchema, profile: v.optional(KeySchema),
   }) }),

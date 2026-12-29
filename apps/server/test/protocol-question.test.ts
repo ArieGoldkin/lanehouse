@@ -1690,12 +1690,13 @@ test("CLI compatibility uses a plain bounded notice key", () => {
   }]);
 });
 
-test("CLI compatibility reports an unsupported Codex and stays quiet while missing or checking", () => {
+test("CLI compatibility reports an unsupported Codex and keeps check failures in the picker", () => {
   const notices = (unavailable?: string) => CommandService.prototype.cliCompatibilityNotices.call(
     Object.create(CommandService.prototype) as CommandService, [{ id: "codex-chat", label: "Codex", unavailable }],
   );
   expect(notices("Codex not found")).toEqual([]);
   expect(notices("Checking Codex…")).toEqual([]);
+  expect(notices("Could not check Codex")).toEqual([]);
   expect(notices()).toEqual([]);
   expect(notices("Codex 0.177.4 not supported yet")).toMatchObject([{ message: "Codex 0.177.4 not supported yet" }]);
 });

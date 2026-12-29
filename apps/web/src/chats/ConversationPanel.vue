@@ -42,6 +42,7 @@ import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lea
 import { rememberChatMode } from "./preferences.ts";
 
 const props = withDefaults(defineProps<{
+  signInTerminal?: { open: boolean; disabled: boolean };
   view?: ChatView; rejectedView?: boolean; agentTurnId?: string;
   runtime: ClientRuntime; draft: Draft; live: boolean; readOnly: boolean; activity?: ChatActivity;
   leadPasses?: Chat["leadPasses"];
@@ -58,7 +59,7 @@ const props = withDefaults(defineProps<{
   lane?: boolean;
   projectRoot?: string;
 }>(), { tasksReady: true });
-const emit = defineEmits<{ openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
+const emit = defineEmits<{ signIn: []; openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
 const tasksLive = computed(() => props.live && props.tasksReady);
 const trayTasks = computed<Chat["tasks"]>((last) => props.tasks ?? (tasksLive.value ? undefined : last));
@@ -1342,10 +1343,18 @@ const commandStatus = computed(() => {
       {{ waitingApproval ? 'An approval is waiting.' : 'A question is waiting.' }} You cannot answer it here right now.
     </p>
     <template v-if="!rejectedView || (view && view.state !== 'loading')">
-    <p v-if="signedOut" class="conversation-banner sign-in-banner" role="status">
-      {{ codex ? 'Codex is signed out or its login was refused.' : 'Claude Code is signed out.' }}
-      Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell, then send your message.
-    </p>
+    <div v-if="signedOut" class="conversation-banner sign-in-banner">
+      <p role="status">
+        {{ codex ? 'Codex is signed out or its login was refused.' : 'Claude Code is signed out.' }}
+        <template v-if="signInTerminal?.open">
+          Continue in the terminal. At a shell prompt, run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code>.
+        </template>
+        <template v-else>
+          Run <code>{{ codex ? 'codex login' : 'claude auth login' }}</code> in the shell.
+        </template>
+      </p>
+      <button v-if="signInTerminal" class="solid" type="button" :disabled="signInTerminal.disabled" @click="emit('signIn')">Sign in</button>
+    </div>
     <p v-if="view?.legacyTerminal === 'restored'" class="conversation-banner" role="status">
       This chat was in its terminal. It is back here, with everything that was said there.
     </p>
@@ -1656,6 +1665,10 @@ const commandStatus = computed(() => {
 .helper-result:is(:hover, :focus-visible) { background: var(--hover); color: var(--text); }
 .conversation-banner svg { flex: none; }
 .sign-in-banner, .conversation-error { width: min(calc(100% - 32px), var(--chat-column)); font-size: var(--chats-text-small); }
+.sign-in-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.sign-in-banner p { flex: 1 1 12rem; margin: 0; }
+.sign-in-banner button { flex: none; }
+@media (max-width: 640px) { .sign-in-banner button { min-height: 44px; } }
 .conversation-session-boundary {
   display: flex;
   align-items: center;

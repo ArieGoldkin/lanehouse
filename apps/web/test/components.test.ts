@@ -665,6 +665,18 @@ test("the + menu greys Codex with its reason when it cannot start a chat", async
   expect(codex.hasAttribute("data-disabled")).toBe(true);
 });
 
+test("the + menu links to installation when Claude Code is not found", async () => {
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat", unavailable: "Claude Code not found" }];
+  });
+  const items = await newMenuItems(host);
+  const claude = items.find((item) => item.textContent?.includes("Claude Code not found"));
+  const install = items.find((item) => item.textContent?.trim() === "Install Claude Code");
+  expect(claude?.hasAttribute("data-disabled")).toBe(true);
+  expect(install?.getAttribute("href")).toBe("https://code.claude.com/docs/en/quickstart#step-1-install-claude-code");
+  expect(install?.getAttribute("role")).toBe("menuitem");
+});
+
 test("Projects + focuses a replacement path when the current folder is unavailable", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
   const { host } = chats("#/project/" + id, "live", [project, session], (runtime) => { runtime.command = command; });
@@ -1225,7 +1237,7 @@ test("the conversation shows one CLI sign-in banner only while Claude reports si
   expect(rowStatus()).toBe("Ready");
   await update({ auth: { state: "signed_out", label: "Claude signed out", hint: "Run claude auth login in a terminal, then retry." } });
   expect(host.querySelectorAll(help)).toHaveLength(1);
-  expect(host.querySelector(help)?.closest('[role="status"]')?.textContent).toContain("Claude Code is signed out.");
+  expect(host.querySelector(`${help} [role="status"]`)?.textContent).toContain("Claude Code is signed out.");
   expect(host.textContent?.match(/claude auth login/g)).toHaveLength(1);
   expect(host.querySelector(".room-terminal")).toBeNull();
   expect(roomReady() === null).toBe(true);

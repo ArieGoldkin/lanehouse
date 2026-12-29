@@ -71,7 +71,7 @@ export class InstalledClaude implements ClaudePort {
     return this.sdk;
   }
 
-  private resolveExecutable() {
+  resolveExecutable() {
     const binary = "claude";
     const loginPath = this.options.loginShellPath;
     const fromLogin = loginPath && Bun.which(binary, { PATH: loginPath });

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from "vue";
-import { GitBranch, ListPlus, MessageSquare, Plus, SquareTerminal } from "lucide-vue-next";
+import { ExternalLink, GitBranch, ListPlus, MessageSquare, Plus, SquareTerminal } from "lucide-vue-next";
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import type { ChatProfile } from "@lanehouse/contracts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
@@ -17,6 +17,15 @@ const emit = defineEmits<{ choose: [choice: NewChatChoice] }>();
 const open = ref(false);
 const button = ref<InstanceType<typeof DropdownMenuTrigger>>();
 defineExpose({ button });
+
+function installPage(profile: ChatProfile) {
+  if (profile.id === "conversation" && profile.unavailable === "Claude Code not found") {
+    return "https://code.claude.com/docs/en/quickstart#step-1-install-claude-code";
+  }
+  if (profile.id === "codex-chat" && profile.unavailable === "Codex not found") {
+    return "https://learn.chatgpt.com/docs/codex/cli";
+  }
+}
 
 function choose(choice: NewChatChoice) {
   open.value = false;
@@ -49,12 +58,18 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key, true));
     <DropdownMenuContent class="chats-popover theme-menu new-chat-menu" align="start" :side-offset="4" :collision-padding="8"
       loop>
       <DropdownMenuLabel class="group-name">{{ project ? `New chat in ${project}` : "New chat" }}</DropdownMenuLabel>
-      <DropdownMenuItem v-for="(profile, index) in profiles" :key="profile.id" class="item" :disabled="!!profile.unavailable"
-        @select="choose({ profile: profile.id })">
-        <MessageSquare :size="15" :stroke-width="1.75" aria-hidden="true" />
-        <span class="new-chat-two"><span>{{ profileLabel(profile) }}</span><small v-if="profile.unavailable">{{ profile.unavailable }}</small></span>
-        <kbd v-if="!profile.unavailable && index < 9" class="new-chat-key">{{ index + 1 }}</kbd>
-      </DropdownMenuItem>
+      <template v-for="(profile, index) in profiles" :key="profile.id">
+        <DropdownMenuItem class="item" :disabled="!!profile.unavailable" @select="choose({ profile: profile.id })">
+          <MessageSquare :size="15" :stroke-width="1.75" aria-hidden="true" />
+          <span class="new-chat-two"><span>{{ profileLabel(profile) }}</span><small v-if="profile.unavailable">{{ profile.unavailable }}</small></span>
+          <kbd v-if="!profile.unavailable && index < 9" class="new-chat-key">{{ index + 1 }}</kbd>
+        </DropdownMenuItem>
+        <DropdownMenuItem v-if="installPage(profile)" as-child class="item">
+          <a :href="installPage(profile)" target="_blank" rel="noreferrer">
+            <ExternalLink :size="15" :stroke-width="1.75" aria-hidden="true" />Install {{ profileLabel(profile) }}
+          </a>
+        </DropdownMenuItem>
+      </template>
       <DropdownMenuSeparator class="separator" />
       <DropdownMenuItem v-for="{ id, label } in laneProjects" :key="id" class="item" @select="choose({ action: 'lane', projectId: id })">
         <ListPlus :size="15" :stroke-width="1.75" aria-hidden="true" /><span class="new-lane-item">New lane in {{ label }}…</span>
