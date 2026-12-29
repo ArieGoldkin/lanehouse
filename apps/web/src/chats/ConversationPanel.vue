@@ -1563,7 +1563,8 @@ const commandStatus = computed(() => {
         <div class="composer-controls">
           <ContextRing v-if="view?.context || details.length" :context="view?.context" :details="details" />
           <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
-            :disabled="!live || view?.state !== 'ready'" :pending="settingsPending" :ultracode-available="view?.ultracodeAvailable"
+            :disabled="!live || view?.state !== 'ready'" :pending="settingsPending"
+            :ultracode-available="view?.ultracodeAvailable" :ultracode-refused="view?.ultracodeRefused"
             @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"
             @effort="configureChat({ effort: $event })" @ultracode="configureChat({ ultracode: $event })" />
           <button class="chats-ghost" type="button" aria-keyshortcuts="Control+Meta+M" :aria-label="voiceLabel" :title="voiceLabel"

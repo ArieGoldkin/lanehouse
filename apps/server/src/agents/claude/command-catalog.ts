@@ -338,8 +338,9 @@ export class WorkspaceCommandCatalog {
     const previous = this.cache.get(cwd);
     // A refresh that cannot learn the settings model keeps the one this folder last reported.
     const previousSettings = previous?.catalog.settingsModel;
+    const previousUltracode = previous?.catalog.ultracodeAvailable;
     if (previous?.catalog.state === "failed" && !previous.catalog.rows.length) {
-      previous.catalog = { ...LOADING_COMMANDS, ...(previousSettings && { settingsModel: previousSettings }) };
+      previous.catalog = { ...LOADING_COMMANDS, settingsModel: previousSettings, ultracodeAvailable: previousUltracode };
     }
     const abort = new AbortController();
     const stopped = Promise.withResolvers<void>();
@@ -357,7 +358,7 @@ export class WorkspaceCommandCatalog {
         // Only a refresh that brings models is newer capability data; an empty list or a deadline changes nothing.
         if (catalog?.models?.latest.length) this.refreshed.set(cwd, this.refreshes(cwd) + 1);
         const settingsModel = catalog?.settingsModel ?? previousSettings;
-        const kept = { settingsModel, ultracodeAvailable: catalog?.ultracodeAvailable };
+        const kept = { settingsModel, ultracodeAvailable: catalog?.ultracodeAvailable ?? previousUltracode };
         if (catalog?.state === "ready") this.save(cwd, { ...catalog, models: catalog.models ?? previous?.catalog.models, ...kept }, 0);
         else {
           const cached = this.cache.get(cwd);
@@ -471,18 +472,17 @@ export class WorkspaceCommandCatalog {
       const settingsLookup = Promise.resolve().then(() => handle!.getContextUsage({ detail: "summary" }))
         .then(({ model }) => { settingsModel = typeof model === "string" && model.trim() && model.length <= 200 ? model : undefined; })
         .catch(() => {});
-      const ultracodeLookup = readUltracode(handle)
-        .then(({ available }) => { ultracodeAvailable = available; }).catch(() => {});
+      const ultracodeLookup = readUltracode(handle, this.clock)
+        .then(({ available }) => { ultracodeAvailable = available; });
       const withModels = (catalog?: ChatCommandCatalog): WorkspaceCatalog | undefined =>
-        catalog || models || ultracodeAvailable !== undefined
-          ? { ...(catalog ?? FAILED_COMMANDS), models, settingsModel, ultracodeAvailable } : undefined;
+        catalog || models ? { ...(catalog ?? FAILED_COMMANDS), models, settingsModel, ultracodeAvailable } : undefined;
       const structured = Promise.all([metadata.commands, modelLookup, settingsLookup, ultracodeLookup]).then(([commands]) => {
         const catalog = providerCatalog(commands);
         return withModels(catalog);
       }).catch(() => undefined);
       const discovery = structured.then(async (catalog) => {
         if (catalog) return await verifyCurrent() ? catalog : undefined;
-        return init.promise;
+        return withModels(await init.promise);
       });
       const result = await Promise.race([discovery, ended.then(() => withModels(fallback))]);
       return invalidWorkspace ? undefined : result;

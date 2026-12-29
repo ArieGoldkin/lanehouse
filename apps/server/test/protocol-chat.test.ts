@@ -779,6 +779,234 @@ function ultracodeSettings(available: boolean, enabled = false, requested = enab
   return { applied: { ultracode: enabled, ultracodeAvailable: available, ultracodeRequested: requested } };
 }
 
+test("switch fixes: a hanging workspace settings read cannot hold up commands", async () => {
+  const entered = Promise.withResolvers<void>();
+  fake.onProbe = (probe) => {
+    probeCatalog(probe, "quick-command");
+    probe.getSettings = () => { entered.resolve(); return new Promise(() => {}); };
+  };
+  const { peer, ready } = await create();
+  await entered.promise;
+  await drain();
+  clock.advance(1_000);
+  expect((await commandCatalog(peer, ready.watchId, "ready")).rows).toEqual([{ name: "quick-command" }]);
+});
+
+test("switch fixes: a failed workspace refresh keeps availability", async () => {
+  const catalogs = new WorkspaceCommandCatalog(fake, clock, () => true);
+  const request = { cwd: root, order: 0, eligible: () => true, verify: async () => true };
+  fake.onProbe = (probe) => {
+    probeCatalog(probe, "known-command");
+    probe.getSettings = async () => ultracodeSettings(true);
+  };
+  try {
+    catalogs.request({}, request);
+    await (await fake.probe(0)).nextPrompt();
+    await drain();
+    expect(catalogs.get(root)?.state).toBe("ready");
+    expect(catalogs.ultracodeAvailable(root)).toBe(true);
+    fake.onProbe = (probe) => { probe.getSettings = async () => { throw new Error("No settings"); }; };
+    catalogs.request({}, { ...request, refresh: true });
+    const refresh = await fake.probe(1);
+    clock.advance(26_000);
+    await refresh.nextPrompt();
+    await drain();
+    expect(catalogs.get(root)?.state).toBe("failed");
+    expect(catalogs.ultracodeAvailable(root)).toBe(true);
+  } finally {
+    await catalogs.close();
+  }
+});
+
+test("switch fixes: a never-touched warm chat can change effort and model without waiting on Ultracode", async () => {
+  const { configure, turn } = await effortChat(true);
+  const query = await turn("Start without Ultracode", () => nextQuery(0));
+  query.getSettings = () => new Promise(() => {});
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  await turn("Only effort changes", query);
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  await turn("Only model changes", query);
+  expect(query.flagChanges).toEqual([
+    { effortLevel: "medium", maxEffortLevel: "medium" }, { effortLevel: "medium", maxEffortLevel: "medium" },
+  ]);
+});
+
+test.each([false, true])("switch fixes: started off with saved %s survives a hanging settings read", async (enabled) => {
+  fake.onQuery = (query) => { query.getSettings = () => new Promise(() => {}); };
+  const { peer, target, configure, send } = await effortChat(true);
+  expect((await configure({ ultracode: enabled })).status).toBe("applied");
+  const request = await send("Send with Ultracode off");
+  expect((await peer.command(request)).status).toBe("accepted");
+  const query = await nextQuery();
+  const prompt = query.nextPrompt();
+  for (let i = 0; i < 3; i++) {
+    await drain();
+    clock.advance(1_000);
+  }
+  // Also lets the old, outer settings deadline run so that a regression gives an assertion.
+  await drain();
+  clock.advance(10_000);
+  expect((await prompt)?.message.content).toBe("Send with Ultracode off");
+  expect(query.flagChanges).toEqual(enabled ? [{ ultracode: true }, { ultracode: false }] : []);
+  const shown = await watch(peer, target);
+  expect(notices(shown)).toEqual(enabled ? ["Claude did not turn on Ultracode."] : []);
+});
+
+test("switch fixes: a rejected enable retries the effort ceiling and sends once with a notice", async () => {
+  fake.onQuery = (query) => {
+    const apply = query.applyFlagSettings.bind(query);
+    query.applyFlagSettings = async (flags) => {
+      if (flags.ultracode === true) throw new Error("Rejected enable");
+      await apply(flags);
+    };
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Use the ceiling even when Ultracode is refused", () => nextQuery(0));
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+  expect(notices(await watch(peer, target))).toContain("Claude did not turn on Ultracode.");
+});
+
+test("switch fixes: a model that reports unavailable gets one attempt and the saved choice can be cleared", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => {
+      const available = !query.modelChanges.includes("claude-sonnet-5-5");
+      return ultracodeSettings(available, available && query.flagChanges.at(-1)?.ultracode === true);
+    };
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("On a supported model", () => nextQuery());
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  await turn("Model-only change", query);
+  expect((await configure({ effort: "high" })).status).toBe("applied");
+  await turn("Effort-only change on the unsupported model", query);
+  const shown = await watch(peer, target);
+  expect(shown.ultracodeAvailable).toBe(false);
+  expect(notices(shown).filter((notice) => notice === "Claude did not turn on Ultracode.")).toHaveLength(1);
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: true }, { effortLevel: "high", maxEffortLevel: "high" }]);
+  expect(shown.settings?.ultracode).toBe(true);
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  expect((await watch(peer, target)).settings?.ultracode).toBe(false);
+  await turn("Clear the request left in the CLI", query);
+  expect(query.flagChanges.at(-1)).toEqual({ ultracode: false });
+});
+
+test("switch fixes: model success followed by failed flags forces another application", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => ultracodeSettings(true, query.flagChanges.at(-1)?.ultracode === true);
+  };
+  const { peer, configure, send, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("On before the model change", () => nextQuery());
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  const apply = query.applyFlagSettings.bind(query);
+  query.applyFlagSettings = async () => { throw new Error("Flag layer unavailable"); };
+  const request = await send("Keep this while Ultracode is unconfirmed");
+  expect((await peer.command(request)).status).toBe("accepted");
+  expect((await settle(peer, request.commandId)).status).toBe("rejected");
+  query.applyFlagSettings = apply;
+  await turn("Retry the flags on the new model", query);
+  expect(query.modelChanges).toEqual(["claude-sonnet-5-5"]);
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: true }]);
+});
+
+test("switch fixes: a warm effort-only change keeps Ultracode in the ceiling request", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => ultracodeSettings(true, query.flagChanges.at(-1)?.ultracode === true);
+  };
+  const { configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Ultracode at Default", () => nextQuery());
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  await turn("Only switch to Medium", query);
+  expect(query.modelChanges).toEqual([]);
+  expect(query.flagChanges.at(-1)).toEqual({ ultracode: true, effortLevel: "medium", maxEffortLevel: "medium" });
+});
+
+test("switch fixes: a late background settings read cannot overwrite a flag acknowledgment", async () => {
+  const older = Promise.withResolvers<unknown>();
+  fake.onQuery = (query) => {
+    query.getSettings = () => query.flagChanges.length === 0 ? older.promise
+      : Promise.resolve(ultracodeSettings(true, true));
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  const query = await turn("Start the background read", () => nextQuery());
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  await turn("Apply and confirm Ultracode", query);
+  older.resolve(ultracodeSettings(false, false));
+  await drain();
+  expect((await watch(peer, target)).ultracodeAvailable).toBe(true);
+  await turn("The confirmed state holds", query);
+  expect(query.flagChanges).toEqual([{ ultracode: true }]);
+});
+
+test("switch fixes: a disable that reads back as on keeps the prompt unsent", async () => {
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, true); };
+  const { peer, configure, send, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Start with Ultracode on", () => nextQuery());
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  const request = await send("Keep this draft");
+  expect((await peer.command(request)).status).toBe("accepted");
+  expect((await settle(peer, request.commandId)).status).toBe("rejected");
+  expect(query.flagChanges.at(-1)).toEqual({ ultracode: false });
+});
+
+test("switch fixes: typing /model clears the old refusal and reads the new model", async () => {
+  let changed = false;
+  let reads = 0;
+  fake.onQuery = (query) => {
+    query.getSettings = async () => { reads++; return ultracodeSettings(changed, changed); };
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Initial model refuses Ultracode", () => nextQuery());
+  expect(await watch(peer, target)).toMatchObject({ ultracodeAvailable: false, ultracodeRefused: true });
+  const before = reads;
+  await turn("/model sonnet", query, () => { changed = true; });
+  const shown = await watch(peer, target);
+  expect(reads).toBe(before + 1);
+  expect(shown.ultracodeAvailable).toBe(true);
+  expect(shown.ultracodeRefused).toBeUndefined();
+  expect(shown.settings?.ultracode).toBe(true);
+});
+
+test("switch fixes: flipping the saved choice allows a retry after a refusal", async () => {
+  let enabled = false;
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, enabled); };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Claude refuses the first attempt", () => nextQuery());
+  expect(notices(await watch(peer, target))).toContain("Claude did not turn on Ultracode.");
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  expect((await watch(peer, target)).ultracodeRefused).toBeUndefined();
+  enabled = true;
+  await turn("Claude accepts the new attempt", query);
+  expect(query.flagChanges.filter(({ ultracode }) => ultracode === true)).toHaveLength(2);
+  expect((await watch(peer, target)).settings?.ultracode).toBe(true);
+});
+
+test("switch fixes: dropping the unavailable Lanehouse default keeps the saved Ultracode choice", async () => {
+  fake.onProbe = (query) => {
+    query.initializationResult = async () => ({
+      commands: [], models: [effortModels[2]!], agents: [], output_style: "default", available_output_styles: [], account: {},
+    });
+  };
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, true); };
+  const { peer, ready, target, send } = await create();
+  await commandCatalog(peer, ready.watchId, "ready");
+  writeStoredChatSettings(target.sessionId, { model: "opus", effort: "medium", ultracode: true });
+  const shown = await watch(peer, target);
+  expect(shown.settings).toEqual({ ultracode: true });
+  expect((await peer.command(send("Keep the choice with the provider's model"))).status).toBe("accepted");
+  const query = await nextQuery();
+  expect((await query.nextPrompt())?.message.content).toBe("Keep the choice with the provider's model");
+  expect(query.flagChanges).toEqual([{ ultracode: true }]);
+});
+
 test("Ultracode: a cold chat starts off before its workspace reports availability", async () => {
   const { peer, send } = await create();
   expect((await peer.command(send("Keep Ultracode off"))).status).toBe("accepted");
@@ -811,7 +1039,8 @@ test("Ultracode: a refusal shows the switch off and the message still sends", as
   const query = await turn("Send even if Ultracode is off", () => nextQuery(0));
   const done = await watch(peer, target);
   expect(query.flagChanges).toEqual([{ ultracode: true }]);
-  expect(done.settings?.ultracode).toBe(false);
+  expect(done.settings?.ultracode).toBe(true);
+  expect(done.ultracodeRefused).toBe(true);
   expect(notices(done)).toContain("Claude did not turn on Ultracode.");
 });
 

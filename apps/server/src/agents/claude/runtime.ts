@@ -136,7 +136,7 @@ type Runtime = {
   // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
   effortNeedsApply?: boolean;
-  ultracode?: boolean | "unconfirmed";
+  ultracode: boolean | "unconfirmed";
   // Null means the live query has already been asked but did not report availability.
   ultracodeAvailable?: boolean | null;
   ultracodeRefusedFor?: string;
@@ -269,12 +269,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const selectedSettings = preview ? { ...savedSettings, mode: preview } : savedSettings?.mode === "auto"
       ? { ...savedSettings, mode: chatPermissionMode(savedSettings, selectedModel) } : savedSettings;
-    let settings = !preview && wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
-    if (settings?.ultracode && room.runtime?.ultracodeRefusedFor === (sdkModel(settings) ?? "default")) {
-      settings = { ...settings, ultracode: false };
-    }
+    const settings = !preview && wakeMode && wakeMode !== selectedSettings?.mode ? { ...selectedSettings, mode: wakeMode } : selectedSettings;
+    const ultracodeRefused = settings?.ultracode && room.runtime?.ultracodeRefusedFor === (sdkModel(settings) ?? "default")
+      ? true as const : undefined;
     return { models, selectedModel, settings, ultracodeAvailable: this.ultracodeAvailable(room, cwd),
-      accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
+      ultracodeRefused, accessReview: savedSettings?.mode === "bypass" ? room.accessReview : undefined };
   }
 
   private ultracodeAvailable(room: Room, cwd: string) {
@@ -756,12 +755,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private discoverLiveUltracode(room: Room, runtime: Runtime) {
     const read = runtime.ultracodeRead = readUltracode(runtime.handle!);
     void read.then(({ available, enabled }) => {
-      if (room.runtime === runtime && !runtime.closing && runtime.ultracodeRead === read) {
+      if (runtime.ultracodeRead !== read) return;
+      runtime.ultracodeRead = undefined;
+      if (room.runtime === runtime && !runtime.closing) {
         runtime.ultracodeAvailable = available ?? null;
         runtime.ultracode = enabled ?? runtime.ultracode;
       }
-    }).catch(() => {}).finally(() => {
-      if (runtime.ultracodeRead === read) runtime.ultracodeRead = undefined;
     });
   }
 
@@ -821,7 +820,14 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } },
       settings.mode === "plan" && before !== "plan" ? { mode: before ?? "default" } : undefined);
     return { receipt: { status: "applied" }, dispatch: () => {
-      if ("ultracode" in target && room.runtime) room.runtime.ultracodeRefusedFor = undefined;
+      if ("ultracode" in target && room.runtime) {
+        if (!target.ultracode && room.runtime.ultracodeRefusedFor !== undefined) {
+          // A model can report off while the CLI still has an enable request to carry to another model.
+          room.runtime.ultracode = "unconfirmed";
+          room.runtime.ultracodeRead = undefined;
+        }
+        room.runtime.ultracodeRefusedFor = undefined;
+      }
       room.revision++;
     } };
   }
@@ -1217,7 +1223,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         room.checkAccess = false;
       }
       const effort = turn.effort === "default" ? undefined : turn.effort;
-      const ultracode = turn.settings?.ultracode ?? (runtime.ultracode === true ? false : undefined);
+      const ultracode = turn.settings?.ultracode || (runtime.ultracode === false ? undefined : false);
       const setupFailure = effort === undefined && ultracode === undefined ? undefined
         : await this.confirmInitialFlags(room, runtime, turn, effort, ultracode);
       if (!this.active(room, turn) || turn.interrupt) return;
@@ -1366,7 +1372,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       runtime.lastUsed = this.clock.now();
       if (isModelCommand(text)) {
         runtime.modelNeedsApply = true;
-        runtime.ultracode = undefined;
+        if (runtime.ultracode !== false) runtime.ultracode = "unconfirmed";
         runtime.ultracodeAvailable = undefined;
         runtime.ultracodeRead = undefined;
         runtime.ultracodeRefusedFor = undefined;
@@ -1422,35 +1428,50 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   private async applyFlags(room: Room, runtime: Runtime, turn: Turn, effort?: EffortLevel, ultracode?: boolean) {
     if (effort !== undefined && !is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     const handle = runtime.handle!;
-    if (ultracode !== undefined) runtime.ultracodeRead = undefined;
     // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
-    await handle.applyFlagSettings({
-      ...(effort !== undefined && { effortLevel: effort, maxEffortLevel: effort }),
-      ...(ultracode !== undefined && { ultracode }),
-    });
-    if (effort !== undefined) {
-      runtime.effort = effort;
-      runtime.effortNeedsApply = false;
+    const apply = async (value?: boolean) => {
+      if (effort !== undefined || value !== undefined) {
+        await handle.applyFlagSettings({
+          ...(effort !== undefined && { effortLevel: effort, maxEffortLevel: effort }),
+          ...(value !== undefined && { ultracode: value }),
+        });
+      }
+      if (effort !== undefined) {
+        runtime.effort = effort;
+        runtime.effortNeedsApply = false;
+      }
+    };
+    if (ultracode === undefined) return apply();
+    runtime.ultracodeRead = undefined;
+    runtime.ultracodeAvailable ??= null;
+    const current = () => this.active(room, turn) && !turn.interrupt && !runtime.closing;
+    let enabling = ultracode;
+    const wasOff = runtime.ultracode === false;
+    try {
+      await apply(ultracode);
+    } catch (error) {
+      if (!ultracode || !current()) throw error;
+      // A rejected overlay is atomic. Try the ceiling again, switching off if this CLI could still be on.
+      enabling = false;
+      await apply(wasOff ? undefined : false);
     }
-    if (ultracode === undefined || !this.active(room, turn) || turn.interrupt || runtime.closing) return;
-    // After an accepted enable, require a later off request even if this readback or its fallback fails.
-    if (ultracode) runtime.ultracode = "unconfirmed";
-    const read = () => readUltracode(handle).catch(() => undefined);
-    let applied = await read();
-    if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
-    let expectOff = !ultracode;
-    if (ultracode && applied?.enabled === undefined) {
-      // A CLI without a usable readback must not run a prompt at an unconfirmed setting.
+    if (enabling) runtime.ultracode = "unconfirmed";
+    if (!current()) return;
+    let applied = enabling || !wasOff ? await readUltracode(handle, this.clock) : undefined;
+    if (!current()) return;
+    if (enabling && applied?.enabled === undefined) {
+      // Without usable readback, an accepted enable must be followed by an acknowledged disable.
       await handle.applyFlagSettings({ ultracode: false });
-      applied = await read();
-      expectOff = true;
+      applied = await readUltracode(handle, this.clock);
+      enabling = false;
     }
-    if (!this.active(room, turn) || turn.interrupt || runtime.closing) return;
+    if (!current()) return;
     runtime.ultracode = applied?.enabled === true;
-    if (expectOff && runtime.ultracode) throw new Error(SETTINGS_REFUSED);
-    runtime.ultracodeAvailable = applied?.available ?? null;
-    runtime.ultracodeRefusedFor = ultracode && !runtime.ultracode ? sdkModel(turn.settings) ?? "default" : undefined;
-    if (runtime.ultracodeRefusedFor !== undefined) room.timeline.notice(ULTRACODE_REFUSED, turn.id);
+    if (!enabling && runtime.ultracode) throw new Error(SETTINGS_REFUSED);
+    runtime.ultracodeAvailable = applied?.available ?? runtime.ultracodeAvailable;
+    const refused = ultracode && !runtime.ultracode ? sdkModel(turn.settings) ?? "default" : undefined;
+    if (refused !== undefined && refused !== runtime.ultracodeRefusedFor) room.timeline.notice(ULTRACODE_REFUSED, turn.id);
+    runtime.ultracodeRefusedFor = refused;
     room.revision++;
   }
 
@@ -1469,11 +1490,11 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     // the one the prompt was sent with, never worked out again from a catalog.
     const effort = turn.effort === "default" ? undefined : turn.effort;
     const updateEffort = effort !== undefined && (updateModel || runtime.effortNeedsApply || runtime.effort !== effort);
-    const ultracode = turn.settings?.ultracode ?? false;
-    const usesUltracode = turn.settings?.ultracode !== undefined || runtime.ultracode === true || runtime.ultracode === "unconfirmed" ||
-      this.ultracodeAvailable(room, cwd) === true;
+    const ultracode = turn.settings?.ultracode === true;
     const alreadyRefused = ultracode && runtime.ultracode === false && runtime.ultracodeRefusedFor === (model ?? "default");
-    const updateUltracode = usesUltracode && (updateModel || updateEffort || (!alreadyRefused && runtime.ultracode !== ultracode));
+    const updateUltracode = ultracode
+      ? updateModel || (!alreadyRefused && (updateEffort || runtime.ultracode !== true))
+      : runtime.ultracode !== false;
     if (!updateMode && !updateEffort && !updateUltracode) return;
     // Back to Claude Code's own model always restarts (restartFor); setModel with none would run another model.
     if (updateModel && model === undefined && runtime.model !== undefined) throw new Error("Claude Code's own model needs a restart");
@@ -1486,6 +1507,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       if (updateModel) {
         runtime.modelNeedsApply = true;
         runtime.effortNeedsApply = true;
+        if (runtime.ultracode !== false) runtime.ultracode = "unconfirmed";
         runtime.permissionMode = undefined;
         runtime.ultracodeAvailable = undefined;
         runtime.ultracodeRead = undefined;

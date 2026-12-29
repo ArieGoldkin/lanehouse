@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
-import { DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
+import { DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, shownEffort, shownModel, unavailableEffortNote, unlistedModelName } from "./effort.ts";
@@ -12,7 +12,7 @@ import DropdownMenu from "./ui/DropdownMenu.vue";
 // pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
 // that was not sent, and the effort row is the confirmed model's.
 const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
-  pending?: boolean; codex?: boolean; ultracodeAvailable?: boolean;
+  pending?: boolean; codex?: boolean; ultracodeAvailable?: boolean; ultracodeRefused?: true;
   accessReview?: ChatView["accessReview"];
   // On Default, the model or effort Codex still runs because its own default is not known.
   stillRuns?: ChatView["stillRuns"] }>();
@@ -143,8 +143,13 @@ function leaveWithTab() {
           {{ models === undefined ? "Loading models…" : "Models unavailable" }}
         </p>
       </DropdownMenuRadioGroup>
-      <template v-if="!codex && ultracodeAvailable">
-        <DropdownMenuCheckboxItem class="item ultracode-item" :model-value="settings?.ultracode === true" :disabled="pending"
+      <template v-if="!codex && (ultracodeAvailable || settings?.ultracode)">
+        <DropdownMenuItem v-if="settings?.ultracode && (ultracodeRefused || ultracodeAvailable === false)"
+          class="item ultracode-item" :disabled="pending" aria-label="Turn off Ultracode" :aria-describedby="ultracodeHintId"
+          @select.prevent="emit('ultracode', false)">
+          <span>Ultracode</span><span>Turn off</span>
+        </DropdownMenuItem>
+        <DropdownMenuCheckboxItem v-else class="item ultracode-item" :model-value="settings?.ultracode === true" :disabled="pending"
           aria-label="Ultracode" :aria-describedby="ultracodeHintId"
           @select.prevent="emit('ultracode', settings?.ultracode !== true)">
           <span>Ultracode</span>

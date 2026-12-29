@@ -3,7 +3,7 @@ import {
   ChatPermissionModeSchema, EffortLevelSchema, LabelSchema, type ChatModel, type ChatPermissionMode, type ChatSettings,
   type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
-import type { QueryHandle } from "./port.ts";
+import type { ChatClock, QueryHandle } from "./port.ts";
 import { record } from "./timeline.ts";
 
 // The ordinary permission modes the SDK accepts by the same name.
@@ -37,6 +37,14 @@ export function appliedUltracode(settings: unknown) {
   };
 }
 
-export async function readUltracode(handle: QueryHandle) {
-  return appliedUltracode(await handle.getSettings?.());
+export async function readUltracode(handle: QueryHandle, clock?: ChatClock) {
+  const read = Promise.resolve().then(() => handle.getSettings?.()).catch(() => undefined);
+  if (!clock) return appliedUltracode(await read);
+  const deadline = Promise.withResolvers<undefined>();
+  const cancel = clock.after(750, () => deadline.resolve(undefined));
+  try {
+    return appliedUltracode(await Promise.race([read, deadline.promise]));
+  } finally {
+    cancel();
+  }
 }
