@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpConnection, ACP_PENDING_LIMIT } from "../src/agents/acp/connection.ts";
@@ -55,12 +55,61 @@ test("handles agent requests in the opposite direction when their IDs overlap", 
   await expect(connection.request("error")).rejects.toMatchObject({ code: -32000 });
 });
 
-test.each(["oversize", "garbage", "bad-response", "exit"])("%s ends the connection and rejects waiting requests", async (method) => {
+test.each([
+  ["oversize", "ACP line too large"], ["garbage", "Invalid ACP message"], ["bad-response", "Invalid ACP message"],
+  ["exit", "ACP process ended"], ["uncorrelated", "ACP agent reported an uncorrelated error"],
+])("%s ends the connection and rejects waiting requests", async (method, reason) => {
   const { connection } = await open();
   const waiting = Promise.allSettled([connection.request("hold"), connection.request(method)]);
-  expect((await waiting).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  for (const result of await waiting) expect(result).toMatchObject({ status: "rejected", reason: { message: reason } });
   expect(connection.closed.aborted).toBe(true);
   await expect(connection.request("frames")).rejects.toThrow();
+});
+
+test("stops queuing writes when the agent stops reading", async () => {
+  const { connection } = await open("no-read");
+  const chunk = { text: "x".repeat(1024 * 1024) };
+  for (let index = 0; index < 24 && !connection.closed.aborted; index++) connection.notify("large", chunk);
+  expect(connection.closed.reason?.message).toBe("ACP write limit exceeded");
+});
+
+test("ignores blank lines and late answers and reuses a timed-out slot", async () => {
+  const late = Promise.withResolvers<void>();
+  const { connection } = await open("normal", { onNotification: (method) => { if (method === "late-arrived") late.resolve(); } });
+  expect(await connection.request("blank", {}, 2_000)).toBe("ok");
+  const waiting = Promise.allSettled(Array.from({ length: ACP_PENDING_LIMIT - 1 }, () => connection.request("hold")));
+  await expect(connection.request("late", {}, 20)).rejects.toThrow("timed out");
+  await late.promise;
+  expect(await connection.request("blank", {}, 2_000)).toBe("ok");
+  await connection.close();
+  expect((await waiting).every(({ status }) => status === "rejected")).toBe(true);
+});
+
+test("limits unanswered agent requests", async () => {
+  let held = 0;
+  const { connection } = await open("normal", { onRequest: () => { held++; return new Promise(() => {}); } });
+  expect(await connection.request("flood", {}, 2_000)).toBe(32);
+  expect(held).toBe(32);
+  await expect(connection.request("one-more", {}, 2_000)).rejects.toThrow("Too many ACP requests from the agent");
+  expect(held).toBe(32);
+});
+
+test.each([{ value: 1n }, { toJSON: () => undefined }])("reports an unsendable handler result and keeps the connection open", async (result) => {
+  const replied = Promise.withResolvers<unknown>();
+  const { connection } = await open("normal", {
+    onRequest: (method) => method === "known" ? result : undefined,
+    onNotification: (_, value) => { if ((value as { id?: number }).id === 2) replied.resolve(value); },
+  });
+  await connection.request("ask", {}, 2_000);
+  expect(await replied.promise).toEqual({ id: 2, error: { code: -32603, message: "Request failed" } });
+  expect(await connection.request("frames", {}, 2_000)).toBe("ok");
+});
+
+test("reports a missing program and lets an agent save after stdin closes", async () => {
+  await expect(open("normal", { command: join(import.meta.dir, "missing-acp-program") })).rejects.toThrow("ACP process ended");
+  const { connection, cwd } = await open("save-on-close");
+  await connection.close();
+  expect(await readFile(join(cwd, "saved"), "utf8")).toBe("stdin closed");
 });
 
 test("rejects a wrong protocol version and times out startup", async () => {
@@ -68,6 +117,12 @@ test("rejects a wrong protocol version and times out startup", async () => {
   await expect(open("version", { onNotification: (method) => notifications.push(method) })).rejects.toThrow("Unsupported ACP protocol version");
   expect(notifications).toEqual([]);
   await expect(open("silent", { startTimeoutMs: 75 })).rejects.toThrow("timed out");
+});
+
+test("distinguishes a notification handler failure from a bad peer frame", async () => {
+  const { connection } = await open("normal", { onNotification: () => { throw new Error("handler data"); } });
+  await expect(connection.request("frames")).rejects.toThrow("ACP notification handler failed");
+  expect(connection.closed.aborted).toBe(true);
 });
 
 test("bounds pending requests and times out only requests with a deadline", async () => {

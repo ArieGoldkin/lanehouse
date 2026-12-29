@@ -3,6 +3,7 @@ import { detachedGroupStopper } from "../../process-group.ts";
 
 const LINE_LIMIT = 16 * 1024 * 1024;
 const START_TIMEOUT_MS = 5_000;
+const CLOSE_GRACE_MS = 500;
 const INITIALIZE_ID = 1;
 export const ACP_PENDING_LIMIT = 32;
 
@@ -13,6 +14,7 @@ type StartOptions = {
   cwd: string;
   env: Record<string, string>;
   startTimeoutMs?: number;
+  // Synchronous. If this throws, the client can no longer trust its view of the session.
   onNotification?(method: string, params: unknown): void;
   // Return undefined for an unknown method. A handled request with no payload returns null.
   onRequest?(method: string, params: unknown, id: RpcId): unknown;
@@ -21,6 +23,19 @@ type Pending = PromiseWithResolvers<unknown> & { timer?: ReturnType<typeof setTi
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function encode(frame: object) {
+  const envelope = { jsonrpc: "2.0", ...frame };
+  const json = JSON.stringify(envelope, function (key, value) {
+    if (this === envelope && key === "result" && ["undefined", "function", "symbol"].includes(typeof value)) {
+      throw new AcpError("Cannot encode ACP result");
+    }
+    return value;
+  });
+  const line = Buffer.from(json + "\n");
+  if (line.length > LINE_LIMIT + 1) throw new AcpError("ACP write limit exceeded");
+  return line;
 }
 
 export class AcpError extends Error {
@@ -38,6 +53,8 @@ export class AcpConnection {
   private readonly decoder = new TextDecoder("utf-8", { fatal: true });
   private partial?: Buffer;
   private bytes = 0;
+  private writing = 0;
+  private closeTimer?: ReturnType<typeof setTimeout>;
   private nextId = INITIALIZE_ID;
   private initialized = false;
 
@@ -46,7 +63,7 @@ export class AcpConnection {
       cwd: options.cwd, env: { ...options.env }, shell: false, detached: true, stdio: ["pipe", "pipe", "pipe"],
     });
     this.stop = detachedGroupStopper(this.child.pid, () => {});
-    const lost = () => this.end(new AcpError("ACP process ended"));
+    const lost = () => this.end(new AcpError(this.closeTimer ? "ACP connection closed" : "ACP process ended"));
     this.child.once("close", () => this.reaped.resolve());
     this.child.once("exit", lost);
     this.child.once("error", lost);
@@ -75,6 +92,7 @@ export class AcpConnection {
 
   request<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     if (this.closed.aborted) return Promise.reject(this.closed.reason);
+    if (this.closeTimer) return Promise.reject(new AcpError("ACP connection is closing"));
     if (this.pending.size >= ACP_PENDING_LIMIT) return Promise.reject(new AcpError("Too many ACP requests"));
     const id = this.nextId++;
     const entry: Pending = Promise.withResolvers<unknown>();
@@ -92,18 +110,30 @@ export class AcpConnection {
   notify(method: string, params?: unknown) { this.write({ method, params }); }
 
   close() {
-    this.end(new AcpError("ACP connection closed"));
+    if (!this.closed.aborted && !this.closeTimer) {
+      this.closeTimer = setTimeout(() => this.end(new AcpError("ACP connection closed")), CLOSE_GRACE_MS);
+      this.child.stdin.end();
+    }
     return this.reaped.promise;
   }
 
-  private write(frame: object) {
-    if (this.closed.aborted) return;
+  private write(frame: object, fallback?: object) {
+    if (this.closed.aborted || this.closeTimer) return;
+    let line: Buffer;
     try {
-      const line = JSON.stringify({ jsonrpc: "2.0", ...frame });
-      if (Buffer.byteLength(line) > LINE_LIMIT || this.child.stdin.writableLength > LINE_LIMIT) {
-        return this.end(new AcpError("ACP write limit exceeded"));
-      }
-      this.child.stdin.write(line + "\n");
+      line = encode(frame);
+    } catch (error) {
+      if (!fallback) return this.end(error instanceof AcpError ? error : new AcpError("Cannot write ACP message"));
+      line = encode(fallback);
+    }
+    // Bun's writableLength does not include these pending pipe writes.
+    if (this.writing + line.length > LINE_LIMIT + 1) return this.end(new AcpError("ACP write limit exceeded"));
+    this.writing += line.length;
+    try {
+      this.child.stdin.write(line, (error) => {
+        this.writing -= line.length;
+        if (error) this.end(new AcpError("Cannot write ACP message"));
+      });
     } catch {
       this.end(new AcpError("Cannot write ACP message"));
     }
@@ -130,7 +160,8 @@ export class AcpConnection {
       this.partial = undefined;
       this.bytes = 0;
       try {
-        this.receive(JSON.parse(this.decoder.decode(line)));
+        const text = this.decoder.decode(line);
+        if (text.trim()) this.receive(JSON.parse(text));
       } catch {
         return this.end(new AcpError("Invalid ACP message"));
       }
@@ -145,13 +176,21 @@ export class AcpConnection {
     if ("method" in frame) {
       if (!this.initialized || typeof method !== "string" || !method || ("id" in frame && !validId) || "result" in frame || "error" in frame ||
           (params !== undefined && !record(params) && !Array.isArray(params))) throw new AcpError("Invalid ACP call");
-      if (!validId) this.options.onNotification?.(method, params);
-      else if (this.incoming.has(id) || this.incoming.size >= ACP_PENDING_LIMIT) throw new AcpError("Invalid ACP request ID or count");
+      if (!validId) {
+        try { this.options.onNotification?.(method, params); }
+        catch { this.end(new AcpError("ACP notification handler failed")); }
+      }
+      else if (this.incoming.has(id)) throw new AcpError("Duplicate ACP request ID");
+      else if (this.incoming.size >= ACP_PENDING_LIMIT) this.end(new AcpError("Too many ACP requests from the agent"));
       else void this.answer(id, method, params);
       return;
     }
-    if (!validId || ("result" in frame) === ("error" in frame) ||
-        ("error" in frame && (!record(error) || !Number.isInteger(error.code) || typeof error.message !== "string"))) {
+    const errorCode = record(error) && typeof error.code === "number" && Number.isInteger(error.code) && typeof error.message === "string"
+      ? error.code : undefined;
+    if (id === null && errorCode !== undefined && !("result" in frame)) {
+      return this.end(new AcpError("ACP agent reported an uncorrelated error", errorCode));
+    }
+    if (!validId || ("result" in frame) === ("error" in frame) || ("error" in frame && errorCode === undefined)) {
       throw new AcpError("Invalid ACP response");
     }
     if (typeof id !== "number") return;
@@ -163,17 +202,19 @@ export class AcpConnection {
     }
     this.pending.delete(id);
     clearTimeout(waiting.timer);
-    if (error) waiting.reject(new AcpError("ACP request failed", (error as { code: number }).code));
+    if (errorCode !== undefined) waiting.reject(new AcpError("ACP request failed", errorCode));
     else waiting.resolve(result);
   }
 
   private async answer(id: RpcId, method: string, params: unknown) {
     this.incoming.add(id);
+    const failed = { id, error: { code: -32603, message: "Request failed" } };
     try {
       const result = await this.options.onRequest?.(method, params, id);
-      this.write(result === undefined ? { id, error: { code: -32601, message: "Method not found" } } : { id, result });
+      const response = result === undefined ? { id, error: { code: -32601, message: "Method not found" } } : { id, result };
+      this.write(response, failed);
     } catch {
-      this.write({ id, error: { code: -32603, message: "Request failed" } });
+      this.write(failed);
     } finally {
       this.incoming.delete(id);
     }
@@ -181,6 +222,7 @@ export class AcpConnection {
 
   private end(reason: unknown) {
     if (this.closed.aborted) return;
+    clearTimeout(this.closeTimer);
     this.shutdown.abort(reason);
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
