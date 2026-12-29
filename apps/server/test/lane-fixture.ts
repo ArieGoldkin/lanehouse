@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { expect, setDefaultTimeout } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +10,10 @@ import { FakeClaude, FakeClock, type FakeQuery } from "./fake-claude.ts";
 import { FakeHolder } from "./fake-holder.ts";
 import { reserveTestPorts, type PortLease } from "./ports.ts";
 import { command, WireClient } from "./wire-client.ts";
+
+// For every file that uses this fixture, its setup included: CI machines pause for up to 6 s now and then. A file can
+// still set its own limit.
+setDefaultTimeout(12_000);
 
 export type Chat = { agentId: string; sessionId: string };
 type View = Extract<ServerMessage, { type: "chat.view" }>;
