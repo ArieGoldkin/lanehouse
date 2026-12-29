@@ -26,6 +26,7 @@ import {
 import { ClaudeChats } from "./agents/claude/runtime.ts";
 import { compatibilityNotice } from "./agents/claude/compatibility.ts";
 import { CodexChats, type CodexOptions } from "./agents/codex/runtime.ts";
+import { AcpChats, ACP_TEST_PROFILE } from "./agents/acp/runtime.ts";
 import type { LaneService } from "./lanes/service.ts";
 import { laneState } from "./lanes/report.ts";
 import { countPushCommits, pushDestinationKey, readPushPreview, requestTarget, runPush, type PushPreview, type PushResult } from "./push.ts";
@@ -88,6 +89,7 @@ export interface CommandOptions {
   // A Codex chat runs on its own app server (agents/codex); absent, Codex chats are not offered.
   // `unavailable` says why Codex cannot run a chat here ("Codex not found", a version not supported yet).
   codexChat?: Omit<CodexOptions, "supported"> & { unavailable(): string | undefined };
+  acpTest?: ConstructorParameters<typeof AcpChats>[0];
   chatClock?: ChatClock;
   chatRecoveryBlocked?(): boolean;
   // Tests only: runs before every chat workspace check, so a test can hold the check open or refuse it.
@@ -133,6 +135,7 @@ export class CommandService {
   private readonly unholder: () => void;
   private readonly conversations?: ClaudeChats;
   private readonly codexChats?: CodexChats;
+  private readonly acpChats?: AcpChats;
   // At most one folder operation per command ID, with the args it was started with.
   private readonly worktreeWork = new Map<string, { signature: string; done: Promise<Receipt> }>();
   // Aborts running git worktree commands once the shutdown grace has passed.
@@ -172,6 +175,9 @@ export class CommandService {
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
       () => this.laneCards?.settle());
+    if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
+      async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
     this.unholder = holder.subscribe(() => this.resumeStops());
     this.resumeStops();
     this.unobserve = options.agent?.observe?.((id, generation, status) => {
@@ -191,7 +197,7 @@ export class CommandService {
     await Promise.allSettled([...this.pushes.values()].map(({ result }) => result));
     await this.settleWorktreeWork();
     // Side by side, so their time limits do not add up.
-    await Promise.all([this.codexChats?.close(), this.conversations?.close()]);
+    await Promise.all([this.codexChats?.close(), this.conversations?.close(), this.acpChats?.close()]);
   }
 
   /**
@@ -210,7 +216,7 @@ export class CommandService {
   }
 
   async recover() {
-    await Promise.all([this.conversations?.recover(), this.codexChats?.recover(),
+    await Promise.all([this.conversations?.recover(), this.codexChats?.recover(), this.acpChats?.recover(),
       recoverWorktrees(this.store, this.claimFolder).then(() => checkWorktreeFolders(this.store)).catch(() => undefined)]);
     await Promise.all(this.store.conversations.legacyHandoffs().map(({ agentId }) => {
       const agent = this.store.get("agent", agentId);
@@ -319,9 +325,10 @@ export class CommandService {
     return notices;
   }
 
-  // The driver a chat runs on: Codex for a Codex chat, Claude for the rest.
   private chats(agentId: string | undefined) {
-    return agentId && this.store.get("agent", agentId)?.profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.conversations;
+    const profile = agentId && this.store.get("agent", agentId)?.profile;
+    if (profile === ACP_TEST_PROFILE) return this.acpChats;
+    return profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.conversations;
   }
 
   // The slash-command catalog and /clear are Claude's; a Codex chat has neither, so neither reaches Claude.
@@ -331,7 +338,7 @@ export class CommandService {
   }
 
   private anyChatBusy(sessionId: string) {
-    return !!(this.conversations?.busy(sessionId) || this.codexChats?.busy(sessionId));
+    return !!(this.conversations?.busy(sessionId) || this.codexChats?.busy(sessionId) || this.acpChats?.busy(sessionId));
   }
 
   chatView(target: { sessionId: string; agentId: string; watchId: string }): ChatView | undefined {
@@ -408,9 +415,9 @@ export class CommandService {
     const leadAsks = this.laneCards?.leadActivity() ?? [];
     const restartCuts = this.store.conversations.restartCuts();
     const restartReports = [...this.laneCards?.restartBatches().keys() ?? []];
-    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
+    const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? [], ...this.acpChats?.pausedQueues() ?? []];
     return {
-      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
+      type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? [], ...this.acpChats?.activity() ?? []],
       ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
       ...(restartCuts.length && { restartCuts }), ...(restartReports.length && { restartReports }),
@@ -648,6 +655,7 @@ export class CommandService {
     if (command.op === "session.close" && result.receipt.status === "applied") {
       await this.conversations?.forget(command.args.sessionId);
       await this.codexChats?.forget(command.args.sessionId);
+      await this.acpChats?.forget(command.args.sessionId);
     }
     return receipt;
   }
@@ -813,6 +821,7 @@ export class CommandService {
     for (const session of open) {
       await this.conversations?.forget(session.id);
       await this.codexChats?.forget(session.id);
+      await this.acpChats?.forget(session.id);
     }
     return receipt;
   }
@@ -1126,9 +1135,9 @@ export class CommandService {
     workspace: Workspace | ErrorCode | undefined, signedInPage?: boolean): Attempt {
     if (typeof workspace === "string") return { receipt: reject(workspace) };
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
-    if (profile === CONVERSATION_PROFILE.id || profile === CODEX_CHAT_PROFILE.id) {
+    if (profile === CONVERSATION_PROFILE.id || profile === CODEX_CHAT_PROFILE.id || (profile === ACP_TEST_PROFILE && this.acpChats)) {
       return this.openConversation(workspace, cleanChatTitle(title ?? "") || CONVERSATION_PLACEHOLDER_TITLE, profile,
-        mode ?? (signedInPage ? "bypass" : undefined));
+        profile === ACP_TEST_PROFILE ? undefined : mode ?? (signedInPage ? "bypass" : undefined));
     }
     if (profile !== undefined) return { receipt: reject("UNSUPPORTED_OPERATION") };
     if (this.store.sessionCount() >= CAPACITY) return { receipt: reject("CAPACITY") };
@@ -1138,8 +1147,9 @@ export class CommandService {
 
   private conversationAdmission(profile?: string): ErrorCode | undefined {
     const codex = profile === CODEX_CHAT_PROFILE.id;
-    if (!(codex ? this.codexChats : profile === CONVERSATION_PROFILE.id && this.conversations)) return "UNSUPPORTED_OPERATION";
-    if (codex ? this.options.codexChat?.unavailable() : !this.options.claude?.available()) return "UNAVAILABLE";
+    const acp = profile === ACP_TEST_PROFILE;
+    if (!(acp ? this.acpChats : codex ? this.codexChats : profile === CONVERSATION_PROFILE.id && this.conversations)) return "UNSUPPORTED_OPERATION";
+    if (!acp && (codex ? this.options.codexChat?.unavailable() : !this.options.claude?.available())) return "UNAVAILABLE";
     if (this.store.sessionCount() >= CAPACITY) return "CAPACITY";
   }
 
@@ -1147,10 +1157,11 @@ export class CommandService {
     const refused = this.conversationAdmission(profile);
     if (refused) return { receipt: reject(refused) };
     const codex = profile === CODEX_CHAT_PROFILE.id;
+    const acp = profile === ACP_TEST_PROFILE;
     // A new Claude chat starts on Lanehouse's own default model and level; a Codex chat on Codex's.
     // Not when a known model list lacks the default model (another provider's ids): Claude Code's own then.
     const defaults = this.claudeChatDefaults();
-    const usable = !codex && !!Object.keys(defaults).length &&
+    const usable = !acp && !codex && !!Object.keys(defaults).length &&
       !(defaults.model !== undefined && this.conversations?.modelUnlisted(workspace.worktreeRoot, defaults.model));
     const settings = { ...(usable && defaults), ...(mode !== undefined && { mode }) };
     const session = createSession(this.store, workspace.projectRoot, workspace.worktreeRoot, name,
@@ -1461,7 +1472,9 @@ export class CommandService {
     }
     if (command.op === "approval.decide") {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
-      return this.chats(command.args.agentId)?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
+      const chat = this.chats(command.args.agentId);
+      if (chat instanceof AcpChats && !context.signedInPage) return reject("FORBIDDEN");
+      return chat?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "lane.start") {
       const args = command.args;

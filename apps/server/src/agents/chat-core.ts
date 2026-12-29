@@ -14,7 +14,7 @@ import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
 import { approvalPageText, type approvalReview, type ApprovalBody } from "./claude/approvals.ts";
 import { roleReceiptMarker, type Told } from "../roles/notices.ts";
-import { questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply, type ReportReplyRef } from "./claude/timeline.ts";
+import { INTERRUPTED_WITHOUT_PROMPT, questionItems, limit, stepText, Timeline, type HistoryAnchor, type KeptNotice, type LastReply, type ReportReplyRef } from "./claude/timeline.ts";
 
 // The chat core: a room per chat, its turn, the queue, asks (approvals and questions), Stop, the view and its
 // history pages, and recovery after a restart. A driver subclass runs one kind of agent behind the calls declared
@@ -1632,7 +1632,7 @@ export function publicRequests(room: AnyRoom, question?: ChatQuestionRequest, ap
   };
 }
 
-export function viewEntries(timeline: Timeline, budget: number, binding: CurrentBinding,
+export function viewEntries(timeline: Pick<Timeline, "rows" | "truncated">, budget: number, binding: CurrentBinding,
   boundary?: ChatEntry, limit = 100) {
   const entries: ChatEntry[] = [];
   let bytes = 0;
@@ -1641,7 +1641,10 @@ export function viewEntries(timeline: Timeline, budget: number, binding: Current
   if (boundary) rows.push(boundary);
   for (const row of rows) {
     const entry = row === boundary || binding.ordinal === 0 ? row : { ...row, id: `${binding.ordinal}:${row.id}` };
-    const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+    // A saved interruption can need the longer ID once we know which prompts fit.
+    const extra = row.id.startsWith("interrupted:") && timeline.origin(row.id)?.interruptMarker
+      ? INTERRUPTED_WITHOUT_PROMPT.length - "interrupted:".length : 0;
+    const size = Buffer.byteLength(JSON.stringify(entry)) + 1 + extra;
     if (bytes + size > budget || entries.length >= limit) {
       if (!entries.length) {
         const excerpt = entryExcerpt(entry, budget);
@@ -1655,7 +1658,12 @@ export function viewEntries(timeline: Timeline, budget: number, binding: Current
   }
   const prompts = new Set(entries.filter(({ role }) => role === "user").map(({ turnId }) => turnId));
   return {
-    entries: entries.reverse().filter(({ id, turnId }) => unscopedEntryId(binding, id) !== `interrupted:${turnId}` || prompts.has(turnId)),
+    entries: entries.reverse().flatMap((entry) => {
+      const id = unscopedEntryId(binding, entry.id);
+      if (id !== `interrupted:${entry.turnId}` || prompts.has(entry.turnId)) return [entry];
+      return timeline.origin(id)?.interruptMarker
+        ? [{ ...entry, id: entry.id.replace("interrupted:", INTERRUPTED_WITHOUT_PROMPT) }] : [];
+    }),
     truncated,
   };
 }

@@ -486,6 +486,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     this.advance(room);
   }
 
+  protected override finish(...args: Parameters<ChatCore<CodexRuntime, CodexAnswer>["finish"]>) {
+    const [room, outcome, receipt, source] = args;
+    // A transport or startup failure can end the turn without a turn/completed notification.
+    if (outcome !== "completed" && source !== "result" && receipt.code !== "SIGN_IN_REQUIRED") delete (room as Room).authQueue;
+    super.finish(...args);
+  }
+
   protected async send(room: Room, target: Target & { text: string }, cwd: string, turn: Turn) {
     const listed = this.models;
     if (!room.loading || room.loadFailed) this.startLoad(room, cwd);
@@ -1032,7 +1039,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           if (!room.stopsPending && !turn.interrupt) room.authQueue = true;
         }
         if (turn && ended === "failed" && runtime.authFailedTurn !== turn.id && isAuthFailure(error)) this.refusedAuth(room, runtime, turn);
-        if (ended === "failed" && (room.needsLogin === false || (error ? !isAuthFailure(error) : runtime.authFailedTurn !== turn?.id))) delete room.authQueue;
+        if (ended !== "completed" && (ended !== "failed" || room.needsLogin === false ||
+          (error ? !isAuthFailure(error) : runtime.authFailedTurn !== turn?.id))) delete room.authQueue;
         if (turn && ended === "failed") this.observeQuotaError(room, record(error).codexErrorInfo);
         const stopped = ended === "interrupted" && turn?.interrupt && runtime.interrupted && runtime.codexTurn && id === runtime.codexTurn
           ? { turnId: runtime.codexTurn, unfinishedSteps: runtime.map.unfinishedSteps } : undefined;
