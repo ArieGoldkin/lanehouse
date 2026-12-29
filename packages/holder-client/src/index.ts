@@ -1,6 +1,7 @@
 import { createConnection, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUN_RUNTIME_ARGS } from "../../bun-runtime.ts";
 import {
   CONTROL_WINDOW, FrameReader, HEARTBEAT_MS, HOLDER_VERSION, MAX_IN_FLIGHT, MAX_INVENTORY_ROWS, MAX_PTY_BYTES,
   RPC_TIMEOUT_MS, encodeFrame, readHolderFrame, readReply,
@@ -358,7 +359,7 @@ export async function ensureHolder(
             try { requireHolderSocketDirectory(socket.directory); }
             catch (error) { if (!isMissing(error)) throw error; }
           }
-          candidate = Bun.spawn([process.execPath, "--no-env-file", options.entry ?? DEFAULT_ENTRY, "--state-dir", root], {
+          candidate = Bun.spawn([process.execPath, ...BUN_RUNTIME_ARGS, options.entry ?? DEFAULT_ENTRY, "--state-dir", root], {
             detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore",
           });
           candidate.unref();

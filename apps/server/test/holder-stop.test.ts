@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, realpath, rm, symlink, unlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processIdentity } from "../../holder/src/platform.ts";
@@ -24,6 +24,40 @@ async function stopCommand(directory: string, env?: NodeJS.ProcessEnv) {
     await child.exited;
   }
 }
+
+test("the holder starts even when its inherited directory has Bun configuration", async () => {
+  const directory = await mkdtemp("/tmp/lh-holder-config-");
+  const state = join(directory, "state");
+  try {
+    await writeFile(join(directory, "bunfig.toml"), "[invalid\n");
+    await writeFile(join(directory, "tsconfig.json"), JSON.stringify({ compilerOptions: { jsx: "react" } }));
+    const client = new URL("../../../packages/holder-client/src/index.ts", import.meta.url).pathname;
+    const script = `import { ensureHolder } from ${JSON.stringify(client)};
+      const spawn = Bun.spawn;
+      let holderArgs;
+      Bun.spawn = (args, options) => {
+        holderArgs = args;
+        return spawn(args, options);
+      };
+      const holder = await ensureHolder(Bun.argv[1], { timeoutMs: 5_000 });
+      try { console.log(JSON.stringify({ holderArgs, terminals: (await holder.inventory()).terminals.length })); }
+      finally { holder.close(); }`;
+    const child = Bun.spawnSync([process.execPath, "--no-env-file", "--config=/dev/null", "--tsconfig-override=/dev/null", "-e", script, state], {
+      cwd: directory, stdout: "pipe", stderr: "pipe", timeout: 10_000,
+    });
+    expect({ code: child.exitCode, stderr: child.stderr.toString().trim() }).toEqual({ code: 0, stderr: "" });
+    expect(JSON.parse(child.stdout.toString())).toMatchObject({
+      holderArgs: expect.arrayContaining(["--tsconfig-override=/dev/null"]), terminals: 0,
+    });
+  } finally {
+    try {
+      const stopped = await stopCommand(state);
+      expect(stopped.code).toBe(0);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
 
 test.each(["different", "unset", "unset at launch"] as const)(
   "a long-path holder uses a private location and stops with TMPDIR %s", async (scenario) => {

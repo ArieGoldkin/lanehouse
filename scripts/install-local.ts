@@ -1,3 +1,4 @@
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 import { constants, type Stats } from "node:fs";
 import {
   access, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile,
@@ -8,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const checkoutLauncher = fileURLToPath(new URL("../bin/lanehouse", import.meta.url));
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-const launcher = `#!/bin/sh\n# Installed by Lanehouse for this checkout.\nexec ${quote(checkoutLauncher)} "$@"\n`;
+export const launcher = `#!/bin/sh\n# Installed by Lanehouse for this checkout.\nexec ${quote(checkoutLauncher)} "$@"\n`;
 const launcherBytes = Buffer.from(launcher);
 const stagingPrefix = ".lanehouse-install-";
 const uid = process.getuid?.();
@@ -65,7 +66,7 @@ async function ownsApp(path: string, entry: Stats) {
   }
 }
 
-async function writeApp(path: string, installedLauncher: string) {
+export async function writeApp(path: string, installedLauncher: string) {
   const contents = join(path, "Contents");
   const macOS = join(contents, "MacOS");
   const resources = join(contents, "Resources");
@@ -261,7 +262,7 @@ async function uninstall(directories: string[]) {
 async function main() {
   const action = Bun.argv[2];
   if (Bun.argv.length !== 3 || (action !== "install" && action !== "uninstall")) {
-    throw new Error("Usage: bun --no-env-file ./scripts/install-local.ts install|uninstall");
+    throw new Error("Usage: ./scripts/install-local.ts install|uninstall");
   }
   return updateLauncher(action, homedir());
 }
@@ -304,7 +305,7 @@ async function updateLauncher(action: "install" | "uninstall", home: string) {
   if (!directories.includes(localBin)) console.log(`Add ${fallback} to your PATH, then run lanehouse.`);
 }
 
-await main().catch((error: unknown) => {
+if (import.meta.main) await main().catch((error: unknown) => {
   console.error(error instanceof Error ? error.message : "Could not update the local Lanehouse launcher");
   process.exitCode = 1;
 });

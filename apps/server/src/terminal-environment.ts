@@ -4,6 +4,7 @@ import { open } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { BUN_RUNTIME_ARGS } from "../../../packages/bun-runtime.ts";
 import { accountLoginShell, loginShell } from "../../holder/src/login-shell.ts";
 import { detachedGroupStopper } from "./process-group.ts";
 import { prepareStateDirectory, validateStateDirectory, writePrivateStateFile } from "./state.ts";
@@ -137,7 +138,7 @@ async function loginEnvironment(
   const script = "const values = Object.fromEntries(Object.entries(process.env).filter(([key]) => " +
     names + ".includes(key) || key.startsWith('LC_'))); console.log(" +
     JSON.stringify(marker) + " + JSON.stringify(values));";
-  const command = [process.execPath, "--no-env-file", "-e", script].map(quoteShellArgument).join(" ");
+  const command = [process.execPath, ...BUN_RUNTIME_ARGS, "-e", script].map(quoteShellArgument).join(" ");
   try {
     const result = await readLoginShellOutput(shell, command, inherited, timeout, marker)
       .catch(() => ({ failure: "could not start" }));
