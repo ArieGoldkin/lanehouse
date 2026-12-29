@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { constants, copyFileSync, existsSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { BUN_RUNTIME_ARGS } from "../../../packages/bun-runtime.ts";
 import { shellWord } from "./lanes/api.ts";
 import { acquireOwnerLock, privateStateFile, privateUmask, ServerAlreadyRunning } from "./owner.ts";
 import { latestRelease, newer } from "./release-check.ts";
@@ -42,6 +43,19 @@ function restoreDatabase(database: string, backup: string) {
   privateUmask(() => copyFileSync(backup, copy, constants.COPYFILE_EXCL));
   for (const suffix of ["-wal", "-shm"]) rmSync(database + suffix, { force: true });
   renameSync(copy, database);
+}
+
+function printDesktopRebuildHint(checkout: string) {
+  if (process.platform !== "darwin") return;
+  // A fresh Bun process uses the new release's bundle definitions and Electron pin.
+  try {
+    const result = execFileSync(bun, [...BUN_RUNTIME_ARGS, "./scripts/desktop-bundle.ts"], {
+      cwd: checkout, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
+    });
+    if (result.trim() === "stale") {
+      console.log('Lanehouse Preview needs rebuilding. Quit the app, use the PID steps under “Stop the server” in docs/usage.md, then run `bun --no-env-file scripts/install-desktop.ts` in this checkout.');
+    }
+  } catch { /* The optional hint must never fail an update. */ }
 }
 
 async function waitFor<T>(check: () => T | Promise<T>, message: string, timeout = 15_000): Promise<NonNullable<T>> {
@@ -181,6 +195,7 @@ export async function updateCheckout(checkout: string, state: string, version: s
     rmSync(stage, { recursive: true, force: true });
     git("update-ref", "-d", ref);
   }
+  printDesktopRebuildHint(checkout);
 }
 function pruneBackups(state: string, current: string) {
   const folders = readdirSync(state, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^update-backup-[\w]{6}$/u.test(entry.name));

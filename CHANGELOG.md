@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `lanehouse update` tells you when your Mac app needs rebuilding.
+
 ## 0.2.0
 
 ### Before you update

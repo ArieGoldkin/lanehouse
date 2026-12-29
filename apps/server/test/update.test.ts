@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateCheckout } from "../src/update.ts";
@@ -10,11 +10,67 @@ import { readLiveLaunchState, writeLaunchState } from "../src/state.ts";
 import * as launchState from "../src/state.ts";
 import { reserveTestPorts } from "./ports.ts";
 
+const fixtureElectron = "44.0.0";
+const hint = 'Lanehouse Preview needs rebuilding. Quit the app, use the PID steps under “Stop the server” in docs/usage.md, then run `bun --no-env-file scripts/install-desktop.ts` in this checkout.';
+
+function desktopRelease(remote: string, electron: string) {
+  for (const directory of ["apps/desktop", "packages", "scripts"]) mkdirSync(join(remote, directory), { recursive: true });
+  for (const file of ["apps/desktop/main.cjs", "apps/desktop/starting.html", "scripts/Lanehouse.icns"]) {
+    writeFileSync(join(remote, file), file);
+  }
+  copyFileSync(new URL("../../../packages/bun-runtime.ts", import.meta.url), join(remote, "packages/bun-runtime.ts"));
+  const check = new URL("../../../scripts/desktop-bundle.ts", import.meta.url);
+  if (existsSync(check)) {
+    writeFileSync(join(remote, "scripts/desktop-bundle.ts"), readFileSync(check, "utf8")
+      .replace(/(ELECTRON_VERSION = )"[^"]+"/u, `$1"${electron}"`));
+  }
+}
+
+function installedApp(home: string, checkout: string, change: string) {
+  if (change === "no app") return;
+  const bundle = join(home, "Applications", "Lanehouse Preview.app");
+  const app = join(bundle, "Contents/Resources/app");
+  mkdirSync(app, { recursive: true });
+  const owner = join(bundle, "Contents/Resources/desktop-install-owner");
+  if (change !== "no owner") writeFileSync(owner, change === "foreign" ? home : checkout, { mode: 0o600 });
+  writeFileSync(join(app, "main.cjs"), change === "main.cjs" ? "old main" : "apps/desktop/main.cjs");
+  writeFileSync(join(app, "starting.html"), change === "starting.html" ? "old HTML" : "apps/desktop/starting.html");
+  const icon = join(bundle, "Contents/Resources/electron.icns");
+  writeFileSync(icon, ["icon", "foreign", "no owner", "app link", "resource link", "unreadable", "rollback"].includes(change) ? "old icon" : "scripts/Lanehouse.icns");
+  writeFileSync(join(app, "package.json"), JSON.stringify({ name: "lanehouse-preview", main: "main.cjs" }));
+  let installedBun = Bun.which("bun") ?? process.execPath;
+  if (change === "different Bun path") {
+    installedBun = join(home, "setup-bun");
+    symlinkSync(process.execPath, installedBun);
+  }
+  writeFileSync(join(app, "preview.json"), JSON.stringify({ root: checkout, bun: installedBun,
+    bunArgs: change === "preview.json" ? [] : ["--no-env-file", "--config=/dev/null", "--tsconfig-override=/dev/null"] }));
+  writeFileSync(join(bundle, "Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.lanehouse.desktop.preview</string>
+<key>CFBundleExecutable</key><string>Lanehouse Preview</string>
+<key>CFBundleName</key><string>Lanehouse Preview</string>
+<key>CFBundleDisplayName</key><string>Lanehouse Preview</string>
+<key>CFBundleShortVersionString</key><string>${fixtureElectron}</string>
+<key>NSMicrophoneUsageDescription</key><string>${change === "Info.plist" ? "Old text." : "Lanehouse uses your microphone when you dictate a message."}</string>
+</dict></plist>`);
+  if (change === "app link") {
+    renameSync(bundle, `${bundle}.real`);
+    symlinkSync(`${bundle}.real`, bundle);
+  }
+  if (change === "resource link") {
+    renameSync(icon, `${icon}.real`);
+    symlinkSync(`${icon}.real`, icon);
+  }
+  if (change === "unreadable") chmodSync(join(app, "main.cjs"), 0o000);
+}
+
 async function fixture(run: (data: { checkout: string; remote: string; state: string; git: (...args: string[]) => string; update: () => Promise<void>; original: number;
-  fail: (step: string) => void; events: () => string }) => Promise<void>) {
+  fail: (step: string) => void; events: () => string; home: string }) => Promise<void>, desktop?: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "lanehouse-update-test-")));
   const checkout = join(root, "checkout"), remote = join(root, "upstream"), state = join(root, "state");
-  mkdirSync(checkout); mkdirSync(remote);
+  const home = join(root, "home");
+  mkdirSync(checkout); mkdirSync(remote); mkdirSync(home);
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
   const commit = (version: string) => {
     writeFileSync(join(remote, "package.json"), JSON.stringify({ version }));
@@ -24,8 +80,10 @@ async function fixture(run: (data: { checkout: string; remote: string; state: st
   git(remote, "init", "-b", "main");
   mkdirSync(join(remote, "bin"));
   writeFileSync(join(remote, "bin", "lanehouse"), `import ${JSON.stringify(new URL("./update-fixture.ts", import.meta.url).href)};`);
+  if (desktop) desktopRelease(remote, fixtureElectron);
   commit("0.1.0");
   git(root, "clone", remote, checkout);
+  if (desktop === "Electron") desktopRelease(remote, "45.0.0");
   commit("0.2.0");
   git(remote, "tag", "v0.2.0");
   const ports = await reserveTestPorts();
@@ -37,7 +95,7 @@ async function fixture(run: (data: { checkout: string; remote: string; state: st
     expect((await readLiveLaunchState(state))?.pid).toBe(old.pid);
     let failure = "";
     const events = () => readFileSync(join(state, "events"), "utf8");
-    const update = () => updateCheckout(checkout, state, "0.1.0", {
+    const performUpdate = () => updateCheckout(checkout, state, "0.1.0", {
       remote, request: Object.assign(async () => failure === "no release" ? new Response(null, { status: 404 }) :
         Response.json({ tag_name: "v0.2.0", draft: false, prerelease: false }), { preconnect() {} }),
       ...(failure === "backup" && { backup: () => { throw new Error("fixture backup"); } }),
@@ -70,7 +128,16 @@ async function fixture(run: (data: { checkout: string; remote: string; state: st
         return "";
       },
     });
-    await run({ checkout, remote, state, git: (...args) => git(checkout, ...args), update, original: old.pid, fail: (step) => { failure = step; }, events });
+    const update = async () => {
+      const previousHome = process.env.HOME;
+      process.env.HOME = home;
+      try { await performUpdate(); }
+      finally {
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+      }
+    };
+    await run({ checkout, remote, state, git: (...args) => git(checkout, ...args), update, original: old.pid, fail: (step) => { failure = step; }, events, home });
   } finally {
     const live = await readLiveLaunchState(state);
     if (live) {
@@ -84,6 +151,37 @@ async function fixture(run: (data: { checkout: string; remote: string; state: st
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test.skipIf(process.platform !== "darwin").each([
+  ["same", false], ["different Bun path", false], ["main.cjs", true], ["starting.html", true], ["icon", true], ["Electron", true],
+  ["preview.json", true], ["Info.plist", true], ["no app", false], ["foreign", false], ["no owner", false],
+  ["app link", false], ["resource link", false], ["unreadable", false],
+] as const)("desktop hint after a successful update (%s)", async (change, stale) => {
+  await fixture(async ({ checkout, home, state, update }) => {
+    installedApp(home, checkout, change);
+    const output = spyOn(console, "log").mockImplementation(() => {});
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await update();
+      expect((await readLiveLaunchState(state))?.version).toBe("0.2.0");
+      expect(output.mock.calls.flat().filter((line) => String(line).startsWith("Lanehouse Preview"))).toEqual(stale ? [hint] : []);
+      expect(errors).not.toHaveBeenCalled();
+    } finally { output.mockRestore(); errors.mockRestore(); }
+  }, change);
+}, 45_000);
+
+test.each(["stage build", "checkout build"])("no desktop hint after %s failure", async (failure) => {
+  await fixture(async ({ checkout, home, state, update, fail }) => {
+    installedApp(home, checkout, "rollback");
+    const output = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      fail(failure);
+      await expect(update()).rejects.toThrow(`fixture ${failure}`);
+      expect((await readLiveLaunchState(state))?.version).toBe("0.1.0");
+      expect(output.mock.calls.flat().filter((line) => String(line).startsWith("Lanehouse Preview"))).toEqual([]);
+    } finally { output.mockRestore(); }
+  }, "rollback");
+}, 45_000);
 
 function checkOldState(state: string) {
   const db = new Database(join(state, "lanehouse.sqlite"), { readonly: true });

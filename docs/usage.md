@@ -79,6 +79,9 @@ app icon to reopen it. Stay on the release tag and run `lanehouse update` when a
 fails after shutdown, Lanehouse tries to put the previous version back. If recovery also fails, follow the commands
 printed with the backup path.
 
+If the update says Lanehouse Preview needs rebuilding, quit the app, use the PID steps to [stop the server](#stop-the-server), then run
+`bun --no-env-file scripts/install-desktop.ts` in the Lanehouse checkout.
+
 To return to `main`, stop Lanehouse and run these commands in the Lanehouse checkout:
 
 ```sh

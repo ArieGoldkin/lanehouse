@@ -1,41 +1,15 @@
 import { constants, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { access, copyFile, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { requireSupportedBun } from "../packages/bun-version.ts";
 import { BUN_RUNTIME_ARGS } from "../packages/bun-runtime.ts";
 import { readLiveLaunchState } from "../apps/server/src/state.ts";
+import { appMetadata, appName as name, bundledFiles, ELECTRON_SHA256, ELECTRON_VERSION, ownedApp, ownerFile, plistEntries,
+  removedPlistEntries, userDirectory } from "./desktop-bundle.ts";
 
 const root = resolve(import.meta.dir, "..");
-const version = "45.8.2";
-const zip = `electron-v${version}-darwin-arm64.zip`;
-const sha256 = "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e";
-const name = "Lanehouse Preview";
-const ownerFile = "Contents/Resources/desktop-install-owner";
-
-function userDirectory(path: string) {
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  return entry?.isDirectory() && entry.uid === process.getuid?.() && (entry.mode & 0o022) === 0;
-}
-
-async function ownedApp(path: string) {
-  const current = lstatSync(path, { throwIfNoEntry: false });
-  if (!current) return;
-  const refuse = () => new Error(`Lanehouse kept the existing app at ${path}. Choose another location or move it aside.`);
-  if (!userDirectory(path) || !["Contents", "Contents/Resources"].every((part) => userDirectory(join(path, part)))) throw refuse();
-  const marker = await open(join(path, ownerFile), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    .catch(() => { throw refuse(); });
-  try {
-    const info = await marker.stat();
-    if (!info.isFile() || info.uid !== current.uid || info.nlink !== 1 ||
-        info.size !== Buffer.byteLength(root) || await marker.readFile("utf8") !== root) throw refuse();
-  } finally {
-    await marker.close();
-  }
-  const latest = lstatSync(path, { throwIfNoEntry: false });
-  if (latest?.dev !== current.dev || latest.ino !== current.ino) throw refuse();
-  return current;
-}
+const zip = `electron-v${ELECTRON_VERSION}-darwin-arm64.zip`;
 
 async function run(args: string[]) {
   const child = Bun.spawn(args, { cwd: root, stdout: "inherit", stderr: "inherit" });
@@ -48,11 +22,11 @@ async function verifiedArchive() {
   const path = join(cache, zip);
   const archive = Bun.file(path);
   if (!await archive.exists()) {
-    const response = await fetch(`https://github.com/electron/electron/releases/download/v${version}/${zip}`);
+    const response = await fetch(`https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${zip}`);
     if (!response.ok) throw new Error("Could not download Electron from GitHub.");
     await Bun.write(path, response);
   }
-  if (Bun.CryptoHasher.hash("sha256", await archive.arrayBuffer(), "hex") !== sha256) {
+  if (Bun.CryptoHasher.hash("sha256", await archive.arrayBuffer(), "hex") !== ELECTRON_SHA256) {
     await rm(path, { force: true });
     throw new Error("Electron's archive does not match the published SHA-256.");
   }
@@ -68,22 +42,13 @@ async function assemble(staging: string, archive: string) {
   const appDir = join(resources, "app");
   await mkdir(appDir);
   await rm(join(resources, "default_app.asar"), { force: true });
-  await copyFile(join(root, "apps/desktop/main.cjs"), join(appDir, "main.cjs"));
-  await copyFile(join(root, "apps/desktop/starting.html"), join(appDir, "starting.html"));
-  await writeFile(join(appDir, "package.json"), JSON.stringify({ name: "lanehouse-preview", main: "main.cjs" }));
-  await writeFile(join(appDir, "preview.json"), JSON.stringify({ root, bun: Bun.which("bun") ?? process.execPath, bunArgs: BUN_RUNTIME_ARGS }));
+  for (const [source, target] of Object.entries(bundledFiles)) await copyFile(join(root, source), join(bundle, target));
+  for (const [file, contents] of Object.entries(appMetadata(root))) await writeFile(join(appDir, file), contents);
   await writeFile(join(bundle, ownerFile), root, { mode: 0o600 });
   for (const file of ["LICENSE", "LICENSES.chromium.html"]) await copyFile(join(staging, file), join(resources, file));
-  await copyFile(join(import.meta.dir, "Lanehouse.icns"), join(resources, "electron.icns"));
   const plist = join(bundle, "Contents/Info.plist");
-  for (const [key, value] of Object.entries({
-    CFBundleIdentifier: "com.lanehouse.desktop.preview",
-    CFBundleExecutable: name,
-    CFBundleName: name,
-    CFBundleDisplayName: name,
-    NSMicrophoneUsageDescription: "Lanehouse uses your microphone when you dictate a message.",
-  })) await run(["plutil", "-replace", key, "-string", value, plist]);
-  for (const key of ["NSCameraUsageDescription", "NSBluetoothAlwaysUsageDescription", "NSBluetoothPeripheralUsageDescription"]) {
+  for (const [key, value] of Object.entries(plistEntries)) await run(["plutil", "-replace", key, "-string", value, plist]);
+  for (const key of removedPlistEntries) {
     await run(["plutil", "-remove", key, plist]);
   }
   await run(["codesign", "--force", "--deep", "--sign", "-", bundle]);
@@ -114,7 +79,7 @@ if (!path && (lstatSync(parent, { throwIfNoEntry: false }) || !uninstall)) {
   if (!userDirectory(parent)) throw parentError();
   await access(parent, constants.W_OK | constants.X_OK).catch(() => { throw parentError(); });
 }
-const existing = await ownedApp(output);
+const existing = await ownedApp(output, root);
 if (uninstall) {
   if (existing) {
     if (!path && !userDirectory(parent)) throw parentError();
@@ -132,7 +97,7 @@ if (uninstall) {
   try {
     const candidate = await assemble(staging, archive);
     if (!path && !userDirectory(parent)) throw parentError();
-    if (await ownedApp(output)) {
+    if (await ownedApp(output, root)) {
       renameSync(output, previous);
       keepBackup = true;
     }
