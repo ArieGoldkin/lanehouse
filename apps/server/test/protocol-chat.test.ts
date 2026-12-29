@@ -394,7 +394,7 @@ test("effort: a model list that lands during workspace verification does not sen
     expect(first.closed).toBe(true);
     expect(restarted.options.effort).toBeUndefined();
     expect((await restarted.nextPrompt())?.message.content).toBe("At default");
-    expect(first.flagChanges).toEqual([]);
+    expect(first.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
   } finally {
     await chats.close();
     await service.close();
@@ -628,16 +628,19 @@ async function effortChat() {
   };
   const chat = await create();
   if (!chat.ready.availableModels?.length) await view(chat.peer, (frame) => !!frame.availableModels?.length);
-  const configure = (patch: EffortPatch) => chat.peer.command({
-    ...command("chat.configure", { ...chat.target, generation: chat.ready.generation, ...patch }),
-    serverLaunchId: chat.welcome.serverLaunchId,
-  });
+  const configure = async (patch: EffortPatch) => {
+    const { generation } = await watch(chat.peer, chat.target);
+    return chat.peer.command({
+      ...command("chat.configure", { ...chat.target, generation, ...patch }),
+      serverLaunchId: chat.welcome.serverLaunchId,
+    });
+  };
   // A send as the browser builds it: carrying the effort the chat's current view shows (shownEffort).
   const send = async (text: string) => {
     const shown = await watch(chat.peer, chat.target);
     const effort = shownEffort(shown.settings, shown.selectedModel, shown.availableModels);
     const built = chat.send(text);
-    return { ...built, args: { ...built.args, effort } };
+    return { ...built, args: { ...built.args, generation: shown.generation, effort } };
   };
   // Sends one prompt and answers it on the query that takes it; returns that prompt.
   const turn = async (text: string, query: FakeQuery | (() => Promise<FakeQuery>), during?: (query: FakeQuery) => void) => {
@@ -657,7 +660,7 @@ async function effortChat() {
   return { ...chat, configure, turn, send };
 }
 
-test("effort: a chosen level starts the CLI as its level and ceiling, and Default sends neither", async () => {
+test("effort: a chosen level applies its ceiling live, and Default sends neither", async () => {
   const { configure, turn } = await effortChat();
   const plain = await turn("No level", () => nextQuery(0));
   expect(plain.options.effort).toBeUndefined();
@@ -669,11 +672,295 @@ test("effort: a chosen level starts the CLI as its level and ceiling, and Defaul
   await view(other.peer, (frame) => frame.settings?.effort === "max");
   const started = await other.turn("At max", () => nextQuery(1));
   expect(started.options.effort).toBe("max");
-  // The level is also the ceiling, so a skill's own effort cannot raise it.
-  expect(started.options.settings).toMatchObject({ maxEffortLevel: "max" });
-  expect(started.flagChanges).toEqual([]);
+  expect(started.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect(started.flagChanges).toEqual([{ effortLevel: "max", maxEffortLevel: "max" }]);
   expect((await configure({ effort: "default" })).status).toBe("applied");
 });
+
+function startupEffortModels(query: FakeQuery, userLimit?: "high") {
+  const settings = query.options.settings;
+  const launchLimit = typeof settings === "object" ? settings.maxEffortLevel : undefined;
+  const maximum = launchLimit ?? userLimit;
+  const opusLevels = maximum === undefined ? allEffort : allEffort.slice(0, allEffort.indexOf(maximum) + 1);
+  // Claude reports the levels allowed at initialization. A later flag update does not change this snapshot.
+  Object.assign(query, { supportedModels: async () => effortModels.map((model) =>
+    model.value === "claude-opus-5-5" ? { ...model, supportedEffortLevels: opusLevels } : model) });
+}
+
+test("effort: Medium lists and accepts every reported Opus level after resume and model change", async () => {
+  fake.onQuery = (query) => startupEffortModels(query);
+  const { peer, configure, turn, target } = await effortChat();
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  const first = await turn("At medium", () => nextQuery(0));
+  await drain();
+  expect((await watch(peer, target)).selectedModel?.effortLevels).toEqual(allEffort);
+  fake.save(first.options.sessionId!, root, []);
+  clock.advance(300_000);
+  await drain();
+  expect(first.closed).toBe(true);
+  const resumed = await turn("Resume at medium", () => nextQuery(1));
+  expect(resumed.options.resume).toBe(first.options.sessionId);
+  expect(resumed.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+  expect((await configure({ model: "claude-opus-5-5" })).status).toBe("applied");
+  await turn("Switch to Opus", resumed);
+  expect(resumed.modelChanges).toEqual(["claude-opus-5-5"]);
+  expect((await watch(peer, target)).selectedModel?.effortLevels).toEqual(allEffort);
+  for (const effort of allEffort) {
+    expect((await configure({ effort })).status).toBe("applied");
+    await turn(`At ${effort}`, resumed);
+    expect(resumed.flagChanges.at(-1)).toEqual({ effortLevel: effort, maxEffortLevel: effort });
+  }
+});
+
+test("effort: Medium preserves the model levels allowed by the user's settings", async () => {
+  fake.onQuery = (query) => startupEffortModels(query, "high");
+  const { peer, configure, turn, target } = await effortChat();
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  await turn("At medium with user ceiling", () => nextQuery(0));
+  await drain();
+  expect((await watch(peer, target)).selectedModel?.effortLevels).toEqual(["low", "medium", "high"]);
+  expect((await configure({ effort: "high" })).status).toBe("applied");
+  expect((await configure({ effort: "xhigh" })).status).toBe("rejected");
+});
+
+test("effort: the first prompt waits for the startup ceiling acknowledgement", async () => {
+  const initialize = Promise.withResolvers<Awaited<ReturnType<NonNullable<FakeQuery["initializationResult"]>>>>();
+  const applied = Promise.withResolvers<void>();
+  let flags: FakeQuery["flagChanges"][number] | undefined;
+  fake.onQuery = (query) => {
+    query.initializationResult = () => initialize.promise;
+    query.applyFlagSettings = async (settings) => {
+      flags = settings;
+      await applied.promise;
+    };
+  };
+  const { peer, configure, send } = await effortChat();
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  expect((await peer.command(await send("Wait for Medium"))).status).toBe("accepted");
+  const query = await nextQuery(0);
+  let delivered: unknown;
+  const prompt = query.nextPrompt().then((value) => { delivered = value; return value; });
+  await drain();
+  clock.advance(60_000);
+  expect(delivered).toBeUndefined();
+  expect(flags).toBeUndefined();
+  initialize.resolve({ commands: [], models: effortModels, agents: [], output_style: "default", available_output_styles: [], account: {} });
+  await drain();
+  expect(delivered).toBeUndefined();
+  expect(flags).toEqual({ effortLevel: "medium", maxEffortLevel: "medium" });
+  clock.advance(20);
+  applied.resolve();
+  expect((await prompt)?.message.content).toBe("Wait for Medium");
+});
+
+function holdStartup(phase: "initialize" | "ceiling") {
+  const entered = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<void>();
+  fake.onQuery = (query) => {
+    if (phase === "initialize") {
+      query.initializationResult = async () => {
+        entered.resolve();
+        await response.promise;
+        return { commands: [], models: effortModels, agents: [], output_style: "default", available_output_styles: [], account: {} };
+      };
+    }
+    const apply = query.applyFlagSettings.bind(query);
+    query.applyFlagSettings = async (settings) => {
+      if (phase === "ceiling") {
+        entered.resolve();
+        await response.promise;
+      }
+      await apply(settings);
+    };
+  };
+  return { entered: entered.promise, response };
+}
+
+async function startWithEffort(effort: "medium" | "max", text: string) {
+  const chat = await effortChat();
+  expect((await chat.configure({ effort })).status).toBe("applied");
+  const request = await chat.send(text);
+  expect(request.args.effort).toBe(effort);
+  const accepted = await chat.peer.command(request);
+  expect(accepted.status).toBe("accepted");
+  return { ...chat, request, turnId: accepted.result!.turnId!, query: await nextQuery(0) };
+}
+
+test.each(["initialize", "ceiling"] as const)("effort: Stop during startup %s keeps the first prompt unsent", async (phase) => {
+  const { entered, response } = holdStartup(phase);
+  const { peer, target, welcome, request, turnId, query } = await startWithEffort("medium", "Keep this draft");
+  await entered;
+  const prompt = query.nextPrompt();
+  // A CLI can report its session while the control request is still unresolved.
+  if (phase === "ceiling") query.init();
+  await drain();
+  const stop = command("chat.interrupt", { ...target, generation: request.args.generation, turnId });
+  const stopping = peer.command({ ...stop, serverLaunchId: welcome.serverLaunchId });
+  void stopping.catch(() => {});
+  await view(peer, (frame) => frame.turn?.id === turnId && (frame.interrupt === "stopping" || frame.turn.outcome === "cancelled"));
+  expect(query.interrupts).toBe(0);
+  expect(await stopping).toMatchObject({ status: "applied" });
+  response.resolve();
+  expect(await prompt).toBeUndefined();
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  const cancelled = await view(peer, (frame) => frame.turn?.id === turnId && frame.turn.outcome === "cancelled");
+  expect(cancelled.entries.some(({ role }) => role === "user")).toBe(false);
+  await drain();
+  if (phase === "initialize") expect(query.flagChanges).toEqual([]);
+});
+
+test("effort: a workspace refresh can withdraw the selected level while the startup ceiling is pending", async () => {
+  const { entered, response } = holdStartup("ceiling");
+  const { peer, query, request } = await startWithEffort("max", "Keep this draft");
+  await entered;
+  let delivered: unknown;
+  const prompt = query.nextPrompt().then((value) => { delivered = value; return value; });
+  const neighbor = await create("Refresh the shared list");
+  fake.onProbe = (probe) => {
+    Object.assign(probe, { supportedModels: async () => withoutMax });
+  };
+  neighbor.peer.send({ type: "chat.commands.request", watchId: neighbor.ready.watchId, refresh: true });
+  await view(peer, (frame) => frame.selectedModel?.effortLevels?.includes("max") === false);
+  response.resolve();
+  await drain();
+  expect(delivered).toBeUndefined();
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(await prompt).toBeUndefined();
+  expect(notices(await view(peer, (frame) => frame.turn?.outcome === "failed"))).toContain(MAX_NOT_TAKEN);
+});
+
+test("effort: a prompt queued during the startup ceiling wait is sent once after the first prompt", async () => {
+  const { entered, response } = holdStartup("ceiling");
+  const { peer, target, welcome, query, request, turnId } = await startWithEffort("medium", "First prompt");
+  await entered;
+  let delivered = false;
+  const first = query.nextPrompt().then((prompt) => { delivered = true; return prompt; });
+  const queued = command("chat.queue", { ...target, generation: request.args.generation, effort: "medium", text: "Queued prompt" });
+  expect(await peer.command({ ...queued, serverLaunchId: welcome.serverLaunchId })).toMatchObject({ status: "applied" });
+  await view(peer, (frame) => frame.queue?.items[0]?.preview === "Queued prompt");
+  expect(delivered).toBe(false);
+  response.resolve();
+  const firstPrompt = (await first)!;
+  expect(firstPrompt.message.content).toBe("First prompt");
+  query.init();
+  query.echo(firstPrompt);
+  query.result();
+  const secondPrompt = (await query.nextPrompt())!;
+  expect(secondPrompt.message.content).toBe("Queued prompt");
+  query.echo(secondPrompt);
+  query.result();
+  const done = await view(peer, (frame) => frame.turn?.id !== turnId && frame.turn?.outcome === "completed");
+  expect(done.queue?.items ?? []).toEqual([]);
+  expect(done.entries.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(["First prompt", "Queued prompt"]);
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+  expect(fake.queries).toHaveLength(1);
+  let extra: unknown;
+  void query.nextPrompt().then((prompt) => { extra = prompt; });
+  await drain();
+  expect(extra).toBeUndefined();
+});
+
+test.each(["refused", "unanswered"] as const)("effort: the first prompt stays unsent when its ceiling is %s", async (outcome) => {
+  const response = Promise.withResolvers<void>();
+  fake.onQuery = (query) => { query.applyFlagSettings = () => response.promise; };
+  const { peer, configure, send } = await effortChat();
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  const request = await send("Keep this draft");
+  expect((await peer.command(request)).status).toBe("accepted");
+  const query = await nextQuery(0);
+  let delivered: unknown;
+  const prompt = query.nextPrompt().then((value) => { delivered = value; return value; });
+  await drain();
+  expect(delivered).toBeUndefined();
+  if (outcome === "refused") response.reject(new Error("refused"));
+  else {
+    clock.advance(9_999);
+    await drain();
+    expect(query.closed).toBe(false);
+    clock.advance(1);
+    await drain();
+    expect(query.closed).toBe(true);
+  }
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(notices(await view(peer, (frame) => frame.entries.some(({ role }) => role === "notice")))).toContain(
+    "Claude could not apply this chat’s model, effort and mode. Your draft was kept.");
+  expect(await prompt).toBeUndefined();
+});
+
+test.each(["rejected", "unanswered"] as const)("effort: the chat reports a startup failure when initialize is %s", async (outcome) => {
+  const { entered, response } = holdStartup("initialize");
+  const { peer, query, request } = await startWithEffort("medium", "Keep this draft");
+  await entered;
+  if (outcome === "rejected") response.reject(new Error("Connection closed"));
+  else clock.advance(300_000);
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(await query.nextPrompt()).toBeUndefined();
+  expect(query.flagChanges).toEqual([]);
+  expect(notices(await view(peer, (frame) => frame.turn?.outcome === "failed"))).toContain(
+    "Claude could not start the chat. Your draft was kept.");
+});
+
+test("effort: an initialized session cannot retry a stale startup failure when its ceiling is refused", async () => {
+  const { entered, response } = holdStartup("ceiling");
+  const { peer, target, configure, send } = await effortChat();
+  const store = new StateStore(dir);
+  const id = store.conversations.get(target.agentId)!.nativeId;
+  store.close();
+  fake.save(id, root, []);
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  const request = await send("Keep this draft");
+  expect((await peer.command(request)).status).toBe("accepted");
+  const query = await nextQuery(0);
+  await entered;
+  expect(query.options.resume).toBe(id);
+  query.emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [`No conversation found with session ID: ${id}`] });
+  query.init();
+  await drain();
+  response.reject(new Error("refused"));
+  expect(await settle(peer, request.commandId)).toMatchObject({ status: "rejected", code: "UNAVAILABLE" });
+  expect(await query.nextPrompt()).toBeUndefined();
+  expect(fake.queries).toHaveLength(1);
+});
+
+test.each(["exit", "control rejection"] as const)(
+  "effort: startup recovers a session-ID collision when %s arrives first", async (order) => {
+    const initialize = Promise.withResolvers<Awaited<ReturnType<NonNullable<FakeQuery["initializationResult"]>>>>();
+    fake.onQuery = (query) => { query.initializationResult = () => initialize.promise; };
+    const { peer, configure, send } = await effortChat();
+    expect((await configure({ effort: "medium" })).status).toBe("applied");
+    const request = await send("Retry after collision");
+    expect((await peer.command(request)).status).toBe("accepted");
+    const first = await nextQuery(0);
+    const submitted = first.nextPrompt();
+    fake.onQuery = undefined;
+    if (order === "exit") occupied(first);
+    else {
+      // The SDK rejects initialize before the owned process has drained its last stderr.
+      const close = first.close.bind(first);
+      first.close = () => {
+        first.options.stderr?.(`Error: Session ID ${first.options.sessionId} is already in use.\n`);
+        close();
+      };
+      initialize.reject(new Error("Connection closed"));
+    }
+    expect(await submitted).toBeUndefined();
+    const receipt = settle(peer, request.commandId);
+    const outcome = await Promise.race([
+      nextQuery(1).then((query) => ({ query })),
+      receipt.then((result) => ({ result })),
+    ]);
+    expect(outcome).toHaveProperty("query");
+    if (!("query" in outcome)) return;
+    const resumed = outcome.query;
+    expect(resumed.options.resume).toBe(first.options.sessionId);
+    const prompt = (await resumed.nextPrompt())!;
+    expect(prompt.message.content).toBe("Retry after collision");
+    expect(resumed.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+    resumed.init();
+    resumed.echo(prompt);
+    resumed.result();
+    expect(await receipt).toMatchObject({ status: "applied" });
+  });
 
 test("effort: a live change is sent once before the next prompt, not when chosen", async () => {
   const { peer, configure, turn } = await effortChat();
@@ -720,7 +1007,7 @@ test("effort: going back to Default restarts the CLI once and delivers the send 
 
   const restarted = await turn("Back to default", () => nextQuery(1));
   expect(first.closed).toBe(true);
-  expect(first.flagChanges).toEqual([]);
+  expect(first.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
   expect(restarted.options).toMatchObject({ resume: first.options.sessionId });
   expect(restarted.options.effort).toBeUndefined();
   expect(restarted.flagChanges).toEqual([]);
@@ -770,7 +1057,7 @@ test("effort: Default with background work running refuses the send and keeps th
     "Effort Default needs Claude to restart, which would end its background work. Send again when it finishes. Your draft was kept.",
   ]);
   expect(query.closed).toBe(false);
-  expect(query.flagChanges).toEqual([]);
+  expect(query.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
   query.emit({ type: "system", subtype: "background_tasks_changed", tasks: [] });
   query.emit({ type: "system", subtype: "task_updated", task_id: "shell-1", patch: { status: "completed" } });
   await tick();
@@ -864,7 +1151,10 @@ test("effort: after a model change whose level was refused, the retry applies th
   const modesBefore = query.modeChanges.length;
   query.applyFlagSettings = async (settings) => { query.flagChanges.push(settings); };
   await turn("Retry", query);
-  expect(query.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
+  expect(query.flagChanges).toEqual([
+    { effortLevel: "high", maxEffortLevel: "high" },
+    { effortLevel: "high", maxEffortLevel: "high" },
+  ]);
   expect(query.modeChanges.length).toBe(modesBefore + 1);
   expect(fake.queries).toHaveLength(1);
 });
@@ -887,7 +1177,7 @@ test("effort: Default after a typed /model refuses the send until the model is c
     "Choose the model in the menu, then send. Your draft was kept.",
   ]);
   expect(query.closed).toBe(false);
-  expect(query.flagChanges).toEqual([]);
+  expect(query.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
 
   expect((await configure({ model: "claude-opus-5-5" })).status).toBe("applied");
   await view(peer, (frame) => frame.settings?.model === "claude-opus-5-5");
@@ -932,14 +1222,17 @@ test("effort: after a typed /model, a level the running model is not known to ta
     "The model you chose with /model may not take max effort. Choose the model in the menu, or choose effort Default. " +
     "Your draft was kept.",
   ]);
-  expect(query.flagChanges).toEqual([]);
+  expect(query.flagChanges).toEqual([{ effortLevel: "max", maxEffortLevel: "max" }]);
   expect(query.closed).toBe(false);
   // Choosing the model in the menu names it again, so the shown level can be applied on it.
   expect((await configure({ model: "claude-opus-5-5" })).status).toBe("applied");
   await view(peer, (frame) => frame.settings?.model === "claude-opus-5-5");
   await turn("On the chosen model", query);
   expect(query.modelChanges.at(-1)).toBe("claude-opus-5-5");
-  expect(query.flagChanges).toEqual([{ effortLevel: "max", maxEffortLevel: "max" }]);
+  expect(query.flagChanges).toEqual([
+    { effortLevel: "max", maxEffortLevel: "max" },
+    { effortLevel: "max", maxEffortLevel: "max" },
+  ]);
 });
 
 const MODEL_CHANGED = "The chat's model changed to Sonnet 5.5, which does not take max effort. " +
@@ -965,7 +1258,7 @@ test.each(["warm", "cold"] as const)(
     if (query) {
       expect(query.closed).toBe(false);
       expect(query.modelChanges).toEqual([]);
-      expect(query.flagChanges).toEqual([]);
+      expect(query.flagChanges).toEqual([{ effortLevel: "max", maxEffortLevel: "max" }]);
     }
   });
 
@@ -1180,6 +1473,7 @@ test("effort: a workspace refresh after the live report supersedes it for good, 
 });
 
 test("effort: the level is saved with the chat and reaches the CLI after a server restart", async () => {
+  fake.onQuery = (query) => startupEffortModels(query);
   const { peer, configure, turn, target } = await effortChat();
   expect((await configure({ effort: "medium" })).status).toBe("applied");
   const first = await turn("Before restart", () => nextQuery(0));
@@ -1198,6 +1492,13 @@ test("effort: the level is saved with the chat and reaches the CLI after a serve
   expect((await restarted.peer.command({ ...next, serverLaunchId: restarted.welcome.serverLaunchId })).status).toBe("accepted");
   const resumed = await nextQuery(1);
   expect(resumed.options).toMatchObject({ effort: "medium", resume: first.options.sessionId });
+  const prompt = (await resumed.nextPrompt())!;
+  expect(resumed.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+  resumed.init();
+  resumed.echo(prompt);
+  resumed.result();
+  await view(restarted.peer, (frame) => frame.turn?.outcome === "completed");
+  expect((await watch(restarted.peer, target)).selectedModel?.effortLevels).toEqual(allEffort);
 });
 
 // A chat saved at High, reopened after a server restart whose model list has not loaded.
@@ -3474,10 +3775,10 @@ test("the next send restarts a running chat with the window its first turn measu
   const restarted = await nextQuery(1);
   expect(first.closed).toBe(true);
   expect(restarted.options.resume).toBe(first.options.sessionId);
-  expect(restarted.options.settings).toEqual({ autoCompactWindow: 800_000, maxEffortLevel: "high" });
+  expect(restarted.options.settings).toEqual({ autoCompactWindow: 800_000 });
   expect(restarted.options.effort).toBe("high");
-  expect(restarted.flagChanges).toEqual([]);
   const prompt = (await restarted.nextPrompt())!;
+  expect(restarted.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
   restarted.emit({ type: "system", subtype: "init", cwd: root, model: "claude-opus-5-5" });
   restarted.echo(prompt);
   restarted.partial({ type: "message_start", message: { id: "reply-1", model: "claude-opus-5-5" } });
@@ -3492,7 +3793,7 @@ test("the next send restarts a running chat with the window its first turn measu
   await peer.command({ ...send(again), args: { effort: "high" as const, ...target, generation: generation(), text: again } });
   const next = (await restarted.nextPrompt())!;
   expect(restarted.closed).toBe(false);
-  expect(restarted.flagChanges).toEqual([]);
+  expect(restarted.flagChanges).toEqual([{ effortLevel: "high", maxEffortLevel: "high" }]);
   restarted.echo(next);
 });
 

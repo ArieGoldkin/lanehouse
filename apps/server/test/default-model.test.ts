@@ -191,7 +191,9 @@ test("a new Claude chat starts on Opus at medium, set by Lanehouse, and its firs
   expect((await chat.send("Hello")).status).toBe("accepted");
   const query = await fake.liveQuery(0);
   expect(query.options).toMatchObject({ model: "opus", effort: "medium" });
-  expect(query.options.settings).toMatchObject({ maxEffortLevel: "medium" });
+  expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
+  expect((await query.nextPrompt())?.message.content).toBe("Hello");
+  expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
 });
 
 test("in a fresh project whose model list has not loaded, the default medium is sent, not refused", async () => {

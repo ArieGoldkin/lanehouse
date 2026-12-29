@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Claude chats list every effort level allowed by their model and settings while keeping the chosen ceiling from the first prompt.
+
 ## 0.2.0
 
 ### Before you update
