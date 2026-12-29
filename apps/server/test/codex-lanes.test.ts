@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
+import { AppServer } from "../src/agents/codex/app-server.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { CommandService } from "../src/commands.ts";
 import { LaneService } from "../src/lanes/service.ts";
@@ -124,6 +125,41 @@ test.each(["ultra", "persistent"])("a Codex lane sends --effort %s unchanged and
   const refused = await start("gpt-b");
   expect(refused.code).not.toBe(EXIT.ok);
   expect(refused.err).toContain(`GPT B does not take --effort ${effort} (it takes low)`);
+});
+
+test("a Codex lane keeps sending its saved effort after a late model list arrives", async () => {
+  const list = Promise.withResolvers<void>();
+  const request = AppServer.prototype.request;
+  const delayed = spyOn(AppServer.prototype, "request").mockImplementation(async function<T>(
+    this: AppServer, method: string, params: unknown, timeoutMs?: number,
+  ): Promise<T> {
+    if (method === "model/list") await list.promise;
+    return request.call(this, method, params, timeoutMs) as Promise<T>;
+  });
+  try {
+    const lead = await leadChat();
+    const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex",
+      "--model", "gpt-a", "--effort", "persistent", "--message", "first");
+    expect(started).toMatchObject({ code: EXIT.ok, err: "" });
+    const lane = /lane (\S+) started/u.exec(started.out)![1]!;
+    const wait = () => lanehouse(lead, "lane", "wait", lane, "--timeout", "10");
+    expect((await wait()).out).toContain("DONE");
+    await world.wire(async (peer) => {
+      list.resolve();
+      const profile = await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.profiles" }> =>
+        !(frame instanceof Uint8Array) && frame.type === "chat.profiles" && frame.chatProfiles.some(({ models }) => !!models));
+      expect(profile.chatProfiles.find(({ id }) => id === "codex-chat")?.models?.find(({ id }) => id === "gpt-a")?.effortLevels)
+        .toEqual(["low", "ultra", "max"]);
+    });
+    expect((await lanehouse(lead, "lane", "send", lane, "second")).code).toBe(EXIT.ok);
+    expect((await wait()).out).toContain("DONE");
+    expect(fakeRecords(join(world.dir, "fake-codex-state.json"), "model")).toEqual([
+      { model: "gpt-a", effort: "persistent" }, { model: "gpt-a", effort: "persistent" },
+    ]);
+  } finally {
+    list.resolve();
+    delayed.mockRestore();
+  }
 });
 
 test("a Codex lane starts in a new worktree, the default", async () => {

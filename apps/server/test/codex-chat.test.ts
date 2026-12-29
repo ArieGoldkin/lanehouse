@@ -799,7 +799,9 @@ async function stickyChat(models: object[] = listed(true), config: object = {}) 
       const { generation } = await ready();
       const effort = store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
       store.write(() => chats.reserve({ ...target, generation, text, effort }, crypto.randomUUID())).dispatch?.();
-      await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+      const ended = await until(() => store.conversations.get(target.agentId)?.outcome,
+        (outcome) => outcome === "completed" || outcome === "failed");
+      expect(ended).toBe("completed");
       return fakeRecords<{ model?: string; effort?: string }>(join(dir, "fake-state.json"), "model").at(-1);
     },
     restart: async () => { await chats.close(); chats = driver(); },
@@ -883,6 +885,13 @@ test("a queued Codex prompt is kept when its effort no longer fits the chosen mo
   const shown = await until(view, (v) => !!v.queue?.paused || nativeStarts() > 1);
   expect(nativeStarts()).toBe(1);
   expect(shown.queue).toMatchObject({ paused: true, items: [{ preview: "queued draft" }] });
+});
+
+test("a chat on Default can send an offered effort when Codex config names another model", async () => {
+  const { ready, set, turn } = await stickyChat(listed(true), { model: "astra" });
+  expect((await ready()).selectedModel).toMatchObject({ id: "default", effortLevels: ["medium", "high"] });
+  await set({ effort: "medium" });
+  expect(await turn()).toEqual({ effort: "medium" });
 });
 
 test("with no default in Codex's list nothing is sent, and the view says what still applies", async () => {
