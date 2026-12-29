@@ -12,7 +12,7 @@ import type { ApprovalOutcome, Binding } from "../conversation-state.ts";
 import {
   APPROVAL_REFUSAL, TOOL_DECLINED, agentToolDescription, approvalExcerpt, approvalRow, approvalToolName, isAgentTool, isReviewableApprovalTool,
 } from "./approvals.ts";
-import type { ClaudePort, HistoryRange } from "./port.ts";
+import type { ClaudePort } from "./port.ts";
 import type { DisplayMessage } from "./compact-history.ts";
 import type { SavedStepOutput } from "../chat-core.ts";
 
@@ -42,6 +42,7 @@ export function backgroundTaskNotice(status: unknown, description: string | unde
 // The text Lanehouse returns to Claude when the user declines; a saved error result with it was a decline.
 export const DECLINED = "The user declined to answer these questions.";
 export type HistoryAnchor = { offset: number; uuid: string };
+type HistoryWindow = { start: number; end: number };
 type ApprovalHistory = (toolUseIds: string[]) => ReadonlyMap<string, ApprovalOutcome>;
 type LiveTools = { turnId: string; running: Map<string, string | undefined>; finished: Set<string> };
 type Tool = NonNullable<ChatEntry["tool"]>;
@@ -308,7 +309,7 @@ export class Timeline {
   approvalTurn?: string;
 
   constructor(private readonly now: () => number, private readonly approvals?: ReadonlyMap<string, ApprovalOutcome>,
-    private readonly cwd?: string) {}
+    private readonly cwd?: string, private readonly historyWindow?: HistoryWindow) {}
 
   get rows() { return [...this.entries.values()]; }
   hasRow(id: string) { return this.entries.has(id); }
@@ -480,7 +481,7 @@ export class Timeline {
       after = slot;
       blocks.set(slot, { final: true, text: text === undefined ? undefined : this.bound(text) });
       this.toolUse(block, turnId, at, receivedAt);
-      if (text !== undefined) {
+      if (text !== undefined && this.acceptsRow(`${id}:${slot}`)) {
         if (this.fullText?.id !== id) this.fullText = { id, blocks: new Map() };
         this.fullText.blocks.set(slot, text);
         if (peekEligible) this.latestReply = peekReply(text, at) ?? this.latestReply;
@@ -541,6 +542,7 @@ export class Timeline {
   private toolUse(block: Record<string, unknown>, turnId?: string, at?: string, receivedAt?: string) {
     if (block.type !== "tool_use" || !identifier(block.id) || typeof block.name !== "string" || !block.name) return;
     const id = `tool:${block.id}`;
+    if (!this.acceptsRow(id)) return;
     const prior = this.entries.get(id);
     const input = block.input;
     const fields: [string, unknown][] = input && typeof input === "object" && !Array.isArray(input)
@@ -654,7 +656,7 @@ export class Timeline {
     if (model && model !== "<synthetic>") this.model = model;
   }
 
-  settle(turnId: string) {
+  settle(turnId: string | undefined) {
     if (this.liveTools?.turnId === turnId) this.liveTools = undefined;
     for (const entry of this.entries.values()) {
       if (entry.turnId !== turnId || !entry.streaming) continue;
@@ -695,7 +697,15 @@ export class Timeline {
     this.put({ id: `${id}:${index}`, role: "assistant", text, streaming, turnId, at }, receivedAt);
   }
 
+  // Replay surrounding records for block counts and final outcomes of rows on this page.
+  private acceptsRow(id: string) {
+    const offset = this.historySource?.offset;
+    return !this.historyWindow || offset === undefined || this.entries.has(id) ||
+      offset >= this.historyWindow.start && offset < this.historyWindow.end;
+  }
+
   private put(entry: ChatEntry, receivedAt?: string) {
+    if (!this.acceptsRow(entry.id)) return;
     const prior = this.entries.get(entry.id);
     this.entries.set(entry.id, { ...entry, at: entry.at ?? prior?.at ?? receivedAt, text: this.bound(entry.text) });
     if (!prior && this.historySource) this.sources.set(entry.id, this.historySource);
@@ -758,7 +768,8 @@ export async function readHistory(
   const saved = info ? await displayMessages(port, binding.nativeId, cwd, info.cwd!) : "missing";
   const messages = Array.isArray(saved) ? saved : [];
   const start = Math.max(0, messages.length - MAX_MESSAGES);
-  const timeline = projectHistory(messages.slice(start), start, binding, now, interrupted, true, approvals, undefined, plainStop, cwd);
+  const timeline = projectHistory(messages, 0, binding, now, interrupted, true, approvals, undefined, plainStop, cwd,
+    { start, end: messages.length });
   const peek = savedPeek(messages, binding);
   timeline.latestReply = peek.state === "ready" ? peek.reply : undefined;
   if (peek.state === "unavailable") timeline.peekHistoryReason = "HISTORY_LIMIT";
@@ -776,12 +787,9 @@ export async function readHistory(
   return timeline;
 }
 
-export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, range?: HistoryRange, allowSdkFallback = true) {
+export async function displayMessages(port: ClaudePort, id: string, cwd: string, savedCwd: string, allowSdkFallback = true) {
   const compacted = await port.history.compacted?.(id, await realpath(savedCwd));
-  if (!compacted) return allowSdkFallback ? port.history.messages(id, cwd, range) : [];
-  if (!range) return compacted;
-  const start = range.offset ?? 0;
-  return compacted.slice(start, range.limit === undefined ? undefined : start + range.limit);
+  return compacted ?? (allowSdkFallback ? port.history.messages(id, cwd) : []);
 }
 
 async function readSavedMessages(port: ClaudePort, binding: Binding, cwd: string, maxBytes = Infinity) {
@@ -816,7 +824,7 @@ export async function readStepResult(port: ClaudePort, binding: Binding, cwd: st
   toolUseId: string): Promise<SavedStepOutput | undefined> {
   const info = await locateHistory(port, binding, cwd);
   if (!info?.cwd || !info.fileSize) return;
-  const messages = await displayMessages(port, binding.nativeId, cwd, info.cwd, undefined, info.fileSize <= PEEK_HISTORY_FILE_BYTES);
+  const messages = await displayMessages(port, binding.nativeId, cwd, info.cwd, info.fileSize <= PEEK_HISTORY_FILE_BYTES);
   let toolName: string | undefined;
   for (const item of messages) {
     if (!belongsToHistory(item, binding.nativeId)) continue;
@@ -893,10 +901,11 @@ export function projectHistory(
   messages: DisplayMessage[], start: number, binding: Binding, now: () => number,
   interrupted: (commandIds: string[]) => ReadonlyMap<string, string>, standalone = true, approvals?: ApprovalHistory,
   wakeAlias?: (key: string) => string | undefined, plainStop?: (turnId: string) => boolean, cwd?: string,
+  window?: HistoryWindow,
 ) {
   const toolUseIds: string[] = [];
   if (approvals) {
-    for (const item of messages) {
+    for (const item of window ? messages.slice(window.start - start, window.end - start) : messages) {
       if (item.type !== "assistant" || !belongsToHistory(item, binding.nativeId)) continue;
       const { content } = record(item.message);
       if (!Array.isArray(content)) continue;
@@ -906,20 +915,28 @@ export function projectHistory(
       }
     }
   }
-  const timeline = new Timeline(now, toolUseIds.length ? approvals?.(toolUseIds) : undefined, cwd);
+  const timeline = new Timeline(now, toolUseIds.length ? approvals?.(toolUseIds) : undefined, cwd, window);
   const cancelled = interrupted(messages.filter((item) => item.type === "user" && !internalSavedUser(item)).map((item) => item.uuid));
   let matchedCurrent = false;
   let historyTurn: string | undefined;
+  let turnSource: HistoryAnchor | undefined;
   let needsInterruptNotice = false;
   let followsInterrupt = false;
   let wake: { source: HistoryAnchor; at?: string; key?: string; text: string; id?: string } | undefined;
   const lastWake = standalone && binding.commandId === null
     ? messages.findLastIndex((item) => !internalSavedUser(item) && wakeOrigin(item) && !record(item).isQueuedCommand) : -1;
-  const endTurn = () => {
+  const interruptedNotice = () => {
     if (!historyTurn) return;
-    if (needsInterruptNotice) timeline.stopTools(historyTurn, undefined, false);
+    // The notice belongs on the page with the interrupted prompt.
+    const source = timeline.historySource;
+    timeline.historySource = turnSource ?? source;
+    timeline.interrupted(historyTurn);
+    timeline.historySource = source;
+  };
+  const endTurn = () => {
+    if (historyTurn && needsInterruptNotice) timeline.stopTools(historyTurn, undefined, false);
     timeline.settle(historyTurn);
-    if (needsInterruptNotice) timeline.interrupted(historyTurn);
+    if (needsInterruptNotice) interruptedNotice();
   };
   const handbacks = new Map<string, string>();
   const helperResults = new Map<string, NonNullable<ReturnType<typeof savedHelper>>>();
@@ -964,6 +981,7 @@ export function projectHistory(
         wake = { source, at, key, id: helperId, text: summary ? backgroundTaskNotice(summary[2], label(summary[1]))
           : key ? BACKGROUND_WAKE : MONITOR_WAKE };
         historyTurn = (index === lastWake ? binding.turnId : undefined) ?? item.uuid;
+        turnSource = source;
         matchedCurrent ||= historyTurn === binding.turnId;
         needsInterruptNotice = followsInterrupt = false;
         continue;
@@ -973,7 +991,7 @@ export function projectHistory(
         timeline.historySource = source;
         if (historyTurn) {
           timeline.stopTools(historyTurn, undefined, !plainStop?.(historyTurn));
-          timeline.interrupted(historyTurn);
+          interruptedNotice();
         }
         else if (safeParse(IdSchema, item.uuid).success) timeline.interrupted(item.uuid, "standalone");
         needsInterruptNotice = false;
@@ -986,6 +1004,7 @@ export function projectHistory(
         if (absorbed && historyTurn) {
           timeline.retagWake(historyTurn, absorbed);
           historyTurn = absorbed;
+          turnSource = source;
           matchedCurrent ||= absorbed === binding.turnId;
           needsInterruptNotice = !!turnId;
         }
@@ -998,6 +1017,7 @@ export function projectHistory(
       timeline.historySource = source;
       historyTurn = turnId ?? (item.uuid === binding.commandId ? binding.turnId ?? undefined
         : safeParse(IdSchema, item.uuid).success ? item.uuid : undefined);
+      turnSource = source;
       timeline.providerUser(item.uuid, text, historyTurn, at);
       needsInterruptNotice = !!turnId;
       matchedCurrent ||= !!turnId && turnId === binding.turnId;

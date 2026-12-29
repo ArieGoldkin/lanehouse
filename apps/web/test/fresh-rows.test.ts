@@ -77,6 +77,30 @@ test("a view that is ready at mount settles its ids", async () => {
   scope.stop();
 });
 
+test.each([false, true])("an older page replaces a retained running step with its saved result (already paged: %s)", async (paged) => {
+  const running: ChatEntry = { ...entry("tool:read", "tool", true), tool: { name: "Read", status: "running" } };
+  const finished: ChatEntry = { ...running, streaming: false, tool: { name: "Read", status: "failed", output: "Missing file" } };
+  const { current, history, scope, setPage } = setup(view([running]), [], () => true);
+  try {
+    current.value = view([entry("reply")]);
+    await nextTick();
+    expect(history.following.value).toBe(false);
+    expect(history.entries.value[0]).toEqual(running);
+    const page = { type: "chat.page" as const, watchId: "watch", agentId: "agent", sessionId: "session", gap: false };
+    if (paged) {
+      const unknown: ChatEntry = { ...running, streaming: false, tool: { name: "Read", status: "unknown" } };
+      setPage({ ...page, before: "cursor", history: { revision: "rev-1", before: "overlap" }, entries: [unknown] });
+      await history.loadOlder();
+    }
+    setPage({ ...page, before: paged ? "overlap" : "cursor",
+      history: { revision: "rev-1" }, entries: [entry("earlier"), finished] });
+    await history.loadOlder();
+    expect(history.entries.value).toEqual([entry("earlier"), finished, entry("reply")]);
+  } finally {
+    scope.stop();
+  }
+});
+
 test("ids loaded by Load older are never fresh", async () => {
   const { current, history, fresh, scope, setPage } = setup(view([entry("a"), entry("b")]));
   await nextTick();

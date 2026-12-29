@@ -387,9 +387,17 @@ function reducedMotion() {
   return globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
 
-function mergeEntries(...lists: ReadonlyArray<readonly ChatEntry[]>) {
-  const byId = new Map<string, ChatEntry>();
-  for (const rows of lists) for (const row of rows) byId.set(row.id, row);
+function mergeEntries(earlier: readonly ChatEntry[], later: readonly ChatEntry[], live: readonly ChatEntry[] = []) {
+  const byId = new Map(earlier.map((row) => [row.id, row]));
+  for (const row of later) {
+    // A saved result can arrive after the tool was cached in an overlapping page or evicted from the live view.
+    if (row.tool?.status === "running" || row.tool?.status === "unknown") {
+      const prior = byId.get(row.id)?.tool?.status;
+      if (prior === "succeeded" || prior === "failed") continue;
+    }
+    byId.set(row.id, row);
+  }
+  for (const row of live) byId.set(row.id, row);
   return [...byId.values()];
 }
 
