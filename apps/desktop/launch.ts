@@ -79,26 +79,31 @@ async function pair(directory: string, origin: string | undefined) {
 
 async function working(directory: string) {
   const launch = await readLiveLaunchState(directory);
-  if (!launch || !loopback(launch.url)) return false;
+  if (!launch || !loopback(launch.url)) return null;
+  const version = launch.protocol ?? PROTOCOL_VERSION;
+  // Protocol 55 shares the hello, snapshot acknowledgments and activity frames used here.
+  if (version !== 55 && version !== PROTOCOL_VERSION) return null;
   // Read the same live activity frame as the browser, including when no desktop window is open.
   const BunSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
   const socket = new BunSocket("ws://" + new URL(launch.url).host + "/ws", {
     protocols: [SUBPROTOCOL], headers: { authorization: `Bearer ${launch.token}` },
   });
-  return new Promise<boolean>((resolve) => {
+  return new Promise<boolean | null>((resolve) => {
     let cursor: Cursor | undefined;
-    const finish = (result: boolean) => {
+    const finish = (result: boolean | null) => {
       clearTimeout(timer);
-      socket.onclose = null;
+      socket.onclose = socket.onerror = null;
       socket.close();
       resolve(result);
     };
-    const timer = setTimeout(() => finish(false), 1800);
-    socket.onclose = socket.onerror = () => finish(false);
-    socket.onopen = () => socket.send(JSON.stringify({ type: "hello", version: PROTOCOL_VERSION }));
+    const timer = setTimeout(() => finish(null), 1800);
+    socket.onclose = socket.onerror = () => finish(null);
+    socket.onopen = () => socket.send(JSON.stringify({ type: "hello", version }));
     socket.onmessage = ({ data }) => {
       if (typeof data !== "string") return;
-      const frame: ServerMessage = JSON.parse(data);
+      let frame: ServerMessage;
+      try { frame = JSON.parse(data); } catch { return finish(null); }
+      if (!frame || typeof frame !== "object") return finish(null);
       if (frame.type === "state.snapshot.begin") cursor = frame.cursor;
       if (frame.type === "state.snapshot.part") {
         socket.send(JSON.stringify({ type: "state.snapshot.ack", snapshotId: frame.snapshotId, part: frame.part }));
@@ -106,7 +111,7 @@ async function working(directory: string) {
       if (frame.type === "state.snapshot.end" && cursor) {
         socket.send(JSON.stringify({ type: "state.ack", streamId: cursor.streamId, seq: cursor.afterSeq }));
       }
-      if (frame.type === "chat.activity") finish(frame.active.length > 0);
+      if (frame.type === "chat.activity") finish(Array.isArray(frame.active) ? frame.active.length > 0 : null);
     };
   });
 }

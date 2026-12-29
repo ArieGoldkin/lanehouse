@@ -234,8 +234,9 @@ function activate() {
 
 async function noticeOnQuit(marker) {
   const { working } = await broker("working").catch(() => ({}));
-  if (!working || quitting) return;
-  const message = "Your agents keep working. Open Lanehouse again to see them.";
+  if (working === false || quitting) return;
+  const message = working ? "Your agents keep working. Open Lanehouse again to see them." :
+    "Your agents keep working if any are running. Open Lanehouse again to see them.";
   await dialog.showMessageBox({ type: "info", message });
   writeFileSync(marker, "", { mode: 0o600, flag: "wx" });
 }

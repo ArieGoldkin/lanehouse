@@ -3,7 +3,7 @@ import { chmod, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/pr
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication, type Page } from "../../web/node_modules/playwright-core/index.js";
-import { BROWSER_SESSION_PATH } from "../../../packages/contracts/src/index.ts";
+import { BROWSER_SESSION_PATH, SUBPROTOCOL } from "../../../packages/contracts/src/index.ts";
 import { assertCleanAddress, createSession, openSettings, waitForLive, visible } from "../../web/test/browser-fixture.ts";
 import { stopHolder } from "../../server/src/holder-stop.ts";
 import { readLiveLaunchState, writeLaunchState } from "../../server/src/state.ts";
@@ -496,6 +496,63 @@ test("Quit asks for the notice text only once while an agent continues working",
     await world.tearDown();
   }
 }, 120_000);
+
+test("Quit uses protocol 55 for the activity probe to an older server", async () => {
+  await fixture(async ({ open, state }) => {
+    const { app } = await open();
+    const launch = (await readLiveLaunchState(state))!;
+    const ports = await reserveTestPorts();
+    const versions: number[] = [];
+    const older = Bun.serve({
+      hostname: "127.0.0.1", port: ports.range.portBase,
+      fetch(request, server) {
+        if (request.headers.get("authorization") !== `Bearer ${launch.token}`) return new Response(null, { status: 401 });
+        if (server.upgrade(request, { headers: { "sec-websocket-protocol": SUBPROTOCOL } })) return;
+        return new Response(null, { status: 400 });
+      },
+      websocket: {
+        message(socket, data) {
+          const frame = JSON.parse(String(data));
+          if (frame.type !== "hello") return;
+          versions.push(frame.version);
+          if (frame.version !== 55) return socket.close(1002, "Unsupported protocol version");
+          socket.send(JSON.stringify({ type: "chat.activity", active: ["fixture"], unread: [] }));
+        },
+      },
+    });
+    try {
+      await writeLaunchState(state, { ...launch, url: older.url.href, protocol: 55 });
+      expect(await quitMessage(app)).toBe("Your agents keep working. Open Lanehouse again to see them.");
+      expect(versions).toEqual([55]);
+    } finally {
+      await writeLaunchState(state, launch);
+      await older.stop(true);
+      ports.release();
+    }
+  });
+}, 60_000);
+
+test("Quit gives the one-time fallback when activity cannot be checked", async () => {
+  await fixture(async ({ open, state }) => {
+    const { app } = await open();
+    const launch = (await readLiveLaunchState(state))!;
+    try {
+      // Only the record changes. The running server still rejects a protocol 55 hello.
+      await writeLaunchState(state, { ...launch, protocol: 55 });
+      expect(await quitMessage(app)).toBe("Your agents keep working if any are running. Open Lanehouse again to see them.");
+      expect((await stat(join(state, "desktop-profile", "quit-notice-shown"))).mode & 0o777).toBe(0o600);
+    } finally {
+      await writeLaunchState(state, launch);
+    }
+    const reopened = await open();
+    try {
+      await writeLaunchState(state, { ...launch, protocol: 55 });
+      expect(await quitMessage(reopened.app)).toBe("");
+    } finally {
+      await writeLaunchState(state, launch);
+    }
+  });
+}, 90_000);
 
 test("only Lanehouse loads in the window and safe links go to the browser", async () => {
   await fixture(async ({ open }) => {
