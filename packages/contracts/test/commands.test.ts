@@ -93,11 +93,11 @@ test("validates fresh-context arm, token-bound cancellation and fresh sends", ()
   expect(safeParse(CommandSchema, { ...frame, op: "chat.send", args: { ...target, text: "hello", freshIntentId: id, effort: "default" } }).success).toBe(true);
 });
 
-test("effort crosses the wire as one of Claude Code's levels or default, alone", () => {
+test("effort crosses the wire as a supported level or default, alone", () => {
   const id = crypto.randomUUID();
   const base = { type: "command", op: "chat.configure", requestId: id, commandId: id, serverLaunchId: id };
   const target = { sessionId: id, agentId: id, generation: id };
-  for (const effort of ["default", "low", "medium", "high", "xhigh", "max"]) {
+  for (const effort of ["default", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]) {
     expect(safeParse(CommandSchema, { ...base, args: { ...target, effort } }).success).toBe(true);
   }
   for (const effort of ["ultrathink", "auto", "", 3, null]) {
@@ -105,6 +105,7 @@ test("effort crosses the wire as one of Claude Code's levels or default, alone",
   }
   expect(safeParse(CommandSchema, { ...base, args: { ...target, effort: "high", model: "opus" } }).success).toBe(false);
   expect(safeParse(ChatSettingsSchema, { model: "opus", mode: "plan", effort: "max" }).success).toBe(true);
+  expect(safeParse(ChatSettingsSchema, { model: "gpt-a", effort: "persistent" }).success).toBe(true);
   expect(safeParse(ChatSettingsSchema, { effort: "default" }).success).toBe(false);
 });
 
@@ -112,6 +113,10 @@ test("a model's effort levels are known levels, listed once", () => {
   const model = { id: "opus", label: "Opus 5.5" };
   expect(safeParse(ChatModelSchema, { ...model, effortLevels: ["low", "medium", "high", "xhigh", "max"] }).success).toBe(true);
   expect(safeParse(ChatModelSchema, model).success).toBe(true);
+  expect(safeParse(ChatModelSchema, { id: "gpt-a", label: "GPT A",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    unavailableEffortLevels: ["future-level"],
+  }).success).toBe(true);
   for (const effortLevels of [[], ["high", "high"], ["minimal"], ["low", "medium", "high", "xhigh", "max", "low"]]) {
     expect(safeParse(ChatModelSchema, { ...model, effortLevels }).success).toBe(false);
   }
@@ -121,7 +126,7 @@ test("a send carries the effort the chat showed: a level or default, never missi
   const id = crypto.randomUUID();
   const base = { type: "command", op: "chat.send", requestId: id, commandId: id, serverLaunchId: id };
   const args = { sessionId: id, agentId: id, generation: id, text: "hello" };
-  for (const effort of ["default", "low", "medium", "high", "xhigh", "max"]) {
+  for (const effort of ["default", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]) {
     expect(safeParse(CommandSchema, { ...base, args: { ...args, effort } }).success).toBe(true);
   }
   expect(safeParse(CommandSchema, { ...base, args }).success).toBe(false);

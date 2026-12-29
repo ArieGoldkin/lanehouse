@@ -379,6 +379,11 @@ the first message after a switch to a model with another window restarts Claude,
 compaction point. Until that message, the context ring in the composer still shows the old model's reading and says "new
 model applies from your next message". Click the ring for the model, the sign-in and the token counts.
 
+Codex chats and lanes show the effort levels their selected model reports. **Ultra** thinks the most, and hands parts of
+the work to helpers by itself. **Persistent** keeps working on long tasks. You can also pick them with
+`lane start --agent codex --effort ultra` or `--effort persistent` on a model that offers the level. Before going back to
+Lanehouse 0.2.0, let any queued prompts finish and pick a level it supports in each chat using Ultra or Persistent.
+
 Lanehouse admits up to 12 turns at once across these chats. A turn waiting on a question or approval keeps its place,
 so you can answer it while the other chats work. Up to four quiet processes without background work stay ready for reuse.
 The total of 16 includes chats with background work and command discovery. A background wake can run on its existing process

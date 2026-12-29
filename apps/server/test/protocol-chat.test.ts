@@ -19,6 +19,7 @@ import { shownEffort } from "../../web/src/chats/effort.ts";
 import { ClaudeChats } from "../src/agents/claude/runtime.ts";
 import { readStoredChatSettings } from "../src/agents/claude/settings.ts";
 import { InstalledClaude } from "../src/agents/claude/sdk.ts";
+import type { AuthStatus } from "../src/agents/claude/port.ts";
 import { CommandService } from "../src/commands.ts";
 import { ConnectionHub, type SocketData } from "../src/connection.ts";
 import { HolderProjection } from "../src/holder.ts";
@@ -215,6 +216,111 @@ async function watch(peer: WireClient, target: { sessionId: string; agentId: str
   peer.send({ type: "chat.watch", ...target, watchId });
   return view(peer, (frame) => frame.watchId === watchId && frame.state !== "loading");
 }
+
+const signedOutClaude = { state: "signed_out", label: "Claude signed out" } as const;
+const signedInClaude = { state: "signed_in", label: "Claude signed in" } as const;
+
+async function withClaudeSignIn(run: (world: {
+  chats: ClaudeChats; store: StateStore; target: { sessionId: string; agentId: string; watchId: string };
+  read: () => View;
+}) => Promise<void>) {
+  const store = new StateStore(await mkdtemp(join(dir, "sign-in-poll-")));
+  const service = new CommandService(store, new HolderProjection(store), crypto.randomUUID(), { claude: fake, claudeChatDefaults: {} });
+  let chats: ClaudeChats | undefined;
+  try {
+    const { result } = await service.run(command("session.open", { projectRoot: root, profile: "conversation" }), { canControl: () => false });
+    const target = { sessionId: result!.sessionId!, agentId: result!.agentId!, watchId: crypto.randomUUID() };
+    const agent = store.get("agent", target.agentId)!;
+    fake.signIn = signedOutClaude;
+    const room = chats = new ClaudeChats(store, fake, clock, () => ({ agent, cwd: root }), async () => true);
+    const read = () => room.view(target);
+    read();
+    await drain();
+    expect(read()).toMatchObject({ state: "ready", auth: signedOutClaude });
+    await run({ chats: room, store, target, read });
+  } finally {
+    await chats?.close();
+    await service.close();
+    store.close();
+  }
+}
+
+test("Claude waits ten seconds and only makes one outstanding sign-in check across watches", async () => {
+  await withClaudeSignIn(async ({ chats, target, read }) => {
+    const pending = Promise.withResolvers<AuthStatus>();
+    const auth = spyOn(fake, "auth").mockReturnValue(pending.promise);
+    clock.advanceWithoutTimers(9_999);
+    read();
+    await drain();
+    expect(auth).not.toHaveBeenCalled();
+
+    clock.advanceWithoutTimers(1);
+    read();
+    await drain();
+    expect(auth).toHaveBeenCalledTimes(1);
+    clock.advanceWithoutTimers(10_000);
+    chats.view({ ...target, watchId: crypto.randomUUID() });
+    await drain();
+    expect(auth).toHaveBeenCalledTimes(1);
+    pending.resolve(signedInClaude);
+    await drain();
+    expect(read().auth).toEqual(signedInClaude);
+  });
+});
+
+test("Claude keeps its signed-out view when the sign-in check still reports signed out", async () => {
+  await withClaudeSignIn(async ({ read }) => {
+    const auth = spyOn(fake, "auth").mockResolvedValue({ state: "signed_out", label: "Still signed out" });
+    const previous = read();
+    clock.advanceWithoutTimers(10_000);
+    read();
+    await drain();
+    expect(auth).toHaveBeenCalledTimes(1);
+    expect(read()).toMatchObject({ auth: signedOutClaude, revision: previous.revision });
+  });
+});
+
+test("Claude drops a sign-in check result when a turn has started", async () => {
+  await withClaudeSignIn(async ({ chats, store, target, read }) => {
+    const pending = Promise.withResolvers<AuthStatus>();
+    const turnAuth = Promise.withResolvers<AuthStatus>();
+    const auth = spyOn(fake, "auth").mockReturnValueOnce(pending.promise).mockReturnValue(turnAuth.promise);
+    clock.advanceWithoutTimers(10_000);
+    const { generation } = read();
+    await drain();
+    expect(auth).toHaveBeenCalledTimes(1);
+
+    const attempt = store.write(() => chats.reserve({ ...target, generation, text: "Start a turn", effort: "default" }, Bun.randomUUIDv7()));
+    expect(attempt.receipt.status).toBe("accepted");
+    try {
+      attempt.dispatch?.();
+      await drain();
+      expect(auth).toHaveBeenCalledTimes(2);
+      pending.resolve(signedInClaude);
+      await drain();
+      expect(read()).toMatchObject({ turn: { outcome: "running" }, auth: signedOutClaude });
+    } finally {
+      turnAuth.resolve(signedOutClaude);
+      await drain();
+    }
+  });
+});
+
+test("Claude drops a sign-in check result after the last page stops watching", async () => {
+  await withClaudeSignIn(async ({ chats, target, read }) => {
+    const pending = Promise.withResolvers<AuthStatus>();
+    const auth = spyOn(fake, "auth").mockReturnValue(pending.promise);
+    clock.advanceWithoutTimers(10_000);
+    read();
+    await drain();
+    expect(auth).toHaveBeenCalledTimes(1);
+    chats.unwatch(target);
+    pending.resolve(signedInClaude);
+    await drain();
+    expect(chats.view({ ...target, watchId: crypto.randomUUID() }).auth).toEqual(signedOutClaude);
+    expect(auth).toHaveBeenCalledTimes(1);
+  });
+});
 
 const pickerModels = [{ value: "opus", displayName: "Opus", description: "" }];
 
@@ -480,8 +586,9 @@ test("an alias that says it takes no effort does not inherit its canonical model
 test("a stored effort level is read back and an unknown one is dropped", () => {
   expect(readStoredChatSettings({ model: "opus", effort: "xhigh" })).toEqual({ model: "opus", effort: "xhigh" });
   expect(readStoredChatSettings({ effort: "max" })).toEqual({ effort: "max" });
-  expect(readStoredChatSettings({ model: "opus", effort: "ultra" })).toEqual({ model: "opus" });
-  expect(readStoredChatSettings({ effort: "ultra" })).toBeUndefined();
+  expect(readStoredChatSettings({ model: "gpt-a", effort: "ultra" })).toEqual({ model: "gpt-a", effort: "ultra" });
+  expect(readStoredChatSettings({ model: "opus", effort: "future-level" })).toEqual({ model: "opus" });
+  expect(readStoredChatSettings({ effort: "future-level" })).toBeUndefined();
 });
 
 test("the live SDK model shortlist retains unknown rows and a hidden older saved model", async () => {

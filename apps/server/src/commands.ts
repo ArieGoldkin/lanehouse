@@ -2,7 +2,7 @@ import { CONTINUE_CUT, CONTINUE_REPORTS } from "./roles/texts.ts";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { relative } from "node:path";
+import { isAbsolute, relative } from "node:path";
 import { safeParse } from "valibot";
 import {
   CHAT_RESTART_REPORT_LIMIT, CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
@@ -13,6 +13,7 @@ import {
 import { HolderFault, matchingDescriptor, validateHolderInventory, type HolderInventory, type HolderProjection, type SpawnSpec, type TerminalTarget } from "./holder.ts";
 import type { StateStore } from "./store.ts";
 import { accountLoginShell, loginShell } from "./terminal-environment.ts";
+import { signInShell } from "./sign-in-shell.ts";
 import { createSession, isWithinWorkspace } from "./workspace.ts";
 import {
   canonicalDirectory, createProjectDirectory, destinationError, initializeProjectGit, missingProjectFolder, projectDestination,
@@ -51,6 +52,7 @@ type RecoverableAnswer = Extract<Live, { op: "question.answer" }>;
 type Workspace = { projectRoot: string; worktreeRoot: string };
 type TerminalLaunch = { name: string; role: string; profile: string; argv: readonly string[]; path?: string; identity?: boolean };
 type ProjectCreation = { workspace: Workspace } | { receipt: Receipt };
+type TerminalPlan = Pick<SpawnSpec, "argv" | "path"> & { agent?: Agent; identity?: boolean };
 type Attempt = {
   receipt: Receipt; target?: Terminal; intent?: "start" | "stop"; spawn?: SpawnSpec;
   dispatch?: () => void; chatTitle?: string;
@@ -94,6 +96,7 @@ export interface CommandOptions {
   workspaceAllowed?(workspace: Workspace): boolean;
   resolveProfile?(role: string, override: string | undefined, workspace: Workspace): AgentProfile | undefined;
   claudeTerminal?(): Promise<ClaudeTerminal | undefined>;
+  resolveClaudeExecutable?(): ClaudeTerminal | undefined;
   // A terminal agent's Lanehouse identity (lanes/identity.ts): the env values that point at its token file, and the
   // folder of the `lanehouse` command, put first on its PATH. Given only to a terminal that is a lane.
   agentIdentity?(agentId: string): { env: Record<string, string>; pathPrefix?: string };
@@ -117,7 +120,7 @@ const unknown = (): Receipt => ({ status: "outcome_unknown", code: "OUTCOME_UNKN
 const applied = (result?: Receipt["result"]): Receipt => result ? { status: "applied", result } : { status: "applied" };
 
 export class CommandService {
-  private shellArgv?: readonly string[];
+  private shellArgv?: readonly [string, "-l"];
   private terminalCheck?: Promise<ClaudeTerminal | undefined>;
   private readonly live = new Map<string, LiveReceipt>();
   private readonly scheduled = new Set<string>();
@@ -299,16 +302,18 @@ export class CommandService {
   // greyed with its reason when it cannot start one.
   chatProfiles(): ChatProfile[] {
     const unavailable = this.options.codexChat?.unavailable();
+    const claudeMissing = this.options.resolveClaudeExecutable && !this.options.resolveClaudeExecutable();
     const models = this.codexChats?.listedModels();
     const listed = this.conversations?.listedModels();
-    return [...(this.options.claude?.available() ? [{ ...CONVERSATION_PROFILE, ...(listed && { models: listed }) }] : []),
+    return [...(claudeMissing ? [{ ...CONVERSATION_PROFILE, unavailable: "Claude Code not found" }]
+      : this.options.claude?.available() ? [{ ...CONVERSATION_PROFILE, ...(listed && { models: listed }) }] : []),
       ...(this.options.codexChat ? [{ ...CODEX_CHAT_PROFILE, ...(unavailable && { unavailable }), ...(models && { models }) }] : [])];
   }
 
   cliCompatibilityNotices(profiles: readonly ChatProfile[]) {
     const notices = this.conversations?.compatibilityNotices() ?? [];
     const reason = profiles.find(({ id }) => id === CODEX_CHAT_PROFILE.id)?.unavailable;
-    if (reason && reason !== "Checking Codex…" && reason !== "Codex not found") {
+    if (reason && !["Checking Codex…", "Codex not found", "Could not check Codex"].includes(reason)) {
       notices.push(compatibilityNotice("codex:" + reason, reason));
     }
     return notices;
@@ -1190,6 +1195,8 @@ export class CommandService {
     if (!workspace || !this.workspaceAllowed(workspace)) return { receipt: reject("FORBIDDEN") };
     const current = this.holder.current();
     const chatShell = command.op === "terminal.open" && this.protocolSession(sessionId);
+    const signIn = command.op === "terminal.open" && command.args.signIn;
+    if (signIn && !chatShell) return { receipt: reject("FORBIDDEN") };
     if (chatShell) {
       if (!signedInPage) return { receipt: reject("FORBIDDEN") };
       if (this.store.conversations.sessionHasHandoff(sessionId)) return { receipt: reject("SESSION_BUSY") };
@@ -1202,26 +1209,41 @@ export class CommandService {
     }
     if (!current || current.draining || !this.holder.port) return { receipt: reject("UNAVAILABLE") };
     if (this.store.activeTerminals().length >= CAPACITY) return { receipt: reject("CAPACITY") };
-    const plan = command.op === "agent.start" ? this.agentPlan(command.args, session.worktreeId, workspace) : undefined;
-    if (command.op === "agent.start" && !plan) return { receipt: reject("UNSUPPORTED_OPERATION") };
+    const plan = command.op === "agent.start" ? this.agentPlan(command.args, session.worktreeId, workspace)
+      : signIn ? this.signInPlan(session) : undefined;
+    if ((command.op === "agent.start" || signIn) && !plan) return { receipt: reject("UNSUPPORTED_OPERATION") };
     return this.stageTerminal(session, workspace, current, grid, chatShell ? "Shell" : name ?? "Terminal", plan);
   }
 
+  private signInPlan(session: Session): TerminalPlan | undefined {
+    const agent = this.store.conversationAgent(session.id, session.worktreeId);
+    if (agent?.profile === CODEX_CHAT_PROFILE.id) {
+      const codex = this.options.codexChat;
+      if (!codex || !isAbsolute(codex.command)) return;
+      return { argv: signInShell(this.loginShellArgv(), codex.command, "codex", codex.env().PATH) };
+    }
+    if (agent?.profile !== CONVERSATION_PROFILE.id) return;
+    const claude = this.options.resolveClaudeExecutable?.();
+    if (claude && isAbsolute(claude.executable)) {
+      return { argv: signInShell(this.loginShellArgv(), claude.executable, "claude", claude.path) };
+    }
+  }
+
   private stageTerminal(session: Session, workspace: Workspace, current: { epoch: string; admittedThrough: number },
-    grid: Grid, name: string, plan?: { agent: Agent; argv: readonly string[]; path?: string; identity?: boolean }): Attempt {
+    grid: Grid, name: string, plan?: TerminalPlan): Attempt {
     const target: Terminal = {
       id: crypto.randomUUID(), holderEpoch: current.epoch,
       spawnOrdinal: this.store.nextOrdinal(current.epoch, current.admittedThrough),
-      sessionId: session.id, worktreeId: session.worktreeId, agentId: plan?.agent.id, name,
+      sessionId: session.id, worktreeId: session.worktreeId, agentId: plan?.agent?.id, name,
       grid, createdAt: new Date().toISOString(), lifecycle: "starting",
     };
-    if (plan) this.store.put({ entity: "agent", value: plan.agent });
+    if (plan?.agent) this.store.put({ entity: "agent", value: plan.agent });
     this.store.put({ entity: "terminal", value: target });
-    const identity = plan?.identity ? this.identityFor(plan.agent.id) : undefined;
+    const identity = plan?.identity && plan.agent ? this.identityFor(plan.agent.id) : undefined;
     const spawn: SpawnSpec = {
       terminalId: target.id, holderEpoch: target.holderEpoch, spawnOrdinal: target.spawnOrdinal,
       cwd: workspace.worktreeRoot, name: target.name, grid,
-      role: plan?.agent.role, profile: plan?.agent.profile, argv: plan?.argv ?? this.loginShellArgv(), path: plan?.path,
+      role: plan?.agent?.role, profile: plan?.agent?.profile, argv: plan?.argv ?? this.loginShellArgv(), path: plan?.path,
       ...(identity && { extraEnv: identity.env, ...(identity.pathPrefix && { pathPrefix: identity.pathPrefix }) }),
     };
     return { target, spawn, intent: "start", receipt: accepted(target) };
@@ -1290,7 +1312,7 @@ export class CommandService {
   }
 
   private pageAccessChoice(command: Command) {
-    if (command.op === "terminal.open") return this.protocolSession(command.args.sessionId);
+    if (command.op === "terminal.open") return command.args.signIn || this.protocolSession(command.args.sessionId);
     if (command.op === "session.close") return this.store.conversations.sessionHasHandoff(command.args.sessionId);
     if (command.op === "session.open" || command.op === "lane.start") return command.args.mode !== undefined;
     return command.op === "chat.configure" && "mode" in command.args && command.args.mode === "bypass";

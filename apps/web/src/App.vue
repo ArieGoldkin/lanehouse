@@ -317,9 +317,9 @@ function visitNewChat(id: string, write: boolean) {
   writeTo.value = write && !phone.value ? id : undefined;
 }
 
-async function openTerminal(sessionId: string) {
+async function openTerminal(sessionId: string, signIn?: true) {
   const receipt = await props.runtime.command({
-    op: "terminal.open", args: { sessionId, name: "Shell", grid: { cols: 80, rows: 24 } },
+    op: "terminal.open", args: { sessionId, name: "Shell", grid: { cols: 80, rows: 24 }, ...(signIn && { signIn }) },
   });
   if (receipt.status === "rejected" && receipt.code === "TERMINAL_SERVICE_UNAVAILABLE") {
     problem.value = {
@@ -1607,7 +1607,7 @@ onUnmounted(() => {
               @toggle-expand="expanded = !expanded" @stop-terminal="stopTerminal"
               @action="chooseChatAction" @remove-lane-worktree="askRemoveLaneWorktree"
               @close-legacy="pane.chat && closeChat(pane.chat, false)"
-              @open-terminal="pane.chat && runAction(() => openTerminal(pane.chat!.id))">
+              @open-terminal="(signIn) => pane.chat && runAction(() => openTerminal(pane.chat!.id, signIn))">
               <template #new-session>
                 <button v-if="!pane.project.chats.length" class="solid" type="button"
                   aria-haspopup="dialog" :disabled="!canCreateChat && !creatingChat" :aria-disabled="creatingChat || undefined"

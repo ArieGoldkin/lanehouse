@@ -87,7 +87,7 @@ async function start() {
 }
 
 // The model list every CLI (and the workspace probe) reports; undefined: none at all.
-function offer(models: typeof cliModels | undefined) {
+function offer(models: readonly unknown[] | undefined) {
   fake.onProbe = (query) => {
     query.initializationResult = async () => ({
       commands: [], models: [], agents: [], output_style: "default", available_output_styles: [], account: {},
@@ -194,6 +194,29 @@ test("a new Claude chat starts on Opus at medium, set by Lanehouse, and its firs
   expect(query.options.settings).not.toHaveProperty("maxEffortLevel");
   expect((await query.nextPrompt())?.message.content).toBe("Hello");
   expect(query.flagChanges).toEqual([{ effortLevel: "medium", maxEffortLevel: "medium" }]);
+});
+
+test("Claude reports unfamiliar effort names alongside its supported levels, including through an alias", async () => {
+  const supportedEffortLevels = ["high", "future-level", "low", "ultra", "future-level"];
+  offer([
+    ...cliModels.map((model) => model.value === "opus" ? { ...model, supportedEffortLevels: undefined } : model),
+    { ...cliModels[1]!, value: "claude-opus-5-5", supportedEffortLevels },
+  ]);
+  const chat = await create();
+  expect((await chat.listed()).selectedModel).toMatchObject({
+    effortLevels: ["high", "low"], unavailableEffortLevels: ["future-level", "ultra"],
+  });
+});
+
+test("a model shows its first eight unfamiliar effort names", async () => {
+  const unfamiliar = Array.from({ length: 12 }, (_, index) => `future-${index}-${"é".repeat(24)}`);
+  offer(cliModels.map((model) => model.value === "opus"
+    ? { ...model, supportedEffortLevels: ["high", ...unfamiliar] }
+    : model));
+  const chat = await create();
+  const { selectedModel } = await chat.listed();
+  expect(selectedModel?.effortLevels).toEqual(["high"]);
+  expect(selectedModel?.unavailableEffortLevels).toEqual(unfamiliar.slice(0, 8));
 });
 
 test("in a fresh project whose model list has not loaded, the default medium is sent, not refused", async () => {

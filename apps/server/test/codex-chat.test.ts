@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import type { EffortLevel, SentEffort } from "../../../packages/contracts/src/index.ts";
 import { projectChats } from "../../web/src/chats/model.ts";
 import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
@@ -787,7 +788,7 @@ async function stickyChat(models: object[] = listed(true), config: object = {}) 
   const ready = () => until(view, (shown) => shown.state === "ready" && !!shown.availableModels);
   return {
     target, view, ready,
-    set: async (change: { model: string } | { effort: "high" | "default" }) => {
+    set: async (change: { model: string } | { effort: SentEffort }) => {
       const { generation } = await ready();
       const { receipt, dispatch } = store.write(() => chats.configure({ ...target, generation, ...change }));
       expect(receipt.status).toBe("applied");
@@ -798,7 +799,9 @@ async function stickyChat(models: object[] = listed(true), config: object = {}) 
       const { generation } = await ready();
       const effort = store.get("session", target.sessionId)?.chatSettings?.effort ?? "default";
       store.write(() => chats.reserve({ ...target, generation, text, effort }, crypto.randomUUID())).dispatch?.();
-      await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+      const ended = await until(() => store.conversations.get(target.agentId)?.outcome,
+        (outcome) => outcome === "completed" || outcome === "failed");
+      expect(ended).toBe("completed");
       return fakeRecords<{ model?: string; effort?: string }>(join(dir, "fake-state.json"), "model").at(-1);
     },
     restart: async () => { await chats.close(); chats = driver(); },
@@ -835,6 +838,60 @@ test("effort sticks the same way: back on Default it names the running model's o
   // A model change with Default effort does not carry the old model's effort over.
   await set({ model: "astra" });
   expect(await turn()).toEqual({ model: "astra", effort: "low" });
+});
+
+test("Codex reports every effort, and Ultra and Persistent are saved and sent unchanged", async () => {
+  const effortLevels: EffortLevel[] = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const models = listed(true);
+  models[0]!.supportedReasoningEfforts = [...effortLevels, "future-level", "ultra"]
+    .map((reasoningEffort) => ({ reasoningEffort }));
+  const { ready, set, turn, restart } = await stickyChat(models);
+  const { availableModels } = await ready();
+  expect(availableModels?.filter(({ id }) => id === "default" || id === "sol")).toEqual([
+    { id: "default", label: "Default", supportsAutoMode: true, effortLevels, unavailableEffortLevels: ["future-level"] },
+    { id: "sol", label: "Sol", supportsAutoMode: true, effortLevels, unavailableEffortLevels: ["future-level"] },
+  ]);
+  await set({ effort: "ultra" });
+  expect(await turn()).toEqual({ effort: "ultra" });
+  await set({ effort: "persistent" });
+  await restart();
+  expect((await ready()).settings?.effort).toBe("persistent");
+  expect(await turn()).toEqual({ effort: "persistent" });
+  await set({ model: "astra" });
+  expect((await ready()).settings?.effort).toBeUndefined();
+});
+
+test("a queued Codex prompt is kept when its effort no longer fits the chosen model", async () => {
+  const models = listed(true);
+  models[0]!.supportedReasoningEfforts.push({ reasoningEffort: "persistent" });
+  await writeFile(join(dir, "models.json"), JSON.stringify(models));
+  const { target, driver } = await chat();
+  const chats = driver();
+  const view = (watchId = "w") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.auth?.state === "signed_in" && !!v.availableModels);
+  const configure = (change: { model: string } | { effort: SentEffort }) => {
+    const { receipt, dispatch } = store.write(() => chats.configure({ ...target, generation, ...change }));
+    expect(receipt.status).toBe("applied");
+    dispatch?.();
+  };
+  configure({ model: "sol" });
+  configure({ effort: "persistent" });
+  say(chats, target, generation, "hang");
+  await until(view, (v) => v.turn?.delivered === true);
+  expect(chats.enqueue({ ...target, generation, text: "queued draft", effort: "persistent" }, crypto.randomUUID()).status).toBe("applied");
+  configure({ model: "astra" });
+  await setAccount({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true }, finishTurn: true });
+  view("finish");
+  const shown = await until(view, (v) => !!v.queue?.paused || nativeStarts() > 1);
+  expect(nativeStarts()).toBe(1);
+  expect(shown.queue).toMatchObject({ paused: true, items: [{ preview: "queued draft" }] });
+});
+
+test("a chat on Default can send an offered effort when Codex config names another model", async () => {
+  const { ready, set, turn } = await stickyChat(listed(true), { model: "astra" });
+  expect((await ready()).selectedModel).toMatchObject({ id: "default", effortLevels: ["medium", "high"] });
+  await set({ effort: "medium" });
+  expect(await turn()).toEqual({ effort: "medium" });
 });
 
 test("with no default in Codex's list nothing is sent, and the view says what still applies", async () => {
@@ -1011,8 +1068,8 @@ test("the model menu comes from Codex's list; configure checks model and effort 
   const { target, chats, view } = await running("hello");
   await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
   const shown = await until(view, (current) => !!current.availableModels);
-  expect(shown.availableModels).toEqual([{ id: "default", label: "Default", supportsAutoMode: true, effortLevels: ["low", "max"] },
-    { id: "gpt-a", label: "GPT A", supportsAutoMode: true, effortLevels: ["low", "max"] }]);
+  expect(shown.availableModels).toEqual([{ id: "default", label: "Default", supportsAutoMode: true, effortLevels: ["low", "ultra", "max"] },
+    { id: "gpt-a", label: "GPT A", supportsAutoMode: true, effortLevels: ["low", "ultra", "max"] }]);
   const set = (change: object) => {
     const attempt = store.write(() => chats.configure({ ...target, generation: view().generation, ...change } as Parameters<typeof chats.configure>[0]));
     attempt.dispatch?.();
@@ -1112,7 +1169,7 @@ test("a new Codex chat lists Codex's models and Default's efforts before its fir
   const shown = await until(view, (current) => current.state === "ready" && !!current.availableModels);
   expect(store.conversations.get(target.agentId)?.delivered).toBe(0);
   expect(shown.availableModels!.map(({ id }) => id)).toEqual(["default", "gpt-a"]);
-  expect(shown.selectedModel).toMatchObject({ id: "default", effortLevels: ["low", "max"] });
+  expect(shown.selectedModel).toMatchObject({ id: "default", effortLevels: ["low", "ultra", "max"] });
   // The effort row works under Default and under a chosen model.
   const set = (change: object) => store.write(() => chats.configure({ ...target, generation: view().generation, ...change } as
     Parameters<typeof chats.configure>[0])).receipt.status;

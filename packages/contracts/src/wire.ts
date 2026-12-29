@@ -23,6 +23,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 53: browser-only confirmation of a GitHub pull request merge.
 // 54: helper details expose terminal Stop and command exit status.
 // 55: GitLab merge methods and login source in the shared browser preview.
+// 56: chats interrupted by a server restart wait for the user before resuming.
+// 57: model lists and chat settings support Codex Ultra and Persistent, and model lists show unfamiliar effort names.
 // 58: signed-in project folder creation and folder readiness.
 export const PROTOCOL_VERSION = 58;
 export const DICTATION_PATH = "/api/dictation";
@@ -82,7 +84,9 @@ export const CommandSchema = v.variant("op", [
   v.strictObject({ ...commandBase, op: v.literal("project.set_lead"), args: v.strictObject({
     projectId: IdSchema, sessionId: v.nullable(IdSchema), expectedSessionId: v.nullable(IdSchema),
   }) }),
-  v.strictObject({ ...commandBase, op: v.literal("terminal.open"), args: v.strictObject(terminalOpen) }),
+  v.strictObject({ ...commandBase, op: v.literal("terminal.open"), args: v.strictObject({
+    ...terminalOpen, signIn: v.optional(v.literal(true)),
+  }) }),
   v.strictObject({ ...commandBase, op: v.literal("agent.start"), args: v.strictObject({
     ...terminalOpen, role: KeySchema, profile: v.optional(KeySchema),
   }) }),

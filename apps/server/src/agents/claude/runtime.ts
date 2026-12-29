@@ -1,10 +1,10 @@
-import type { CanUseTool, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, EffortLevel as ClaudeEffortLevel, HookCallback, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { is } from "valibot";
 import type {
   ChatAuth, ChatModel, ChatPeekSummary, ChatTurnOutcome, ChatUsage, ChatView,
   ChatCommandCatalog, ChatHelpers, ChatSettings, Command, EffortLevel, ErrorCode, Receipt, SentEffort,
 } from "../../../../../packages/contracts/src/index.ts";
-import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, ClaudeEffortLevelSchema, FULL_ACCESS_REVIEW_DESCRIPTION, isClaudeChatDefault } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import { isWorkspaceCwd } from "../../workspace.ts";
 import type { Binding, BindingStopReason, CurrentBinding } from "../conversation-state.ts";
@@ -97,6 +97,7 @@ const modelChanged = (model: string, level: EffortLevel) => `The chat's model ch
 const effortUnlisted = (level: EffortLevel) => `Claude's model list has not loaded, so ${level} effort cannot be ` +
   "confirmed for this chat. Send again once the menu shows the levels, or choose effort Default. Your draft was kept.";
 const UNAVAILABLE_AUTH: ChatAuth = { state: "unavailable", label: "Sign-in status unavailable" };
+const SIGN_IN_POLL_MS = 10_000;
 const NO_MODELS: NonNullable<ChatView["availableModels"]> = [];
 const SUBAGENT_ENDED = "Subagent tool declined because the main turn ended.";
 const QUESTION_DENIAL = "Claude asked a question the app cannot show, so it was declined. Ask the user to switch this chat to Full access if the task can continue there.";
@@ -106,7 +107,7 @@ type Configure = Extract<Command, { op: "chat.configure" }>["args"];
 type FreshCheck = { nativeId: string; verifiedRecovery: boolean } | ErrorCode;
 type Callback = Parameters<CanUseTool>[2];
 type Room = CoreRoom<Runtime, PermissionResult> & { checkAccess?: boolean; accessReview?: ChatView["accessReview"];
-  planPreview?: ChatSettings["mode"]; helperRows?: Map<string, Task> };
+  planPreview?: ChatSettings["mode"]; helperRows?: Map<string, Task>; signInCheckedAt?: number; checkingSignIn?: boolean };
 type Ask = CoreAsk<Runtime, PermissionResult>;
 type Wake = { previous: CurrentBinding; notice?: string; result?: Record<string, unknown>; key?: string; text: string;
   ended?: PromiseWithResolvers<void> };
@@ -130,7 +131,7 @@ type Runtime = {
   // The autoCompactWindow this CLI was started with. A running CLI does not take a new one (CLI 2.1.337).
   compactWindow?: number;
   // The effort level this CLI last acknowledged. Undefined: no Lanehouse ceiling has been acknowledged.
-  effort?: EffortLevel;
+  effort?: ClaudeEffortLevel;
   // Set when the model changes, cleared only once the level is applied on the new model: a refused level leaves it,
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
   effortNeedsApply?: boolean;
@@ -238,7 +239,8 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return settings;
   }
 
-  protected viewSettings(room: Room, cwd: string, sessionId: string) {
+  protected viewSettings(room: Room, cwd: string, sessionId: string, newWatch?: boolean) {
+    if (newWatch !== undefined) this.checkSignIn(room, cwd, sessionId);
     const catalog = this.availableModels(room, cwd);
     const savedSettings = this.settledSettings(room, cwd, sessionId);
     const selected = selectedProviderModel(catalog, savedSettings?.model);
@@ -613,7 +615,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     { settings: ChatSettings; models?: ClaudeModelCatalog } | string {
     const named = (value: string | undefined) => value === undefined || value === "default" ? undefined : value;
     const model = named(wanted.model);
-    const effort = named(wanted.effort) as EffortLevel | undefined;
+    const effort = wanted.effort === "default" ? undefined : wanted.effort;
     const catalog = this.laneModels(leadAgentId);
     if ((model !== undefined || effort !== undefined) && !catalog) {
       // Lanehouse's own default pair needs no list: a Start a lane card names it as it starts.
@@ -1372,6 +1374,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   private async applyEffort(runtime: Runtime, effort: EffortLevel) {
+    if (!is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
     await runtime.handle!.applyFlagSettings({ effortLevel: effort, maxEffortLevel: effort });
     runtime.effort = effort;
@@ -1441,6 +1444,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const permissionMode = fullAccess ? "default" : sdkPermissionMode(chatPermissionMode(settings, selected));
     // Exactly the level the prompt was sent with; Default starts with no flag (Claude Code's own setting).
     const effort = sent === "default" ? undefined : sent;
+    if (effort !== undefined && !is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     const runtime: Runtime = {
       input: new PromptInput(), abort: new AbortController(), initialized: false, lastUsed: this.clock.now(),
       helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),
@@ -1880,6 +1884,24 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (shown.state === "signed_out" || account && room.account && account !== room.account) delete room.usageLimit;
     room.auth = shown;
     room.account = account;
+    room.signInCheckedAt = this.clock.monotonicNow();
+  }
+
+  private checkSignIn(room: Room, cwd: string, sessionId: string) {
+    const previous = room.auth;
+    const now = this.clock.monotonicNow();
+    if (room.state !== "ready" || room.turn || previous?.state !== "signed_out" || room.checkingSignIn ||
+        now - (room.signInCheckedAt ?? now) < SIGN_IN_POLL_MS) return;
+    const { agentId } = room.binding;
+    const current = () => !this.closed && this.rooms.get(agentId) === room && room.state === "ready" &&
+      !room.turn && room.auth === previous && !!room.watchIds?.size && this.workspace({ agentId, sessionId })?.cwd === cwd;
+    room.signInCheckedAt = now;
+    room.checkingSignIn = true;
+    void this.verifyWorkspace(cwd).then((verified) => verified && current() ? this.port.auth(cwd) : undefined).then((auth) => {
+      if (auth?.state !== "signed_in" || !current()) return;
+      this.setAuth(room, auth);
+      room.revision++;
+    }).catch(() => {}).finally(() => { room.checkingSignIn = false; });
   }
 
   private account(room: Room, runtime: Runtime) {

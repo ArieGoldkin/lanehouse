@@ -431,13 +431,13 @@ test("an effort with no model is checked against Codex's default model once its 
   const lead = await leadChat();
   const first = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "go");
   await lanehouse(lead, "lane", "wait", /lane (\S+) started/u.exec(first.out)![1]!, "--timeout", "20");
-  const why = "Default does not take --effort medium (it takes low, max)";
+  const why = "Default does not take --effort medium (it takes low, ultra, max)";
   for (const verb of ["start", "draft"]) {
     const refused = await lanehouse(lead, "lane", verb, "--role", "build", "--here", "--agent", "codex", "--effort", "medium", "--message", "x");
     expect([verb, refused.code, refused.err]).toEqual([verb, EXIT.usage, why]);
   }
   expect(await start({ leadSessionId: lead.sessionId, agent: "codex", effort: "medium" })).toMatchObject({
-    status: "rejected", detail: "Default does not take effort medium (it takes low, max)" });
+    status: "rejected", detail: "Default does not take effort medium (it takes low, ultra, max)" });
   expect(await start({ leadSessionId: lead.sessionId, agent: "codex", effort: "low", task: "Low" })).toMatchObject({ status: "applied" });
   // The lead's chat mode comes along; the model stays Codex's own default.
   const [saved] = await settings("Low");

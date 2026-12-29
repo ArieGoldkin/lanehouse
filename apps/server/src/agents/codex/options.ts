@@ -45,7 +45,8 @@ export function codexChatOptions(stateDir: string, baseEnv: Record<string, strin
     env: (agentId?: string) => ({ ...env, ...(agentId ? { ...identity(agentId), ...serverUrlEnvironment(serverUrl?.()) } : {}) }),
     unavailable(): string | undefined {
       check();
-      if (!command || support?.state === "missing") return "Codex not found";
+      if (!command) return "Codex not found";
+      if (support?.state === "missing") return "Could not check Codex";
       if (!support) return "Checking Codex…";
       return support.state === "unsupported" ? `Codex ${support.version} not supported yet` : undefined;
     },

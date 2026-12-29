@@ -50,9 +50,10 @@ export const WorktreeSchema = v.strictObject({
 });
 // `bypass` is the saved Full access selection for either agent.
 export const ChatPermissionModeSchema = v.picklist(["default", "acceptEdits", "plan", "auto", "bypass"]);
-// Claude Code's effort levels (SDK EffortLevel). A model reports which of them it takes.
-export const EffortLevelSchema = v.picklist(["low", "medium", "high", "xhigh", "max"]);
-// An effort as a chat shows it: one of the levels, or Default (Claude Code's own setting, no flag).
+// Claude Code's effort levels (SDK EffortLevel), also understood by Codex.
+export const ClaudeEffortLevelSchema = v.picklist(["low", "medium", "high", "xhigh", "max"]);
+export const EffortLevelSchema = v.picklist([...ClaudeEffortLevelSchema.options, "ultra", "persistent"]);
+// An effort as a chat shows it: a level or the provider's own Default.
 export const SentEffortSchema = v.union([EffortLevelSchema, v.literal("default")]);
 export const ChatSettingsSchema = v.strictObject({
   model: v.optional(LabelSchema), mode: v.optional(ChatPermissionModeSchema), effort: v.optional(EffortLevelSchema),
