@@ -800,7 +800,7 @@ test("#71 a rejected folder is described by the alert next to Folder", async () 
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
     const alert = dialog.getByRole("alert");
     await alert.waitFor();
-    expect(await alert.innerText()).toBe("This project folder is unavailable. Choose an accessible folder.");
+    expect(await alert.innerText()).toBe("This folder doesn’t exist. Create it and start a chat here?");
     expect(await folder.getAttribute("aria-invalid")).toBe("true");
     expect(await folder.getAttribute("aria-describedby")).toBe(await alert.getAttribute("id"));
     expect(await folder.evaluate((input) => input.parentElement!.contains(document.getElementById(input.getAttribute("aria-describedby")!)))).toBe(true);

@@ -17,6 +17,12 @@ export function cleanChatTitle(title: string) {
 
 export const KeySchema = v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_-]{0,63}$/));
 export const RootSchema = v.pipe(v.string(), v.maxLength(1024), v.regex(/^\/[^\x00-\x1f\x7f]*$/u));
+
+export function validProjectFolderName(name: string) {
+  return /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} ._-]*[\p{L}\p{M}\p{N}])?$/u.test(name) &&
+    !/\p{Default_Ignorable_Code_Point}/u.test(name) && [...name].length <= 80 &&
+    new TextEncoder().encode(name).length <= 240;
+}
 export const StatusValueSchema = v.picklist([
   "working", "waiting_approval", "waiting_question", "waiting", "ready", "exited", "unknown",
 ]);

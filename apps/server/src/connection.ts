@@ -1,6 +1,8 @@
+import { realpathSync } from "node:fs";
+import { userInfo } from "node:os";
 import { safeParse } from "valibot";
 import {
-  CHAT_PEEK_VIEW_BYTES, ClientMessageSchema, CommandCorrelationSchema, CONTROL_FRAME_BYTES, PROTOCOL_VERSION,
+  CHAT_PEEK_VIEW_BYTES, ClientMessageSchema, CommandCorrelationSchema, CONTROL_FRAME_BYTES, PROTOCOL_VERSION, RootSchema,
   type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ChatEntry, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView,
   type PushRequest, type PushResponse, type Receipt, type ServerMessage,
 } from "../../../packages/contracts/src/index.ts";
@@ -20,6 +22,13 @@ const COMMANDS_PER_PEER = 16;
 const SOCKET_CAP = 32;
 const CHANGES_PER_PEER = 4;
 let nextCatalogWatch = 0;
+
+function projectHome() {
+  try {
+    const path = safeParse(RootSchema, realpathSync(userInfo().homedir));
+    if (path.success) return path.output;
+  } catch { /* The New project form can still accept a different parent. */ }
+}
 
 export type SocketData = { launchId: string; session?: string; peer?: Peer; speech?: true };
 type PeekSlot = {
@@ -357,8 +366,9 @@ class Peer {
       return;
     }
     const chatProfiles = this.commands.chatProfiles();
+    const home = this.session ? projectHome() : undefined;
     if (!this.required({ type: "welcome", version: PROTOCOL_VERSION, serverLaunchId: this.socket.data.launchId,
-      chatProfiles })) return;
+      chatProfiles, ...(home && { projectHome: home }) })) return;
     this.profiles = JSON.stringify(chatProfiles);
     this.welcomed = true;
     this.state.start(cursor);
@@ -534,7 +544,8 @@ class Peer {
       while (this.probeNext) {
         const next = this.probeNext;
         this.probeNext = undefined;
-        const result = await this.takeGitTurn(() => this.commands.probeFolder(next.projectRoot, this.gone.signal)).catch(() => ({ state: "unavailable" as const }));
+        const result = await this.takeGitTurn(() => this.commands.probeFolder(next.projectRoot, this.gone.signal, !!this.session))
+          .catch(() => ({ state: "unavailable" as const }));
         if (this.closed || !this.authorized() || !this.state.ready) break;
         this.required({ type: "git.probe.result", probeId: next.probeId, ...result });
       }

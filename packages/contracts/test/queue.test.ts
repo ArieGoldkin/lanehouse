@@ -14,8 +14,8 @@ const view = (queue: unknown) => ({
   status: { value: "working", source: "protocol", observedAt: at }, entries: [], truncated: false, queue,
 });
 
-test("protocol 56 carries readable steps and requests for saved step output", () => {
-  expect(PROTOCOL_VERSION).toBe(56);
+test("protocol 58 carries readable steps and requests for saved step output", () => {
+  expect(PROTOCOL_VERSION).toBe(58);
 });
 
 test("queue commands carry a chat target and nothing more than they need", () => {

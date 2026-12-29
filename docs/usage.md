@@ -48,6 +48,19 @@ The server binds to `127.0.0.1` and tries ports `47200` through `47219` in order
 browser profile on the same machine, run `lanehouse pair` and paste the printed link into that profile within five
 minutes. It works once. Bookmark the clean address after signing in.
 
+### Start a project
+
+Choose **New project** on an empty Home or from the **+** menu. Give it a name and check the full path under
+**Folder to create**. Lanehouse uses the parent of your last project, or your home folder when you have no project yet.
+Use **Change location** to choose a different existing parent for this project. **Start project** creates the folder,
+saves an empty first Git commit, and opens a chat. If something already exists at that path, choose a different name or
+location. To chat in a folder that already exists, open it through **New chat**.
+
+When **New chat** finds that only the last folder in the path is missing, it offers **Create folder and start chat**.
+Check the path before choosing it. **In this folder** uses the folder directly. **In a separate copy** starts a Git
+worktree from the current commit on its own branch. It is available when Lanehouse can create a worktree containing the
+chosen folder. **Technical details** shows the starting branch and commit.
+
 ### Stop the server
 
 Press Ctrl+C in the terminal where you started Lanehouse. If you started it from the app or just ran `lanehouse update`,

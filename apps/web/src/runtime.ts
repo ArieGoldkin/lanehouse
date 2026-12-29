@@ -28,6 +28,7 @@ export type RuntimeState = {
   laneRequests?: ReadonlyMap<string, RequestState>;
   pathFallback?: true;
   startingProject?: string;
+  projectHome?: string;
 };
 export type TerminalFrame = Extract<ServerMessage, { type: `terminal.${string}` | "error" }>;
 export type ReleaseState = { enabled: boolean; release: { version: string; url: string } | null };
@@ -130,6 +131,7 @@ export class ClientRuntime {
   private refreshing = false;
   private pathFallback = false;
   private startingProject?: string;
+  private projectHome?: string;
   private launch?: string;
   private cancelTimer?: Cancel;
   private cancelReachabilityTimer?: Cancel;
@@ -788,6 +790,7 @@ export class ClientRuntime {
     if (this.launch !== frame.serverLaunchId) this.laneRequests.clear();
     this.launch = frame.serverLaunchId;
     this.chatProfiles = frame.chatProfiles;
+    this.projectHome = frame.projectHome;
   }
 
   // An unusable chat payload with a valid identity belongs to a watch, even if that watch has since moved on.
@@ -1048,6 +1051,7 @@ export class ClientRuntime {
     this.session = undefined;
     this.pathFallback = false;
     this.startingProject = undefined;
+    this.projectHome = undefined;
     this.clearReachabilityTimer();
     this.disconnect();
     this.roster.clear();
@@ -1085,6 +1089,7 @@ export class ClientRuntime {
       ...(this.laneRequests.size && { laneRequests: this.laneRequests }),
       ...(this.pathFallback && { pathFallback: true }),
       ...(this.startingProject && { startingProject: this.startingProject }),
+      ...(this.projectHome && { projectHome: this.projectHome }),
     };
     for (const listener of this.listeners) listener(this.state);
   }

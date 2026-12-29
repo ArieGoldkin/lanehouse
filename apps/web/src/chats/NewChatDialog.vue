@@ -1,15 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { cleanChatTitle, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
+import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
+import { is } from "valibot";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
 import { chatModeChoices, FULL_ACCESS_DESCRIPTION, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
 const props = defineProps<{
   initialFolder: string;
-  // New worktree… in the + menu opens the dialog with it picked.
-  initialWhere?: ChatWhere;
-  // The chat agents offered, and the one the + menu picked; the dialog starts a chat with the chosen one.
+  projectParent?: string;
   profiles?: readonly ChatProfile[];
   initialProfile?: string;
   folders: readonly { root: string; label: string }[];
@@ -18,10 +17,9 @@ const props = defineProps<{
   busy: boolean;
   problem?: { message: string; code?: ErrorCode; field?: "name"; detail?: string };
   readinessMessage?: string;
-  // read-only git probe for the Where row. Without it the row offers no worktree check.
   probe?: (root: string) => Promise<GitProbe | undefined>;
 }>();
-const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean];
+const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string];
   dismiss: []; edit: [] }>();
 const agent = ref(props.initialProfile ?? "conversation");
 const dialog = ref<HTMLDialogElement>();
@@ -29,21 +27,29 @@ const folderInput = ref<HTMLInputElement>();
 const nameInput = ref<HTMLInputElement>();
 const folder = ref(props.initialFolder);
 const name = ref("");
+const parent = ref(props.projectParent ?? "");
+const locationOpen = ref(!parent.value);
+const project = props.projectParent !== undefined;
+const folderName = computed(() => name.value.trim());
+const validName = computed(() => validProjectFolderName(folderName.value));
 const pathError = ref("");
+const missingOffered = ref(false);
 const access = ref<ChatPermissionMode>();
 const checkingFolder = ref(false);
+const probePending = ref(false);
 let pressedBackdrop = false;
 const PROBE_DELAY_MS = 250;
+const savedVersion = "Lanehouse will save a first version so you can work in separate copies later.";
+const taken = "Something already exists at this path. Choose a different name or location.";
+const forbidden = "This folder is outside the permitted workspace. Choose a different location.";
+const startInFolder = "In this folder";
 const root = computed(() => {
+  if (project) return validName.value && is(RootSchema, parent.value)
+    ? `${parent.value.replace(/\/+$/u, "")}/${folderName.value}` : "";
   const path = folder.value;
   return path === props.initialFolder || props.folders.some((choice) => choice.root === path) ? path : path.trim();
 });
-const showTrustNotice = computed(() => !props.folderWasDisclosed(root.value));
-const folderProblem = computed(() => pathError.value || (props.problem?.code === "NOT_FOUND" ||
-  props.problem?.code === "FORBIDDEN" ? props.problem.message : undefined));
-const nameInvalid = computed(() => props.problem?.field === "name");
 
-// The last Where choice is remembered per folder, in this browser only.
 function savedWhere(): Record<string, ChatWhere> {
   try {
     const saved = JSON.parse(readPreference("where") ?? "{}");
@@ -56,41 +62,93 @@ function rememberWhere(path: string, choice: ChatWhere) {
   if (choice === "new_worktree") saved[path] = choice;
   writePreference("where", JSON.stringify(Object.fromEntries(Object.entries(saved).slice(-50))));
 }
-const where = ref<ChatWhere>(props.initialWhere ?? (savedWhere()[root.value] === "new_worktree" ? "new_worktree" : "local"));
-// A choice made for this chat, here or by New worktree… in the + menu, stays when the folder changes; a folder's saved
-// choice applies only until then.
-const wherePicked = ref(props.initialWhere !== undefined);
-watch(root, (path) => { if (!wherePicked.value) where.value = savedWhere()[path] === "new_worktree" ? "new_worktree" : "local"; });
-// The probe answer for the folder shown now; a slow answer for an earlier folder is ignored.
-const probed = ref<{ root: string; result: GitProbe }>();
+function folderWhere(path: string): ChatWhere {
+  return savedWhere()[path] === "new_worktree" ? "new_worktree" : "local";
+}
+const where = ref<ChatWhere>(folderWhere(root.value));
+const wherePicked = ref(false);
+watch(root, (path) => { if (!wherePicked.value) where.value = folderWhere(path); });
+
+const probed = ref<{ root: string; result?: GitProbe }>();
 let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let probeSeq = 0;
+let pending: Promise<GitProbe | undefined> | undefined;
+function readProbe(path: string, seq: number) {
+  clearTimeout(probeTimer);
+  return pending ??= Promise.resolve(props.probe?.(path)).catch(() => undefined).then((result) => {
+    if (seq === probeSeq) {
+      probed.value = { root: path, result };
+      probePending.value = false;
+      pending = undefined;
+    }
+    return result;
+  });
+}
 function probeFolder(path: string) {
   clearTimeout(probeTimer);
   const seq = ++probeSeq;
-  if (!props.probe || !path.startsWith("/")) return;
-  probeTimer = setTimeout(() => {
-    void props.probe?.(path).then((result) => {
-      if (seq === probeSeq && result) probed.value = { root: path, result };
-    }).catch(() => undefined);
-  }, PROBE_DELAY_MS);
+  probed.value = undefined;
+  pending = undefined;
+  probePending.value = !!props.probe && is(RootSchema, path);
+  if (probePending.value) probeTimer = setTimeout(() => { void readProbe(path, seq); }, PROBE_DELAY_MS);
 }
-watch(root, probeFolder, { immediate: true });
-onBeforeUnmount(() => clearTimeout(probeTimer));
-const probe = computed(() => probed.value?.root === root.value ? probed.value.result : undefined);
-const canonical = computed(() => probe.value?.root ?? props.folders.find((choice) => choice.root === root.value)?.root);
-const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
-const notRepo = computed(() => probe.value?.state === "not_repo");
-const baseLine = computed(() => {
-  const found = probe.value;
-  if (found?.state === "repo") return `from ${found.ref === "HEAD" ? "detached HEAD" : found.ref} @ ${found.commit}`;
+watch(root, probeFolder, { immediate: true, flush: "sync" });
+watch(() => props.problem?.code, (code) => {
+  if (code === "PROJECT_PATH_CHANGED" || code === "PROJECT_PATH_EXISTS" ||
+      (code === "NOT_FOUND" && probe.value?.state !== "missing")) probeFolder(root.value);
 });
-const startLabel = computed(() => checkingFolder.value ? "Checking folder…"
-  : props.busy && where.value === "new_worktree" && !notRepo.value ? "Creating worktree…" : "Start chat");
+watch(() => props.canStart, (ready) => {
+  if (ready && probed.value && !probed.value.result) probeFolder(root.value);
+});
+onBeforeUnmount(() => {
+  clearTimeout(probeTimer);
+  probeSeq++;
+});
+const probe = computed(() => probed.value?.root === root.value ? probed.value?.result : undefined);
+const missingRoot = computed(() => probe.value?.state === "missing" ? probe.value.root : undefined);
+const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
+  props.folders.find((choice) => choice.root === root.value)?.root);
+const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
+const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
+const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
+const copyAvailable = computed(() => probe.value?.state === "repo");
+const copyNote = computed(() => copyAvailable.value ? "A separate copy lets you try changes without changing this folder."
+  : probePending.value ? "Checking whether you can use a separate copy…"
+  : !root.value ? ""
+  : probe.value?.state === "not_repo" || missingRoot.value ? "Separate copies need a Git project with a saved version."
+  : "Lanehouse couldn’t check whether this folder supports a separate copy.");
+const probeDetail = computed(() => {
+  const found = probe.value;
+  if (found?.state === "repo") return `Worktree from ${found.ref === "HEAD" ? "detached HEAD" : found.ref} @ ${found.commit}`;
+  if (found?.state === "not_repo" && found.reason === "no_commit") return "The repository has no commit.";
+  if (found?.state === "not_repo" && found.reason === "untracked") return "The current commit does not contain this subfolder.";
+});
+const projectProblem = computed(() => {
+  if (!project || missingRoot.value) return;
+  if (name.value && !validName.value) return "Use up to 80 letters, numbers, spaces, dots, dashes or underscores. Start and end with a letter or number.";
+  if (parent.value && !is(RootSchema, parent.value)) return "Enter an absolute parent folder path.";
+  if (probe.value?.state === "repo" || probe.value?.state === "not_repo" || probe.value?.root) return taken;
+  if (probe.value?.state !== "unavailable") return root.value && probed.value && !probePending.value && !missingRoot.value
+    ? "Lanehouse couldn’t check this folder. Check the location and try again." : undefined;
+  if (probe.value.reason === "forbidden") return forbidden;
+  if (probe.value.reason === "parent") return "Choose an existing parent folder.";
+  if (probe.value.reason === "occupied") return taken;
+  return "Lanehouse couldn’t check this folder. Check the location and try again.";
+});
+const folderProblem = computed(() => {
+  if (pathError.value) return pathError.value;
+  if (recoverFolder.value && (!props.problem?.code || props.problem.code === "NOT_FOUND")) return "This folder doesn’t exist. Create it and start a chat here?";
+  if (props.problem?.code === "NOT_FOUND" || props.problem?.code === "FORBIDDEN") return props.problem.message;
+});
+const nameInvalid = computed(() => props.problem?.field === "name" || (project && !!name.value && !validName.value));
+const startLabel = computed(() => project ? "Start project"
+  : checkingFolder.value ? "Checking folder…" : props.busy && where.value === "new_worktree" ? "Creating separate copy…" : "Start chat");
+const canSubmit = computed(() => props.canStart && !checkingFolder.value && (!project || !!missingRoot.value) &&
+  !(probePending.value && wherePicked.value && where.value === "new_worktree"));
 
 onMounted(() => {
   dialog.value?.showModal();
-  (props.initialFolder ? nameInput.value : folderInput.value)?.focus({ preventScroll: true });
+  (project || props.initialFolder ? nameInput.value : folderInput.value)?.focus({ preventScroll: true });
 });
 
 function focusFolder() { folderInput.value?.focus({ preventScroll: true }); }
@@ -99,14 +157,11 @@ defineExpose({ focusFolder, focusName });
 
 function isBackdrop(event: MouseEvent) {
   if (!dialog.value || event.target !== dialog.value) return false;
-  // A drag can retarget its click to the dialog even when the pointer is inside.
   const { left, right, top, bottom } = dialog.value.getBoundingClientRect();
   return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
 }
 
-function notePointerDown(event: PointerEvent) {
-  pressedBackdrop = isBackdrop(event);
-}
+function notePointerDown(event: PointerEvent) { pressedBackdrop = isBackdrop(event); }
 
 function dismissFromBackdrop(event: MouseEvent) {
   const dismiss = pressedBackdrop && isBackdrop(event);
@@ -116,38 +171,59 @@ function dismissFromBackdrop(event: MouseEvent) {
 
 function editFolder() {
   pathError.value = "";
+  missingOffered.value = false;
   emit("edit");
 }
 
+function createFolder(confirmedRoot: string) {
+  emit("start", root.value, project ? folderName.value : cleanChatTitle(name.value) || undefined,
+    "local", agent.value, chosenAccess.value, !!access.value, confirmedRoot);
+}
+
+function confirmMissing(event: MouseEvent) {
+  if (event.detail <= 1 && canSubmit.value && recoverFolder.value) createFolder(recoverFolder.value);
+}
+
 async function submit() {
-  if (!props.canStart || checkingFolder.value) return;
-  if (!root.value.startsWith("/")) {
+  if (!canSubmit.value || recoverFolder.value) return;
+  if (project && missingRoot.value) return createFolder(missingRoot.value);
+  if (!is(RootSchema, root.value)) {
     pathError.value = "Enter an absolute project folder path.";
     focusFolder();
     return;
   }
   const typed = root.value;
   const shown = chosenAccess.value;
-  if (!canonical.value && !probe.value && !access.value && props.probe) {
-    clearTimeout(probeTimer);
+  if (props.probe && !probed.value && (!canonical.value || where.value === "new_worktree")) {
+    const seq = probeSeq;
     checkingFolder.value = true;
-    const result = await props.probe(typed).catch(() => undefined).finally(() => { checkingFolder.value = false; });
-    if (typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
-    if (result) probed.value = { root: typed, result };
+    await readProbe(typed, seq).finally(() => { checkingFolder.value = false; });
+    if (seq !== probeSeq || typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
     if (chosenAccess.value !== shown) {
       dialog.value.querySelector<HTMLElement>("#new-chat-mode")?.focus();
       return;
     }
   }
-  // A folder that is not a git repository only offers Local; its remembered choice is kept for later.
-  if (!notRepo.value) rememberWhere(typed, where.value);
-  emit("start", canonical.value ?? typed, cleanChatTitle(name.value) || undefined, notRepo.value ? "local" : where.value,
-    agent.value, chosenAccess.value, !!access.value);
+  if (missingRoot.value) {
+    missingOffered.value = true;
+    focusFolder();
+    return;
+  }
+  const reason = probe.value?.state === "unavailable" ? probe.value.reason : undefined;
+  if (reason === "forbidden" || reason === "parent") {
+    pathError.value = reason === "forbidden" ? forbidden : "Choose an existing parent folder.";
+    focusFolder();
+    return;
+  }
+  const choice = copyAvailable.value ? where.value : "local";
+  if (copyAvailable.value) rememberWhere(typed, choice);
+  emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, choice, agent.value, chosenAccess.value, !!access.value);
 }
 
 function wrapTab(event: KeyboardEvent) {
-  const controls = dialog.value?.querySelectorAll<HTMLElement>("input, select, summary, button:not(:disabled)");
-  if (!controls?.length) return;
+  const controls = [...(dialog.value?.querySelectorAll<HTMLElement>("input:not(:disabled), select:not(:disabled), summary, button:not(:disabled)") ?? [])]
+    .filter((control) => control.getClientRects().length);
+  if (!controls.length) return;
   const first = controls[0];
   const last = controls[controls.length - 1];
   if (event.shiftKey ? event.target === first : event.target === last) {
@@ -162,8 +238,8 @@ function wrapTab(event: KeyboardEvent) {
     @cancel.prevent="emit('dismiss')" @pointerdown="notePointerDown" @pointercancel="pressedBackdrop = false"
     @click="dismissFromBackdrop">
     <form :aria-busy="busy" @submit.prevent="submit">
-      <h2 id="new-chat-heading">New chat</h2>
-      <div class="field">
+      <h2 id="new-chat-heading">{{ project ? "New project" : "New chat" }}</h2>
+      <div v-if="!project" class="field">
         <label for="new-chat-folder">Folder</label>
         <input id="new-chat-folder" ref="folderInput" v-model="folder" list="new-chat-folders"
           maxlength="1024" placeholder="/path/to/project" autocomplete="off" spellcheck="false" :readonly="busy"
@@ -175,12 +251,30 @@ function wrapTab(event: KeyboardEvent) {
         <p v-if="folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
       </div>
       <div class="field">
-        <label for="new-chat-name">Name</label>
-        <input id="new-chat-name" ref="nameInput" v-model="name" maxlength="128"
-          placeholder="Optional" autocomplete="off" :readonly="busy"
+        <label for="new-chat-name">{{ project ? "Project name" : "Name" }}</label>
+        <input id="new-chat-name" ref="nameInput" v-model="name" :maxlength="project ? 160 : 128"
+          :placeholder="project ? 'Garden Notes' : 'Optional'" autocomplete="off" :readonly="busy"
           :aria-invalid="nameInvalid || undefined" :aria-describedby="nameInvalid ? 'new-chat-error' : undefined"
-          @input="nameInvalid && emit('edit')">
+          @input="(project || nameInvalid) && emit('edit')">
       </div>
+      <template v-if="project">
+        <div v-if="missingRoot" class="field">
+          <label for="new-project-path">Folder to create</label>
+          <output id="new-project-path" class="folder-path">{{ missingRoot }}</output>
+        </div>
+        <details :open="locationOpen" @toggle="locationOpen = ($event.target as HTMLDetailsElement).open">
+          <summary>Change location</summary>
+          <div class="field location">
+            <label for="new-project-parent">Parent folder</label>
+            <input id="new-project-parent" v-model="parent" maxlength="1024" autocomplete="off" spellcheck="false" :readonly="busy" @input="editFolder">
+          </div>
+        </details>
+      </template>
+      <div v-else-if="recoverFolder" class="field">
+        <label for="new-chat-create-path">Folder to create</label>
+        <output id="new-chat-create-path" class="folder-path">{{ recoverFolder }}</output>
+      </div>
+      <p v-if="project || recoverFolder" class="muted">{{ savedVersion }}</p>
       <fieldset v-if="(profiles?.length ?? 0) > 1" class="field where" :disabled="busy">
         <legend>Agent</legend>
         <div class="where-choices">
@@ -188,7 +282,7 @@ function wrapTab(event: KeyboardEvent) {
             :value="profile.id" :disabled="!!profile.unavailable"> {{ profile.id === "conversation" ? "Claude Code" : profile.label }}</label>
         </div>
       </fieldset>
-      <div class="field">
+      <div v-if="!project" class="field">
         <label for="new-chat-mode">Mode</label>
         <select id="new-chat-mode" :value="chosenAccess" :disabled="busy"
           @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
@@ -197,21 +291,28 @@ function wrapTab(event: KeyboardEvent) {
         </select>
         <p v-if="chosenAccess === 'bypass'" class="muted">{{ FULL_ACCESS_DESCRIPTION }}</p>
       </div>
-      <fieldset class="field where" :disabled="busy">
+      <fieldset v-if="!project && !recoverFolder" class="field where" :disabled="busy">
         <legend>Where</legend>
-        <p v-if="notRepo" class="where-local" data-where-not-repo>Local · not a git repository</p>
-        <div v-else class="where-choices">
-          <label><input v-model="where" type="radio" name="new-chat-where" value="local" @click="wherePicked = true"> Local</label>
-          <label><input v-model="where" type="radio" name="new-chat-where" value="new_worktree" @click="wherePicked = true"> New worktree</label>
+        <div v-if="copyAvailable" class="where-choices">
+          <label><input v-model="where" type="radio" name="new-chat-where" value="local" @click="wherePicked = true"> {{ startInFolder }}</label>
+          <label><input v-model="where" type="radio" name="new-chat-where" value="new_worktree" @click="wherePicked = true"> In a separate copy</label>
         </div>
-        <p v-if="!notRepo && where === 'new_worktree'" class="muted" data-where-base>{{ baseLine ?? "A new branch from the folder's current commit, in its own folder." }}</p>
+        <p v-else>{{ startInFolder }}</p>
+        <p v-if="copyNote" class="muted" data-where-note>{{ copyNote }}</p>
       </fieldset>
       <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
       <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
-      <p v-if="problem && !folderProblem" id="new-chat-error" role="alert">{{ problem.message }}</p>
-      <details v-if="problem?.code"><summary>Technical details</summary><code>{{ problem.code }}</code><p v-if="problem.detail" class="detail">{{ problem.detail }}</p></details>
+      <p v-if="(problem && !folderProblem) || projectProblem" id="new-chat-error" role="alert">{{ problem?.message || projectProblem }}</p>
+      <details v-if="problem?.code || (!project && probeDetail)">
+        <summary>Technical details</summary>
+        <code v-if="problem?.code">{{ problem.code }}</code>
+        <p v-if="problem?.detail" class="detail">{{ problem.detail }}</p>
+        <p v-if="!project && probeDetail" class="detail" data-where-base>{{ probeDetail }}</p>
+      </details>
       <div class="actions">
-        <button class="solid" type="submit" :disabled="!canStart || checkingFolder"
+        <button v-if="recoverFolder" key="create-folder" class="solid" type="button" :disabled="!canSubmit"
+          :aria-describedby="showTrustNotice ? 'new-chat-trust' : undefined" @click="confirmMissing">Create folder and start chat</button>
+        <button v-else key="start-chat" class="solid" type="submit" :disabled="!canSubmit"
           :aria-describedby="showTrustNotice ? 'new-chat-trust' : undefined">{{ startLabel }}</button>
         <button class="chats-ghost" type="button" @click="emit('dismiss')">Cancel</button>
       </div>
@@ -241,7 +342,9 @@ h2 { margin: 0; font-size: 20px; }
 label { font-size: 13px; font-weight: 600; }
 .where { margin: 0; padding: 0; border: 0; }
 .where legend { margin-bottom: 5px; padding: 0; font-size: 13px; font-weight: 600; }
-.where-local { min-height: 32px; display: flex; align-items: center; }
+.folder-path { overflow-wrap: anywhere; font: 13px/1.5 var(--mono); }
+.location { margin-top: 6px; }
+summary { cursor: pointer; width: fit-content; }
 .where-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .where-choices label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-weight: 400; }
 .where-choices input { width: auto; min-height: 0; }

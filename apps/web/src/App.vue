@@ -55,7 +55,7 @@ provide("laneRequests", computed(() => state.value.laneRequests));
 const pathNoticeDismissed = ref(false);
 const form = ref<SessionForm>();
 const projectInput = ref<HTMLInputElement>();
-const chatDialog = shallowRef<{ root: string; origin?: HTMLElement; where?: ChatWhere; profile?: string }>();
+const chatDialog = shallowRef<{ root: string; origin?: HTMLElement; profile?: string; projectParent?: string }>();
 const chatDialogView = ref<InstanceType<typeof NewChatDialog>>();
 const projectRoot = ref("");
 const title = ref("");
@@ -105,24 +105,37 @@ async function showForm(mode: SessionForm) {
   projectInput.value?.focus();
 }
 
-function newChat(origin?: HTMLElement, where?: ChatWhere, profile?: string) {
+function newChat(origin?: HTMLElement, profile?: string) {
   if (!canCreateChat.value || chatDialog.value || showPalette.value) return;
   problem.value = undefined;
-  chatDialog.value = { root: currentFolder.value ?? "", origin, where, profile };
+  chatDialog.value = { root: currentFolder.value ?? "", origin, profile };
 }
 
-// A + menu choice. A chat agent starts its chat at once in the current project; New worktree… opens the
-// dialog with New worktree picked; New terminal opens a shell in the project folder, or its form without a project.
+function newProject(origin?: HTMLElement) {
+  if (!canCreateChat.value || chatDialog.value || showPalette.value) return;
+  problem.value = undefined;
+  chatDialog.value = { root: "", origin, projectParent: defaultProjectParent(),
+    profile: state.value.chatProfiles?.find((profile) => !profile.unavailable)?.id };
+}
+
+function defaultProjectParent() {
+  const managed = state.value.rows.flatMap((row) => row.entity === "worktree" && row.value.origin === "lanehouse"
+    ? [row.value.checkout ?? row.value.root] : []);
+  const lastRoot = [lastProjectRoot.value, ...recentProjects.value.map(({ root }) => root)]
+    .find((root) => root && !managed.some((folder) => root === folder || root.startsWith(folder + "/")));
+  return lastRoot ? lastRoot.slice(0, lastRoot.lastIndexOf("/")) || "/" : state.value.projectHome ?? "";
+}
+
+// A + menu choice. A chat agent starts its chat at once in the current project. The folder actions open a dialog.
 function chooseNew(choice: NewChatChoice) {
   if ("action" in choice && choice.action === "lane") return openNewLane(choice.projectId);
   if ("action" in choice && choice.action === "claude-terminal") return void showForm("terminal");
+  if ("action" in choice && choice.action === "project") return newProject();
+  if ("action" in choice && choice.action === "folder") return newChat();
   const root = currentFolder.value;
   if (!root && "action" in choice && choice.action === "terminal") return void showForm("shell");
   // With no project yet, the dialog opens with the agent the menu picked.
-  const worktree = "action" in choice && choice.action === "worktree";
-  if (!root || worktree) {
-    return newChat(undefined, worktree ? "new_worktree" : undefined, "profile" in choice ? choice.profile : undefined);
-  }
+  if (!root) return newChat(undefined, "profile" in choice ? choice.profile : undefined);
   void runAction(async () => {
     if ("action" in choice) {
       const opened = check(await props.runtime.command({ op: "session.open", args: { projectRoot: root } }), "Could not open the terminal");
@@ -194,12 +207,12 @@ function folderWasDisclosed(root: string) {
   });
 }
 
-async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember = false) {
+async function requestConversation(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember = false, confirmedRoot?: string) {
   if (creatingChat.value) throw new Error("A new chat is already opening.");
   creatingChat.value = true;
   try {
     const receipt = await openConversation(props.runtime, root, name ?? (profile === "codex-chat" ? "Codex chat" : undefined),
-      where, profile, mode ?? projectChatMode(root, profile === "codex-chat"));
+      where, profile, mode ?? projectChatMode(confirmedRoot ?? root, profile === "codex-chat"), confirmedRoot);
     if (receipt.status === "applied" && mode && remember && receipt.result?.projectRoot) rememberChatMode(receipt.result.projectRoot, mode);
     if ((receipt.status === "accepted" || receipt.status === "applied") && receipt.result?.sessionId) {
       disclosedFolders.set(root, receipt.result.sessionId);
@@ -209,20 +222,25 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
   finally { creatingChat.value = false; }
 }
 
-function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean) {
+function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string) {
   if (!chatDialog.value || !canCreateChat.value) return;
   void runAction(async () => {
-    const receipt = await requestConversation(root, name, where, profile, mode, remember);
+    const receipt = await requestConversation(root, name, where, profile, mode, remember, confirmedRoot);
+    if (confirmedRoot && receipt.status === "rejected") {
+      problem.value = projectCreationProblem(receipt);
+      return;
+    }
     if (receipt.status === "rejected" && where === "new_worktree" && receipt.code === "UNSUPPORTED_OPERATION") {
-      problem.value = { code: receipt.code, message: "New worktree is not available here. The folder may not be a git repository. Choose Local to chat here." };
+      problem.value = { code: receipt.code, message: "Separate copies need a Git project with a saved version." };
       return;
     }
     if (receipt.status === "rejected" && receipt.code === "WORKTREE_FAILED") {
-      problem.value = { code: receipt.code, detail: receipt.detail, message: "Could not create the worktree." };
+      problem.value = { code: receipt.code, detail: receipt.detail, message: "Could not create the separate copy." };
       return;
     }
     if (receipt.status === "rejected" && (receipt.code === "NOT_FOUND" || receipt.code === "FORBIDDEN")) {
-      problem.value = { code: receipt.code, message: "This project folder is unavailable. Choose an accessible folder." };
+      problem.value = { code: receipt.code, message: receipt.code === "FORBIDDEN" ? "This folder is outside the permitted workspace. Choose a different location."
+        : "This project folder is unavailable. Choose an accessible folder." };
       chatDialogView.value?.focusFolder();
       return;
     }
@@ -238,6 +256,17 @@ function createChat(root: string, name?: string, where?: ChatWhere, profile?: st
       visitCreatedChat(opened, true);
     }
   });
+}
+
+function projectCreationProblem(receipt: CommandAck) {
+  const { code, result, detail } = receipt;
+  const message = code === "PROJECT_SETUP_FAILED" ? "The folder was created, but Lanehouse couldn’t save its first version. Open the folder in New chat to continue."
+    : result?.projectRoot ? "The project folder is ready. Open it in New chat to try again."
+    : code === "PROJECT_PATH_EXISTS" ? "Something already exists at this path. Choose a different name or location."
+    : code === "PROJECT_PATH_CHANGED" ? "The folder destination changed. Check the path before trying again."
+    : code === "FORBIDDEN" ? "This folder is outside the permitted workspace. Choose a different location."
+    : "Lanehouse couldn’t create this folder. Check its location and try again.";
+  return { message, code, detail };
 }
 
 async function runAction(action: () => Promise<void>) {
@@ -490,9 +519,10 @@ const activity = computed(() => workingActivities(roster.value.chats.values(), s
 const activityNow = useWorkingClock(() => activity.value.size > 0);
 const readActivityNow = () => activityNow.value;
 const currentFolder = computed(() => focusedProject.value?.root ?? state.value.startingProject);
+const recentProjects = computed(() => [...roster.value.projects.values()].toSorted((a, b) =>
+  (b.chats[0]?.updatedAt ?? "").localeCompare(a.chats[0]?.updatedAt ?? "") || a.label.localeCompare(b.label)));
 const folders = computed(() => {
-  const known = [...roster.value.projects.values()].toSorted((a, b) =>
-    (b.chats[0]?.updatedAt ?? "").localeCompare(a.chats[0]?.updatedAt ?? "") || a.label.localeCompare(b.label));
+  const known = recentProjects.value;
   const start = state.value.startingProject;
   const recent = known.map(({ root, label }) => ({ root, label }));
   if (!start) return recent;
@@ -625,6 +655,10 @@ watch(() => panelChat.value?.lane?.id, (id) => { if (id) props.runtime.refreshRe
 // Beside the sidebar, Sessions is for a chat with more than one agent: only those the sidebar does not list.
 const showTower = computed(() => tower.value && !expanded.value && !phone.value && !!focusedProject.value && roomChats.value.some((chat) => chat && chat.agents.length > 1));
 const focusedProject = computed(() => split.value && focusedSlot.value === besideSlot.value ? besideProject.value : project.value);
+const lastProjectRoot = ref<string>();
+watch(() => focusedProject.value?.root, (root) => {
+  if (root) lastProjectRoot.value = root;
+}, { immediate: true });
 let splitToRestore = readSplit();
 let splitWaited = false;
 watch([live, phone, () => selected.value?.id], ([ready, onPhone, id]) => {
@@ -1591,10 +1625,12 @@ onUnmounted(() => {
           <template #empty>
             <div class="room-empty home-empty">
               <p>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
-              <!-- The empty view offers the action it names. Its own name: the rail's + is "New chat" and opens a menu. -->
-              <button v-if="live" class="solid" type="button"
-                aria-haspopup="dialog" :disabled="!canCreateChat && !creatingChat" :aria-disabled="creatingChat || undefined"
-                @click="newChat($event.currentTarget as HTMLElement)">Start a new chat</button>
+              <div v-if="live" class="home-start">
+                <button class="solid" type="button" aria-haspopup="dialog" :disabled="!canCreateChat"
+                  @click="newProject($event.currentTarget as HTMLElement)">New project</button>
+                <button class="chats-ghost" type="button" aria-haspopup="dialog" :disabled="!canCreateChat"
+                  @click="newChat($event.currentTarget as HTMLElement)">Start a new chat</button>
+              </div>
             </div>
           </template>
         </HomeView>
@@ -1718,7 +1754,7 @@ onUnmounted(() => {
           </div>
         </AlertDialogContent>
       </AlertDialogRoot>
-      <NewChatDialog v-if="chatDialog" ref="chatDialogView" :initial-folder="chatDialog.root" :initial-where="chatDialog.where" :profiles="state.chatProfiles ?? noProfiles" :initial-profile="chatDialog.profile" :folders="folders"
+      <NewChatDialog v-if="chatDialog" ref="chatDialogView" :initial-folder="chatDialog.root" :project-parent="chatDialog.projectParent" :profiles="state.chatProfiles ?? noProfiles" :initial-profile="chatDialog.profile" :folders="folders"
         :probe="(root: string) => props.runtime.probeGit(root)"
         :folder-was-disclosed="folderWasDisclosed" :can-start="canCreateChat" :busy="creatingChat" :problem="problem"
         :readiness-message="!live ? 'Waiting for the connection…' : undefined"
@@ -1733,6 +1769,8 @@ onUnmounted(() => {
   padding: var(--chats-space-24) var(--thread-gutter);
   font-size: var(--chats-text-label);
 }
+.home-start { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-start button { min-height: 44px; }
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {
   position: fixed; z-index: 31; inset: 20vh 0 auto; width: min(440px, calc(100% - 32px));
