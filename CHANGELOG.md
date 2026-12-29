@@ -4,19 +4,19 @@
 
 ### Before you update
 
-- New Claude and Codex chats now start in Full access: the agent can use your logins, tools and network without asking first, unless your own Claude or Codex settings say otherwise. You can pick a stricter mode in the chat’s mode menu.
-- Lanehouse no longer puts its own sandbox around a chat. Each mode works as it does when you run the agent in a terminal.
-- 0.1.0 has no update command, so do this one by hand with the steps in the README.
+- The update changes your database, and 0.1.0 can’t open it afterwards. 0.1.0 also has no update command. Follow the steps in the README, and make the backup first.
+- New Claude and Codex chats now start in Full access: the agent can use your logins, tools and network without asking first. Claude still follows your own ask and deny rules, and uses Auto if your settings turn off bypass. For Codex, Full access replaces the sandbox and approval settings in your config. You can pick a stricter mode in the chat’s mode menu.
+- Lanehouse no longer puts its own sandbox around a chat. Each mode works as it does when you run the agent in a terminal. Chats you already have keep their mode, but can now reach your logins and MCP servers within it.
 
 ### New
 
-- Use Lanehouse in its own Mac window, beside or instead of the browser. You build the app from the checkout with one command.
+- Use Lanehouse in its own Mac window, beside or instead of the browser, on Macs with Apple Silicon. You build the app from the checkout with one command.
 - Review a lane’s changes, push its branch, and see its checks. Merge ready requests for GitHub and GitLab from Lanehouse.
 - See helpers and background commands in a tray. Open one for details or stop it on its own.
-- See when a new version is ready, and install it with `lanehouse update`.
+- See when a new version is ready, and install it with `lanehouse update`. Lanehouse asks GitHub at most once a day; you can turn that off in Settings.
 - Open a plain terminal beside a chat while the agent keeps working.
-- Dictate while you work. Words appear as you speak, and speech recognition runs on your device.
-- Let a lead read and answer questions or permission requests from its lanes.
+- Dictate in English while you work. Words appear as you speak, and speech recognition runs on your device.
+- Let a lead answer its lanes’ questions and see what a permission request asks for. Only you can allow or deny it.
 
 ### Better
 
