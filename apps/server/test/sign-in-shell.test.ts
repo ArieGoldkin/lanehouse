@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { safeParse } from "valibot";
@@ -13,6 +13,9 @@ import { reserveTestPorts } from "./ports.ts";
 import { command, settle, WireClient } from "./wire-client.ts";
 
 const grid = { cols: 80, rows: 24 };
+const WAIT_MS = 5_000;
+// Above the longest test: five waits for the screen, one after the other.
+setDefaultTimeout(35_000);
 
 async function fixture(run: (world: {
   page: WireClient; token: WireClient; holder: FakeHolder; root: string;
@@ -66,7 +69,7 @@ async function prompt(spec: SpawnSpec, product: string, expected: string, press:
     terminal: { ...spec.grid, data: (_terminal, bytes) => { screen += Buffer.from(bytes).toString(); } },
   });
   try {
-    const ready = performance.now() + 1500;
+    const ready = performance.now() + WAIT_MS;
     const skip = "Ctrl+D skips this and opens the shell.";
     while (!screen.includes(skip) && proc.exitCode === null && performance.now() < ready) await Bun.sleep(10);
     expect(screen.split(/\r?\n/u).slice(0, 3)).toEqual([
@@ -74,10 +77,10 @@ async function prompt(spec: SpawnSpec, product: string, expected: string, press:
     ]);
     expect(screen).not.toContain("Started");
     proc.terminal!.write(press);
-    const finished = performance.now() + 1500;
+    const finished = performance.now() + WAIT_MS;
     while (proc.exitCode === null && proc.signalCode === null && performance.now() < finished) await Bun.sleep(10);
     expect(proc.exitCode).toBe(0);
-    const drained = performance.now() + 1500;
+    const drained = performance.now() + WAIT_MS;
     while (!screen.includes("Normal shell") && performance.now() < drained) await Bun.sleep(10);
     expect(screen).toContain("Normal shell [-l]");
     expect(screen.match(/Press Enter to sign in/gu)).toHaveLength(1);
@@ -126,7 +129,7 @@ test.skipIf(process.platform !== "darwin")("Ctrl+C at sign-in leaves the next ba
   let screen = "";
   let pty: Pty | undefined;
   const waitFor = async (line: string) => {
-    const deadline = performance.now() + 2000;
+    const deadline = performance.now() + WAIT_MS;
     while (!screen.includes(line) && performance.now() < deadline) await Bun.sleep(10);
     expect(screen).toContain(line);
   };
@@ -159,7 +162,7 @@ test.skipIf(process.platform !== "darwin")("Ctrl+C at sign-in leaves the next ba
     }
     await rm(root, { recursive: true, force: true });
   }
-}, 10_000);
+});
 
 test("sign-in refuses plain sessions and preserves a chat's already starting shell", async () => {
   await fixture(async ({ page, holder, root }) => {

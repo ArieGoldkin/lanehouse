@@ -72,7 +72,7 @@ test("a Codex lane starts when its account check does not answer", async () => {
   expect(started).toMatchObject({ code: EXIT.ok, err: "" });
   const lane = /lane (\S+) started/u.exec(started.out)![1]!;
   expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "10")).out).toContain("DONE");
-}, 12_000);
+});
 
 test("sign-out removes only the new worktree for a refused Codex lane", async () => {
   await Bun.$`git -C ${world.root} init -q -b main && git -C ${world.root} -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init`;
@@ -261,7 +261,7 @@ test("a shortened Codex reason says which text was cut", async () => {
   expect(out).toContain("Reason: " + "r".repeat(512));
   expect(out).toContain("Reason shortened");
   expect(out).not.toContain("hidden-reason-tail");
-}, 12_000);
+});
 
 test("a Codex lane starts in its lead's chat mode", async () => {
   const lead = await leadChat();

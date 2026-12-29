@@ -104,7 +104,8 @@ jobs:
       # real-browser.smoke.ts is left out: it drives the real holder, which needs macOS.
       # desktop.smoke.ts is left out: it requires Lanehouse Preview.app and an Apple Silicon macOS session.
 
-  # The files the test-parts job leaves out because they start the real holder.
+  # The files the test-parts job leaves out because they start the real holder. sign-in-shell.test.ts runs in both jobs:
+  # one of its tests needs a macOS terminal and is skipped on Linux.
   macos-tests:
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
@@ -127,6 +128,7 @@ jobs:
           ./apps/server/test/local-cli-start.test.ts
           ./apps/server/test/protocol-process.test.ts
           ./apps/server/test/real-websocket.test.ts
+          ./apps/server/test/sign-in-shell.test.ts
           ./apps/server/test/start.test.ts
           ./apps/server/test/terminal-environment.test.ts
           ./apps/server/test/unix-holder.test.ts
