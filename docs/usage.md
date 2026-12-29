@@ -265,7 +265,8 @@ terminal and Close…. A plain terminal has Close… too: it stops the terminal,
 
 **Open terminal** in a chat or lane opens your shell in its folder, beside the conversation or below it on a phone.
 The chat stays usable, and closing it stops its shell after confirmation if anything is still running.
-To sign in again, run `claude auth login` or `codex login` in the shell, then retry your message.
+When a chat says that you are signed out, press **Sign in**. A terminal opens beside the chat with the command ready; press
+Enter to run it, then retry your message. If a shell is already open there, run `claude auth login` or `codex login` in it.
 
 While an agent retries a request, the conversation shows why it is waiting. It shows the time and try number when the
 agent supplies them. The chat stays Working, and **Stop** still works. A reached usage limit appears above the message

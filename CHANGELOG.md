@@ -1,15 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+### New
+
+- Start a project by its name: see where its folder will go, and create it with your first chat. Lanehouse also starts Git in it. New chat can create a missing folder too.
+- Sign in to Claude Code or Codex with one button. It opens a terminal beside the chat with the command ready; you press Enter.
+- Turn Ultracode on or off for a Claude chat under Model and mode, when Claude makes it available. It starts off, can use much more of your limit, and is remembered for each chat.
+- Codex chats and lanes can use Ultra or Persistent effort when their model offers it.
+
+### Better
 
 - The effort menu of a Claude chat shows every level that its model and your own settings allow. A skill still can’t go above the level you chose.
-- Codex chats and lanes can use Ultra or Persistent effort when their model offers it.
-- Turn Ultracode on or off for a Claude chat under Model and mode, when Claude makes it available. It starts off, can use much more of your limit, and is remembered for each chat.
-- Start a project by its name: see where its folder will go, and create it with your first chat. Lanehouse also starts Git in it. New chat can create a missing folder too.
-- “New worktree” is now called “In a separate copy”. To choose it from the + menu, use “Chat in another folder…”.
-- Sign in to Claude Code or Codex with one button. It opens a terminal beside the chat with the command ready; you press Enter.
+- In New chat, “New worktree” is now called “In a separate copy”. To choose it from the + menu, use “Chat in another folder…”.
 - The + menu says when Claude Code or Codex is not installed, and links to its install page.
 - Starting with updates from this version, `lanehouse update` tells you when your Mac app needs rebuilding.
+
+### Fixed
+
 - Older Claude messages show each reply once and how its steps ended.
 - When a reply fails after you sign in to Codex, your queued messages wait until you press **Resume queue**.
 
