@@ -11,7 +11,7 @@ function loopback(url: string) {
 }
 
 function start(directory: string, ports: string[]) {
-  const resources = process.env.LANEHOUSE_DESKTOP_RESOURCES ?? dirname(process.execPath);
+  const resources = dirname(process.execPath);
   const child = spawn(process.execPath, [
     "--no-env-file", join(import.meta.dir, "../server/src/bin.ts"), "--no-open", "--state-dir", directory, ...ports,
   ], {

@@ -23,7 +23,8 @@ app.setPath("userData", profile);
 app.setPath("sessionData", profile);
 
 const hidden = process.env.LANEHOUSE_DESKTOP_HIDDEN === "1";
-const bun = app.isPackaged ? join(process.resourcesPath, "bun") : process.env.LANEHOUSE_DESKTOP_BUN || "bun";
+const preview = app.isPackaged ? require("./preview.json") : undefined;
+const bun = preview?.bun ?? (process.env.LANEHOUSE_DESKTOP_BUN || "bun");
 const appPath = "/lanehouse/";
 const proofHeader = "x-lanehouse-page-proof";
 const proofKey = "lanehouse.page-proof";
@@ -34,11 +35,10 @@ let quitting = false;
 let checkingQuit = false;
 
 async function broker(action, ...args) {
-  const helper = realpathSync(join(__dirname, "launch.ts"));
+  const helper = realpathSync(preview ? join(preview.root, "apps/desktop/launch.ts") : join(__dirname, "launch.ts"));
   const { stdout } = await run(bun, ["--no-env-file", helper, state, action, ...args], {
     timeout: 24_000, maxBuffer: 8192,
-    env: { ...process.env, NO_PROXY: [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(","),
-      ...(app.isPackaged && { LANEHOUSE_DESKTOP_RESOURCES: process.resourcesPath }) },
+    env: { ...process.env, NO_PROXY: [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(",") },
   }).catch(() => { throw new Error("Could not run the Lanehouse Bun launcher."); });
   const result = JSON.parse(stdout);
   if (result.error) throw new Error(result.error);

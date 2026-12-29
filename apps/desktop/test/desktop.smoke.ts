@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { _electron, type ElectronApplication } from "../../web/node_modules/playwright-core/index.js";
-import { assertCleanAddress, createSession, waitForLive, visible } from "../../web/test/browser-fixture.ts";
+import { assertCleanAddress, createSession, openSettings, waitForLive, visible } from "../../web/test/browser-fixture.ts";
 import { stopHolder } from "../../server/src/holder-stop.ts";
 import { readLiveLaunchState } from "../../server/src/state.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
@@ -13,11 +13,13 @@ import { command } from "../../server/test/wire-client.ts";
 
 const root = resolve(import.meta.dir, "../../..");
 const desktop = join(root, "apps/desktop");
-const electron = join(desktop, "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
+const bundle = process.env.LANEHOUSE_DESKTOP_BUNDLE;
+const electron = bundle ? join(resolve(bundle), "Contents/MacOS/Lanehouse Preview")
+  : join(desktop, "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
 
 function launchDesktop(state: string, args: string[]) {
   return _electron.launch({
-    executablePath: electron, args: [desktop, "--state-dir", state, ...args], cwd: root,
+    executablePath: electron, args: [...(bundle ? [] : [desktop]), "--state-dir", state, ...args], cwd: root,
     env: { HOME: state, ZDOTDIR: state, PATH: process.env.PATH!, LANEHOUSE_DESKTOP_HIDDEN: "1",
       LANEHOUSE_DESKTOP_BUN: process.execPath },
   });
@@ -113,7 +115,9 @@ test("close and Quit keep the owner alive and reopen retains the browser session
   await fixture(async ({ open, quit, state }) => {
     const { page, app } = await open();
     const owner = await readLiveLaunchState(state);
-    await page.evaluate(() => localStorage.setItem("lanehouse.chats.theme", "dark"));
+    const settings = await openSettings(page);
+    await settings.getByRole("radio", { name: "Dark", exact: true }).check();
+    await settings.getByRole("button", { name: "Close Settings" }).click();
     const proof = () => localStorage.getItem("lanehouse.page-proof");
     const originalProof = await page.evaluate(proof);
     await app.evaluate(({ BrowserWindow }) => {
@@ -129,7 +133,7 @@ test("close and Quit keep the owner alive and reopen retains the browser session
     expect((await readLiveLaunchState(state))?.pid).toBe(owner?.pid);
     const reopened = await open();
     expect(await reopened.page.evaluate(proof)).toBe(originalProof);
-    expect(await reopened.page.evaluate(() => localStorage.getItem("lanehouse.chats.theme"))).toBe("dark");
+    expect(await reopened.page.locator(".chats-view").getAttribute("data-chats-theme")).toBe("dark");
     expect(await reopened.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize())).toEqual([930, 680]);
   });
 }, 90_000);
