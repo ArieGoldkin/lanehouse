@@ -166,7 +166,9 @@ test("a chat's next process start in the same launch keeps its token", async () 
 test("the shim runs this checkout's CLI with the server's Bun, and is private", async () => {
   const path = writeShim(join(dir, "shim-bin"), "/opt/bun's/bun", "/src/bin.ts");
   expect((await stat(path)).mode & 0o7777).toBe(0o700);
-  expect(await readFile(path, "utf8")).toBe(`#!/bin/sh\nexec '/opt/bun'\\''s/bun' --no-env-file '/src/bin.ts' "$@"\n`);
+  expect(await readFile(path, "utf8")).toBe(
+    `#!/bin/sh\nexec '/opt/bun'\\''s/bun' --no-env-file --config=/dev/null --tsconfig-override=/dev/null '/src/bin.ts' "$@"\n`,
+  );
   const started = writeShim(join(dir, "bin"));
   expect(await readFile(started, "utf8")).toContain(`exec '${process.execPath}' --no-env-file `);
 });

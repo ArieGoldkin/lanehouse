@@ -32,7 +32,7 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 git clone https://github.com/ArieGoldkin/lanehouse.git
 cd lanehouse
 bun install
-bun --no-env-file ./scripts/install-local.ts install
+./scripts/install-local.ts install
 ```
 
 The last command puts `lanehouse` in `~/.local/bin` and adds `~/Applications/Lanehouse.app`. If `~/.local/bin` is not on

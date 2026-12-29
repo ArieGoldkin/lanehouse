@@ -32,6 +32,7 @@
     "apps/holder/src",
     "apps/web/dist",
     "bunfig.toml",
+    "packages/bun-runtime.ts",
     "packages/bun-version.ts",
     "packages/contracts/src",
     "packages/holder-client/src",
