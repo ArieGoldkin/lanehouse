@@ -33,40 +33,47 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 
 ## Install
 
-### Desktop app
-
-Lanehouse Preview is a Mac app for Apple Silicon. The app and the browser show the same Lanehouse and the same chats.
-Closing the app stops nothing. The server, agents and terminals keep running. There is no download yet because that
-needs a signed app.
-
-Run these commands from your Lanehouse checkout.
-
-```sh
-bun install
-bun --no-env-file scripts/install-desktop.ts
-```
-
-Open `~/Applications/Lanehouse Preview.app` in Finder. You can drag its icon to the Dock. To update, pull the latest code
-and run the two commands again in the same checkout. To remove the app, run `bun --no-env-file scripts/install-desktop.ts uninstall`
-from that checkout. Your chats and running agents stay.
-
-### Command line and browser
+Get the code first. Both ways to use Lanehouse start from this folder, the checkout:
 
 ```sh
 git clone https://github.com/ArieGoldkin/lanehouse.git
 cd lanehouse
 bun install
-./scripts/install-local.ts install
 ```
-
-The last command puts `lanehouse` in `~/.local/bin` and adds `~/Applications/Lanehouse.app`. If `~/.local/bin` is not on
-your `PATH`, the installer says so: add it, then open a new terminal. To remove both, run the same command from the same
-checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
-a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
 
 `bun install` also downloads the
 [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) from npm. It is Anthropic's software
 under Anthropic's own terms, not under this repository's licence.
+
+The app and the browser show the same Lanehouse and the same chats. Use either, or both at once.
+
+### Desktop app
+
+For Macs with Apple Silicon. In the checkout, run:
+
+```sh
+bun --no-env-file scripts/install-desktop.ts
+```
+
+This builds the app and puts it at `~/Applications/Lanehouse Preview.app`. Open it from Finder and drag its icon to the
+Dock if you like. There is no download yet, because macOS blocks a downloaded app that is not signed.
+
+- **Closing the app stops nothing.** The server, your agents and terminals keep running.
+- **To update,** get the new code, then run `bun install` and the command above again.
+- **To remove it,** run `bun --no-env-file scripts/install-desktop.ts uninstall`. Your chats stay.
+
+### Command line and browser
+
+In the checkout, run:
+
+```sh
+./scripts/install-local.ts install
+```
+
+This puts `lanehouse` in `~/.local/bin` and adds `~/Applications/Lanehouse.app`. If `~/.local/bin` is not on
+your `PATH`, the installer says so: add it, then open a new terminal. To remove both, run the same command from the same
+checkout with `uninstall` in place of `install`. That leaves `~/.lanehouse`, with your chats and the lanes' worktrees, and
+a running server and its terminals. [How to stop them and delete the folder](docs/usage.md#after-an-uninstall).
 
 ### Sign in to an agent
 

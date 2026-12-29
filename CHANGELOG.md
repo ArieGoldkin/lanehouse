@@ -4,6 +4,7 @@
 
 ### New
 
+- Use Lanehouse in its own Mac window, beside or instead of the browser. You build the app from the checkout with one command.
 - Review a lane’s changes, push its branch, and see its checks. Merge ready requests for GitHub and GitLab from Lanehouse.
 - See helpers and background commands in a tray. Open one for details or stop it on its own.
 - Dictate while you work. Words appear as you speak, and speech recognition runs on your device.
