@@ -66,3 +66,24 @@ test("refuses a conflicting tag on the public remote before drafting a release",
     expect(calls).toEqual([]);
   });
 }, 20_000);
+
+test("refuses to publish from a dirty main", () => {
+  fixture(({ publish, git, remote, calls }) => {
+    writeFileSync(join(git("rev-parse", "--show-toplevel"), "untracked.md"), "Keep this draft");
+    expect(() => publish("--publish")).toThrow("Run releases from a clean main checkout");
+    expect(git("ls-remote", "--tags", remote)).toBe("");
+    expect(calls).toEqual([]);
+  });
+}, 20_000);
+
+test("refuses to publish when the public main has moved ahead", () => {
+  fixture(({ publish, git, remote, calls }) => {
+    const local = git("rev-parse", "HEAD");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "Advance public main");
+    git("push", remote, "main");
+    git("update-ref", "refs/heads/main", local);
+    expect(() => publish("--publish")).toThrow("Local main must match the public main branch");
+    expect(git("ls-remote", "--tags", remote)).toBe("");
+    expect(calls).toEqual([]);
+  });
+}, 20_000);

@@ -723,6 +723,7 @@ const releaseTimer = window.setInterval(() => void refreshRelease(), 30 * 60_000
 const signOutError = ref("");
 function openSettings(event: MouseEvent) {
   signOutError.value = "";
+  updatesError.value = "";
   settingsOrigin.value = event.currentTarget as HTMLButtonElement;
   void props.runtime.appVersion().then((version) => { appVersion.value = version; });
 }

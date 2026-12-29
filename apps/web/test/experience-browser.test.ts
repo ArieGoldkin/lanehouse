@@ -109,6 +109,10 @@ test("the update switch keeps its value after a failed save and is disabled on d
     await settings.getByRole("alert").getByText("Could not save the update setting.").waitFor();
     expect(await toggle.getAttribute("aria-checked")).toBe("true");
     expect(await toggle.isEnabled()).toBe(true);
+    await settings.getByRole("button", { name: "Close Settings" }).click();
+    await settings.waitFor({ state: "hidden" });
+    const reopened = await openSettings(page);
+    expect(await reopened.getByText("Could not save the update setting.").count()).toBe(0);
     disconnected = true;
     expect(connection).toBeDefined();
     connection!.close({ code: 1012 });

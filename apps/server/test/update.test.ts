@@ -1,14 +1,16 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateCheckout } from "../src/update.ts";
-import { readLiveLaunchState } from "../src/state.ts";
+import { acquireLaunchLock, acquireOwnerLock } from "../src/owner.ts";
+import { readLiveLaunchState, writeLaunchState } from "../src/state.ts";
+import * as launchState from "../src/state.ts";
 import { reserveTestPorts } from "./ports.ts";
 
-async function fixture(run: (data: { checkout: string; state: string; git: (...args: string[]) => string; update: () => Promise<void>; original: number;
+async function fixture(run: (data: { checkout: string; remote: string; state: string; git: (...args: string[]) => string; update: () => Promise<void>; original: number;
   fail: (step: string) => void; events: () => string }) => Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "lanehouse-update-test-")));
   const checkout = join(root, "checkout"), remote = join(root, "upstream"), state = join(root, "state");
@@ -46,6 +48,7 @@ async function fixture(run: (data: { checkout: string; state: string; git: (...a
           if (failure === "checkout" && action === "switch" && args.includes("--detach")) throw new Error("fixture checkout");
           const result = git(cwd, ...args);
           if (action === "switch" && args.includes("--detach")) {
+            if (failure === "half switch") writeFileSync(join(checkout, "half-written-file"), "keep this");
             if (failure === "checkout after move") throw new Error("fixture checkout moved before failing");
             if (failure === "changed branch") {
               git(cwd, "update-ref", "refs/heads/main", "HEAD");
@@ -56,13 +59,18 @@ async function fixture(run: (data: { checkout: string; state: string; git: (...a
         }
         const location = cwd === checkout ? "checkout" : "stage";
         const step = args.includes("install") ? "install" : "build";
+        if (location === "checkout" && failure === "dirty rollback") {
+          const { version } = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8"));
+          if (version === "0.2.0") throw new Error("fixture release install failed");
+          if (step === "build") writeFileSync(join(checkout, "half-written-file"), "keep this");
+        }
         if (failure === `${location} ${step}`) { failure = ""; throw new Error(`fixture ${location} ${step}`); }
         if (location === "stage") expect(events()).toBe("start 0.1.0\n");
         if (failure === "second check" && location === "stage" && step === "build") writeFileSync(join(state, "busy"), "");
         return "";
       },
     });
-    await run({ checkout, state, git: (...args) => git(checkout, ...args), update, original: old.pid, fail: (step) => { failure = step; }, events });
+    await run({ checkout, remote, state, git: (...args) => git(checkout, ...args), update, original: old.pid, fail: (step) => { failure = step; }, events });
   } finally {
     const live = await readLiveLaunchState(state);
     if (live) {
@@ -195,6 +203,60 @@ test("refuses untracked work, a missing release, and a busy chat before stopping
     fail("");
     writeFileSync(join(state, "busy"), "");
     await expect(update()).rejects.toThrow("chat is busy");
+    expect((await readLiveLaunchState(state))?.pid).toBe(original);
+  });
+}, 45_000);
+
+test.each(["half switch", "dirty rollback"])("leaves a %s untouched and starts nothing", async (failure) => {
+  await fixture(async ({ checkout, state, update, fail, events }) => {
+    fail(failure);
+    await expect(update()).rejects.toThrow(/Recovery also failed:.*changes of its own/u);
+    expect(readFileSync(join(checkout, "half-written-file"), "utf8")).toBe("keep this");
+    expect(await readLiveLaunchState(state)).toBeUndefined();
+    expect(events()).toBe("start 0.1.0\nstop 0.1.0\n");
+    checkOldState(state);
+  });
+}, 45_000);
+
+test("reports a lost start race and leaves the new owner running", async () => {
+  await fixture(async ({ state, git, update, events }) => {
+    const original = (await readLiveLaunchState(state))!;
+    const head = git("rev-parse", "HEAD");
+    const read = readLiveLaunchState;
+    let releaseWinner: (() => void) | undefined;
+    const launch = spyOn(launchState, "readLiveLaunchState").mockImplementation(async (directory) => {
+      const current = await read(directory);
+      if (current || directory !== state || releaseWinner) return current;
+      const releaseOwner = acquireOwnerLock(state, { busyTimeoutMs: 5000 });
+      const release = acquireLaunchLock(state);
+      releaseWinner = () => { release(); releaseOwner(); };
+      await writeLaunchState(state, { ...original, pid: process.pid });
+      return read(state);
+    });
+    try {
+      await expect(update()).rejects.toThrow("Another Lanehouse start won the race");
+      expect((await read(state))?.pid).toBe(process.pid);
+      expect(git("rev-parse", "HEAD")).toBe(head);
+      expect(events()).toBe("start 0.1.0\nstop 0.1.0\n");
+    } finally {
+      launch.mockRestore();
+      releaseWinner?.();
+    }
+  });
+}, 45_000);
+
+test("refuses a clean but diverged checkout without stopping it", async () => {
+  await fixture(async ({ state, git, update, original }) => {
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "Local change");
+    await expect(update()).rejects.toThrow("has diverged from the release");
+    expect((await readLiveLaunchState(state))?.pid).toBe(original);
+  });
+}, 45_000);
+
+test("refuses a release tag that disagrees with package.json without stopping the server", async () => {
+  await fixture(async ({ remote, state, update, original }) => {
+    execFileSync("git", ["-C", remote, "tag", "-f", "v0.2.0", "HEAD^"], { stdio: "pipe" });
+    await expect(update()).rejects.toThrow("Release tag and package version disagree");
     expect((await readLiveLaunchState(state))?.pid).toBe(original);
   });
 }, 45_000);

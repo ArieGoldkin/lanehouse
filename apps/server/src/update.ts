@@ -141,6 +141,7 @@ export async function updateCheckout(checkout: string, state: string, version: s
         console.log(`Backup: ${backup}\nStaging folder: ${stage}\nIf interrupted after switching, make sure Lanehouse is stopped (original PID ${live.pid}) and run:\n${reset}\nIf ${marker} exists, also run:\n${restore}\nThen restart:\n${restart}`);
         switched = true;
         git("switch", "--no-overwrite-ignore", "--detach", target);
+        clean();
         prepare(checkout);
       } finally { unlock(); }
       await start(checkout, args, state, release.version, marker);
@@ -153,8 +154,10 @@ export async function updateCheckout(checkout: string, state: string, version: s
         try {
           if (switched) {
             git("switch", "--no-overwrite-ignore", ...original);
+            clean();
             prepare(checkout);
           }
+          clean();
           if (git("rev-parse", "HEAD") !== head) throw new Error("The checkout did not return to its original commit");
           if (opened && backup && marker) {
             restoreDatabase(database, backup);
