@@ -779,16 +779,64 @@ function ultracodeSettings(available: boolean, enabled = false, requested = enab
   return { applied: { ultracode: enabled, ultracodeAvailable: available, ultracodeRequested: requested } };
 }
 
-test("switch fixes: a hanging workspace settings read cannot hold up commands", async () => {
-  const entered = Promise.withResolvers<void>();
+test.each(["commands", "init"] as const)("switch start: a slow probe can report Ultracode after %s", async (source) => {
+  const started = Promise.withResolvers<void>();
   fake.onProbe = (probe) => {
-    probeCatalog(probe, "quick-command");
-    probe.getSettings = () => { entered.resolve(); return new Promise(() => {}); };
+    if (source === "commands") {
+      probe.initializationResult = async () => {
+        await started.promise;
+        return {
+          commands: [{ name: "slow-command", description: "", argumentHint: "" }], models: [],
+          agents: [], output_style: "default", available_output_styles: [], account: {},
+        };
+      };
+    }
+    probe.getSettings = async () => {
+      await started.promise;
+      return ultracodeSettings(true);
+    };
+  };
+  const { peer, ready, target } = await create();
+  const probe = await fake.probe(0);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  if (source === "init") probeCatalog(probe, "slow-command");
+  started.resolve();
+  expect((await commandCatalog(peer, ready.watchId, "ready")).rows).toEqual([{ name: "slow-command" }]);
+  expect((await watch(peer, target)).ultracodeAvailable).toBe(true);
+});
+
+test.each([5_000, 24_750])("switch start: commands survive a hanging settings read after %d ms of startup", async (startup) => {
+  const started = Promise.withResolvers<void>();
+  const settingsRequested = Promise.withResolvers<number>();
+  fake.onProbe = (probe) => {
+    probe.initializationResult = async () => {
+      await started.promise;
+      return {
+        commands: [{ name: "quick-command", description: "", argumentHint: "" }], models: [],
+        agents: [], output_style: "default", available_output_styles: [], account: {},
+      };
+    };
+    probe.getSettings = () => {
+      settingsRequested.resolve(clock.now());
+      return new Promise(() => {});
+    };
   };
   const { peer, ready } = await create();
-  await entered.promise;
+  const probe = await fake.probe(0);
+  const spawnedAt = clock.now();
   await drain();
-  clock.advance(1_000);
+  clock.advance(startup);
+  await drain();
+  started.resolve();
+  expect(await settingsRequested.promise).toBe(spawnedAt + startup);
+  await drain();
+  const budget = Math.min(750, 25_000 - startup);
+  clock.advance(budget - 1);
+  await drain();
+  expect(probe.closed).toBe(false);
+  clock.advance(1);
   expect((await commandCatalog(peer, ready.watchId, "ready")).rows).toEqual([{ name: "quick-command" }]);
 });
 

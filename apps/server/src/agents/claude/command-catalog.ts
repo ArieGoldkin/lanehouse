@@ -432,7 +432,7 @@ export class WorkspaceCommandCatalog {
       if (!await Promise.race([verifyCurrent(), ended])) return;
       if (!canStart()) return "deferred" as const;
       const prompt = { async *[Symbol.asyncIterator]() { await ended; } };
-      handle = this.port.query({
+      const query = handle = this.port.query({
         prompt, owner: { agentId: crypto.randomUUID(), generation: crypto.randomUUID() },
         exited: deadline.resolve,
         options: {
@@ -442,6 +442,13 @@ export class WorkspaceCommandCatalog {
           settings: { disableAllHooks: true, autoMemoryEnabled: false },
         },
       });
+      let ultracodeAvailable: boolean | undefined;
+      let ultracodeLookup: Promise<void> | undefined;
+      // The settings budget starts after Claude answers, while the probe deadline still includes startup.
+      const discoverUltracode = () => {
+        ultracodeLookup ??= readUltracode(query, this.clock)
+          .then(({ available }) => { ultracodeAvailable = available; });
+      };
       const init = Promise.withResolvers<WorkspaceCatalog | undefined>();
       void (async () => {
         let sawInit = false;
@@ -452,6 +459,7 @@ export class WorkspaceCommandCatalog {
             sawInit = true;
             if (!await verifyCurrent()) return;
             fallback = providerCatalog(frame.slash_commands);
+            discoverUltracode();
             init.resolve(fallback);
             // Returning the SDK iterator here could close the query before model metadata arrives.
           }
@@ -459,7 +467,15 @@ export class WorkspaceCommandCatalog {
           init.resolve(fallback);
         }
       })().catch(() => {});
-      const metadata = queryCatalogMetadata(handle);
+      const metadata = queryCatalogMetadata(query);
+      let reportedCommands: ChatCommandCatalog | undefined;
+      const commandLookup = metadata.commands.then(async (commands) => {
+        const catalog = providerCatalog(commands);
+        if (catalog && await verifyCurrent()) {
+          reportedCommands = catalog;
+          discoverUltracode();
+        }
+      });
       const modelLookup = metadata.models.then(async (candidate) => {
         if (candidate && !await verifyCurrent()) return;
         if (abort.signal.aborted || invalidWorkspace) return;
@@ -468,23 +484,22 @@ export class WorkspaceCommandCatalog {
       });
       // This CLI is fresh and has no --model: the model it reports is the one Claude Code's settings name.
       let settingsModel: string | undefined;
-      let ultracodeAvailable: boolean | undefined;
       const settingsLookup = Promise.resolve().then(() => handle!.getContextUsage({ detail: "summary" }))
         .then(({ model }) => { settingsModel = typeof model === "string" && model.trim() && model.length <= 200 ? model : undefined; })
         .catch(() => {});
-      const ultracodeLookup = readUltracode(handle, this.clock)
-        .then(({ available }) => { ultracodeAvailable = available; });
       const withModels = (catalog?: ChatCommandCatalog): WorkspaceCatalog | undefined =>
         catalog || models ? { ...(catalog ?? FAILED_COMMANDS), models, settingsModel, ultracodeAvailable } : undefined;
-      const structured = Promise.all([metadata.commands, modelLookup, settingsLookup, ultracodeLookup]).then(([commands]) => {
-        const catalog = providerCatalog(commands);
-        return withModels(catalog);
+      const structured = Promise.all([commandLookup, modelLookup, settingsLookup]).then(async () => {
+        await ultracodeLookup;
+        return withModels(reportedCommands);
       }).catch(() => undefined);
       const discovery = structured.then(async (catalog) => {
         if (catalog) return await verifyCurrent() ? catalog : undefined;
-        return withModels(await init.promise);
+        const initialized = await init.promise;
+        await ultracodeLookup;
+        return withModels(initialized);
       });
-      const result = await Promise.race([discovery, ended.then(() => withModels(fallback))]);
+      const result = await Promise.race([discovery, ended.then(() => withModels(reportedCommands ?? fallback))]);
       return invalidWorkspace ? undefined : result;
     } catch {
       return fallback;
