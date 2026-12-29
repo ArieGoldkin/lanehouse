@@ -60,6 +60,16 @@ test("only a confirmed generation change or admitted missing ordinal ends an old
   expect(projection.current()?.epoch).toBe(nextEpoch);
 });
 
+test("a fresh server identifies a shell lost with the old holder epoch", () => {
+  projection.ingest(snapshot);
+  projection.close();
+  store.close();
+  store = new StateStore(dir);
+  projection = new HolderProjection(store);
+  projection.ingest({ epoch: nextEpoch, seq: 0, terminals: [], admittedThrough: 0 });
+  expect(store.get("terminal", id)).toMatchObject({ lifecycle: "exited", exit: { reason: "holder_lost" } });
+});
+
 test.each(["running", "stopping"] as const)(
   "a previously %s terminal returns to the roster after one omitted inventory",
   async (lifecycle) => {

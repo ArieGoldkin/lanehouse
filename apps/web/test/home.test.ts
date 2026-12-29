@@ -511,12 +511,15 @@ test("helpers move a finished lane to Working while commands preserve unread sta
   const noReport = lane("No report yet", "ended_without_status");
   const blocked = lane("Blocked with helpers", "reported", report("BLOCKED", "BLOCKED"));
   const question = lane("Question with helpers", "waiting_on_you", {}, "waiting_question");
-  const roster = model.projectChats([...base, ...helping.rows, ...serving.rows, ...noReport.rows, ...blocked.rows, ...question.rows], { tasks: [
-    { agentId: helping.agentId, helpers: 2, commands: 0, names: ["First", "Second"] },
-    { agentId: serving.agentId, helpers: 0, commands: 1, names: ["Serve"] },
-    ...[noReport, blocked, question].map(({ agentId }) => ({ agentId, helpers: 1, commands: 0, names: ["Review"] })),
-  ] });
+  const roster = model.projectChats([...base, ...helping.rows, ...serving.rows, ...noReport.rows, ...blocked.rows, ...question.rows], {
+    restartCuts: [helping.agentId], tasks: [
+      { agentId: helping.agentId, helpers: 2, commands: 0, names: ["First", "Second"] },
+      { agentId: serving.agentId, helpers: 0, commands: 1, names: ["Serve"] },
+      ...[noReport, blocked, question].map(({ agentId }) => ({ agentId, helpers: 1, commands: 0, names: ["Review"] })),
+    ],
+  });
   const active = roster.chats.get(helping.id)!;
+  expect(active.restart).toBe("cut");
   const idle = roster.chats.get(serving.id)!;
   const groups = model.arrangeChats([active, idle]).groups;
   expect(groups.working).toContain(active);
@@ -529,3 +532,24 @@ test("helpers move a finished lane to Working while commands preserve unread sta
   expect(model.chatStatus(roster.chats.get(blocked.id)!).group).toBe("needs");
   expect(model.chatStatus(roster.chats.get(question.id)!).group).toBe("needs");
 });
+
+test("Home puts a cut chat and a report-only recipient in Needs you", async () => {
+  const cut = lane("Interrupted lane", "stopped");
+  const lead = chat("Idle recipient", "ready");
+  const host = await open("#/", [cut, lead], (runtime) => {
+    runtime.state.marks = { restartCuts: [cut.agentId], restartReports: [lead.agentId] };
+  });
+  const needs = host.querySelector('[data-home-group="needs"]');
+  expect(needs?.textContent).toContain("Interrupted lane");
+  expect(needs?.textContent).toContain("Cut off by a restart");
+  expect(needs?.textContent).toContain("Idle recipient");
+  expect(needs?.textContent).toContain("Waiting since a restart");
+});
+
+test.each([["working", "Working"], ["waiting_approval", "Asks for your approval"], ["waiting_question", "Asks you a question"]] as const)(
+  "a waiting report leaves a %s chat's row status visible", (status, text) => {
+    const lead = chat("Recipient", status);
+    const row = model.projectChats([...base, ...lead.rows], { restartReports: [lead.agentId] }).chats.get(lead.id)!;
+    expect(model.lanePhrase(row)).toBe(text);
+  },
+);

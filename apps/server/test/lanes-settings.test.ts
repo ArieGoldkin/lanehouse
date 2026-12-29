@@ -173,7 +173,7 @@ test("a lead is checked against its own workspace's list only: another chat's li
   expect((await sessions()).length).toBe(count);
 });
 
-test("after a restart, a lead with no chat open is checked against its workspace's cached list, not another's", async () => {
+test("after a restart, the user's start card uses the lead's cached model list without opening a lead turn", async () => {
   // The lead's workspace lists only Opus; a chat in another project lists Sonnet too.
   world.fake.onProbe = (query) => {
     if (query.options.cwd === world.root) Object.assign(query, { supportedModels: async () => models.slice(0, 2) });
@@ -187,12 +187,16 @@ test("after a restart, a lead with no chat open is checked against its workspace
   const other = await chatIn(await otherRoot());
   await world.say(other, "hi");
   await modelsLoaded(other);
-  const refused = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "x",
-    "--model", "claude-sonnet-5-5");
-  expect(refused).toMatchObject({ code: EXIT.usage, err: "--model claude-sonnet-5-5 is not in Claude's model list (claude-opus-5-5)" });
-  const before = world.fake.queries.length;
-  const { session } = await laneQuery(lead, before, "--model", "claude-opus-5-5");
-  expect(session.chatSettings).toEqual({ model: "claude-opus-5-5" });
+  const start = (model: string) => world.wire((peer, serverLaunchId) => peer.command({ ...command("lane.start", {
+    leadSessionId: lead.sessionId, role: "build", agent: "claude", worktree: "here", task: "Count fruit", model, mode: "default",
+  }), serverLaunchId }), true);
+  expect(await start("claude-sonnet-5-5")).toMatchObject({
+    status: "rejected", detail: "model claude-sonnet-5-5 is not in Claude's model list (claude-opus-5-5)",
+  });
+  const opened = await start("claude-opus-5-5");
+  expect(opened.status).toBe("applied");
+  expect((await sessions()).find(({ id }) => id === opened.result?.sessionId)?.chatSettings)
+    .toEqual({ model: "claude-opus-5-5", mode: "default" });
 });
 
 test("a lane keeps its checked list through its first send, over a narrower cached list for its folder", async () => {

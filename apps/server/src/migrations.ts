@@ -365,6 +365,9 @@ export const migrations = [{
       PRIMARY KEY (agent_id, position)
     ) STRICT;
   `,
+}, {
+  name: "protocol_chat_restart_cut",
+  sql: "ALTER TABLE protocol_chats ADD COLUMN restart_cut TEXT;",
 }] as const;
 
 export function migrate(db: Database): void {

@@ -54,6 +54,7 @@ const migrationHistory = [
   { version: 27, name: "agent_links_heard", checksum: "bf164c85a27b32aa482cc157cdadc0b0ce44b488ffc1ca7d621e7c0c3194964a" },
   { version: 28, name: "protocol_chat_model_windows", checksum: "4dae309264cfaeb3c4cae612d28e2830520f169bd922a9775a4a0d45245c77f0" },
   { version: 29, name: "protocol_chat_queue", checksum: "f84a259718adcf8174ae6764bcf9321c96964f341aad05fe3c4f0c9e67e388c5" },
+  { version: 30, name: "protocol_chat_restart_cut", checksum: "221eb493b855d872a7c264f5a48f281764328420f43c05a16cf9c3666854d944" },
 ];
 const ledgerSql = "SELECT version, name, checksum FROM schema_migrations ORDER BY version";
 const schemaSql = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
@@ -209,6 +210,18 @@ test("fresh StateStore startup applies every migration", () => {
   using inspect = new Database(join(dir, "lanehouse.sqlite"), { readonly: true });
   expect(inspect.query(ledgerSql).all()).toEqual(migrationHistory);
   expect(inspect.query("SELECT 1 FROM protocol_interrupted_turns").all()).toEqual([]);
+});
+
+test("the restart migration leaves old completed and cancelled chats unmarked", () => {
+  const path = join(dir, "lanehouse.sqlite");
+  createHistoricalDatabase(path, 29);
+  {
+    using legacy = new Database(path);
+    legacy.run("UPDATE protocol_chats SET outcome = 'cancelled' WHERE agent_id = ?", [legacyAgentId]);
+  }
+  store = new StateStore(dir);
+  expect(store.conversations.get(legacyAgentId)?.outcome).toBe("cancelled");
+  expect(store.conversations.restartCuts()).toEqual([]);
 });
 
 test("the pre-leads schema preserves ordinary sessions and adds an empty lead binding table", () => {

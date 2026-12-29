@@ -418,7 +418,7 @@ test("a queue outlives a restart under an open page: it comes back paused, needs
     await world.start();
     await page.locator(".queue-head strong").getByText("Queue paused · 1", { exact: true }).waitFor({ timeout: 20_000 });
     const side = sidebar(page).getByRole("link", { name: "Pot notes", exact: true });
-    await side.locator(".row-phrase").getByText("Queue paused", { exact: true }).waitFor();
+    await side.locator(".row-phrase").getByText("Cut off by a restart", { exact: true }).waitFor();
     expect(await side.getAttribute("data-group")).toBe("needs");
     await page.getByRole("button", { name: "Edit queued message 1", exact: true }).click();
     await page.waitForFunction(() => !document.querySelector(".queue-strip"));

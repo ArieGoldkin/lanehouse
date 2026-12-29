@@ -140,7 +140,7 @@ test("a report held for a working lead across a clean restart reaches it once, a
   expect(await reportsAbout(lead, id)).toEqual([]);
 });
 
-test("a turn that ended just before a clean stop, whose report is first read at startup, reaches the idle lead", async () => {
+test("a turn that ended just before a clean stop, whose report is first read at startup, waits for the idle lead", async () => {
   const lead = await leadChat();
   const { id, lane, before } = await startLane(lead);
   // The server stops before the lane's report is written: its read at the turn's end never returns.
@@ -173,12 +173,15 @@ test("a turn that ended just before a clean stop, whose report is first read at 
   await world.launch.stop();
   const opened = world.fake.queries.length;
   await world.start();
-  const query = await Promise.race([world.fake.liveQuery(opened), Bun.sleep(4000)]);
-  if (!query) throw new Error("the lead was not woken");
-  query.init();
-  const wake = (await query.nextPrompt())!;
-  expect(JSON.stringify(wake.message.content)).toContain(`about lane ${id}`);
-  expect(JSON.stringify(wake.message.content)).toContain("STATUS: DONE first read at startup");
+  expect(world.fake.queries).toHaveLength(opened);
+  const waiting = await world.wire((peer) => world.view(peer, lead));
+  expect(waiting.restart?.reports).toBeTruthy();
+  await talk(lead, "hello after restart");
+  const heard = await until(() => reportsAbout(lead, id), (all) => all.length > 0);
+  expect(heard).toEqual([expect.stringContaining("STATUS: DONE first read at startup")]);
+  await world.reply(lead, "Seen.");
+  await completed(lead);
+  expect(await reportsAbout(lead, id)).toHaveLength(1);
 });
 
 for (const verb of ["read", "wait", "send", "close"] as const) {
@@ -221,22 +224,15 @@ test("after lane send, a restart that cuts the new turn tells the lead once, not
   const after = world.fake.queries.length;
   await world.launch.stop();
   await world.start();
-  const query = await Promise.race([world.fake.liveQuery(after), Bun.sleep(3000)]);
-  if (!query) throw new Error("the lead was not woken");
-  world.queries.set(lead.agentId, query);
-  query.init();
-  const prompt = (await query.nextPrompt())!;
-  const text = JSON.stringify(prompt.message.content);
-  expect(text).toContain(`about lane ${id}`);
-  expect(text).toContain("a Lanehouse restart stopped it");
-  expect(text).not.toContain("CHECKPOINT");
-  query.echo(prompt);
-  query.final(`msg_${crypto.randomUUID()}`, { type: "text", text: "Seen." });
-  query.result();
+  expect(world.fake.queries).toHaveLength(after);
+  const waiting = await world.wire((peer) => world.view(peer, lead));
+  expect(waiting.restart?.reports).toBeTruthy();
+  await talk(lead, "hello after restart");
+  const heard = await until(() => reportsAbout(lead, id), (all) => all.length > 0);
+  expect(heard).toEqual([expect.stringContaining("a Lanehouse restart stopped it")]);
+  await world.reply(lead, "Seen.");
   await completed(lead);
-  await Bun.sleep(150);
-  const heard = await reportsAbout(lead, id);
-  expect(heard).toHaveLength(1);
+  expect(await reportsAbout(lead, id)).toHaveLength(1);
   expect(heard[0]).not.toContain("CHECKPOINT");
 });
 
@@ -312,10 +308,12 @@ test("the same words from two lanes: only the unheard lane's report is sent afte
 test("an upgrade counts every saved report as heard, so no old report is sent", async () => {
   const { lead, id, lane } = await heldOverRestart();
   await world.launch.stop();
-  // The database as the build before this column left it: the same rows, migration 27 not run yet (nor 28
-  // and 29, which came after it and are undone first).
+  // Recreate the database before migration 27, undoing later migrations and restart-only metadata first.
   const db = new Database(join(world.dir, "lanehouse.sqlite"));
   try {
+    db.exec(`ALTER TABLE protocol_chats DROP COLUMN restart_cut;
+      UPDATE agent_links SET report_line = json_remove(report_line, '$.restartReports') WHERE json_valid(report_line);
+      DELETE FROM schema_migrations WHERE name = 'protocol_chat_restart_cut';`);
     db.exec("DROP TABLE protocol_chat_queue");
     db.run("DELETE FROM schema_migrations WHERE name = 'protocol_chat_queue'");
     db.exec(`CREATE TABLE protocol_chat_model_window (
@@ -339,25 +337,31 @@ test("an upgrade counts every saved report as heard, so no old report is sent", 
 });
 
 // Reports held for a chat whose last turn failed or was stopped wait there visibly, until the user writes.
-test("reports held after the lead's turn failed are said to be waiting, once, also after a restart", async () => {
-  const { lead, id } = await heldOverRestart();
-  const noticeFor = (laneId: string) => `A report from Count the menus is waiting. Open the lane's chat or run lanehouse lane read ${laneId}`;
-  const first = noticeFor(id);
-  const waiting = await until(() => notices(lead), (all) => all.includes(first));
-  expect(waiting.filter((text) => text === first)).toHaveLength(1);
-  // More changes, and another report held for the same failed turn: one notice for each lane.
+test("restart-held reports use the restart mark while ordinary reports still get one transcript notice", async () => {
+  const lead = await leadChat();
+  await working(lead);
+  const { id, lane } = await startLane(lead, "STATUS: DONE held over restart");
   const other = await startLane(lead, "STATUS: DONE another");
+  await settled(lane);
   await settled(other.lane);
-  await world.openChat("Any change");
-  await Bun.sleep(200);
-  const both = await notices(lead);
-  expect(both.filter((text) => text === first)).toHaveLength(1);
-  expect(both.filter((text) => text === noticeFor(other.id))).toHaveLength(1);
-  expect(await reportsAbout(lead, id)).toEqual([]);
-  // A restart forgets the notice with the chat's memory; it is said again.
+  const noticeFor = (laneId: string) => `A report from Count the menus is waiting. Open the lane's chat or run lanehouse lane read ${laneId}`;
+  const reminders = async () => (await notices(lead)).filter((text) => text.startsWith("A report from "));
+  const first = noticeFor(id);
+  const waiting = await until(reminders, (all) => all.includes(first) && all.includes(noticeFor(other.id)));
+  expect(waiting.filter((text) => text === first)).toHaveLength(1);
+  expect(waiting.filter((text) => text === noticeFor(other.id))).toHaveLength(1);
   await restart();
-  await until(() => notices(lead), (all) => all.includes(first));
-  expect((await notices(lead)).filter((text) => text === first)).toHaveLength(1);
+  await until(() => view(lead), ({ restart }) => !!restart?.reports);
+  expect(await reminders()).toEqual([]);
+  expect(await reportsAbout(lead, id)).toEqual([]);
+  await restart();
+  await until(() => view(lead), ({ restart }) => !!restart?.reports);
+  expect(await reminders()).toEqual([]);
+  // A new report still gets a transcript notice while the lead has a restart hold.
+  await world.say(other.lane, "Count the menus again", "STATUS: DONE new count");
+  await until(reminders, (all) => all.includes(noticeFor(other.id)));
+  await world.openChat("Any change");
+  expect(await reminders()).toEqual([noticeFor(other.id)]);
   await talk(lead, "hello");
   await until(() => reportsAbout(lead, id), (all) => all.length === 1);
 });

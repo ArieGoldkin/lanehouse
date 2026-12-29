@@ -380,8 +380,10 @@ test("a recovered pending question is immediately the user's even if the lead ha
     { type: "assistant", uuid: crypto.randomUUID(), session_id: native, parent_tool_use_id: null, parent_agent_id: null,
       message: { id: "msg_question", content: [{ type: "tool_use", id: request.entryId!.slice(5), name: "AskUserQuestion", input: { questions: [color] } }] } },
   ]);
+  const opened = world.fake.queries.length;
   await world.launch.stop();
   await world.start();
+  expect(world.fake.queries).toHaveLength(opened);
   expect((await pending(child)).request.id).toBe(request.id);
   expect(await holds()).toEqual([]);
   expect(await holds(true)).toContainEqual({ agentId: child.agentId, requestId: request.id });
@@ -389,7 +391,16 @@ test("a recovered pending question is immediately the user's even if the lead ha
   expect(read).toContain(`The user answers this question in the lane's chat.`);
   expect(read).not.toMatch(/lane (answer|pass)/u);
   expect((await cli(parent, "wait", child.id, "--timeout", "1")).out).not.toContain(request.id);
-  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err).toContain("lane's chat");
+  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err)
+    .toContain("waiting for the user after a restart");
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, parent);
+    expect((await peer.command({ ...command("chat.restart", {
+      agentId: parent.agentId, sessionId: parent.sessionId, generation: view.generation, id: view.restart!.cut!, action: "dismiss",
+    }), serverLaunchId })).status).toBe("applied");
+  });
+  expect((await view(parent)).restart?.reports).toBeTruthy();
+  expect((await cli(parent, "answer", child.id, request.id, "--pick", "q1=o1")).err).toContain("waiting for the user after a restart");
 });
 
 test.each(["answer", "pass", "user race"] as const)("a Codex lane's question reaches the lead and supports %s", async (action) => {

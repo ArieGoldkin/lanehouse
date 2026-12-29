@@ -20,6 +20,7 @@ import AssistantMessage from "./AssistantMessage.vue";
 import ConversationLane from "./ConversationLane.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import QueueStrip from "./QueueStrip.vue";
+import RestartNotice from "./RestartNotice.vue";
 import ComposerButton, { useHold, type ComposerMode } from "./ComposerButton.vue";
 import ChatModelModeMenu from "./ChatModelModeMenu.vue";
 import { shownEffort } from "./effort.ts";
@@ -638,8 +639,9 @@ function replyLane(entry: ChatEntry) {
   return card && lane?.state === "reported" && lane.report && latestReports.value.get(card.lane) === entry.id && sameReport(lane.report, card) ? lane : undefined;
 }
 function startMark(lane: Lane) {
-  if (latestReports.value.has(lane.id.slice(0, 8))) return { stage: "started", state: "started" as const };
-  return { stage: laneStage(lane), state: lane.state, line: lane.state === "reported" ? statusDescription(lane.report?.line) || undefined : undefined,
+  const stage = laneStage(lane);
+  if (stage !== "cut off" && latestReports.value.has(lane.id.slice(0, 8))) return { stage: "started", state: "started" as const };
+  return { stage, state: lane.state, line: lane.state === "reported" ? statusDescription(lane.report?.line) || undefined : undefined,
     description: lane.state === "closed" ? undefined : laneDescription(lane) };
 }
 function toggleReport(id: string, origin: HTMLElement) {
@@ -1000,6 +1002,47 @@ function unconfirmedEdit(draft: Draft, itemId: string, text: string) {
 function editQueued(itemId: string) {
   const text = props.draft.queued?.get(itemId);
   if (text !== undefined && !editWait(props.draft)) void takeQueued(itemId, text);
+}
+
+const restartPending = ref<false | "continue" | "dismiss">(false);
+const restartId = computed(() => view.value?.restart?.cut ?? view.value?.restart?.reports);
+const restartError = ref<{ id: string; text: string }>();
+const unconfirmedRestart = "Could not confirm that this was sent. Check the chat before you continue again.";
+const restartContinue = ".restart-notice .solid:not([disabled])";
+watch(restartId, () => {
+  const panel = conversation.value;
+  if (!restartPending.value && panel?.querySelector(".restart-notice :focus")) void nextTick(() => {
+    if (panel.isConnected && props.paneFocused !== false && panel.ownerDocument.activeElement === panel.ownerDocument.body)
+      (panel.querySelector<HTMLButtonElement>(restartContinue) ?? editor.value)?.focus({ preventScroll: true });
+  });
+});
+async function restartChat(action: "continue" | "dismiss") {
+  const current = view.value, id = restartId.value;
+  if (!current || !id || restartPending.value) return;
+  const panel = conversation.value, document = panel?.ownerDocument, focused = panel?.querySelector<HTMLButtonElement>(".restart-notice :focus");
+  restartPending.value = action;
+  restartError.value = undefined;
+  try {
+    const { sessionId, agentId, generation } = current;
+    const request = props.runtime.startCommand({ op: "chat.restart", args: { sessionId, agentId, generation, id, action } });
+    let receipt = await request.receipt;
+    while (receipt.status === "accepted") {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      receipt = await props.runtime.commandStatus(request.id);
+    }
+    if (receipt.status === "outcome_unknown") restartError.value = { id, text: unconfirmedRestart };
+    if (receipt.status === "rejected") restartError.value = { id: receipt.code === "STALE_REQUEST" ? restartId.value ?? id : id, text: receipt.detail ??
+      (receipt.code === "CAPACITY" ? "All chat slots are in use. Try again when one is free." : "This action could not finish. Check the chat and try again.") };
+  } catch {
+    restartError.value = { id, text: unconfirmedRestart };
+  } finally {
+    restartPending.value = false;
+    await nextTick();
+    if (focused && panel?.isConnected && props.paneFocused !== false && (document?.activeElement === document?.body || document?.activeElement === focused)) {
+      const target = restartId.value === id && focused.isConnected && !focused.disabled && focused;
+      (target || panel.querySelector<HTMLButtonElement>(restartContinue) || editor.value)?.focus({ preventScroll: true });
+    }
+  }
 }
 
 async function resumeQueue() {
@@ -1407,6 +1450,9 @@ const commandStatus = computed(() => {
         Passed by the lead. {{ pass?.reason }} Suggested answer: {{ pass?.suggestion }}
       </p>
     </template>
+    <RestartNotice v-if="view?.restart" class="conversation-question" :cut="!!view.restart.cut" :reports="view.restart.reports ? view.restart.reportLanes ?? [] : undefined" :lanes="projectLanes"
+      :question="!!pendingQuestion" :fresh="!!view.freshIntentId" :disabled="!live || readOnly || view.state === 'loading' || running"
+      :dismiss-disabled="!live || readOnly" :pending="restartPending" :error="restartError?.id === restartId ? restartError?.text ?? '' : ''" @action="restartChat" />
     <QueueStrip v-if="view?.queue" :queue="view.queue" :disabled="!live || readOnly" :resuming="queueResuming"
       :removing="queueRemoving" :error="queueError || undefined" :editable="(id: string) => !!draft.queued?.has(id)" :edit-wait="editWait(draft)" :moving="cardMotion"
       @remove="(id: string) => takeQueued(id)" @edit="editQueued" @resume="resumeQueue" />
@@ -1647,6 +1693,7 @@ const commandStatus = computed(() => {
 }
 .conversation-composer:focus-within { border-color: var(--compose-focus); }
 .conversation-question { margin-block: 0 var(--chats-space-4); }
+.conversation-question.restart-notice { margin-block-end: var(--chats-space-8); }
 .conversation-question:is(.question-deck, .approval-card) {
   flex: 0 1 auto;
   min-height: 120px;
@@ -1666,6 +1713,12 @@ const commandStatus = computed(() => {
   flex: 0 0 32px;
   min-height: 0;
   margin-block-end: var(--chats-space-4);
+}
+@media (max-height: 520px) {
+  .conversation:has(> .restart-notice + .queue-strip) > .conversation-thread { padding-block: 0; }
+  .conversation > .restart-notice + .queue-strip[data-paused] { min-height: 84px; }
+  .restart-notice + .queue-strip[data-paused] :deep(.queue-head > span) { order: 1; flex-basis: 100%; }
+  .restart-notice ~ .conversation-activity-row:not(:has([data-turn-activity], button)) { display: none; }
 }
 .question-notice { color: var(--muted); font-size: var(--chats-text-small); }
 .conversation-composer textarea {

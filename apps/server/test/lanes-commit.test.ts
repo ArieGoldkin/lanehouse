@@ -92,11 +92,47 @@ test("a completed sandboxed Codex lane commits after restart even though its pro
     await writeFile(join(worktree, "finished.txt"), "Finished work.\n");
     expect((await lanehouse(lead, "lane", "send", id, "finish")).code).toBe(EXIT.ok);
     await waitForUnreportedTurn(id);
+    const current = world.queries.get(lead.agentId)!;
+    world.fake.save(current.options.sessionId ?? current.options.resume!, world.root, []);
     await world.launch.stop();
   } finally {
     CommandService.prototype.chatLastReply = original;
   }
+  const committing = Promise.withResolvers<void>();
+  const releaseCommit = Promise.withResolvers<void>();
+  gitHooksForTests.around = async (args, when) => {
+    if (when !== "before" || !args.includes("update-ref")) return;
+    committing.resolve();
+    await releaseCommit.promise;
+  };
   await world.start();
+  try {
+    await committing.promise;
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation, restart } = await world.view(peer, lead);
+      const sent = await peer.command({ ...command("chat.restart", {
+        ...lead, generation, id: restart!.reports!, action: "continue",
+      }), serverLaunchId });
+      expect(sent).toMatchObject({ status: "rejected", code: "SESSION_BUSY", detail: "A lane report is still being prepared." });
+    });
+  } finally { releaseCommit.resolve(); }
+  await until(() => tip(branch), (now) => now !== base);
+  await until(() => world.wire((peer) => peer.take("chat.activity")),
+    ({ commits }) => !!commits?.some(({ agentId }) => agentId.startsWith(id)));
+  const before = world.fake.queries.length;
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart } = await world.view(peer, lead);
+    const sent = await peer.command({ ...command("chat.restart", {
+      ...lead, generation, id: (restart?.cut ?? restart?.reports)!, action: "continue",
+    }), serverLaunchId });
+    expect(sent).toMatchObject({ status: "accepted" });
+  });
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  const prompt = (await query.nextPrompt())!;
+  expect(String(prompt.message.content)).toContain("Lanehouse committed");
+  query.echo(prompt);
+  query.result();
   const report = await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   expect(report.out).toContain("Lanehouse committed");
   expect(await tip(branch)).not.toBe(base);
@@ -113,6 +149,9 @@ async function waitForUnreportedTurn(id: string) {
 
 test("a Full access Codex lane's own commit leaves no second commit or false failure on DONE", async () => {
   const lead = await leadInGitProject();
+  const query = world.queries.get(lead.agentId)!;
+  world.fake.save(query.options.sessionId!, world.root, []);
+  world.queries.clear();
   await world.launch.stop();
   {
     using db = new Database(join(world.dir, "lanehouse.sqlite"));
@@ -120,6 +159,7 @@ test("a Full access Codex lane's own commit leaves no second commit or false fai
       [JSON.stringify({ mode: "bypass" }), lead.sessionId]);
   }
   await world.start();
+  await world.say(lead, "Start the lane.");
   const { id, worktree, branch } = await codexLane(lead);
   await lanehouse(lead, "lane", "wait", id, "--timeout", "20");
   await writeFile(join(worktree, "changed.txt"), "A commit the lane made.\n");

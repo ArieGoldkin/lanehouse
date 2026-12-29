@@ -161,17 +161,31 @@ longer control the lane. An idle chat gets it at once; a working one gets it aft
 there is waiting. A chat that hears the report from `lane wait` or `lane read` is not sent it again. A turn with no
 STATUS line sends nothing, nor does a lane turn you stop. Home and the sidebar show the stopped lane's link on the
 chat that would hear its report until that chat hears it, the lane works again, or the lane closes.
-A lane turn that fails, or that a Lanehouse restart cuts,
-sends its chat one message that says so and that the lane must not be restarted or resumed without you; Lanehouse
-never restarts it. A turn that ended before a restart with no known cause sends nothing. The cause is kept only while
-Lanehouse runs: if it restarts again before that chat has heard the message, the message is not sent after that restart.
-A Stop still
-under way when Lanehouse restarts counts as the restart. A chat whose last turn was
-stopped or failed gets its reports after a later turn there completes. One lane can send a chat 10 reports in a row;
-after that, its reports only show on screen until you write in that chat, and then the newest one follows. The chat
-shows each report as a row with the lane, state and summary. Open the row to read the full STATUS line or, for the
-latest report when available, the start of its reply. Choose **Open lane** to read the rest in the lane's chat.
-Reports saved by older versions and messages from failed or cut turns stay ordinary messages.
+A failed lane turn can tell the chat that started it. The report says to wait for the user before resuming the lane.
+A chat whose last turn was stopped or failed gets its reports after a later turn there completes.
+One lane can send a chat 10 reports in a row. After that, the reports show on screen until you write there, and then
+the newest one follows. A report shows as a row with the lane, state and summary. Open it to read the full STATUS line
+or the latest reply excerpt, then choose **Open lane** to read the rest. Reports of failed turns stay ordinary messages.
+
+### After a restart
+
+**Cut off by a restart** marks a chat whose turn was still running, including an unfinished Stop. The chat moves
+to **Needs you** on Home and shows the mark in Lanes. A completed, failed, or stopped turn keeps its own outcome.
+A saved question still needs its answer. An old permission card expires and the next turn can ask again.
+**Continue** sends one Lanehouse message asking the agent to check what it already did and carry on, using the
+chat's settings. It keeps the draft and the paused queue. Sending a message, choosing **Continue** or **Resume queue**,
+dismissing the mark, or closing the chat clears the cut mark. **Dismiss** leaves waiting reports in place.
+
+A server restart, including an update, never starts an agent turn. **Waiting since a restart** marks unheard lane reports in the recipient's chat.
+They go out with **Continue**, after the next message you send there, or a queue you resume.
+A waiting report stays until the recipient gets it or a newer report from the same lane replaces it.
+Continue takes up to eight reports at a time. Lanehouse never resumes the lane itself. Its lead can resume it once
+you let the lead go on.
+After a server start, an agent can look up its lanes and draft work, and can act on lanes once its chat has had a turn.
+When you continue the only cut lane of an idle lead, its next question or report reaches the lead as usual.
+Helpers and commands from cut chats have ended. On a clean stop, a chat with only helpers or commands still running
+also gets the mark. After a hard kill, such a chat may have no mark. If the terminal holder also restarts, a former
+plain shell says “The shell ended when the terminal service restarted.”
 
 A page left open from an older build reloads. A closed lane stays listed while Lanehouse could still remove its worktree
 (at most 16).

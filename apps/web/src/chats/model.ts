@@ -15,7 +15,7 @@ export const statusLabels: Record<Status["value"], string> = {
 };
 
 type LeadAsk = NonNullable<ChatActivityFrame["leadAsks"]>[number];
-type LaneDisplay = Lane & { askedLead?: true; codexChat?: true };
+type LaneDisplay = Lane & { askedLead?: true; codexChat?: true; cutOff?: true };
 export type Chat = Session & {
   projectLabel: string;
   branch?: string;
@@ -42,6 +42,7 @@ export type Chat = Session & {
   dirtyAtDone?: true;
   // Messages wait in its paused queue.
   queuePaused?: true;
+  restart?: "cut" | "reports";
   programInput?: true;
   tasks?: ChatTasks;
 };
@@ -69,7 +70,7 @@ export function stoppedConversation(agent?: Agent) {
   return agent?.mode === "protocol" && agent.status.value === "unknown" && agent.status.reason === "failed";
 }
 
-export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [], tasks = [] }: ChatMarks = {}) {
+export function projectChats(rows: readonly Entity[], { commits = [], paused = [], dirty = [], leadAsks = [], tasks = [], restartCuts = [], restartReports = [] }: ChatMarks = {}) {
   const tasksOf = new Map(tasks.map((task) => [task.agentId, task]));
   const commitOf = new Map(commits.map(({ agentId, commit }) => [agentId, commit]));
   const projects = new Map<string, ChatProject>();
@@ -138,12 +139,13 @@ export function projectChats(rows: readonly Entity[], { commits = [], paused = [
       ...(liveTasks && { tasks: liveTasks }),
       ...(protocol && programsWaiting.has(protocol.id) && { programInput: true as const }),
       stopped: stoppedConversation(protocol),
+      restart: protocol && (restartCuts.includes(protocol.id) ? "cut" : restartReports.includes(protocol.id) ? "reports" : undefined),
       ...(protocol && commitOf.has(protocol.id) && { commit: commitOf.get(protocol.id) }),
       ...(protocol && dirty.includes(protocol.id) && { dirtyAtDone: true as const }),
       ...(protocol && paused.includes(protocol.id) && { queuePaused: true as const }),
       ...(leadPasses.length > 0 && { leadPasses }),
       ...(lane && { lane: { ...lane, ...(protocol?.profile === "codex-chat" && { codexChat: true as const }),
-        ...(askedLead && { askedLead: true as const }) } }),
+        ...(askedLead && { askedLead: true as const }), ...(restartCuts.includes(lane.id) && { cutOff: true as const }) } }),
     };
     if (isLead) project.leadChat = chat;
     if (chat.lane) project.lanes.push(chat);
@@ -249,6 +251,7 @@ const LANE_STATE_WORDS: Record<Lane["state"], string> = {
   ended_without_status: "no status", stopped: "stopped", closed: "closed",
 };
 export function laneStage(lane: LaneDisplay) {
+  if (lane.state === "stopped" && lane.cutOff) return "cut off";
   if (lane.askedLead) return "Asked the lead";
   return lane.state === "reported" && lane.report ? lane.report.word : LANE_STATE_WORDS[lane.state];
 }
@@ -305,6 +308,7 @@ export function laneDone(lane: Lane) {
 }
 
 export function chatStatus(chat: Chat): { group: ChatGroup; status: Chat["status"] } {
+  if (chat.restart && activityStatus(chat).group === "idle" && !chat.tasks?.helpers) return { group: "needs", status: "waiting" };
   // A lane chat's group comes from its lane, not from its chat status alone.
   if (chat.lane) {
     const { lane } = chat;
@@ -396,6 +400,7 @@ export function laneRowAction(chat: Chat, canClose: boolean): "answer" | "close"
 
 // One phrase for why a chat, lane or not, is where it is. `working`: the live text of a running turn.
 export function lanePhrase(chat: Chat, working = "Working"): string {
+  if (chat.restart && activityStatus(chat).group === "idle" && !chat.tasks?.helpers) return chat.restart === "cut" ? "Cut off by a restart" : "Waiting since a restart";
   const { helpers = 0, commands = 0 } = chat.tasks ?? {};
   if (helpers && chatStatus(chat).group === "working") return `${working.split(" · ", 1)[0]} · ${helpers} helper${helpers === 1 ? "" : "s"}`;
   const phrase = chatPhrase(chat, working);

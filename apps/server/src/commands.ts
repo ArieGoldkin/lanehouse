@@ -1,9 +1,10 @@
+import { CONTINUE_CUT, CONTINUE_REPORTS } from "./roles/texts.ts";
 import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { relative } from "node:path";
 import { safeParse } from "valibot";
 import {
-  CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
+  CHAT_RESTART_REPORT_LIMIT, CLAUDE_CHAT_DEFAULT, cleanChatTitle, CONVERSATION_PLACEHOLDER_TITLE, CONTROL_FRAME_BYTES, RootSchema, statusToken, TERMINAL_FRAME_BYTES,
   type Agent, type ChatActivityFrame, type ChatProfile, type ChatSettings, type ChatView, type Command, type ErrorCode,
   type Grid, type MergeRequest, type PushOutcome, type PushRequest, type PushResponse, type Receipt, type ReviewResult, type ReviewSelection, type ReviewViewMode,
   type Session, type Status, type Terminal, type Worktree, type WorktreeChanges,
@@ -39,7 +40,7 @@ const PUSH_PREVIEW_MS = 300_000;
 type PushPreviewSlot = { session: string; worktreeId: string; laneId: string; expires: number; value: PushPreview; allowCreate: boolean };
 type PushRun = { previews: Set<string>; session: string; signature: string; checkOnly: boolean; controller: AbortController; result: Promise<PushResult> };
 type Durable = Extract<Command, { op: "session.open" | "session.close" | "terminal.open" | "agent.start" | "terminal.stop" | "agent.stop"
-  | "chat.send" | "chat.configure" | "chat.fresh_context" | "project.set_lead" }>;
+  | "chat.send" | "chat.restart" | "chat.configure" | "chat.fresh_context" | "project.set_lead" }>;
 type Removal = Extract<Command, { op: "worktree.remove" }>;
 type Live = Exclude<Command, Durable | Removal>;
 type RecoverableAnswer = Extract<Live, { op: "question.answer" }>;
@@ -277,7 +278,7 @@ export class CommandService {
   }
 
   // The lane service, which is built on this one: the Start a lane card's commands go to it.
-  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat">;
+  laneCards?: Pick<LaneService, "startCard" | "discardDraft" | "userWrote" | "settle" | "lastCommits" | "dirtyAtDone" | "leadActivity" | "closedChat" | "restartBatches" | "restartPrompt" | "claimRestart">;
 
   chatLeadAnswer(target: Parameters<ClaudeChats["answer"]>[0], allowed: () => boolean) {
     return this.chats(target.agentId)?.answer(target, allowed) ?? reject("UNSUPPORTED_OPERATION");
@@ -322,7 +323,10 @@ export class CommandService {
   }
 
   chatView(target: { sessionId: string; agentId: string; watchId: string }): ChatView | undefined {
-    return this.chats(target.agentId)?.view(target);
+    const view = this.chats(target.agentId)?.view(target);
+    const cut = this.store.conversations.restartCut(target.agentId);
+    const batch = this.laneCards?.restartBatches().get(target.agentId)?.slice(0, CHAT_RESTART_REPORT_LIMIT);
+    return view && (cut || batch?.length) ? { ...view, restart: { cut, reports: batch?.[0]?.id, reportLanes: batch?.map(({ laneId }) => laneId) } } : view;
   }
 
   chatLaneApprovals(target: { sessionId: string; agentId: string }) {
@@ -390,11 +394,14 @@ export class CommandService {
     const commits = this.laneCards?.lastCommits() ?? [];
     const dirty = [...this.laneCards?.dirtyAtDone ?? []];
     const leadAsks = this.laneCards?.leadActivity() ?? [];
+    const restartCuts = this.store.conversations.restartCuts();
+    const restartReports = [...this.laneCards?.restartBatches().keys() ?? []];
     const paused = [...this.conversations?.pausedQueues() ?? [], ...this.codexChats?.pausedQueues() ?? []];
     return {
       type: "chat.activity", active: [...this.conversations?.activity() ?? [], ...this.codexChats?.activity() ?? []],
       ...(tasks.length && { tasks }), ...(commits.length && { commits }), ...(paused.length && { paused }), ...(dirty.length && { dirty }),
       ...(leadAsks.length && { leadAsks }),
+      ...(restartCuts.length && { restartCuts }), ...(restartReports.length && { restartReports }),
     };
   }
 
@@ -555,7 +562,7 @@ export class CommandService {
     }
     if (command.op === "project.set_lead" && context.isActive?.() === false) return reject("NOT_READY");
     // Publish chat view changes alongside their committed roster updates.
-    const dispatchOnCommit = command.op === "chat.send" || command.op === "chat.configure";
+    const dispatchOnCommit = command.op === "chat.send" || command.op === "chat.restart" || command.op === "chat.configure";
     const write = () => this.store.write(() => {
       const { time, full } = this.store.admitReceipt(Date.now());
       const prior = this.store.receipt(id);
@@ -563,7 +570,7 @@ export class CommandService {
       if (this.live.has(id)) return { receipt: reject("COMMAND_ID_CONFLICT") };
       if (issued > time + FUTURE_MS || issued + DAY_MS <= time) return { receipt: reject("COMMAND_ID_EXPIRED") };
       if (full) return { receipt: reject("CAPACITY") };
-      const refused = (command.op === "chat.configure" || this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
+      const refused = (command.op === "chat.configure" || command.op === "chat.restart" || this.pageAccessChoice(command) || (context.signedInPage && command.op === "session.open")) &&
         context.isActive?.() === false ? "FORBIDDEN" : context.admit?.();
       if (refused) return { receipt: reject(refused) };
       const attempt: Attempt = command.op === "question.answer"
@@ -579,7 +586,7 @@ export class CommandService {
       if (command.op === "session.open" && opened && attempt.receipt.result) {
         context.opened?.(attempt.receipt.result);
       }
-      if (command.op === "chat.send" && attempt.receipt.status === "accepted") context.chatSent?.();
+      if ((command.op === "chat.send" || command.op === "question.answer") && attempt.receipt.status === "accepted") context.chatSent?.();
       this.store.saveReceipt({
         id, fingerprint: signature, expiresAt: issued + DAY_MS,
         terminalId: attempt.target?.id, intent: attempt.intent, receipt: attempt.receipt, chatTitle: attempt.chatTitle,
@@ -734,7 +741,9 @@ export class CommandService {
       const now = new Date().toISOString();
       for (const session of this.store.worktreeSessions(worktree.id)) {
         if (!session.closedAt) {
-          this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id, laneCloser);
+          const agentId = this.store.conversationAgent(session.id, session.worktreeId)?.id;
+          this.laneCards?.closedChat(agentId, laneCloser);
+          if (agentId) this.store.conversations.markRestart(agentId, null);
           this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
         }
       }
@@ -951,6 +960,27 @@ export class CommandService {
       case "chat.fresh_context":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
         return this.claudeChats(command.args.agentId)?.freshContext(command.args, fresh) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
+      case "chat.restart": {
+        const { args, commandId } = command;
+        if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
+        const chat = this.chats(args.agentId);
+        if (!this.chatWorkspace(args)) return { receipt: reject("FORBIDDEN") };
+        const cut = this.store.conversations.restartCut(args.agentId);
+        const batch = this.laneCards?.restartBatches().get(args.agentId) ?? [];
+        const expected = args.action === "dismiss" ? cut : cut ?? batch[0]?.id;
+        if (!chat?.matchesGeneration(args) || expected !== args.id) return { receipt: reject("STALE_REQUEST") };
+        if (args.action === "dismiss") {
+          this.store.conversations.markRestart(args.agentId, null);
+          return { receipt: applied() };
+        }
+        const prompt = cut ? CONTINUE_CUT : CONTINUE_REPORTS;
+        const { first, text } = this.laneCards?.restartPrompt(batch, prompt) ?? { first: [], text: prompt };
+        if (batch.length && !first.length) return { receipt: { ...reject("SESSION_BUSY"), detail: "A lane report is still being prepared." } };
+        const effort = this.store.get("session", args.sessionId)?.chatSettings?.effort ?? "default";
+        const attempt = chat.reserve({ ...args, text, effort, approvals: true, automatic: true }, commandId.toLowerCase());
+        if (attempt.receipt.status === "accepted") this.laneCards?.claimRestart(first, commandId.toLowerCase());
+        return attempt;
+      }
       case "chat.send":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
         return this.chats(command.args.agentId)?.reserve({ ...command.args, laneReport, deliver }, command.commandId.toLowerCase()) ??
@@ -1071,7 +1101,9 @@ export class CommandService {
     }
     if (!session.closedAt) {
       const now = new Date().toISOString();
-      this.laneCards?.closedChat(this.store.conversationAgent(session.id, session.worktreeId)?.id, laneCloser);
+      const agentId = this.store.conversationAgent(session.id, session.worktreeId)?.id;
+      this.laneCards?.closedChat(agentId, laneCloser);
+      if (agentId) this.store.conversations.markRestart(agentId, null);
       this.store.put({ entity: "session", value: { ...session, closedAt: now, updatedAt: now } });
     }
     return { receipt: applied({ sessionId }) };
@@ -1327,7 +1359,7 @@ export class CommandService {
       return this.chats(command.args.agentId)?.removeQueued(command.args) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "chat.queue_resume") {
-      return this.chats(command.args.agentId)?.resumeQueue(command.args) ?? reject("UNSUPPORTED_OPERATION");
+      return this.chats(command.args.agentId)?.resumeQueue(command.args, context.chatSent) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "question.answer") {
       return this.chats(command.args.agentId)?.answer(command.args) ?? reject("UNSUPPORTED_OPERATION");
@@ -1390,7 +1422,7 @@ export class CommandService {
 function isDurable(command: Command): command is Durable {
   return command.op === "session.open" || command.op === "session.close" || command.op === "terminal.open" ||
     command.op === "agent.start" || command.op === "terminal.stop" || command.op === "agent.stop" ||
-    command.op === "chat.send" || command.op === "chat.configure" || command.op === "chat.fresh_context" ||
+    command.op === "chat.send" || command.op === "chat.restart" || command.op === "chat.configure" || command.op === "chat.fresh_context" ||
     command.op === "project.set_lead";
 }
 

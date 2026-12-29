@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
+import type { Command, ServerMessage } from "../../../packages/contracts/src/index.ts";
+import { ClaudeChats } from "../src/agents/claude/runtime.ts";
+import { CommandService } from "../src/commands.ts";
 import type { FakeQuery } from "./fake-claude.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
 import { command } from "./wire-client.ts";
@@ -14,6 +16,7 @@ import { command } from "./wire-client.ts";
 // The longest a stop may take, whatever the agents do: 2 s for interrupted replies to end, 5 s for an agent process to
 // end by itself before it is killed, and 1 s for the rest.
 const STOP_LIMIT_MS = 8_000;
+const continueText = "Lanehouse restarted and stopped what was running in this chat. First check what was already done. Do not repeat finished steps. Then continue.";
 type View = Extract<ServerMessage, { type: "chat.view" }>;
 let world: LaneWorld;
 
@@ -113,6 +116,161 @@ test("a stop interrupts a streaming reply once, and after the start the chat sho
   expect(words(view)).toEqual(["Once upon a time"]);
   expect(view.entries.at(-1)).toMatchObject({ role: "notice", text: expect.stringContaining("This reply was interrupted") });
   expect(view.turn?.outcome).toBe("cancelled");
+  expect(view.restart?.cut).toBe(view.turn?.id);
+});
+
+test("the restart mark survives two starts; competing Continue commands send once and leave the queue paused", async () => {
+  const reply = await streaming("Still reading", ["Leave this queued"]);
+  savesWhenInterrupted(reply, "Still reading");
+  await world.launch.stop();
+  await world.start();
+  const mark = (await shown(reply.chat)).restart?.cut;
+  expect(mark).toBeTruthy();
+  await world.launch.stop();
+  await world.start();
+  expect((await shown(reply.chat)).restart?.cut).toBe(mark);
+  const before = world.fake.queries.length;
+  const commands: Extract<Command, { op: "chat.restart" }>[] = [];
+  const resume = () => world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, reply.chat);
+    const input = { ...command("chat.restart", {
+      ...reply.chat, generation, id: mark!, action: "continue",
+    }), serverLaunchId };
+    commands.push(input);
+    return peer.command(input);
+  });
+  const results = await Promise.all([resume(), resume()]);
+  expect(results.map(({ status }) => status).sort()).toEqual(["accepted", "rejected"]);
+  const accepted = results.find(({ status }) => status === "accepted")!;
+  const replay = commands.find(({ commandId }) => commandId === accepted.commandId)!;
+  await world.wire(async (peer) => {
+    expect((await peer.command(replay)).result).toEqual(accepted.result);
+  });
+  const query = await world.fake.liveQuery(before);
+  query.init();
+  const prompt = (await query.nextPrompt())!;
+  expect(prompt.message.content).toContain(continueText);
+  query.echo(prompt);
+  query.result();
+  const view = await shown(reply.chat);
+  expect(view.restart).toBeUndefined();
+  expect(view.queue).toMatchObject({ paused: true, items: [{ preview: "Leave this queued" }] });
+});
+
+test("Dismiss and Close clear the saved mark without starting another turn", async () => {
+  const first = await streaming("Dismiss this"), second = await streaming("Close this");
+  savesWhenInterrupted(first, "Dismiss this");
+  savesWhenInterrupted(second, "Close this");
+  await world.launch.stop();
+  await world.start();
+  const before = world.fake.queries.length;
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart } = await world.view(peer, first.chat);
+    expect(restart?.cut).toBeTruthy();
+    expect((await peer.command({ ...command("chat.restart", {
+      ...first.chat, generation, id: restart!.cut!, action: "dismiss",
+    }), serverLaunchId })).status).toBe("applied");
+    expect((await peer.command(command("session.close", { sessionId: second.chat.sessionId }))).status).toBe("applied");
+  });
+  await world.launch.stop();
+  await world.start();
+  expect((await shown(first.chat)).restart).toBeUndefined();
+  expect(world.fake.queries).toHaveLength(before);
+  using db = new Database(join(world.dir, "lanehouse.sqlite"), { readonly: true });
+  expect(db.query("SELECT restart_cut FROM protocol_chats WHERE agent_id = ?").get(second.chat.agentId))
+    .toEqual({ restart_cut: null });
+});
+
+test("an inactive page cannot Continue or Dismiss a cut, or start a turn", async () => {
+  const reply = await streaming("Keep this mark");
+  savesWhenInterrupted(reply, "Keep this mark");
+  await world.launch.stop();
+  await world.start();
+  const before = world.fake.queries.length;
+  const run = CommandService.prototype.run;
+  // Let the page receive a receipt while simulating revocation between frame handling and command admission.
+  using revoked = spyOn(CommandService.prototype, "run").mockImplementation(function (this: CommandService, input, context) {
+    return run.call(this, input, input.op === "chat.restart" && context.signedInPage ? { ...context, isActive: () => false } : context);
+  });
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, restart, turn } = await world.view(peer, reply.chat);
+    expect(restart?.cut).toBeTruthy();
+    for (const action of ["dismiss", "continue"] as const) {
+      expect(await peer.command({ ...command("chat.restart", { ...reply.chat, generation, id: restart!.cut!, action }), serverLaunchId }))
+        .toMatchObject({ status: "rejected", code: "FORBIDDEN" });
+    }
+    expect(await shown(reply.chat)).toMatchObject({ restart, turn });
+  }, true);
+  expect(world.fake.queries).toHaveLength(before);
+});
+
+test("a clean stop marks a completed reply with a helper still working", async () => {
+  const chat = await world.openChat("Background job");
+  const before = world.fake.queries.length;
+  await send(chat, "Keep a helper working", async () => {
+    const query = await world.fake.liveQuery(before);
+    query.init();
+    const prompt = (await query.nextPrompt())!;
+    query.echo(prompt);
+    query.emit({ type: "system", subtype: "task_started", task_id: "helper", run_id: "helper",
+      is_backgrounded: true, task_type: "local_agent", description: "Read the shelf" });
+    query.final("reply", { type: "text", text: "There is still a helper working." });
+    save(query, prompt, "There is still a helper working.");
+    query.result();
+  }, (view) => view.turn?.outcome === "completed");
+  await world.launch.stop();
+  await world.start();
+  const view = await shown(chat);
+  expect(view.turn?.outcome).toBe("completed");
+  expect(view.restart?.cut).toBe(view.turn?.id);
+  await world.wire(async (peer) => {
+    const activity = await peer.take("chat.activity");
+    expect(activity.tasks?.some(({ agentId }) => agentId === chat.agentId) ?? false).toBe(false);
+  });
+  const resumed = world.fake.queries.length;
+  await world.wire(async (peer, serverLaunchId) => {
+    expect(await peer.command({ ...command("chat.restart", {
+      ...chat, generation: view.generation, id: view.restart!.cut!, action: "continue",
+    }), serverLaunchId })).toMatchObject({ status: "accepted" });
+  });
+  const query = await world.fake.liveQuery(resumed);
+  query.init();
+  expect((await query.nextPrompt())!.message.content).toContain(continueText);
+});
+
+test("a Claude turn stopped by the user stays unmarked when a helper is still active at shutdown", async () => {
+  const reply = await streaming("A partial reply");
+  reply.query.emit({ type: "system", subtype: "task_started", task_id: "helper", run_id: "helper",
+    is_backgrounded: true, task_type: "local_agent", description: "Read the shelf" });
+  savesWhenInterrupted(reply, "A partial reply");
+  const turnId = await world.wire(async (peer, serverLaunchId) => {
+    await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.activity" }> =>
+      !(frame instanceof Uint8Array) && frame.type === "chat.activity" &&
+      !!frame.tasks?.some(({ agentId, helpers }) => agentId === reply.chat.agentId && helpers === 1));
+    const { generation, turn } = await world.view(peer, reply.chat);
+    expect((await peer.command({ ...command("chat.interrupt", { ...reply.chat, generation, turnId: turn!.id }),
+      serverLaunchId })).status).toBe("applied");
+    return turn!.id;
+  }, true);
+  expect(outcome(reply.chat)).toBe("cancelled");
+
+  // Claude closes its transport on Stop. Keep the helper summary visible to exercise shutdown with a lingering task.
+  const liveTasks = ClaudeChats.prototype.liveTasks;
+  const lingering = spyOn(ClaudeChats.prototype, "liveTasks").mockImplementation(function (this: ClaudeChats, agentId) {
+    return agentId === reply.chat.agentId ? { active: { helpers: 1, commands: 0, names: ["Read the shelf"] }, lastEnd: 0, graceUntil: 0 }
+      : liveTasks.call(this, agentId);
+  });
+  try {
+    await world.launch.stop();
+  } finally { lingering.mockRestore(); }
+  await world.start();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, turn, restart } = await world.view(peer, reply.chat);
+    expect(turn?.outcome).toBe("cancelled");
+    expect(restart).toBeUndefined();
+    expect(await peer.command({ ...command("chat.restart", { ...reply.chat, generation, id: turnId, action: "continue" }),
+      serverLaunchId })).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
+  }, true);
 });
 
 test("several chats stream and two agents never answer the interrupt: the others keep their text, and the stop ends within its limit", async () => {
@@ -161,6 +319,7 @@ test("a reply that ends by itself during the stop counts as completed, and the m
   expect(words(view)).toEqual(["All of it."]);
   expect(view.queue).toMatchObject({ paused: true, items: [{ preview: "Next one" }] });
   expect(view.queue!.items[0]!.unconfirmed).toBeUndefined();
+  expect(view.restart).toBeUndefined();
   expect(world.fake.queries).toHaveLength(1);
 });
 
@@ -176,6 +335,7 @@ test("a chat that waits for an answer is not interrupted, so its question is sti
   expect(query.interrupts).toBe(0);
   await world.start();
   expect((await shown(chat)).requests).toMatchObject([{ questions: [{ text: "Which one?" }] }]);
+  expect((await shown(chat)).restart?.cut).toBeTruthy();
 });
 
 test("a Codex reply gets the same interrupt, and its turn counts as cut by the restart", async () => {
@@ -184,6 +344,10 @@ test("a Codex reply gets the same interrupt, and its turn counts as cut by the r
   expect(await stopMs()).toBeLessThan(1_500);
   expect(readFileSync(join(world.dir, "fake-codex-state.json.log"), "utf8").match(/"kind":"interrupt"/gu)).toHaveLength(1);
   expect(outcome(codex)).toBe("running");
+  await world.start();
+  await world.wire(async (peer) => {
+    expect((await peer.take("chat.activity")).restartCuts).toContain(codex.agentId);
+  });
 });
 
 // Stops the server while a Claude chat streams and never answers its interrupt, so the stop waits its full time;
@@ -227,7 +391,9 @@ test("a turn that fails during the stop has ended: a later result of the same ag
     query.result(true);
     query.result();
   });
-  expect(outcome(chat)).toBe("running");
+  expect(outcome(chat)).toBe("failed");
+  await world.start();
+  expect((await shown(chat)).restart).toBeUndefined();
 });
 
 test("a Codex chat's queue outlives a restart too, and only Resume sends it", async () => {
@@ -271,6 +437,7 @@ test("a reply that streams while an approval waits is interrupted too, and keeps
   const view = await shown(reply.chat);
   expect(words(view)).toEqual(["Still writing"]);
   expect(view.approvals).toBeUndefined();
+  expect(view.restart?.cut).toBeTruthy();
 });
 
 test("a turn with no text on screen that ends while another chat holds the stop is completed, and its queue does not start", async () => {

@@ -13,6 +13,7 @@ export const CHAT_PEEK_VIEW_BYTES = 3 * 1024;
 export const CHAT_ACTIVITY_TOOL_UNITS = 24;
 // Messages waiting for the next turn, per chat, kept over a restart.
 export const CHAT_QUEUE_LIMIT = 10;
+export const CHAT_RESTART_REPORT_LIMIT = 8;
 export const CHAT_QUEUE_PREVIEW_UNITS = 200;
 // "Start a lane" cards a lead drafted, per chat, held in server memory for one launch.
 export const LANE_DRAFT_LIMIT = 8;
@@ -294,6 +295,8 @@ export const ChatViewSchema = v.strictObject({
   status: StatusSchema,
   auth: v.optional(ChatAuthSchema),
   helperDetails: v.optional(v.literal(true)),
+  restart: v.optional(v.strictObject({ cut: v.optional(IdSchema), reports: v.optional(IdSchema),
+    reportLanes: v.optional(v.pipe(v.array(IdSchema), v.maxLength(CHAT_RESTART_REPORT_LIMIT))) })),
   entries: v.pipe(v.array(ChatEntrySchema), v.maxLength(100)),
   truncated: v.boolean(),
   // `delivered`: Claude has this running turn's prompt (echo, stream or reply), so a message can wait behind it.
@@ -378,6 +381,8 @@ export const ChatActivityFrameSchema = v.strictObject({
   dirty: v.optional(v.array(IdSchema)),
   // 31: the chats whose queue is paused with messages in it.
   paused: v.optional(v.array(IdSchema)),
+  restartCuts: v.optional(v.array(IdSchema)),
+  restartReports: v.optional(v.array(IdSchema)),
   leadAsks: v.optional(v.array(v.strictObject({
     agentId: IdSchema, requestId: IdSchema, held: v.optional(v.literal(true)),
     pass: v.optional(v.strictObject({ reason: filled(500), suggestion: filled(500) })),

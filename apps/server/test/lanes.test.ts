@@ -1172,9 +1172,11 @@ test("close of the last lane in a worktree whose folder is gone does not say the
   const lead = await leadChat();
   const { id, worktree } = await worktreeLane(lead);
   await rm(worktree, { recursive: true, force: true });
+  world.fake.save(world.queries.get(lead.agentId)!.options.sessionId!, world.root, []);
   world.queries.clear();
   await world.launch.stop();
   await world.start();
+  await world.say(lead, "Close the lane with the missing folder.");
   expect(await lanehouse(lead, "lane", "close", id)).toEqual({ code: EXIT.ok, out: `lane ${id} closed.`, err: "" });
 });
 

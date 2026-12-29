@@ -114,6 +114,7 @@ export type Turn = {
   retry?: ChatRetry;
   id: string;
   commandId: string;
+  restartCut?: string;
   // The effort the chat showed when this prompt was sent; it goes out at exactly this level or not at all.
   effort: SentEffort;
   startedAt: string;
@@ -286,6 +287,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       // a moved folder or session) was not cut by it, so its turn's end keeps no known cause.
       if (!binding.stopped && !priorWake) this.unexpectedEnds.set(agent.id, { turnId, cause: "restart" });
       this.store.write(() => {
+        if (!binding.stopped && !this.store.get("session", agent.sessionId)?.closedAt) {
+          this.store.conversations.markRestart(agent.id, turnId);
+        }
         if (priorWake) this.store.conversations.restoreTurn(priorWake, turnId);
         else this.store.conversations.finish(agent.id, turnId, "cancelled", this.profile === "codex-chat" ? null : turnId);
         if (confirmed && commandId) {
@@ -344,6 +348,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   // A watch ended: its id is forgotten, so the room keeps only live watches.
   unwatch(target: { agentId: string; watchId: string }) {
     this.rooms.get(target.agentId)?.watchIds?.delete(target.watchId);
+  }
+
+  matchesGeneration({ agentId, generation }: Pick<Send, "agentId" | "generation">) {
+    return this.rooms.get(agentId)?.generation === generation;
   }
 
   view(target: Target & { watchId: string }): ChatView {
@@ -838,7 +846,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     return turn ? turn.settings?.mode ?? "default" : undefined;
   }
 
-  reserve(target: Send & Pick<Turn, "laneReport" | "deliver">, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
+  reserve(target: Send & Pick<Turn, "laneReport" | "deliver"> & { automatic?: true }, commandId: string, resumeOnly = false, recovered?: SavedQuestion): SendAttempt {
     const space = this.workspace(target);
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
@@ -861,11 +869,13 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered, beforeSend: room.binding,
       laneReport: target.laneReport, deliver: target.deliver, settings: this.store.get("session", target.sessionId)?.chatSettings,
       // A lane's report is not what this chat is about.
-      title: target.laneReport || reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
+      title: target.automatic || target.laneReport || reportOf(commandId, target.text) ? undefined : promptTitle(target.text) };
     if (room.binding.delivered && !roleReceiptMarker(this.store.roleTold(space.agent.id)?.revision ?? 0)) {
       turn.nativeModeNotice = this.nativeModeNotice(turn.settings?.mode);
     }
     if (intent) return this.reserveFresh!(room, target, space.cwd, turn, intent);
+    turn.restartCut = this.store.conversations.restartCut(space.agent.id);
+    if (turn.restartCut && !target.laneReport) this.store.conversations.markRestart(space.agent.id, null);
     this.store.conversations.start(space.agent.id, turn.id, commandId);
     // So a restart that finds this prompt in the transcript removes the question with the confirmation.
     if (recovered) this.store.conversations.markAnswer(recovered.id, commandId);
@@ -947,7 +957,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   }
 
   // Resume after Stop or a failure: start the head now, or after the turn in progress if there is one.
-  resumeQueue(target: QueueResume): Receipt {
+  resumeQueue(target: QueueResume, resumed?: () => void): Receipt {
     const space = this.workspace(target);
     const room = space && this.rooms.get(space.agent.id);
     if (this.closed || !room?.queue) return reject("NOT_FOUND");
@@ -962,9 +972,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (room.turn) {
       delete room.queue.paused;
       room.revision++;
+      resumed?.();
       return { status: "applied" };
     }
-    return this.admitHead(room, true);
+    const result = this.admitHead(room, true);
+    if (result.status === "applied") resumed?.();
+    return result;
   }
 
   // The next queued message becomes a turn through the same reservation as a send, so every check a send gets
@@ -1114,6 +1127,12 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   async close() {
     this.stopping = true;
     await this.endReplies();
+    this.store.write(() => {
+      for (const [id, { binding, turn }] of this.rooms) {
+        if (!turn && !binding.stopped && binding.outcome === "completed" && binding.turnId && this.liveTasks(id)?.active)
+          this.store.conversations.markRestart(id, binding.turnId);
+      }
+    });
     this.closed = true;
     for (const room of this.rooms.values()) {
       for (const ask of room.asks.values()) {
@@ -1273,6 +1292,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected confirm(room: Room<R, Res>, turn: Turn) {
     this.started(turn);
     turn.delivered = true;
+    this.store.conversations.confirmedThisLaunch.add(room.binding.agentId);
     this.saveRoleTold?.(room, turn);
     // A queued message has no saved receipt (its queue command is live), so the turn records its own delivery.
     const saved = this.store.receipt(turn.commandId);
@@ -1282,6 +1302,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       this.confirmDelivery(room.binding, turn.title);
       this.store.recordNativeMode(room.binding.agentId);
       this.updateReceipt(turn.commandId, { status: "applied" });
+      const reports = turn.restartCut && this.store.lanes.link(room.binding.agentId)?.restartReports;
+      if (reports && reports.length) this.store.lanes.saveRestartReports(room.binding.agentId, reports.filter(({ cut }) => !cut));
       if (turn.recovered) this.store.conversations.removeRequest(turn.recovered.id);
       this.store.conversations.dropDelivered(turn.id);
     });
@@ -1333,7 +1355,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const keepWake = pending?.own === true;
     // A turn the stop of the server cuts stays running in the store, so the next start finds it cut by a restart,
     // not by a Stop the user gave.
-    if (this.stopping && outcome !== "completed") {
+    if (this.stopping && outcome !== "completed" && (source !== "result" || (turn.interrupt && !turn.userStop))) {
       turn.interrupt?.cancelDeadline();
       turn.interrupt?.result.resolve({ status: "applied" });
       room.turn = undefined;
@@ -1370,6 +1392,8 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const returned = room.queue?.items.some(({ turnId }) => turnId === turn.id)
       ? room.queue.items.map((item) => item.turnId === turn.id ? putBack(item, fallback.status === "outcome_unknown") : item) : undefined;
     this.store.write(() => {
+      if (turn.restartCut && !turn.delivered && fallback.status !== "applied")
+        this.store.conversations.markRestart(room.binding.agentId, turn.restartCut);
       if (returned) this.store.conversations.saveQueue(room.binding.agentId, returned);
       if (turn.preparingFresh) this.store.conversations.dropFreshReservation(room.binding.agentId, turn.id);
       else if (keepWake) this.store.conversations.start(room.binding.agentId, pending.id, null);
@@ -1513,6 +1537,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected forgetSession?(sessionId: string): void;
   // The slash-command catalog: forget a workspace's, and close it.
   protected forgetWorkspace?(cwd: string): void;
+  abstract liveTasks(agentId: string): { active?: unknown } | undefined;
   protected closeDriver?(): Promise<void>;
 }
 

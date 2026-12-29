@@ -23,7 +23,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 53: browser-only confirmation of a GitHub pull request merge.
 // 54: helper details expose terminal Stop and command exit status.
 // 55: GitLab merge methods and login source in the shared browser preview.
-export const PROTOCOL_VERSION = 55;
+export const PROTOCOL_VERSION = 56;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;
@@ -98,6 +98,9 @@ export const CommandSchema = v.variant("op", [
     ...ChatGenerationFields, text, approvals: v.optional(v.literal(true)), freshIntentId: v.optional(IdSchema),
     // The effort the menu showed when the prompt was sent: the server delivers it at exactly this level or refuses it.
     effort: SentEffortSchema,
+  }) }),
+  v.strictObject({ ...commandBase, op: v.literal("chat.restart"), args: v.strictObject({
+    ...ChatGenerationFields, id: IdSchema, action: v.picklist(["continue", "dismiss"]),
   }) }),
   v.strictObject({ ...commandBase, op: v.literal("chat.configure"), args: v.union([
     v.strictObject({ ...ChatGenerationFields, model: LabelSchema }),

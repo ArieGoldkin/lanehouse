@@ -188,6 +188,39 @@ test("a terminal survives turn interrupt, then settles an acknowledged Stop with
   }, true);
 });
 
+test.each(["cancelled", "completed"] as const)("a clean restart with a running Codex command after a %s turn", async (outcome) => {
+  const chat = await openCodex();
+  const turnId = await world.wire(async (peer, launch) => {
+    if (outcome === "completed") {
+      const { watchId, turn } = await run(peer, launch, chat, "Helper fixture terminal");
+      expect((await read(peer, watchId)).detail?.state).toBe("Running");
+      return turn!.id;
+    }
+    await marker("terminal-interrupt");
+    const { watchId, generation, revision } = await world.view(peer, chat);
+    const { result } = await peer.command({ ...command("chat.send", { ...chat, generation, text: "Helper fixture terminal", effort: "default" }),
+      serverLaunchId: launch });
+    await nextView(peer, watchId, revision, (view) => background(view)?.status === "running");
+    expect((await peer.command({ ...command("chat.interrupt", { ...chat, generation, turnId: result!.turnId! }),
+      serverLaunchId: launch })).status).toBe("applied");
+    await nextView(peer, watchId, revision, (view) => view.turn?.outcome === outcome);
+    expect((await read(peer, watchId)).detail?.state).toBe("Running");
+    return result!.turnId!;
+  }, true);
+  await world.launch.stop();
+  await world.start();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, turn, restart } = await world.view(peer, chat);
+    expect(turn?.outcome).toBe(outcome);
+    expect(restart?.cut).toBe(outcome === "completed" ? turnId : undefined);
+    if (outcome === "cancelled") {
+      expect(restart).toBeUndefined();
+      expect(await peer.command({ ...command("chat.restart", { ...chat, generation, id: turnId, action: "continue" }),
+        serverLaunchId })).toMatchObject({ status: "rejected", code: "STALE_REQUEST" });
+    }
+  }, true);
+});
+
 test("output deltas do not push the chat view", async () => {
   const chat = await openCodex();
   await world.wire(async (peer, launch) => {
