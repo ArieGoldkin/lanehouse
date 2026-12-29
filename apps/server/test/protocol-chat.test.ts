@@ -779,6 +779,192 @@ function ultracodeSettings(available: boolean, enabled = false, requested = enab
   return { applied: { ultracode: enabled, ultracodeAvailable: available, ultracodeRequested: requested } };
 }
 
+function lastUltracodeRequest(query: FakeQuery) {
+  return query.flagChanges.findLast(({ ultracode }) => ultracode !== undefined)?.ultracode === true;
+}
+
+test("switch off: turning off after /model haiku also disables the request on Sonnet", async () => {
+  let typedModel: string | undefined;
+  fake.onQuery = (query) => {
+    const setModel = query.setModel.bind(query);
+    query.setModel = async (model) => {
+      typedModel = undefined;
+      await setModel(model);
+    };
+    query.getSettings = async () => {
+      const available = typedModel !== "haiku";
+      const requested = lastUltracodeRequest(query);
+      return ultracodeSettings(available, available && requested, requested);
+    };
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Ultracode on", () => nextQuery());
+  await turn("/model haiku", query, () => { typedModel = "haiku"; });
+  expect((await watch(peer, target)).ultracodeAvailable).toBe(false);
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  await turn("Ultracode off on Sonnet", query, () => {
+    expect(typedModel).toBeUndefined();
+    expect(lastUltracodeRequest(query)).toBe(false);
+  });
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: false }]);
+});
+
+test("switch off: turning off after /model opus clears a refused request even if readback hangs", async () => {
+  const reading = Promise.withResolvers<void>();
+  const readingOff = Promise.withResolvers<void>();
+  let supported = false;
+  fake.onQuery = (query) => {
+    query.getSettings = async () => {
+      const requested = lastUltracodeRequest(query);
+      if (supported) {
+        (requested ? reading : readingOff).resolve();
+        return new Promise(() => {});
+      }
+      return ultracodeSettings(false, false, requested);
+    };
+  };
+  const { peer, configure, send, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Model refuses Ultracode", () => nextQuery());
+  await turn("/model opus", query, () => { supported = true; });
+  await reading.promise;
+  expect((await configure({ ultracode: false })).status).toBe("applied");
+  expect((await peer.command(await send("Off even with no readback"))).status).toBe("accepted");
+  const prompt = query.nextPrompt();
+  await Promise.race([readingOff.promise, prompt]);
+  clock.advance(750);
+  expect((await prompt)?.message.content).toBe("Off even with no readback");
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: false }]);
+});
+
+test("switch off: a rejected enable on a new model clears the old request and reports the refusal", async () => {
+  fake.onQuery = (query) => {
+    query.getSettings = async () => {
+      const available = query.modelChanges.length > 0;
+      const requested = lastUltracodeRequest(query);
+      return ultracodeSettings(available, available && requested, requested);
+    };
+  };
+  const { peer, target, configure, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Unavailable on the first model", () => nextQuery());
+  expect((await configure({ model: "claude-sonnet-5-5" })).status).toBe("applied");
+  const apply = query.applyFlagSettings.bind(query);
+  query.applyFlagSettings = async (flags) => {
+    if (flags.ultracode === true) throw new Error("New model rejected enable");
+    await apply(flags);
+  };
+  await turn("The new model could not turn Ultracode on", query);
+  const shown = await watch(peer, target);
+  expect(shown.ultracodeAvailable).toBe(true);
+  expect(shown.ultracodeRefused).toBe(true);
+  expect(notices(shown).filter((notice) => notice === "Claude did not turn on Ultracode.")).toHaveLength(2);
+  expect(query.flagChanges).toEqual([{ ultracode: true }, { ultracode: false }]);
+});
+
+test("switch off: the next send disables an unconfirmed enable whose fallback failed", async () => {
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, lastUltracodeRequest(query)); };
+  const { peer, configure, send, turn } = await effortChat(true);
+  expect((await configure({ ultracode: true })).status).toBe("applied");
+  const query = await turn("Start with Ultracode on", () => nextQuery());
+  const apply = query.applyFlagSettings.bind(query);
+  const attempts: Parameters<FakeQuery["applyFlagSettings"]>[0]["ultracode"][] = [];
+  query.applyFlagSettings = async (flags) => {
+    attempts.push(flags.ultracode);
+    if (flags.ultracode === false && attempts.length === 2) throw new Error("Fallback disable failed");
+    await apply(flags);
+  };
+  query.getSettings = async () => lastUltracodeRequest(query) ? { applied: { ultracodeAvailable: true } }
+    : ultracodeSettings(true, lastUltracodeRequest(query));
+  expect((await configure({ effort: "medium" })).status).toBe("applied");
+  const request = await send("Hold the unconfirmed enable");
+  expect((await peer.command(request)).status).toBe("accepted");
+  expect((await settle(peer, request.commandId)).status).toBe("rejected");
+  await turn("Turn off and deliver the next prompt", query);
+  expect(attempts).toEqual([true, false, true, false]);
+  expect(lastUltracodeRequest(query)).toBe(false);
+});
+
+test("switch off: a reserved turn keeps its choice through the default-model fallback in send", async () => {
+  const store = new StateStore(await mkdtemp(join(dir, "ultracode-send-")));
+  const service = new CommandService(store, new HolderProjection(store), crypto.randomUUID(), {
+    claude: fake, claudeChatDefaults: { model: "opus", effort: "medium", ultracode: true },
+  });
+  const { result } = await service.run(command("session.open", { projectRoot: root, profile: "conversation" }),
+    { canControl: () => false });
+  const target = { agentId: result!.agentId!, sessionId: result!.sessionId! };
+  const agent = store.get("agent", target.agentId)!;
+  const chats = new ClaudeChats(store, fake, clock, () => ({ agent, cwd: root }), async () => true);
+  const auth = Promise.withResolvers<AuthStatus>();
+  fake.auth = () => auth.promise;
+  fake.onProbe = (query) => {
+    query.initializationResult = async () => ({
+      commands: [], models: [effortModels[2]!], agents: [], output_style: "default", available_output_styles: [], account: {},
+    });
+  };
+  fake.onQuery = (query) => { query.getSettings = async () => ultracodeSettings(true, true); };
+  const watchId = crypto.randomUUID();
+  try {
+    const { generation } = chats.view({ ...target, watchId });
+    const attempt = store.write(() => chats.reserve({ ...target, generation, text: "Use the reserved choice", effort: "medium" },
+      crypto.randomUUID()));
+    expect(attempt.receipt.status).toBe("accepted");
+    attempt.dispatch?.();
+    chats.requestCommands({ ...target, watchId }, 0);
+    await (await fake.probe(0)).nextPrompt();
+    await drain();
+    const session = store.get("session", target.sessionId)!;
+    store.write(() => store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, ultracode: false } } }));
+    auth.resolve(fake.signIn);
+    const query = await nextQuery();
+    expect((await query.nextPrompt())?.message.content).toBe("Use the reserved choice");
+    expect(query.options.model).toBeUndefined();
+    expect(query.flagChanges).toEqual([{ ultracode: true }]);
+    expect(store.get("session", target.sessionId)?.chatSettings).toEqual({ ultracode: false });
+  } finally {
+    auth.resolve(fake.signIn);
+    await chats.close();
+    await service.close();
+    store.close();
+  }
+});
+
+test("switch off: a changed workspace cannot publish its probe's commands at the deadline", async () => {
+  const catalogs = new WorkspaceCommandCatalog(fake, clock, () => true);
+  const started = Promise.withResolvers<void>();
+  const settingsRequested = Promise.withResolvers<void>();
+  fake.onProbe = (query) => {
+    query.initializationResult = async () => {
+      await started.promise;
+      return { commands: [{ name: "stale-command", description: "", argumentHint: "" }], models: [],
+        agents: [], output_style: "default", available_output_styles: [], account: {} };
+    };
+    query.getSettings = () => { settingsRequested.resolve(); return new Promise(() => {}); };
+  };
+  try {
+    catalogs.request({}, { cwd: root, order: 0, eligible: () => true,
+      verify: async () => await realpath(root) === root });
+    const probe = await fake.probe(0);
+    await drain();
+    clock.advance(24_750);
+    started.resolve();
+    await settingsRequested.promise;
+    const moved = join(dir, "moved-before-probe-deadline");
+    await rename(root, moved);
+    await symlink(moved, root);
+    clock.advance(250);
+    await probe.nextPrompt();
+    const deadline = performance.now() + 1_000;
+    while (!catalogs.get(root) && performance.now() < deadline) await Bun.sleep(10);
+    expect(probe.closed).toBe(true);
+    expect(catalogs.get(root)).toMatchObject({ state: "failed", rows: [] });
+  } finally {
+    await catalogs.close();
+  }
+});
+
 test.each(["commands", "init"] as const)("switch start: a slow probe can report Ultracode after %s", async (source) => {
   const started = Promise.withResolvers<void>();
   fake.onProbe = (probe) => {

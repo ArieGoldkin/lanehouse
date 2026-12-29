@@ -137,6 +137,8 @@ type Runtime = {
   // so the retry applies it again. The mode works the same way through permissionMode = undefined.
   effortNeedsApply?: boolean;
   ultracode: boolean | "unconfirmed";
+  // An enable request can outlive an unsupported model or a typed /model.
+  ultracodeRequested: boolean;
   // Null means the live query has already been asked but did not report availability.
   ultracodeAvailable?: boolean | null;
   ultracodeRefusedFor?: string;
@@ -820,14 +822,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     this.store.put({ entity: "session", value: { ...session, chatSettings: settings } },
       settings.mode === "plan" && before !== "plan" ? { mode: before ?? "default" } : undefined);
     return { receipt: { status: "applied" }, dispatch: () => {
-      if ("ultracode" in target && room.runtime) {
-        if (!target.ultracode && room.runtime.ultracodeRefusedFor !== undefined) {
-          // A model can report off while the CLI still has an enable request to carry to another model.
-          room.runtime.ultracode = "unconfirmed";
-          room.runtime.ultracodeRead = undefined;
-        }
-        room.runtime.ultracodeRefusedFor = undefined;
-      }
+      if ("ultracode" in target && room.runtime) room.runtime.ultracodeRefusedFor = undefined;
       room.revision++;
     } };
   }
@@ -1223,7 +1218,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
         room.checkAccess = false;
       }
       const effort = turn.effort === "default" ? undefined : turn.effort;
-      const ultracode = turn.settings?.ultracode || (runtime.ultracode === false ? undefined : false);
+      const ultracode = turn.settings?.ultracode || (runtime.ultracodeRequested || runtime.ultracode !== false ? false : undefined);
       const setupFailure = effort === undefined && ultracode === undefined ? undefined
         : await this.confirmInitialFlags(room, runtime, turn, effort, ultracode);
       if (!this.active(room, turn) || turn.interrupt) return;
@@ -1429,31 +1424,36 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (effort !== undefined && !is(ClaudeEffortLevelSchema, effort)) throw new Error(SETTINGS_REFUSED);
     const handle = runtime.handle!;
     // The level is also a ceiling, so a skill's own effort cannot raise it. A refusal leaves both unchanged.
-    const apply = async (value?: boolean) => {
-      if (effort !== undefined || value !== undefined) {
+    const apply = async (level: ClaudeEffortLevel | undefined, value?: boolean) => {
+      if (level !== undefined || value !== undefined) {
         await handle.applyFlagSettings({
-          ...(effort !== undefined && { effortLevel: effort, maxEffortLevel: effort }),
+          ...(level !== undefined && { effortLevel: level, maxEffortLevel: level }),
           ...(value !== undefined && { ultracode: value }),
         });
       }
-      if (effort !== undefined) {
-        runtime.effort = effort;
+      if (value === false) runtime.ultracodeRequested = false;
+      if (level !== undefined) {
+        runtime.effort = level;
         runtime.effortNeedsApply = false;
       }
     };
-    if (ultracode === undefined) return apply();
+    if (ultracode === undefined) return apply(effort);
     runtime.ultracodeRead = undefined;
     runtime.ultracodeAvailable ??= null;
     const current = () => this.active(room, turn) && !turn.interrupt && !runtime.closing;
     let enabling = ultracode;
-    const wasOff = runtime.ultracode === false;
+    const wasRequested = runtime.ultracodeRequested;
+    const wasOff = !wasRequested && runtime.ultracode === false;
+    if (ultracode) runtime.ultracodeRequested = true;
     try {
-      await apply(ultracode);
+      await apply(effort, ultracode);
     } catch (error) {
-      if (!ultracode || !current()) throw error;
+      if (!ultracode) throw error;
+      runtime.ultracodeRequested = wasRequested;
+      if (!current()) throw error;
       // A rejected overlay is atomic. Try the ceiling again, switching off if this CLI could still be on.
       enabling = false;
-      await apply(wasOff ? undefined : false);
+      await apply(effort, wasOff ? undefined : false);
     }
     if (enabling) runtime.ultracode = "unconfirmed";
     if (!current()) return;
@@ -1461,7 +1461,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!current()) return;
     if (enabling && applied?.enabled === undefined) {
       // Without usable readback, an accepted enable must be followed by an acknowledged disable.
-      await handle.applyFlagSettings({ ultracode: false });
+      await apply(undefined, false);
       applied = await readUltracode(handle, this.clock);
       enabling = false;
     }
@@ -1494,7 +1494,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     const alreadyRefused = ultracode && runtime.ultracode === false && runtime.ultracodeRefusedFor === (model ?? "default");
     const updateUltracode = ultracode
       ? updateModel || (!alreadyRefused && (updateEffort || runtime.ultracode !== true))
-      : runtime.ultracode !== false;
+      : runtime.ultracodeRequested || runtime.ultracode !== false;
     if (!updateMode && !updateEffort && !updateUltracode) return;
     // Back to Claude Code's own model always restarts (restartFor); setModel with none would run another model.
     if (updateModel && model === undefined && runtime.model !== undefined) throw new Error("Claude Code's own model needs a restart");
@@ -1553,6 +1553,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       helpers: new HelperActivity(this.clock, this.capacityFreed, room.helperRows ??= new Map(), room.binding.nativeId),
       backgroundLevel: new Set(), backgroundOpen: new Map(), account: room.account ?? "",
       model, permissionMode: fullAccess ? undefined : permissionMode, fullAccess, bypassEnabled, ultracode: false,
+      ultracodeRequested: false,
       startup: { exited: Promise.withResolvers<boolean>(), stderr: "", missing: false },
     };
     const id = room.binding.nativeId;

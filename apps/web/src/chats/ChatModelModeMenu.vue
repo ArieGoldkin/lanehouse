@@ -87,6 +87,14 @@ function selectEffort(event: Event, level: EffortLevel | "default") {
   emit("effort", level);
 }
 
+function turnOffUltracode(event: Event) {
+  event.preventDefault();
+  const menu = document.activeElement?.closest('[role="menu"]');
+  // The action can disappear or be replaced. Move focus before saving changes the row.
+  menu?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus({ preventScroll: true });
+  emit("ultracode", false);
+}
+
 // Up and Down step through every menu item, as elsewhere; Left and Right also move along the effort row.
 function moveInRow(event: KeyboardEvent, step: 1 | -1) {
   const item = event.currentTarget as HTMLElement;
@@ -146,7 +154,7 @@ function leaveWithTab() {
       <template v-if="!codex && (ultracodeAvailable || settings?.ultracode)">
         <DropdownMenuItem v-if="settings?.ultracode && (ultracodeRefused || ultracodeAvailable === false)"
           class="item ultracode-item" :disabled="pending" aria-label="Turn off Ultracode" :aria-describedby="ultracodeHintId"
-          @select.prevent="emit('ultracode', false)">
+          @select="turnOffUltracode">
           <span>Ultracode</span><span>Turn off</span>
         </DropdownMenuItem>
         <DropdownMenuCheckboxItem v-else class="item ultracode-item" :model-value="settings?.ultracode === true" :disabled="pending"

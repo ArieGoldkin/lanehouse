@@ -411,9 +411,10 @@ export class WorkspaceCommandCatalog {
     canStart: () => boolean, verify: () => Promise<boolean>, showModels: (models: ClaudeModelCatalog | null) => void) {
     const deadline = Promise.withResolvers<void>();
     const cancelDeadline = this.clock.after(CATALOG_DISCOVERY_MS, deadline.resolve);
-    const ended = Promise.race([stopped, deadline.promise]);
+    const ended = Promise.race([stopped.then(() => false), deadline.promise.then(() => true)]);
     let handle: QueryHandle | undefined;
     let fallback: WorkspaceCatalog | undefined;
+    let deadlineCatalog: WorkspaceCatalog | undefined;
     let models: ClaudeModelCatalog | undefined;
     let invalidWorkspace = false;
     const verifyCurrent = async () => {
@@ -499,8 +500,12 @@ export class WorkspaceCommandCatalog {
         await ultracodeLookup;
         return withModels(initialized);
       });
-      const result = await Promise.race([discovery, ended.then(() => withModels(reportedCommands ?? fallback))]);
-      return invalidWorkspace ? undefined : result;
+      const result = await Promise.race([discovery, ended.then((keepResults) => {
+        if (keepResults) deadlineCatalog = withModels(reportedCommands ?? fallback);
+        return undefined;
+      })]);
+      if (invalidWorkspace) return;
+      if (result || !deadlineCatalog) return result;
     } catch {
       return fallback;
     } finally {
@@ -509,6 +514,8 @@ export class WorkspaceCommandCatalog {
       abort.abort();
       await handle?.close();
     }
+    // Close the query at the deadline, then check that its workspace still owns the partial result.
+    return await verify().catch(() => false) ? deadlineCatalog : undefined;
   }
 
   private save(cwd: string, catalog: WorkspaceCatalog, retryDelay: number) {

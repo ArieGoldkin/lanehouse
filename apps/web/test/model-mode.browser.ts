@@ -663,12 +663,14 @@ test("Claude's model menu switches Ultracode on and off beside effort", async ()
   try {
     const fake = new FakeClaude();
     fake.onProbe = (query) => {
-      Object.assign(query, { supportedModels: async () => effortModels });
+      query.initializationResult = async () => ({
+        commands: [], models: effortModels, agents: [], output_style: "default", available_output_styles: [], account: {},
+      });
       query.getSettings = async () => ({ applied: { ultracodeAvailable: true, ultracode: false, ultracodeRequested: false } });
     };
     fake.onQuery = (query) => {
       query.getSettings = async () => ({ effective: {}, sources: [],
-        applied: { ultracodeAvailable: false, ultracode: false, ultracodeRequested: true } });
+        applied: { ultracodeAvailable: query.options.cwd!.endsWith("-dark"), ultracode: false, ultracodeRequested: true } });
     };
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range,
       commands: { claude: fake, claudeChatDefaults: {} } });
@@ -695,21 +697,28 @@ test("Claude's model menu switches Ultracode on and off beside effort", async ()
           await menu.getByText("Claude can run many helpers by itself for a big task. That can use much more of your limit.", { exact: true }).waitFor();
           await setting(false).click();
           await setting(true).waitFor();
-          if (width === 1280 && colorScheme === "light") {
+          if (width === 1280) {
             await page.keyboard.press("Escape");
             const editor = page.getByRole("textbox", { name: "Message", exact: true });
             await editor.fill("Try this model");
             await editor.press("Enter");
-            const query = await fake.liveQuery(0);
+            const query = await fake.liveQuery(colorScheme === "light" ? 0 : 1);
             const prompt = (await query.nextPrompt())!;
             query.init();
             query.echo(prompt);
             query.result();
             await page.getByText("Claude did not turn on Ultracode.", { exact: true }).waitFor();
-            await picker.click();
+            await picker.press("Enter");
             const clear = menu.getByRole("menuitem", { name: "Turn off Ultracode", exact: true });
-            await clear.click();
+            await clear.focus();
+            await clear.and(page.locator(":focus")).waitFor();
+            await page.keyboard.press("Enter");
             await clear.waitFor({ state: "hidden" });
+            if (colorScheme === "dark") await setting(false).waitFor();
+            const model = menu.getByRole("menuitemradio", { name: "Claude Code's setting", exact: true, checked: true });
+            await model.and(page.locator(":focus")).waitFor();
+            await page.keyboard.press("ArrowDown");
+            await menu.getByRole("menuitemradio", { name: "Default", exact: true }).and(page.locator(":focus")).waitFor();
           } else {
             await setting(true).click();
             await setting(false).waitFor();
