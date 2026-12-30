@@ -46,7 +46,7 @@ type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model
 const statePath = process.env.FAKE_STATE;
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -196,6 +196,14 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     if (notify && accountNotices++ < 4) send({ method: "account/updated", params: { authMode: "apiKey" } });
     if (delay) return void setTimeout(() => send({ id, ...response }), delay);
     return send({ id, ...response });
+  }
+  if (method === "collaborationMode/list") {
+    record("modes", {});
+    return send({ id, result: { data: [
+      { mode: "plan", name: "Plan", reasoning_effort: "medium" }, { mode: "default", name: "Default" },
+      { mode: "explore", name: "Explore" }, { mode: "explore", name: "Explore" }, { name: "Missing ID" },
+      { mode: "bad\nmode" }, null,
+    ] } });
   }
   if (method === "model/list") {
     // A test's own list, when it wrote one.

@@ -46,7 +46,7 @@ test.each(["legacy", "native", "unknown model"])("Codex explains Plan and review
     server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
       claude: new FakeClaude(),
       codexChat: { command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "../../server/test/fake-app-server.ts")],
-        unavailable: () => undefined, nativePlan: () => nativePlan,
+        unavailable: () => undefined, nativePlan: () => nativePlan, modeList: () => nativePlan,
         env: () => ({ FAKE_STATE: state, FAKE_CONFIG: config, FAKE_MODELS: models }) },
     } });
     browser = await launchHeadlessBrowser();
@@ -80,10 +80,17 @@ test.each(["legacy", "native", "unknown model"])("Codex explains Plan and review
       const plan = menu(page).getByRole("menuitemradio", { name: "Plan", exact: true, checked: true });
       await plan.getByText(hint, { exact: true }).waitFor();
       await menu(page).getByRole("menuitemradio", { name: "GPT A", exact: true }).waitFor();
-      if (nativePlan) await capture(page, "menu");
+      if (nativePlan) {
+        const extra = menu(page).getByRole("menuitem", { name: "Explore", exact: true, disabled: true });
+        await extra.waitFor();
+        expect(await menu(page).getByRole("menuitem", { disabled: true }).count()).toBe(1);
+        expect(await extra.textContent()).toContain("Unavailable in Lanehouse");
+        await capture(page, "menu");
+      }
       await page.keyboard.press("Escape");
       await menu(page).waitFor({ state: "hidden" });
     }
+    expect(fakeRecords(state, "modes")).toHaveLength(nativePlan ? 1 : 0);
     if (!nativePlan) return;
 
     await editor.fill("Plan a garden");

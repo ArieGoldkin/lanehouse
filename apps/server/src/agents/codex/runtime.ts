@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import * as v from "valibot";
 import type { ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
-import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema, LabelSchema, UNAVAILABLE_MODE_LIMIT } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
@@ -117,6 +117,7 @@ export type CodexOptions = {
   supported(): boolean;
   terminalStop?(): boolean;
   nativePlan?(): boolean;
+  modeList?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -180,6 +181,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private defaults: { model?: string; efforts: Map<string, string> } = { efforts: new Map() };
   private modelsReading?: Promise<void>;
   private modelsAsked = false;
+  private modesAsked = false;
+  unavailableModes?: string[];
   private readonly roles = new RoleNotices(this.store);
   // The app server that reads closed chats' threads for the peek.
   private reader?: { server: AppServer; ready: Promise<void>; idle?: ReturnType<typeof setTimeout> };
@@ -924,9 +927,27 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return this.models;
   }
 
+  // Display names only. An unfamiliar mode must never become a permission setting.
+  private async readModes(server: AppServer) {
+    if (this.modesAsked || !this.codex.modeList?.()) return;
+    this.modesAsked = true;
+    const listed = record(await server.request("collaborationMode/list", {}, REQUEST_MS).catch(() => undefined));
+    const names = new Set<string>();
+    for (const row of Array.isArray(listed.data) ? listed.data : []) {
+      const { mode, name } = record(row);
+      const id = word(mode);
+      if (!id || id === "plan" || id === "default") continue;
+      const label = typeof name === "string" && name.trim() ? name.trim() : id;
+      if (v.is(LabelSchema, label)) names.add(label);
+      if (names.size === UNAVAILABLE_MODE_LIMIT) break;
+    }
+    if (names.size) this.unavailableModes = [...names];
+  }
+
   // Codex's model list, read once from the first app server that starts.
   // The list starts with Default, Codex's own default model, whose efforts the menu shows under it.
   private async readModels(server: AppServer) {
+    void this.readModes(server);
     if (this.models) return;
     try {
       const listed = record(await server.request("model/list", {}, REQUEST_MS));

@@ -42,6 +42,7 @@ export function codexChatOptions(stateDir: string, baseEnv: Record<string, strin
     command: command ?? "codex",
     terminalStop: () => support?.state === "supported" && support.terminalStop === true,
     nativePlan: () => support?.state === "supported" && support.nativePlan === true,
+    modeList: () => support?.state === "supported" && support.modeList === true,
     // A chat's CLI finds this server through LANEHOUSE_URL, as a Claude chat's does (one helper, identity.ts).
     env: (agentId?: string) => ({ ...env, ...(agentId ? { ...identity(agentId), ...serverUrlEnvironment(serverUrl?.()) } : {}) }),
     unavailable(): string | undefined {

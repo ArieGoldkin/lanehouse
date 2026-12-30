@@ -314,7 +314,8 @@ export class CommandService {
     return [...(claudeMissing ? [{ ...CONVERSATION_PROFILE, unavailable: "Claude Code not found" }]
       : this.options.claude?.available() ? [{ ...CONVERSATION_PROFILE, ...(listed && { models: listed }) }] : []),
       ...(this.options.codexChat ? [{ ...CODEX_CHAT_PROFILE, ...(unavailable && { unavailable }), ...(models && { models }),
-        ...(this.options.codexChat.nativePlan?.() && { nativePlan: true as const }) }] : [])];
+        ...(this.options.codexChat.nativePlan?.() && { nativePlan: true as const }),
+        ...(this.codexChats?.unavailableModes && { unavailableModes: this.codexChats.unavailableModes }) }] : [])];
   }
 
   cliCompatibilityNotices(profiles: readonly ChatProfile[]) {

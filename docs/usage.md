@@ -357,7 +357,8 @@ Workspace-write turns use Codex's standard writable locations and disabled netwo
 When your version of Codex supports **Plan**, it can ask questions and then show a proposed plan. **Approve**
 asks Codex to implement it. **Keep planning** asks Codex to revise it, with any feedback you enter. Sending a
 message instead dismisses the card. The plan remains in the thread. Older versions still use read-only access
-for planning, without the plan card.
+for planning, without the plan card. If Codex reports a mode Lanehouse doesn't support yet, the menu shows
+its name and marks it **Unavailable in Lanehouse**.
 
 This browser remembers your last chat mode per project, excluding **Plan**. Approving a plan returns the chat to its
 earlier mode, or Ask permissions when no earlier mode can be used. During review, the menu shows the mode approval would

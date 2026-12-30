@@ -167,6 +167,10 @@ function leaveWithTab() {
             <DropdownMenuItemIndicator><Check :size="12" :stroke-width="1.75" /></DropdownMenuItemIndicator>
           </span><span class="mode-two"><span>{{ label }}</span><small :id="`${modeHintId}-${id}`">{{ hint(id) }}</small></span>
         </DropdownMenuRadioItem>
+        <DropdownMenuItem v-for="name in profile?.unavailableModes" :key="name" class="item" disabled :aria-label="name">
+          <span class="check" aria-hidden="true"></span>
+          <span class="mode-two"><span>{{ name }}</span><small>Unavailable in Lanehouse</small></span>
+        </DropdownMenuItem>
       </DropdownMenuRadioGroup>
       <DropdownMenuSeparator class="separator" />
       <p v-if="stillRunsNote" class="group-name model-mode-note" role="status" data-still-runs>{{ stillRunsNote }}</p>
@@ -190,7 +194,7 @@ function leaveWithTab() {
 /* Clip the dot at the right edge when the model has a line to itself. */
 .model-separator { position: absolute; inset-inline-start: calc(100% + var(--chats-space-4)); inset-block-end: 0; }
 .model-mode-note { margin: 0; padding-bottom: 6px; }
-.mode-two { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-block: 5px; line-height: 1.3; }
+.mode-two { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-block: 5px; line-height: 1.3; overflow-wrap: anywhere; }
 .mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
 /* The segmented row on the chats tokens. */
 .effort-row {
