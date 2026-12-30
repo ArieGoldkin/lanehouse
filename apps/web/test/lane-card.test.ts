@@ -101,6 +101,30 @@ test("a lead's draft fills the card, and Start lane sends the fields as the user
     worktree: "new", task: "Fix the bell, with a test" } }]);
 });
 
+const modeLine = (host: HTMLElement) =>
+  document.getElementById(host.querySelector('select[aria-label="Mode"]')!.getAttribute("aria-describedby")!)?.textContent;
+
+test("a lead's draft describes the mode it drafted, for its agent", async () => {
+  const { runtime } = fakeRuntime([]);
+  const card = await show(draftCard("lead-1", draft({ mode: "plan" })), runtime);
+  expect(card.select("Mode")!.value).toBe("plan");
+  expect(modeLine(card.host)).toBe("For planning. Can read, and asks before it changes a file or goes online.");
+});
+
+test("a Claude model without Auto cannot be given Auto, and a draft with it shows Ask, which is what runs", async () => {
+  const { runtime } = fakeRuntime([]);
+  const models: ChatModel[] = [{ id: "opus", label: "Opus", supportsAutoMode: true }, { id: "haiku", label: "Haiku" }];
+  const card = await show(draftCard("lead-1", draft({ agent: "claude", model: "haiku", mode: "auto" })), runtime, { models });
+  const auto = () => card.select("Mode")!.querySelector<HTMLOptionElement>('option[value="auto"]')!;
+  expect(auto().disabled).toBe(true);
+  expect(card.select("Mode")!.value).toBe("default");
+  expect(modeLine(card.host)).toStartWith("Can read. Asks before");
+  await card.pick("Model", "opus");
+  expect(auto().disabled).toBe(false);
+  expect(card.select("Mode")!.value).toBe("auto");
+  expect(modeLine(card.host)).toStartWith("Works mostly without asking you.");
+});
+
 test("the card has an optional Name, filled from the draft, and sends it only when there is one", async () => {
   const { runtime, sent } = fakeRuntime([{ status: "applied" }, { status: "applied" }]);
   const named = await show(draftCard("lead-1", draft({ name: "Bell count" })), runtime);

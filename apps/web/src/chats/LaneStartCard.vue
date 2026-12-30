@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, useId, watch } from "vue";
 import { ChevronDown, CircleAlert } from "lucide-vue-next";
-import type { ChatModel, ChatProfile, Worktree } from "@lanehouse/contracts";
+import type { ChatModel, ChatPermissionMode, ChatProfile, Worktree } from "@lanehouse/contracts";
 import type { ClientRuntime, GitProbe } from "../runtime.ts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, unavailableEffortNote } from "./effort.ts";
 import { cancelCard, cardDefaults, startCard, type LaneCard } from "./lane-cards.ts";
-import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
+import { chatModeChoices, modeDescription } from "./preferences.ts";
 
 // The lead fills this card in its thread, or the user fills it in the New lane
 // dialog, which has the title and the frame.
@@ -47,6 +47,13 @@ const modelChoices = computed(() => {
   return [{ id: "default", label: own }, ...(model === "default" || listed.some(({ id }) => id === model) ? [] : [{ id: model, label: model }]), ...listed];
 });
 const selectedModel = computed(() => models.value.find(({ id }) => id === props.card.model));
+// Claude runs Auto only on a model that takes it, else Ask, so the card shows Ask. Unknown until the models are listed.
+const noAuto = computed(() => props.card.agent !== "codex" && !!selectedModel.value && !selectedModel.value.supportsAutoMode);
+const mode = computed(() => props.card.mode === "auto" && noAuto.value ? "default" : props.card.mode);
+function pickMode(event: Event) {
+  props.card.mode = (event.target as HTMLSelectElement).value as ChatPermissionMode;
+  props.card.modePicked = true;
+}
 const reportedLevels = computed(() => selectedModel.value?.effortLevels ?? []);
 const effortHint = computed(() => effortHints[props.card.effort]);
 const unavailableEffort = computed(() => unavailableEffortNote(selectedModel.value, props.card.agent === "codex" ? "Codex" : "Claude"));
@@ -157,15 +164,15 @@ defineExpose({ focus: () => task.value?.focus() });
       <div class="lane-card-mode">
         <span class="lane-card-label" aria-hidden="true">Mode</span>
         <span class="lane-card-select lane-card-field">
-          <select v-model="card.mode" aria-label="Mode" :disabled="card.starting" @change="card.modePicked = true">
-            <option v-for="[mode, label] in chatModeChoices" :key="mode" :value="mode"
-              :disabled="card.agent === 'codex' && mode === 'acceptEdits'">{{ label }}</option>
+          <select :value="mode" aria-label="Mode" :disabled="card.starting" :aria-describedby="`${ids}-mode-note`" @change="pickMode">
+            <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
+              :disabled="(card.agent === 'codex' && id === 'acceptEdits') || (id === 'auto' && noAuto)">{{ label }}</option>
           </select>
           <ChevronDown :size="14" :stroke-width="1.75" aria-hidden="true" />
         </span>
       </div>
     </div>
-    <p v-if="card.mode === 'bypass'" class="lane-card-note">{{ FULL_ACCESS_DESCRIPTION }}</p>
+    <p v-if="mode" :id="`${ids}-mode-note`" class="lane-card-note">{{ modeDescription(mode, card.agent === "codex") }}</p>
     <div class="lane-card-actions">
       <span class="lane-card-note">{{ card.draftId ? "The lead fills this in; you can edit it. " : "" }}The lane gets only this task.</span>
       <button class="chats-ghost" type="button" :disabled="card.starting || (disabled && !!card.draftId)" @click="cancel">Cancel</button>

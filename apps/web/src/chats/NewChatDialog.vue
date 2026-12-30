@@ -4,7 +4,7 @@ import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermission
 import { is } from "valibot";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
-import { chatModeChoices, FULL_ACCESS_DESCRIPTION, projectChatMode, readPreference, writePreference } from "./preferences.ts";
+import { chatModeChoices, modeDescription, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
 const props = defineProps<{
   initialFolder: string;
@@ -119,10 +119,8 @@ const missingRoot = computed(() => probe.value?.state === "missing" ? probe.valu
 const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
   props.folders.find((choice) => choice.root === root.value)?.root);
 const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
-const modeDescription = computed(() => {
-  const label = chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1];
-  return chosenAccess.value === "bypass" ? `${label}. ${FULL_ACCESS_DESCRIPTION}` : `${label}.`;
-});
+const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
+const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat"));
 const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");
@@ -308,14 +306,14 @@ function wrapTab(event: KeyboardEvent) {
       </fieldset>
       <div v-if="!project" class="field">
         <label for="new-chat-mode">Mode</label>
-        <select id="new-chat-mode" :value="chosenAccess" :disabled="busy"
+        <select id="new-chat-mode" :value="chosenAccess" :disabled="busy" aria-describedby="new-chat-mode-note"
           @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
           <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
             :disabled="agent === 'codex-chat' && id === 'acceptEdits'">{{ label }}</option>
         </select>
-        <p v-if="chosenAccess === 'bypass'" class="muted">{{ FULL_ACCESS_DESCRIPTION }}</p>
+        <p id="new-chat-mode-note" class="muted">{{ modeNote }}</p>
       </div>
-      <p v-else class="muted">{{ modeDescription }}</p>
+      <p v-else class="muted">{{ modeLabel }}. {{ modeNote }}</p>
       <fieldset v-if="!project && !recoverFolder" class="field where" :disabled="busy">
         <legend>Where</legend>
         <div v-if="copyAvailable" class="where-choices">

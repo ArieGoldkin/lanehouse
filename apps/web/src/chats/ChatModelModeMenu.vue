@@ -6,7 +6,7 @@ import { DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, Dropdo
 import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, shownEffort, shownModel, unavailableEffortNote, unlistedModelName } from "./effort.ts";
 import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
-import { chatModeChoices, FULL_ACCESS_DESCRIPTION } from "./preferences.ts";
+import { chatModeChoices, FULL_ACCESS_RISK, modeDescription } from "./preferences.ts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
 
 // pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
@@ -20,18 +20,11 @@ const emit = defineEmits<{ model: [string]; mode: [ChatPermissionMode]; effort: 
 const open = ref(false);
 const effortHintId = useId();
 const ultracodeHintId = useId();
+const modeHintId = useId();
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
-const codexModes = [
-  ["default", "Ask", "Reads this worktree; asks you before anything else."],
-  ["acceptEdits", "Accept edits", "Edits this worktree; asks you before anything else."],
-  ["plan", "Plan", "Reads this worktree."],
-  ["auto", "Auto", "Edits this worktree; Codex's own review answers its asks."],
-  ["bypass", "Full access", FULL_ACCESS_DESCRIPTION],
-] as const satisfies readonly [ChatPermissionMode, string, string][];
-// Claude Code checks its own rules and hooks before it asks, so "Ask" does not promise a card for every tool.
-const hint = (id: ChatPermissionMode) => id === "bypass" ? props.accessReview ? FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview] : FULL_ACCESS_DESCRIPTION
-  : props.codex ? codexModes.find(([mode]) => mode === id)?.[2]
-  : id === "default" ? "Your Claude Code rules and hooks can allow a tool without asking." : undefined;
+const codexModes = modes.map(([id, label]) => [id, id === "default" ? "Ask" : label] as const);
+const hint = (id: ChatPermissionMode) => id === "bypass" && props.accessReview
+  ? `${FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview]} ${FULL_ACCESS_RISK}` : modeDescription(id, !!props.codex);
 const model = computed(() => props.settings?.model ?? "default");
 const selected = computed(() => shownModel(props.settings, props.selectedModel, props.models));
 // A Codex chat's Default is Codex's own; a Claude chat's is Claude Code's own setting, named as such.
@@ -46,7 +39,7 @@ const stillRunsNote = computed(() => {
 });
 const mode = computed(() => props.settings?.mode === "auto" && !props.codex && !selected.value?.supportsAutoMode
   ? "default" : props.settings?.mode ?? "default");
-const shownModes = computed((): readonly (readonly [ChatPermissionMode, string, ...string[]])[] => props.codex ? codexModes : modes);
+const shownModes = computed((): readonly (readonly [ChatPermissionMode, string])[] => props.codex ? codexModes : modes);
 const modeLabel = computed(() => shownModes.value.find(([id]) => id === mode.value)?.[1] ?? "Ask");
 // Codex's own review (Auto) does not depend on the model.
 const availableModes = computed(() => shownModes.value.filter(([id]) => id !== "auto" || props.codex || selected.value?.supportsAutoMode));
@@ -168,10 +161,11 @@ function leaveWithTab() {
       <DropdownMenuSeparator class="separator" />
       <DropdownMenuRadioGroup :model-value="mode" aria-label="Mode">
         <DropdownMenuLabel class="group-name">Mode</DropdownMenuLabel>
-        <DropdownMenuRadioItem v-for="[id, label] in availableModes" :key="id" :value="id" class="item" :disabled="pending" @select="selectMode($event, id)">
+        <DropdownMenuRadioItem v-for="[id, label] in availableModes" :key="id" :value="id" class="item" :disabled="pending"
+          :aria-label="label" :aria-describedby="`${modeHintId}-${id}`" @select="selectMode($event, id)">
           <span class="check" aria-hidden="true">
             <DropdownMenuItemIndicator><Check :size="12" :stroke-width="1.75" /></DropdownMenuItemIndicator>
-          </span><span class="mode-two"><span>{{ label }}</span><small v-if="hint(id)">{{ hint(id) }}</small></span>
+          </span><span class="mode-two"><span>{{ label }}</span><small :id="`${modeHintId}-${id}`">{{ hint(id) }}</small></span>
         </DropdownMenuRadioItem>
       </DropdownMenuRadioGroup>
       <DropdownMenuSeparator class="separator" />
@@ -196,7 +190,7 @@ function leaveWithTab() {
 /* Clip the dot at the right edge when the model has a line to itself. */
 .model-separator { position: absolute; inset-inline-start: calc(100% + var(--chats-space-4)); inset-block-end: 0; }
 .model-mode-note { margin: 0; padding-bottom: 6px; }
-.mode-two { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.mode-two { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-block: 5px; line-height: 1.3; }
 .mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
 /* The segmented row on the chats tokens. */
 .effort-row {
