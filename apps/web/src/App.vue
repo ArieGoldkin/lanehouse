@@ -650,10 +650,11 @@ watch(roomElement, (element, _, cleanup) => {
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
 // Another screen in the main area (Home, a project, another chat) fades in: opacity only, --d-m and --ease-out, --d-s with
-// reduced motion. When something stays on screen, as in a split, nothing does.
-const screens = computed(() => form.value ? ["form"] : onHome.value ? ["home"] : openedChats.value.length ? openedChats.value : [route.value.id ?? route.value.kind]);
+// reduced motion. When something stays on screen, as in a split, nothing does; nor on load, before the screen is known.
+const screens = computed(() => form.value ? ["form"] : phoneList.value ? ["list"] : onHome.value ? ["home"]
+  : openedChats.value.length ? openedChats.value : project.value ? [project.value.id] : []);
 watch(screens, (now, before) => {
-  if (now.some((screen) => before.includes(screen))) return;
+  if (!before.length || now.some((screen) => before.includes(screen))) return;
   const duration = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 140 : 220;
   roomElement.value?.animate?.({ opacity: [0, 1] }, { duration, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" });
 }, { flush: "post" });
@@ -768,7 +769,10 @@ watch(() => state.value.connection, (connection) => { if (connection === "live")
 const refreshOnline = () => { online.value = navigator.onLine; if (online.value) void refreshRelease(); };
 const releaseTimer = window.setInterval(() => void refreshRelease(), 30 * 60_000);
 const signOutError = ref("");
+// A new window each time, also while the last one still fades out: only then it takes the focus.
+const settingsRun = ref(0);
 function openSettings(event: MouseEvent) {
+  settingsRun.value++;
   signOutError.value = "";
   updatesError.value = "";
   settingsOrigin.value = event.currentTarget as HTMLButtonElement;
@@ -1556,7 +1560,7 @@ onUnmounted(() => {
           </button>
         </template>
       </ChatsList>
-      <SettingsDialog :open="!!settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+      <SettingsDialog :key="settingsRun" :open="!!settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
         :app-version="appVersion"
         :updates-enabled="updates?.enabled" :updates-disabled="!live || savingUpdates" :updates-error="updatesError" @updates="refreshRelease"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"

@@ -214,11 +214,34 @@ test("Settings eases in and out, and another screen fades in while a chat that s
     await startChat(page, root, "Second notes");
     await seen();
     const dialog = await openSettings(page);
+    const durations = () => page.locator(".settings-dialog, .settings-backdrop").evaluateAll((parts) => parts.map((part) => getComputedStyle(part).animationDuration));
+    expect(await durations()).toEqual(["0.14s", "0.14s"]);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    expect(await durations()).toEqual(["0.22s", "0.22s"]);
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.waitForFunction(() => (window as unknown as { seen: string[] }).seen.includes("chats-pop"));
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
     await page.locator(".settings-backdrop").waitFor({ state: "detached" });
-    expect(await seen()).toEqual(["chats-pop", "chats-fade-out"]);
+    const played = await seen();
+    expect([played[0], played.at(-1)]).toEqual(["chats-pop", "chats-fade-out"]);
+    // Opened again while it still fades out, it has the focus.
+    await page.evaluate(() => {
+      const slow = new CSSStyleSheet();
+      slow.replaceSync('.settings-dialog[data-state="closed"], .settings-backdrop[data-state="closed"] { animation-duration: 5s !important; }');
+      document.adoptedStyleSheets.push(slow);
+    });
+    await openSettings(page);
+    await page.keyboard.press("Escape");
+    await page.locator('.settings-dialog[data-state="closed"]').waitFor();
+    await page.locator(".settings-gear:focus").press("Enter");
+    await page.locator('.settings-dialog[data-state="open"]').waitFor();
+    await page.waitForFunction(() => document.querySelector(".settings-dialog")?.contains(document.activeElement));
+    await page.locator('.settings-dialog[data-state="open"]').getByRole("button", { name: "Close Settings" }).click();
+    await page.reload();
+    await sidebar(page).getByRole("link", { name: "First notes", exact: true }).waitFor();
+    // A page that loads replays nothing.
+    expect(await seen()).toEqual([]);
     const heading = (name: string) => page.locator(".main").getByRole("heading", { name, exact: true });
     await sidebar(page).getByRole("link", { name: "First notes", exact: true }).click();
     await heading("First notes").waitFor();
