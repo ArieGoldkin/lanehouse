@@ -136,7 +136,7 @@ code.row-extra { font-family: var(--mono); }
   transition: opacity var(--d-s) var(--ease), transform var(--d-s) var(--ease-out), background var(--d-s) var(--ease);
 }
 .chat-item :deep(.chat-action-trigger) { inset-inline-end: 35px; }
-.chat-item :is(.row-peek, :deep(.chat-action-trigger)):hover { background: var(--message); color: var(--text); }
+.chat-item:hover :is(.row-peek, :deep(.chat-action-trigger)):hover { background: var(--message); color: var(--text); }
 .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) :is(.row-peek, :deep(.chat-action-trigger)) { opacity: 1; transform: none; }
 .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-end { opacity: 0; }
 .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-title { padding-inline-end: 28px; }

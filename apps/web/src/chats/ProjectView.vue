@@ -57,7 +57,7 @@ function rowProps(chat: Chat) {
   display: grid; gap: var(--chats-space-8); align-content: start; justify-content: center; grid-template-columns: minmax(0, var(--chat-column));
   flex: 1; min-height: 0; overflow: auto; padding: 12px var(--thread-gutter) 30px;
 }
-ul { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+ul { display: grid; margin: 0; padding: 0; list-style: none; }
 h3 { margin: var(--chats-space-8) 0 0; padding-inline-start: 22px; color: var(--muted); font: 500 var(--chats-text-small)/1.5 var(--sans); }
 .project-note { margin: 0; color: var(--muted); text-align: center; }
 .project-view > :deep(button) { justify-self: center; }
