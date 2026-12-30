@@ -885,7 +885,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (!space) return { receipt: reject("FORBIDDEN") };
     const room = this.room(space.agent);
     if (!room) return { receipt: reject("NOT_FOUND") };
-    if (room.modeChange) return { receipt: reject("SESSION_BUSY") };
+    if (room.modeChange || (room.plan && target.laneReport)) return { receipt: reject("SESSION_BUSY") };
     const treatment = slashCommandTreatment(target.text);
     if (treatment === "reset") {
       return { receipt: reject(/^\/(?:clear|reset|new)$/u.test(target.text.trim()) ? "INVALID_COMMAND" : "CHAT_CLEAR_ARGUMENTS") };

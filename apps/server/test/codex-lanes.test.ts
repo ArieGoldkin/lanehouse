@@ -678,7 +678,7 @@ async function approveCodex(lead: Chat, plan: ChatFrame) {
       requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId });
     expect(decision.status).toBe("applied");
     return peer.find((frame): frame is ChatFrame => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
-      frame.watchId === watchId && frame.turn?.id !== plan.turn?.id && frame.turn?.outcome === "completed");
+      frame.watchId === watchId && frame.turn?.id !== plan.turn?.id && !!frame.turn?.delivered);
   }, true);
 }
 
@@ -711,4 +711,41 @@ test("closing a Codex chat with a waiting plan removes its request across restar
   } finally { store.close(); }
   await world.start();
   expect(fakeRecords(codexState(), "start")).toHaveLength(1);
+}, 15_000);
+
+test.each(["report", "question"])("a lane %s waits for the Codex lead to approve or write a message", async (kind) => {
+  const lead = await codexLead();
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden");
+  expect(plan.activeRequestId).toBeDefined();
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "Count beds");
+  expect(started.code).toBe(EXIT.ok);
+  const lane = await laneChat(started.out);
+  if (kind === "report") {
+    await world.reply(lane, "STATUS: DONE Seven beds", 0);
+  } else {
+    const query = await world.fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    void query.ask([{ question: "Which bed?", header: "Bed", multiSelect: false,
+      options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }] }]);
+  }
+  const ready = () => world.wire(async (_peer, _launch, rows) => rows.some((row) =>
+    row.entity === "lane" && row.value.id === lane.agentId && row.value.state === (kind === "report" ? "reported" : "waiting_on_you")));
+  for (let i = 0; i < 200 && !await ready(); i++) await Bun.sleep(10);
+  expect(await ready()).toBe(true);
+  await Bun.sleep(60);
+  const turns = () => fakeRecords<{ text: string }>(codexState(), "collaboration").map(({ text }) => text);
+  expect((await leadView(lead)).activeRequestId).toBe(plan.activeRequestId);
+  expect(turns()).toEqual(["Plan a garden"]);
+
+  if (kind === "report") await approveCodex(lead, plan);
+  else await world.wire(async (peer, serverLaunchId) => {
+    const sent = await peer.command({ ...command("chat.send", { ...lead, generation: plan.generation,
+      text: "Try a smaller garden", effort: "default" }), serverLaunchId });
+    expect(sent.status).toBe("accepted");
+  });
+  for (let i = 0; i < 300 && turns().length < 3; i++) await Bun.sleep(10);
+  expect(turns()).toEqual(["Plan a garden", kind === "report" ? "Implement the plan." : "Try a smaller garden",
+    expect.stringContaining(kind === "report" ? "STATUS: DONE Seven beds" : "Which bed?")]);
 }, 15_000);
