@@ -44,10 +44,9 @@ export const chatModeChoices = [
   ["bypass", "Full access"], ["default", "Ask permissions"], ["acceptEdits", "Accept edits"], ["plan", "Plan"], ["auto", "Auto"],
 ] as const satisfies readonly (readonly [ChatPermissionMode, string])[];
 
-export function projectChatMode(root: string, codex = false): ChatPermissionMode {
+export function projectChatMode(root: string): ChatPermissionMode {
   const mode = readPreference("mode." + root);
-  if (mode === "plan" || !is(ChatPermissionModeSchema, mode)) return "bypass";
-  return codex && mode === "acceptEdits" ? "default" : mode;
+  return mode === "plan" || !is(ChatPermissionModeSchema, mode) ? "bypass" : mode;
 }
 
 export function rememberChatMode(root: string, mode: ChatPermissionMode) {

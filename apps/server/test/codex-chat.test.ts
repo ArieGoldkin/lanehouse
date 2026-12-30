@@ -1335,6 +1335,8 @@ const chatLaunches = () => fakeRecords<string[]>(join(dir, "fake-state.json"), "
 test.each([
   ["plan", "read-only", { type: "readOnly", networkAccess: false }, "on-request", "user"],
   ["default", "read-only", { type: "readOnly", networkAccess: false }, "on-request", "user"],
+  ["acceptEdits", "workspace-write", { type: "workspaceWrite", writableRoots: [], networkAccess: false,
+    excludeTmpdirEnvVar: false, excludeSlashTmp: false }, "on-request", "user"],
   ["auto", "workspace-write", { type: "workspaceWrite", writableRoots: [], networkAccess: false,
     excludeTmpdirEnvVar: false, excludeSlashTmp: false }, "on-request", "auto_review"],
   ["bypass", "danger-full-access", { type: "dangerFullAccess" }, "never", "user"],

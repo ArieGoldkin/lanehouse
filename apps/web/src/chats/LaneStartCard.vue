@@ -166,7 +166,7 @@ defineExpose({ focus: () => task.value?.focus() });
         <span class="lane-card-select lane-card-field">
           <select :value="mode" aria-label="Mode" :disabled="card.starting" :aria-describedby="`${ids}-mode-note`" @change="pickMode">
             <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
-              :disabled="(card.agent === 'codex' && id === 'acceptEdits') || (id === 'auto' && noAuto)">{{ label }}</option>
+              :disabled="id === 'auto' && noAuto">{{ label }}</option>
           </select>
           <ChevronDown :size="14" :stroke-width="1.75" aria-hidden="true" />
         </span>
