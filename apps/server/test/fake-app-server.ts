@@ -296,7 +296,9 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
   if (text.startsWith("Plan a garden") || text.startsWith("Keep planning.")) {
     const item = { type: "plan", id: `plan-${turnId}`, startedAtMs: 1, completedAtMs: 2,
-      text: "# A small garden\n\n1. Mark the sunny edge of the bed.\n2. Plant the herbs.\n3. Water the seedlings." +
+      text: text.endsWith("invisible") ? "(name) => `\u200B``Goodbye ${name}``\u200B`"
+        : text.endsWith("oversized") ? "# A large garden\n\n" + "Plant mint.\n".repeat(12_000)
+        : "# A small garden\n\n1. Mark the sunny edge of the bed.\n2. Plant the herbs.\n3. Water the seedlings." +
         (text.endsWith("long") ? "\n\n- Water the mint.".repeat(900) : "") };
     send({ method: "item/completed", params: { threadId, turnId, item } });
     saved.items.push({ turnId, item });

@@ -18,7 +18,7 @@ import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
-import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, visibleReviewText, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, displayedCommand, requestReview,
   type RunningProgram } from "./approvals.ts";
@@ -174,6 +174,11 @@ function rejectsEffort(model: ChatModel | undefined, effort: SentEffort | undefi
 const isAuthFailure = (error: unknown) => record(error).codexErrorInfo === "unauthorized" ||
   Object.values(record(record(error).codexErrorInfo)).some((info) => record(info).httpStatusCode === 401);
 
+// Approve sends only "Implement the plan." The original plan stays in the thread.
+function planReview(text: string) {
+  return approvalReview(PLAN_EXIT_TOOL, { plan: visibleReviewText(text) }, {});
+}
+
 export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   protected readonly profile = "codex-chat";
   private models?: ChatModel[];
@@ -247,8 +252,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   override view(target: Target & { watchId: string }) {
     const view = super.view(target);
     const plan = this.rooms.get(target.agentId)?.plan;
-    if (plan?.review?.body.reviewable && view.approvals?.some(({ id }) => id === plan.ref.id)) {
-      view.entries = view.entries.filter(({ id }) => id !== `plan:${plan.ref.itemId}:0`);
+    const card = plan && view.approvals?.find(({ id }) => id === plan.ref.id);
+    if (plan && card) {
+      card.tool = "Proposed plan";
+      if (card.reviewable) view.entries = view.entries.filter(({ id }) => id !== `plan:${plan.ref.itemId}:0`);
     }
     if (view.state === "ready" && (this.rooms.get(target.agentId) as Room | undefined)?.helpers?.listed.length) view.helperDetails = true;
     return view;
@@ -263,7 +270,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const item = record(latest?.item);
     if (rows[0]?.turnId === providerTurn && latest?.turnId === providerTurn && item.id === itemId &&
         typeof item.text === "string" && item.text.trim() && (!this.available() || this.codex.nativePlan?.())) {
-      plan.review = approvalReview(PLAN_EXIT_TOOL, { plan: item.text }, {});
+      plan.review = planReview(item.text);
       return;
     }
     const agent = this.store.get("agent", agentId);
@@ -1133,7 +1140,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           this.modelProof(room, runtime, turn);
           turn.proposal = { ref: { id: crypto.randomUUID(), agentId: room.binding.agentId, nativeId: room.binding.nativeId,
             turnId: turn.id, providerTurn: runtime.codexTurn!, itemId: item.id, askedAt: room.timeline.timestamp() },
-            review: approvalReview(PLAN_EXIT_TOOL, { plan: item.text }, {}) };
+            review: planReview(item.text) };
         }
         if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {

@@ -28,7 +28,7 @@ async function capture(page: Page, name: "menu" | "card") {
   }
 }
 
-test.each(["legacy", "native", "unknown model"])("Codex explains Plan and reviews it when available (%s)", async (scenario) => {
+test.each(["legacy", "native", "unknown model", "oversized"])("Codex explains Plan and reviews it when available (%s)", async (scenario) => {
   const nativePlan = scenario !== "legacy";
   const dir = await mkdtemp(join(tmpdir(), "lanehouse-codex-plan-"));
   const ports = await reserveTestPorts();
@@ -66,6 +66,25 @@ test.each(["legacy", "native", "unknown model"])("Codex explains Plan and review
     expect(await dialog.locator("#new-chat-mode-note").textContent()).toBe(hint);
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Message", exact: true });
+    const card = page.locator(".approval-card");
+    if (scenario === "oversized") {
+      await editor.fill("Plan a garden oversized");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await card.waitFor();
+      expect(await card.getByRole("heading").first().textContent()).toBe("Proposed plan");
+      expect(await card.textContent()).not.toContain("ExitPlanMode");
+      expect(await card.textContent()).toContain("This plan is too long to approve here. Read it above and reply with a message.");
+      expect(await card.getByRole("button").allTextContents()).toEqual(["Keep planning"]);
+      await card.getByRole("button", { name: "Keep planning" }).click();
+      await card.getByRole("heading", { name: "A small garden" }).waitFor();
+      await editor.fill("Plan a garden invisible");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await card.getByText("[U+200B]", { exact: false }).first().waitFor();
+      expect(await card.textContent()).toContain("[U+200B]``Goodbye ${name}``[U+200B]");
+      await card.getByRole("button", { name: "Approve", exact: true }).click();
+      await page.getByText("Reply to Implement the plan.", { exact: false }).waitFor();
+      return;
+    }
     if (scenario === "unknown model") {
       await editor.fill("Keep this draft");
       await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -95,7 +114,6 @@ test.each(["legacy", "native", "unknown model"])("Codex explains Plan and review
 
     await editor.fill("Plan a garden");
     await page.getByRole("button", { name: "Send", exact: true }).click();
-    const card = page.locator(".approval-card");
     const proposed = card.getByRole("heading", { name: "A small garden" });
     await proposed.waitFor();
     await card.getByText("Sending a message dismisses this plan.", { exact: true }).waitFor();

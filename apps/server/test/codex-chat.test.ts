@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { EffortLevel, SentEffort } from "../../../packages/contracts/src/index.ts";
 import { projectChats } from "../../web/src/chats/model.ts";
+import { visibleReviewText } from "../src/agents/claude/approvals.ts";
 import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
 import { CommandService } from "../src/commands.ts";
@@ -101,6 +102,34 @@ async function propose(text = "Plan a garden") {
       return until(view, (v) => v.state === "ready");
     } };
 }
+
+test("Codex plan markers preserve emoji and line breaks and name each rejected code point", () => {
+  const kept = "👩‍💻 ⚠️\t\r\n";
+  expect(visibleReviewText(kept + "\r\u202E\u{E0001}a\u0301\u0302\u0303\u0304"))
+    .toBe(kept + "[U+000D][U+202E][U+E0001]a[U+0301][U+0302][U+0303][U+0304]");
+});
+
+test.each(["live", "restored"])("a %s Codex plan shows invisible characters around nested backticks", async (state) => {
+  const p = await propose("Plan a garden invisible");
+  const shown = state === "live" ? p.ended : await p.restart();
+  const visible = "(name) => `[U+200B]``Goodbye ${name}``[U+200B]`";
+  expect(shown.approvals?.[0]).toMatchObject({ reviewable: true,
+    summary: { kind: "plan", plan: { excerpt: visible, units: visible.length } } });
+  const target = p.decision();
+  const detail = await p.chats.approvalDetail({ ...target, type: "chat.approval.detail", watchId: shown.watchId, field: "plan", offset: 0 });
+  expect(detail?.approvalDetail).toMatchObject({ state: "ready", text: visible });
+  expect((await p.chats.decide({ ...target, decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "collaboration").at(-1)).toMatchObject({ text: "Implement the plan." });
+});
+
+test("an oversized Codex plan remains in history and cannot be approved", async () => {
+  const p = await propose("Plan a garden oversized");
+  expect(p.ended.approvals?.[0]).toMatchObject({ tool: "Proposed plan", reviewable: false, cause: "too_large", actions: ["deny"] });
+  expect(p.ended.entries.some(({ text }) => text.includes("A large garden"))).toBe(true);
+  expect((await p.chats.decide({ ...p.decision(), decision: "allow_once" })).code).toBe("INVALID_COMMAND");
+  expect(nativeStarts()).toBe(1);
+});
 
 test("finished Codex plan survives restart, pages the same text, and two pages start one implementation", async () => {
   const p = await propose("Plan a garden long");
