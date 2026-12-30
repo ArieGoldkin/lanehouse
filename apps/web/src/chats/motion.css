@@ -37,7 +37,7 @@
 .chats-jump-enter-active { --chats-rise: 4px; animation: chats-rise var(--d-s) var(--ease-out) both; }
 .chats-jump-leave-active { --chats-rise: 4px; animation: chats-sink var(--d-xs) var(--ease-in) both; }
 
-/* surfaces. Reka keeps a closing menu mounted until its animation ends; dialogs, palette and peek leave at once. */
+/* surfaces. Reka keeps a closing menu and Settings mounted until their animation ends; the other dialogs, palette and peek leave at once. */
 @keyframes chats-pop {
   from { opacity: 0; transform: scale(var(--chats-pop, 0.97)); }
 }
@@ -52,8 +52,9 @@
   animation: chats-pop var(--d-s) var(--ease-out) both;
 }
 .chats-popover[role="menu"][data-state="closed"] { animation: chats-fade-out var(--d-xs) var(--ease-in) both; }
-.lead-confirm, .new-lane, .new-chat-dialog[open] { --chats-pop: 0.98; animation: chats-pop var(--d-m) var(--ease-out) both; }
-.lead-confirm-backdrop, .new-lane-backdrop, .new-chat-dialog[open]::backdrop { animation: chats-fade var(--d-m) var(--ease-out) both; }
+.lead-confirm, .new-lane, .settings-dialog[data-state="open"], .new-chat-dialog[open] { --chats-pop: 0.98; animation: chats-pop var(--d-m) var(--ease-out) both; }
+.lead-confirm-backdrop, .new-lane-backdrop, .settings-backdrop[data-state="open"], .new-chat-dialog[open]::backdrop { animation: chats-fade var(--d-m) var(--ease-out) both; }
+.settings-dialog[data-state="closed"], .settings-backdrop[data-state="closed"] { animation: chats-fade-out var(--d-s) var(--ease-in) both; pointer-events: none; }
 /* The palette is usually opened from the keyboard, so it only fades, briefly. */
 .command-palette, .command-backdrop { animation: chats-fade var(--d-xs) var(--ease-out) both; }
 /* Peek is a small card beside its row: it only fades. So does what the work panel says; the panel itself never moves. */
@@ -88,7 +89,7 @@
     from { opacity: 0; }
   }
 
-  .shell-lamp, .chats-enter, .chats-card-enter-active, .chats-jump-enter-active, .lead-confirm, .lead-confirm-backdrop, .new-lane, .new-lane-backdrop,
+  .shell-lamp, .chats-enter, .chats-card-enter-active, .chats-jump-enter-active, .lead-confirm, .lead-confirm-backdrop, .new-lane, .new-lane-backdrop, .settings-dialog, .settings-backdrop,
   .new-chat-dialog[open], .new-chat-dialog[open]::backdrop, .chat-item[data-moved] { animation-duration: var(--d-s); }
   .chats-jump-leave-active { animation-duration: var(--d-xs); }
   /* Effectively still, but it still ends, so the row stops being fresh. */

@@ -194,6 +194,50 @@ test("a tap through the phone Projects notice opens Home", async () => {
   }, 390);
 }, 30_000);
 
+test("Settings eases in and out, and another screen fades in while a chat that stays does not", async () => {
+  await withFrame(async (page, root, pair) => {
+    await page.addInitScript(() => {
+      const seen: string[] = [];
+      Object.assign(window, { seen });
+      document.addEventListener("animationend", ({ target, animationName }) => {
+        if ((target as Element).matches(".settings-dialog")) seen.push(animationName);
+      }, true);
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        if (this.matches(".main")) seen.push("screen");
+        return animate.apply(this, args);
+      };
+    });
+    const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen.splice(0));
+    await page.goto(pair);
+    await startChat(page, root, "First notes");
+    await startChat(page, root, "Second notes");
+    await seen();
+    const dialog = await openSettings(page);
+    await page.waitForFunction(() => (window as unknown as { seen: string[] }).seen.includes("chats-pop"));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator(".settings-backdrop").waitFor({ state: "detached" });
+    expect(await seen()).toEqual(["chats-pop", "chats-fade-out"]);
+    const heading = (name: string) => page.locator(".main").getByRole("heading", { name, exact: true });
+    await sidebar(page).getByRole("link", { name: "First notes", exact: true }).click();
+    await heading("First notes").waitFor();
+    expect(await seen()).toEqual(["screen"]);
+    await sidebar(page).getByRole("link", { name: "Home", exact: true }).click();
+    await page.locator("[data-home] h1").waitFor();
+    expect(await seen()).toEqual(["screen"]);
+    await page.goBack();
+    await heading("First notes").waitFor();
+    expect(await seen()).toEqual(["screen"]);
+    // Beside it: the first chat stays, so nothing fades, and the focus may move between the two.
+    await chooseRowAction(page, "Second notes", "Open beside");
+    await heading("Second notes").waitFor();
+    await page.locator(".main").getByRole("textbox", { name: /Message/u }).first().click();
+    await page.locator(".main").getByRole("textbox", { name: /Message/u }).last().click();
+    expect(await seen()).toEqual([]);
+  });
+}, 35_000);
+
 test("Settings is one window and returns focus to its gear", async () => {
   await withFrame(async (page, root, pair) => {
     await page.goto(pair);

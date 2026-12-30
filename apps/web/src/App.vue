@@ -649,6 +649,14 @@ watch(roomElement, (element, _, cleanup) => {
   cleanup(() => observer.disconnect());
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
+// Another screen in the main area (Home, a project, another chat) fades in: opacity only, --d-m and --ease-out, --d-s with
+// reduced motion. When something stays on screen, as in a split, nothing does.
+const screens = computed(() => form.value ? ["form"] : onHome.value ? ["home"] : openedChats.value.length ? openedChats.value : [route.value.id ?? route.value.kind]);
+watch(screens, (now, before) => {
+  if (now.some((screen) => before.includes(screen))) return;
+  const duration = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 140 : 220;
+  roomElement.value?.animate?.({ opacity: [0, 1] }, { duration, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" });
+}, { flush: "post" });
 const canOpenBeside = computed(() => live.value && !phone.value && !!selected.value);
 const focusedSlot = ref<RoomSlot>(0);
 const focusedChat = computed(() => split.value && focusedSlot.value === besideSlot.value ? beside.value : selected.value);
@@ -1548,7 +1556,7 @@ onUnmounted(() => {
           </button>
         </template>
       </ChatsList>
-      <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+      <SettingsDialog :open="!!settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
         :app-version="appVersion"
         :updates-enabled="updates?.enabled" :updates-disabled="!live || savingUpdates" :updates-error="updatesError" @updates="refreshRelease"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
