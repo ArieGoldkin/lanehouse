@@ -20,7 +20,7 @@ const FIELDS: Record<string, string[]> = {
 };
 
 // A fake `codex`: prints a version and writes a schema shaped like the generated one, without what `drop` names.
-function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4") {
+function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4", nativePlan = false) {
   const calls: string[][] = [];
   const union = (names: string[]) => ({ oneOf: names.filter((name) => !drop.includes(name))
     .map((name) => ({ properties: { method: { enum: [name] } } })) });
@@ -34,6 +34,7 @@ function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4") {
     await writeFile(join(out, "ServerNotification.json"), JSON.stringify(union(NOTIFICATIONS)));
     for (const [type, fields] of Object.entries(FIELDS)) {
       const properties = Object.fromEntries(fields.filter((field) => !drop.includes(`${type}.${field}`)).map((field) => [field, {}]));
+      if (type === "TurnStartParams" && nativePlan) properties.collaborationMode = {};
       await writeFile(join(out, "v2", `${type}.json`), JSON.stringify({ properties }));
     }
     return { code: 0, stdout: "" };
@@ -68,6 +69,11 @@ test("a full schema supports chats and a lead; the schema is kept per version, 0
   // The second check reads the kept schema: only --version runs.
   await codexSupport("codex", state, exec);
   expect(calls.map((args) => args[0])).toEqual(["--version", "app-server", "--version"]);
+});
+
+test("native Plan is an optional turn field, even without a mode list", async () => {
+  const { exec } = fakeCodex([], "codex-cli 0.180.0", true);
+  expect(await codexSupport("codex", await stateDir(), exec)).toMatchObject({ state: "supported", nativePlan: true });
 });
 
 test("a schema without a chat method or field is not supported, and names what is missing", async () => {

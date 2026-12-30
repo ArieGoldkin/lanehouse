@@ -113,6 +113,7 @@ export type CodexOptions = {
   // Whether this Codex passed the version check (version.ts).
   supported(): boolean;
   terminalStop?(): boolean;
+  nativePlan?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -396,7 +397,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return reader.server;
     }
     const server = new AppServer({ command: this.codex.command, args: this.codex.args, cwd, env: this.codex.env(),
-      onNotification: () => {}, onRequest: async () => ({ decision: "cancel" }), onExit: () => {} });
+      onNotification: () => {}, onRequest: async (method) => method === "item/tool/requestUserInput"
+        ? { answers: {} } : { decision: "cancel" }, onExit: () => {} });
     const ready = server.request("initialize", {
       clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
     }, REQUEST_MS).then(() => {}, (error: unknown) => {
@@ -512,6 +514,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return this.finish(room, "failed", { ...reject("SIGN_IN_REQUIRED"), detail: SIGNED_OUT.hint });
     }
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
+    const planning = turn.settings?.mode === "plan";
+    const nativePlan = this.codex.nativePlan?.();
+    const collaborationMode = nativePlan ? this.collaboration(runtime, named, planning) : undefined;
+    if (nativePlan && planning && !collaborationMode) {
+      return this.finish(room, "failed", { ...reject("INVALID_COMMAND"),
+        detail: "Codex did not report a model for Plan. Choose a model and send again. Your draft was kept." });
+    }
     // The saved effort was either checked when chosen or left to Codex before discovery.
     // A queued prompt can still carry a different effort after the chat changes model.
     const model = listed?.find(({ id }) => id === (turn.settings?.model ?? "default"));
@@ -524,7 +533,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     runtime.fullAccess = sandbox === "danger-full-access";
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
-      ...named,
+      ...named, collaborationMode,
       approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
     turn.submitted = true;
@@ -614,6 +623,16 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return { named, ...((stillRuns.model || stillRuns.effort) && { stillRuns }) };
   }
 
+  // Codex keeps Plan until a turn explicitly selects Default. Its nested settings override the
+  // turn's own, so fill in the values this turn would have kept, including on a resumed thread.
+  private collaboration(runtime: CodexRuntime, named: { model?: string; effort?: string }, planning: boolean) {
+    const model = named.model ?? runtime.thread.model ?? runtime.config.model ?? this.defaults.model;
+    if (!model || model === "default") return;
+    const effort = named.effort ?? runtime.thread.effort ?? runtime.config.effort ?? this.defaults.efforts.get(model);
+    return { mode: planning ? "plan" : "default",
+      settings: { model, reasoning_effort: effort ?? null, developer_instructions: null } };
+  }
+
   canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
@@ -623,6 +642,14 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // A request from the app server: an approval becomes a card; anything else is declined.
   private async request(room: Room, runtime: CodexRuntime, method: string, params: unknown, requestId: number | string) {
     const turn = room.turn;
+    if (method === "item/tool/requestUserInput") {
+      // The request may contain secrets. Never turn it into a saved question or echo its contents.
+      if (turn && !turn.interrupt && !this.closed && room.runtime === runtime) {
+        room.timeline.notice("Codex asked a question in a way Lanehouse cannot show.", turn.id);
+        room.revision++;
+      }
+      return { answers: {} };
+    }
     const event = record(params);
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };

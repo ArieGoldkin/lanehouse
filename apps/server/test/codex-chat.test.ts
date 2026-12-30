@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 // A chat row made the usual way; the Codex driver runs it.
-async function chat(verify: () => Promise<boolean> = async () => true, title?: string) {
+async function chat(verify: () => Promise<boolean> = async () => true, title?: string, nativePlan = false) {
   const service = new CommandService(store, new HolderProjection(store), crypto.randomUUID(), { claude: new FakeClaude(), claudeChatDefaults: {} });
   const { result } = await service.run(command("session.open", { projectRoot: root, profile: "conversation", title }),
     { canControl: () => false });
@@ -43,7 +43,7 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
   const agent = store.get("agent", target.agentId)!;
   const driver = (clock = new FakeClock(), supported = () => true) => {
     const chats = new CodexChats(store, clock, () => ({ agent, cwd: root }), verify, {
-      command: process.execPath, args: [FAKE], supported,
+      command: process.execPath, args: [FAKE], supported, nativePlan: () => nativePlan,
       env: (agentId) => (envFor.push(agentId), { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json"),
         FAKE_INIT_FAIL: join(dir, "init-fail"), FAKE_INIT_DELAY: join(dir, "init-delay"),
         FAKE_MODELS: join(dir, "models.json"), FAKE_CONFIG: join(dir, "config.json"), FAKE_WHO: agentId ?? "reader" }),
@@ -822,16 +822,16 @@ const listed = (isDefault: boolean) => [
   { id: "astra", displayName: "Astra", hidden: false, isDefault: false, defaultReasoningEffort: "low",
     supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
 ];
-async function stickyChat(models: object[] = listed(true), config: object = {}) {
+async function stickyChat(models: object[] = listed(true), config: object = {}, nativePlan = false) {
   await writeFile(join(dir, "config.json"), JSON.stringify(config));
   await writeFile(join(dir, "models.json"), JSON.stringify(models));
-  const { target, driver } = await chat();
+  const { target, driver } = await chat(undefined, undefined, nativePlan);
   let chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
   const ready = () => until(view, (shown) => shown.state === "ready" && !!shown.availableModels);
   return {
     target, view, ready,
-    set: async (change: { model: string } | { effort: SentEffort }) => {
+    set: async (change: { model: string } | { effort: SentEffort } | { mode: "plan" | "acceptEdits" }) => {
       const { generation } = await ready();
       const { receipt, dispatch } = store.write(() => chats.configure({ ...target, generation, ...change }));
       expect(receipt.status).toBe("applied");
@@ -1804,4 +1804,72 @@ test.each([
   const { view } = await running(fixture([{ item, method, request }]));
   const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
   expect(card).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
+});
+
+test("native Plan and Default keep the effective model and effort on entry, exit and resume", async () => {
+  const { set, turn, view, restart } = await stickyChat(listed(true), { model: "astra", model_reasoning_effort: "high" }, true);
+  await set({ mode: "plan" });
+  await turn("first");
+  await set({ model: "sol" });
+  await set({ effort: "medium" });
+  await turn("second");
+  await set({ mode: "acceptEdits" });
+  expect(view().settings).toMatchObject({ model: "sol", effort: "medium" });
+  await turn("third");
+  await set({ model: "default" });
+  await set({ effort: "default" });
+  await restart();
+  await turn("fourth");
+  const high = { model: "astra", reasoning_effort: "high", developer_instructions: null };
+  const medium = { model: "sol", reasoning_effort: "medium", developer_instructions: null };
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([
+    { text: "first", collaborationMode: { mode: "plan", settings: high } },
+    { text: "second", collaborationMode: { mode: "plan", settings: medium } },
+    { text: "third", collaborationMode: { mode: "default", settings: medium } },
+    { text: "fourth", collaborationMode: { mode: "default", settings: high } },
+  ]);
+  expect(fakeRecords(fakeState(), "start")[0]).toMatchObject({ sandboxPolicy: { type: "readOnly", networkAccess: false },
+    approvalPolicy: "on-request", approvalsReviewer: "user" });
+  expect(fakeRecords(fakeState(), "start")[2]).toMatchObject({ sandboxPolicy: { type: "workspaceWrite" } });
+});
+
+test("native Plan needs a known model, an ordinary turn can still start without one", async () => {
+  await writeFile(join(dir, "config.json"), JSON.stringify({ model: "" }));
+  await writeFile(join(dir, "models.json"), "[]");
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const { generation } = await until(view, (v) => v.state === "ready" && !!v.availableModels);
+  store.write(() => chats.configure({ ...target, generation, mode: "plan" })).dispatch?.();
+  say(chats, target, generation, "keep this draft");
+  const ended = await until(view, (v) => !!v.turn && v.turn.outcome !== "running");
+  expect(ended.turn?.outcome).toBe("failed");
+  expect(ended.entries).toEqual([]);
+  expect(nativeStarts()).toBe(0);
+  store.write(() => chats.configure({ ...target, generation, mode: "default" })).dispatch?.();
+  say(chats, target, generation, "ordinary");
+  await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([{ text: "ordinary" }]);
+});
+
+test("a Codex without native Plan keeps its read-only turn and omits collaborationMode", async () => {
+  const { set, turn } = await stickyChat();
+  await set({ mode: "plan" });
+  await turn("legacy");
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([{ text: "legacy" }]);
+  expect(fakeRecords(fakeState(), "start")[0]).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
+});
+
+test("unsupported Codex requestUserInput returns empty answers and only a generic notice", async () => {
+  const secret = "private fixture question";
+  await writeFile(fakeState() + ".review", JSON.stringify([{ method: "item/tool/requestUserInput",
+    request: { questions: [{ id: "one", question: secret, isSecret: true }] } }]));
+  const { view } = await running("Review fixture file");
+  const ended = await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "approval-decision")).toEqual([{ id: "fixture-1", result: { answers: {} } }]);
+  expect(ended.entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([
+    "Codex asked a question in a way Lanehouse cannot show.",
+  ]);
+  expect(ended.requests).toBeUndefined();
+  expect(JSON.stringify([ended, store.snapshot(), store.conversations.savedQuestions()])).not.toContain(secret);
 });
