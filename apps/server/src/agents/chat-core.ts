@@ -873,7 +873,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   // Null means the provider reports a mode that a lane cannot inherit.
   runningMode(agentId: string, _atLaneStart = false): ChatSettings["mode"] | null {
-    const turn = this.rooms.get(agentId)?.turn;
+    const room = this.rooms.get(agentId);
+    // A finished Codex plan still limits access. The page previews what approval would allow.
+    if (room?.plan) return "plan";
+    const turn = room?.turn;
     return turn ? turn.settings?.mode ?? "default" : undefined;
   }
 

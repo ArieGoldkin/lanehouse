@@ -32,6 +32,7 @@ export class LaneWorld {
   // Why a Codex chat cannot start here; undefined: it can.
   codexReason: string | undefined;
   codexTerminalStop = true;
+  codexLeadId?: string;
   // The built page, for a browser test.
   webRoot?: string;
   updateEnabled = false;
@@ -67,7 +68,8 @@ export class LaneWorld {
           terminalStop: () => this.codexTerminalStop,
           nativePlan: () => true,
           // A fixed isolation; codex-isolation.test.ts reads the real one.
-          env: () => ({ PATH: process.env.PATH ?? "", FAKE_STATE: join(this.dir, "fake-codex-state.json"),
+          env: (id) => ({ PATH: process.env.PATH ?? "", FAKE_STATE: join(this.dir, "fake-codex-state.json"),
+            ...(id && id === this.codexLeadId && { FAKE_THREAD_ID: id, FAKE_STATE: join(this.dir, "fake-lead.json") }),
             FAKE_INIT_FAIL: join(this.dir, "codex-init-fail"), FAKE_MODELS: join(this.dir, "codex-models.json") }) } },
     });
   }

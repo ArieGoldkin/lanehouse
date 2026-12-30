@@ -44,6 +44,7 @@ process.stdin.on("end", () => stuck ? setInterval(() => {}, 1000) : process.exit
 // `model` and `effort` are the thread's, kept from the last turn that named one, as Codex keeps them.
 type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model?: string; effort?: string };
 const statePath = process.env.FAKE_STATE;
+const threadId = process.env.FAKE_THREAD_ID ?? "thread-1";
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
 const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
@@ -125,7 +126,6 @@ let reviewSteps: ReviewStep[] = [];
 let reviewIndex = 0;
 
 function nextReview(turnId: string) {
-  const threadId = "thread-1";
   while (reviewSteps.length) {
     const { item, method, request, replacement } = reviewSteps.shift()!;
     if (item) {
@@ -147,7 +147,6 @@ function nextReview(turnId: string) {
   complete(turnId, "Review finished", load());
 }
 function codex(id: number | string, method: string, params: Record<string, unknown>) {
-  const threadId = "thread-1";
   const saved = load();
   if (method === "initialize") {
     record("init", process.env.FAKE_WHO ?? null);
@@ -303,6 +302,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     send({ method: "item/completed", params: { threadId, turnId, item } });
     saved.items.push({ turnId, item });
     save(saved);
+    if (text.endsWith("held")) { running = turnId; return; }
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: text.endsWith("failed") ? "failed" : "completed" } } });
     return;
   }
@@ -467,7 +467,6 @@ const authError = {
 };
 
 function authFailure(turnId: string, finish = true, error: { message: string; codexErrorInfo: unknown } = authError) {
-  const threadId = "thread-1";
   send({ method: "error", params: { threadId, turnId, willRetry: true,
     error: { message: authError.message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } } } });
   send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
@@ -475,11 +474,10 @@ function authFailure(turnId: string, finish = true, error: { message: string; co
 }
 
 function finishAuthFailure(turnId: string, error: { message: string; codexErrorInfo: unknown } = authError) {
-  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error } } });
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
 }
 
 function complete(turnId: string, words: string, saved: Saved) {
-  const threadId = "thread-1";
   const reply = { type: "agentMessage", id: `msg-${turnId}`, text: words, startedAtMs: 1, completedAtMs: 2 };
   send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: reply.id, delta: "Reply" } });
   send({ method: "item/completed", params: { threadId, turnId, item: reply } });
@@ -492,7 +490,7 @@ function complete(turnId: string, words: string, saved: Saved) {
 function approved(result: { decision?: string } | undefined) {
   if (!running) return;
   const accepted = result?.decision === "accept";
-  send({ method: "item/completed", params: { threadId: "thread-1", turnId: running, item: { type: "commandExecution", id: "exec-1",
+  send({ method: "item/completed", params: { threadId, turnId: running, item: { type: "commandExecution", id: "exec-1",
     command: "touch x", commandActions: [{ type: "unknown", command: "touch x" }], status: accepted ? "completed" : "declined",
     exitCode: accepted ? 0 : null, aggregatedOutput: "" } } });
   complete(running, accepted ? "Made x" : "Not allowed", load());

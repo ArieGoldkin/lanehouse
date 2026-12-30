@@ -468,13 +468,12 @@ export class CommandService {
     return this.codexChats?.laneSignedOut(target);
   }
 
-  // A project lead is a Claude chat, so only Claude's rooms keep drafted lanes.
   laneDrafts(agentId: string) {
-    return this.conversations?.laneDrafts(agentId) ?? [];
+    return this.chats(agentId)?.laneDrafts(agentId) ?? [];
   }
 
   setLaneDrafts(...args: Parameters<ClaudeChats["setLaneDrafts"]>) {
-    return this.conversations?.setLaneDrafts(...args) ?? false;
+    return this.chats(args[0])?.setLaneDrafts(...args) ?? false;
   }
 
   chatBusy(sessionId: string) {
@@ -1071,9 +1070,12 @@ export class CommandService {
       case "chat.configure":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
         const previous = this.store.get("session", command.args.sessionId)?.chatSettings?.mode;
-        const configured = this.chats(command.args.agentId)?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
-        if (configured.receipt.status === "applied" && "mode" in command.args && (previous === "bypass") !== (command.args.mode === "bypass")) {
-          this.options.revokeAgentIdentity?.(command.args.agentId);
+        const chat = this.chats(command.args.agentId);
+        const configured = chat?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
+        if (configured.receipt.status === "applied" && "mode" in command.args) {
+          // A Codex plan can defer a mode pick until approval. Renew only on an actual transition.
+          const next = chat instanceof CodexChats ? this.store.get("session", command.args.sessionId)?.chatSettings?.mode : command.args.mode;
+          if ((previous === "bypass") !== (next === "bypass")) this.options.revokeAgentIdentity?.(command.args.agentId);
         }
         return configured;
     }
