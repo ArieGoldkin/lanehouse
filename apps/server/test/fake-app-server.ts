@@ -72,12 +72,13 @@ const commandItem = (id: string, processId: string, status: string, extra = {}) 
 let fixtureTerminal: { turnId: string; item: ReturnType<typeof commandItem> } | undefined;
 const fixtureDone = () => existsSync(`${statePath}.helper-end`);
 
+function when(file: string, run: () => void) {
+  const timer = setInterval(() => { if (existsSync(`${statePath}.${file}`)) { clearInterval(timer); run(); } }, 10);
+  timer.unref();
+}
+
 function helperFixture(text: string, turnId: string, saved: Saved, threadId: string) {
   const notify = (method: string, item: Record<string, unknown>) => send({ method, params: { threadId, turnId, item } });
-  const when = (file: string, run: () => void) => {
-    const timer = setInterval(() => { if (existsSync(`${statePath}.${file}`)) { clearInterval(timer); run(); } }, 10);
-    timer.unref();
-  };
   const marked = (name: string) => existsSync(`${statePath}.${name}`);
   when("app-exit", () => process.exit(0));
   for (let n = 1; n <= 4; n++) when(`helper-event-${n}`, () => {
@@ -287,7 +288,9 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (typeof params.effort === "string") saved.effort = params.effort;
   const text = String((params.input as { text?: string }[])[0]?.text ?? "");
   record("collaboration", { text, collaborationMode: params.collaborationMode });
-  if (text === "reject turn start") return send({ id, error: { code: -32602, message: "Turn refused" } });
+  if (text === "reject turn start" || (text === "Implement the plan." && existsSync(`${statePath}.refuse`))) {
+    return send({ id, error: { code: -32602, message: "Turn refused" } });
+  }
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
@@ -303,6 +306,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     saved.items.push({ turnId, item });
     save(saved);
     if (text.endsWith("held")) { running = turnId; return; }
+    if (text.endsWith("exit")) when("app-exit", () => process.exit(0));
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: text.endsWith("failed") ? "failed" : "completed" } } });
     return;
   }

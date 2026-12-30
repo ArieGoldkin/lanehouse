@@ -534,6 +534,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   protected override finish(...args: Parameters<ChatCore<CodexRuntime, CodexAnswer>["finish"]>) {
     const [room, outcome, receipt, source] = args;
+    const turn = room.turn;
+    if (outcome === "failed" && turn?.approvedPlan && !turn.interrupt && !turn.submitted && !turn.delivered) {
+      room.timeline.notice("The plan was approved, but Codex did not start. Write a message to continue.", turn.id);
+    }
     // A transport or startup failure can end the turn without a turn/completed notification.
     if (outcome !== "completed" && source !== "result" && receipt.code !== "SIGN_IN_REQUIRED") delete (room as Room).authQueue;
     super.finish(...args);
@@ -687,6 +691,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           refused = attempt.receipt;
           throw new Error("Plan follow-up refused");
         }
+        if (approve) attempt.turn.approvedPlan = true;
         return { receipt: { status: "applied" as const }, dispatch: attempt.dispatch };
       }, (attempt) => {
         if (attempt.dispatch && mode === "bypass") this.revokeIdentity?.(agentId);

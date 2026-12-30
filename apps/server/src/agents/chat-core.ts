@@ -140,6 +140,7 @@ export type Turn = {
   // The last plans-folder file this chat wrote or edited successfully in this turn (its ExitPlanMode plan).
   planWrite?: string;
   proposal?: CompletedPlan;
+  approvedPlan?: true;
   settings?: ChatSettings;
   approvals?: true;
   preparingFresh?: true;

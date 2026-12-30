@@ -75,8 +75,8 @@ const say = (chats: CodexChats, target: { agentId: string; sessionId: string }, 
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
 const nativeStarts = () => fakeRecords(fakeState(), "start").length;
 
-async function propose(text = "Plan a garden") {
-  const { target, driver } = await chat(undefined, undefined, true);
+async function propose(text = "Plan a garden", verify?: () => Promise<boolean>) {
+  const { target, driver } = await chat(verify, undefined, true);
   const agent = store.get("agent", target.agentId)!;
   store.write(() => store.put({ entity: "agent", value: { ...agent, profile: "codex-chat" } }));
   let chats = driver();
@@ -2015,6 +2015,32 @@ test("a queued Codex turn consumes a finished plan, even before any page decides
   expect(result.entries.filter(({ text }) => text.includes("A small garden"))).toHaveLength(1);
   expect(result.approvals).toBeUndefined();
   expect(store.snapshot().rows.filter(({ entity }) => entity === "request")).toEqual([]);
+});
+
+test.each(["turn/start", "workspace"])("an approved Codex plan explains a %s failure before the follow-up starts", async (cause) => {
+  let remaining = Infinity;
+  const p = await propose("Plan a garden", async () => remaining-- > 0);
+  if (cause === "workspace") remaining = 1; // Pass the decision check, fail the send.
+  else await writeFile(fakeState() + ".refuse", "");
+  const decision = { ...p.decision(), decision: "allow_once" as const };
+  expect((await p.chats.decide(decision)).status).toBe("applied");
+  const shown = await until(p.view, (v) => v.turn?.outcome === "failed");
+  expect(shown.activeRequestId).toBeUndefined();
+  expect(nativeStarts()).toBe(cause === "workspace" ? 1 : 2);
+  expect(shown.entries.filter(({ role, text }) => role === "notice" &&
+    text === "The plan was approved, but Codex did not start. Write a message to continue.")).toHaveLength(1);
+});
+
+test("a Codex app server exit while a plan waits restores the same card and rejects the old decision", async () => {
+  const p = await propose("Plan a garden exit");
+  const old = p.decision();
+  await writeFile(fakeState() + ".app-exit", "");
+  const restored = await until(p.view, (v) => v.generation !== old.generation && v.activeRequestId === old.requestId);
+  expect(restored.approvals).toMatchObject([{ reviewable: true, summary: { kind: "plan" } }]);
+  expect((await p.chats.decide({ ...old, decision: "allow_once" })).code).toBe("STALE_REQUEST");
+  expect((await p.chats.decide({ ...p.decision(), decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(nativeStarts()).toBe(2);
 });
 
 test("Codex plan decisions preserve the pending request if the follow-up cannot be admitted", async () => {
