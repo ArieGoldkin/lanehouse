@@ -118,7 +118,7 @@ const probe = computed(() => probed.value?.root === root.value ? probed.value?.r
 const missingRoot = computed(() => probe.value?.state === "missing" ? probe.value.root : undefined);
 const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
   props.folders.find((choice) => choice.root === root.value)?.root);
-const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value, agent.value === "codex-chat") : "bypass"));
+const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value) : "bypass"));
 const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
 const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat"));
 const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
@@ -308,8 +308,7 @@ function wrapTab(event: KeyboardEvent) {
         <label for="new-chat-mode">Mode</label>
         <select id="new-chat-mode" :value="chosenAccess" :disabled="busy" aria-describedby="new-chat-mode-note"
           @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
-          <option v-for="[id, label] in chatModeChoices" :key="id" :value="id"
-            :disabled="agent === 'codex-chat' && id === 'acceptEdits'">{{ label }}</option>
+          <option v-for="[id, label] in chatModeChoices" :key="id" :value="id">{{ label }}</option>
         </select>
         <p id="new-chat-mode-note" class="muted">{{ modeNote }}</p>
       </div>

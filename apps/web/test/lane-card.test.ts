@@ -284,9 +284,11 @@ test("Model and Effort start on Lanehouse's default; Effort follows the model, a
   expect([card.select("Model")!.value, card.options("Model")]).toEqual(["default", ["Default", "GPT A"]]);
   await card.pick("Model", "gpt-a");
   await card.pick("Effort", "low");
+  expect([...card.select("Mode")!.options].filter(({ disabled }) => disabled).map(({ value }) => value)).toEqual([]);
+  await card.pick("Mode", "acceptEdits");
   await card.type("Go");
   card.button("Start lane").click();
-  expect(sent[0]!.args).toMatchObject({ agent: "codex", model: "gpt-a", effort: "low" });
+  expect(sent[0]!.args).toMatchObject({ agent: "codex", model: "gpt-a", effort: "low", mode: "acceptEdits" });
 });
 
 test("Codex offers only Default until its list is known; a draft's own model and effort still show", async () => {

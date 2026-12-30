@@ -419,7 +419,7 @@ const agents: ChatProfile[] = [{ id: "conversation", label: "Claude chat" }, { i
 test.each([["New Claude Code chat", { profile: "conversation", title: "Claude chat" }], ["New Codex chat", { profile: "codex-chat", title: "Codex chat" }]] as const)(
   "the palette's %s starts at once in the current project, as + does", async (label, sent) => {
     // A saved Plan from an earlier version is no default: the chat starts in Full access.
-    for (const [saved, mode] of [[undefined, "bypass"], ["auto", "auto"], ["plan", "bypass"]] as const) {
+    for (const [saved, mode] of [[undefined, "bypass"], ["auto", "auto"], ["acceptEdits", "acceptEdits"], ["plan", "bypass"]] as const) {
       if (saved) browser.localStorage.setItem(`lanehouse.chats.mode.${root}`, saved);
       const plain = chat("Plain", "ready");
       const command = mock<ClientRuntime["command"]>(async () => ({ type: "command.ack", status: "applied", commandId: plain.id, requestId: plain.id, result: { sessionId: plain.id } }));
@@ -452,6 +452,8 @@ test("with no project yet the palette opens New chat with that agent picked", as
   const dialog = host.querySelector(".new-chat-dialog")!;
   expect(dialog).not.toBeNull();
   expect(dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')?.checked).toBe(true);
+  expect([...dialog.querySelectorAll<HTMLOptionElement>("#new-chat-mode option")].map(({ value, disabled }) => [value, disabled]))
+    .toEqual([["bypass", false], ["default", false], ["acceptEdits", false], ["plan", false], ["auto", false]]);
   expect(command).not.toHaveBeenCalled();
 });
 

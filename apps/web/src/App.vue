@@ -217,7 +217,7 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
   creatingChat.value = true;
   try {
     const receipt = await openConversation(props.runtime, root, name ?? (profile === "codex-chat" ? "Codex chat" : undefined),
-      where, profile, mode ?? projectChatMode(confirmedRoot ?? root, profile === "codex-chat"), confirmedRoot);
+      where, profile, mode ?? projectChatMode(confirmedRoot ?? root), confirmedRoot);
     if (receipt.status === "applied" && mode && remember && receipt.result?.projectRoot) rememberChatMode(receipt.result.projectRoot, mode);
     if ((receipt.status === "accepted" || receipt.status === "applied") && receipt.result?.sessionId) {
       disclosedFolders.set(root, receipt.result.sessionId);
