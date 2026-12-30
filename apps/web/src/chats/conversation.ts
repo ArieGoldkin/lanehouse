@@ -349,7 +349,7 @@ function recordReceipt(draft: Draft, pending: PendingSend, receipt: CommandAck) 
     draft.rejection = receipt.code;
     if (receipt.code === "CAPACITY") draft.rejectionDetail = receipt.detail;
   }
-  if (receipt.code === "SESSION_BUSY" && receipt.detail) draft.rejectionDetail = receipt.detail;
+  if ((receipt.code === "SESSION_BUSY" || receipt.code === "INVALID_COMMAND") && receipt.detail) draft.rejectionDetail = receipt.detail;
   draft.awaiting = undefined;
 }
 

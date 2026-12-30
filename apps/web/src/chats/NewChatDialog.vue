@@ -120,7 +120,8 @@ const canonical = computed(() => probe.value?.state !== "missing" && probe.value
   props.folders.find((choice) => choice.root === root.value)?.root);
 const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value) : "bypass"));
 const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
-const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat"));
+const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat",
+  props.profiles?.find(({ id }) => id === agent.value)?.nativePlan));
 const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");

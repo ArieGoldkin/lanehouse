@@ -3,7 +3,7 @@ import { computed, nextTick, ref, useId } from "vue";
 import { Check, ChevronDown } from "lucide-vue-next";
 import { DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuItemIndicator, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
-import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
+import { FULL_ACCESS_REVIEW_DESCRIPTION, type ChatModel, type ChatPermissionMode, type ChatProfile, type ChatSettings, type ChatView, type EffortLevel } from "@lanehouse/contracts";
 import { CLAUDE_CODE_SETTING, effortHints, effortLabels, shownEffort, shownModel, unavailableEffortNote, unlistedModelName } from "./effort.ts";
 import { focusCheckedMenuItem, guardMenuKeys } from "./keyboard.ts";
 import { chatModeChoices, FULL_ACCESS_RISK, modeDescription } from "./preferences.ts";
@@ -12,7 +12,7 @@ import DropdownMenu from "./ui/DropdownMenu.vue";
 // pending: a choice is saving. The items wait until the server confirms it, so the menu never shows a choice
 // that was not sent, and the effort row is the confirmed model's.
 const props = defineProps<{ models?: ChatModel[]; selectedModel?: ChatModel; settings?: ChatSettings; disabled: boolean;
-  pending?: boolean; codex?: boolean; ultracodeAvailable?: boolean; ultracodeRefused?: true;
+  pending?: boolean; codex?: boolean; profile?: ChatProfile; ultracodeAvailable?: boolean; ultracodeRefused?: true;
   accessReview?: ChatView["accessReview"];
   // On Default, the model or effort Codex still runs because its own default is not known.
   stillRuns?: ChatView["stillRuns"] }>();
@@ -24,7 +24,7 @@ const modeHintId = useId();
 const modes = [...chatModeChoices.slice(1), chatModeChoices[0]];
 const codexModes = modes.map(([id, label]) => [id, id === "default" ? "Ask" : label] as const);
 const hint = (id: ChatPermissionMode) => id === "bypass" && props.accessReview
-  ? `${FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview]} ${FULL_ACCESS_RISK}` : modeDescription(id, !!props.codex);
+  ? `${FULL_ACCESS_REVIEW_DESCRIPTION[props.accessReview]} ${FULL_ACCESS_RISK}` : modeDescription(id, !!props.codex, props.profile?.nativePlan);
 const model = computed(() => props.settings?.model ?? "default");
 const selected = computed(() => shownModel(props.settings, props.selectedModel, props.models));
 // A Codex chat's Default is Codex's own; a Claude chat's is Claude Code's own setting, named as such.

@@ -38,7 +38,10 @@ const codexModes: Record<ChatPermissionMode, string> = {
   auto: "Changes files in this folder by itself. Codex's own review decides about anything beyond that.",
   bypass: fullAccess,
 };
-export const modeDescription = (mode: ChatPermissionMode, codex: boolean) => (codex ? codexModes : claudeModes)[mode];
+export function modeDescription(mode: ChatPermissionMode, codex: boolean, nativePlan = false) {
+  if (codex && nativePlan && mode === "plan") return "Proposes a plan for your approval. Asks before changing files or going online.";
+  return (codex ? codexModes : claudeModes)[mode];
+}
 
 export const chatModeChoices = [
   ["bypass", "Full access"], ["default", "Ask permissions"], ["acceptEdits", "Accept edits"], ["plan", "Plan"], ["auto", "Auto"],

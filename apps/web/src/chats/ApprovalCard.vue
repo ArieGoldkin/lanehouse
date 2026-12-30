@@ -231,6 +231,7 @@ defineExpose({ focus, containsFocus });
         </button>
       </div>
       <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>
+      <p v-else-if="appServer && isPlan">Sending a message dismisses this plan.</p>
       <p v-else>Stop cancels this approval.</p>
     </footer>
   </section>
