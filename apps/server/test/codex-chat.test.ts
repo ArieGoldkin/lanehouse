@@ -44,7 +44,7 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
   const agent = store.get("agent", target.agentId)!;
   const driver = (clock = new FakeClock(), supported = () => true) => {
     const chats = new CodexChats(store, clock, () => ({ agent, cwd: root }), verify, {
-      command: process.execPath, args: [FAKE], supported, nativePlan: () => nativePlan,
+      command: process.execPath, args: [FAKE], supported, nativePlan: () => nativePlan, modeList: () => nativePlan,
       env: (agentId) => (envFor.push(agentId), { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json"),
         FAKE_INIT_FAIL: join(dir, "init-fail"), FAKE_INIT_DELAY: join(dir, "init-delay"),
         FAKE_MODELS: join(dir, "models.json"), FAKE_CONFIG: join(dir, "config.json"), FAKE_WHO: agentId ?? "reader" }),
@@ -102,6 +102,23 @@ async function propose(text = "Plan a garden", verify?: () => Promise<boolean>) 
       return until(view, (v) => v.state === "ready");
     } };
 }
+
+test("Codex retries a failed mode list on the next server even with models cached", async () => {
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const failure = fakeState() + ".modes-fail";
+  await writeFile(failure, "");
+  await until(() => chats.listedModels(), Boolean);
+  expect(fakeRecords(fakeState(), "modes")).toHaveLength(1);
+  expect(chats.unavailableModes).toBeUndefined();
+  await rm(failure);
+  const view = () => chats.view({ ...target, watchId: "models" });
+  const { generation } = await until(view, (v) => v.state === "ready");
+  say(chats, target, generation, "Count the herbs");
+  await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "modes")).toHaveLength(2);
+  expect(chats.unavailableModes).toEqual(["Explore"]);
+});
 
 test("Codex plan markers preserve emoji and line breaks and name each rejected code point", () => {
   const kept = "👩‍💻 ⚠️\t\r\n";

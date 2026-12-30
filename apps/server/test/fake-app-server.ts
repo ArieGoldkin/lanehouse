@@ -199,6 +199,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   if (method === "collaborationMode/list") {
     record("modes", {});
+    if (existsSync(`${statePath}.modes-fail`)) return send({ id, error: { code: -32603, message: "Modes unavailable" } });
     return send({ id, result: { data: [
       { mode: "plan", name: "Plan", reasoning_effort: "medium" }, { mode: "default", name: "Default" },
       { mode: "explore", name: "Explore" }, { mode: "explore", name: "Explore" }, { name: "Missing ID" },

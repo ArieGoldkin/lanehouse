@@ -944,8 +944,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     if (this.modesAsked || !this.codex.modeList?.()) return;
     this.modesAsked = true;
     const listed = record(await server.request("collaborationMode/list", {}, REQUEST_MS).catch(() => undefined));
+    if (!Array.isArray(listed.data)) {
+      this.modesAsked = false;
+      return;
+    }
     const names = new Set<string>();
-    for (const row of Array.isArray(listed.data) ? listed.data : []) {
+    for (const row of listed.data) {
       const { mode, name } = record(row);
       const id = word(mode);
       if (!id || id === "plan" || id === "default") continue;
