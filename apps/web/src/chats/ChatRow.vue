@@ -102,21 +102,23 @@ function onOpen(event: MouseEvent) {
 </template>
 
 <style scoped>
-.chat-item { position: relative; list-style: none; }
+/* The space to the next row belongs to this one, so the highlight does not blink on the way down the list. */
+.chat-item { position: relative; padding-block-end: 1px; list-style: none; }
 .row-stops { padding: 0 var(--chats-space-8) 6px 32px; }
 .chat-row {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 1px var(--chats-space-8);
   min-width: 0; padding: 7px var(--chats-space-8) 7px 22px; border: 1px solid transparent; border-radius: var(--chats-radius-surface);
   color: var(--text); font: var(--chats-text-label)/1.35 var(--sans);
+  transition: background var(--d-s) var(--ease);
 }
 .lead-item .chat-row { padding-inline-start: var(--chats-space-8); }
 /* A lane another lane started is one step in, under it. */
 .lane-child .chat-row { padding-inline-start: 38px; }
-.chat-row:hover, .chat-item:has(:focus-visible) .chat-row { background: var(--hover); }
+.chat-item:is(:hover, :has(:focus-visible)) .chat-row:not([aria-current]) { background: var(--hover); }
 .chat-row[aria-current] { border-color: var(--line); background: var(--active); }
 .row-title, .row-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-item:not(.lead-item) .chat-row:not([data-group="needs"], [aria-current]) .row-title { color: var(--muted); }
-.row-end { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--chats-text-small); }
+.row-end { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--chats-text-small); transition: opacity var(--d-s) var(--ease); }
 time { font-variant-numeric: tabular-nums; }
 .row-line { grid-column: 2 / 4; display: flex; align-items: center; gap: 0.35em; min-height: 1.35em; color: var(--muted); font-size: var(--chats-text-small); }
 .row-line:has([data-lane-request]) { flex-wrap: wrap; row-gap: 0; white-space: normal; overflow-wrap: anywhere; }
@@ -127,24 +129,28 @@ code.row-extra { font-family: var(--mono); }
 .row-phrase + .row-extra::before, .row-extra + .row-extra::before { content: "· "; }
 
 /* Peek and the chat's menu take the place of the age: under the pointer, with the keyboard, and while the menu is open. */
-.row-peek, .chat-item :deep(.chat-action-trigger) {
+.chat-item :is(.row-peek, :deep(.chat-action-trigger)) {
   position: absolute; inset-block-start: 5px; inset-inline-end: 5px; display: grid; place-items: center;
   width: 28px; min-width: 28px; height: 28px; min-height: 28px; padding: 0; border-radius: var(--chats-radius-control);
-  background: var(--sidebar); color: var(--muted); opacity: 0; cursor: pointer;
+  background: transparent; color: var(--muted); opacity: 0; transform: translateX(4px); cursor: pointer;
+  transition: opacity var(--d-s) var(--ease), transform var(--d-s) var(--ease-out), background var(--d-s) var(--ease);
 }
 .chat-item :deep(.chat-action-trigger) { inset-inline-end: 35px; }
-.row-peek:hover, .chat-item :deep(.chat-action-trigger:hover) { background: var(--message); color: var(--text); }
-.chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) :is(.row-peek, :deep(.chat-action-trigger)) { opacity: 1; }
-.chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-end { visibility: hidden; }
+.chat-item :is(.row-peek, :deep(.chat-action-trigger)):hover { background: var(--message); color: var(--text); }
+.chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) :is(.row-peek, :deep(.chat-action-trigger)) { opacity: 1; transform: none; }
+.chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-end { opacity: 0; }
 .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-title { padding-inline-end: 28px; }
 /* Fingers have no hover: both are always there, beside the text. */
 @media (max-width: 700px), (hover: none) {
   .chat-row, .chat-item .chat-row { min-height: 52px; padding-inline-end: calc(2 * 40px + var(--chats-space-8)); }
-  .row-peek, .chat-item :deep(.chat-action-trigger) {
-    inset-block-start: 6px; width: 40px; min-width: 40px; height: 40px; min-height: 40px; background: transparent; opacity: 1;
+  .chat-item :is(.row-peek, :deep(.chat-action-trigger)) {
+    inset-block-start: 6px; width: 40px; min-width: 40px; height: 40px; min-height: 40px; opacity: 1; transform: none;
   }
   .chat-item :deep(.chat-action-trigger) { inset-inline-end: 45px; }
-  .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-end { visibility: visible; }
+  .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-end { opacity: 1; }
   .chat-item:is(:hover, :has(:focus-visible, [data-state="open"])) .row-title { padding-inline-end: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-row, .row-end, .chat-item :is(.row-peek, :deep(.chat-action-trigger)) { transition: none; }
 }
 </style>

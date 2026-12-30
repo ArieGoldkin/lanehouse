@@ -218,12 +218,59 @@ test("a row that moves keeps the keyboard's focus, and a click on it at once doe
   });
 }, 60_000);
 
+test("a row keeps its highlight across its buttons and the space to the next row, and its age and buttons cross-fade", async () => {
+  await launch({ width: 1440, height: 900 }, async (page) => {
+    const item = (title: string) => sidebar(page).locator(".chat-item").filter({ has: page.getByRole("link", { name: title, exact: true }) });
+    const look = (title: string) => item(title).evaluate((node) => {
+      const style = (part: string) => getComputedStyle(node.querySelector(part)!);
+      return { row: style(".chat-row").backgroundColor, age: style(".row-end").opacity,
+        buttons: [".chat-action-trigger", ".row-peek"].map((part) => style(part).opacity) };
+    });
+    const settled = () => sidebar(page).evaluate(async (list) => { await Promise.all(list.getAnimations({ subtree: true })
+      .filter((animation) => animation instanceof CSSTransition).map(({ finished }) => finished)); });
+    const title = "Fix the lane label";
+    await row(page, title).waitFor();
+    const rest = await look(title);
+    expect(rest).toMatchObject({ age: "1", buttons: ["0", "0"] });
+    const box = (await item(title).boundingBox())!;
+    await page.mouse.move(box.x + 60, box.y + 20);
+    // Each part is on its way, not there at once.
+    expect(await item(title).evaluate((node) => [".chat-row", ".row-end", ".chat-action-trigger", ".row-peek"]
+      .map((part) => node.querySelector(part)!.getAnimations().length > 0))).toEqual([true, true, true, true]);
+    await settled();
+    const over = await look(title);
+    expect(over).toMatchObject({ age: "0", buttons: ["1", "1"] });
+    expect(over.row).not.toBe(rest.row);
+    // The two buttons are one pair: same size, height and background.
+    const pair = await item(title).locator(".chat-action-trigger, .row-peek").evaluateAll((buttons) => buttons.map((button) => {
+      const { top, width, height } = button.getBoundingClientRect();
+      return [top, width, height, getComputedStyle(button).backgroundColor];
+    }));
+    expect(pair[0]).toEqual(pair[1]!);
+    await item(title).locator(".row-peek").hover();
+    await settled();
+    expect((await look(title)).row).toBe(over.row);
+    // No pixel between two rows belongs to neither of them.
+    const gaps = await sidebar(page).locator(".project ul").first().evaluate((list) => {
+      const rows = [...list.children].map((node) => node.getBoundingClientRect());
+      return rows.slice(1).map((next, index) => next.top - rows[index]!.bottom);
+    });
+    expect(gaps.length).toBeGreaterThan(2);
+    expect(gaps.every((gap) => gap === 0)).toBe(true);
+    await page.mouse.move(900, 500);
+    await settled();
+    expect(await look(title)).toEqual(rest);
+  });
+}, 60_000);
+
 test("with reduced motion nothing in the sidebar moves", async () => {
   await launch({ width: 1440, height: 900 }, async (page) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     expect(await sidebar(page).locator("*").evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node))
       .filter(({ animationName, animationIterationCount }) => animationName !== "none" && animationIterationCount === "infinite").length)).toBe(0);
-    expect(await sidebar(page).locator(".fold-mark").first().evaluate((node) => getComputedStyle(node).transitionDuration)).toBe("0s");
+    for (const part of [".fold-mark", ".home-link", ".project-link", ".chat-row", ".row-end", ".row-peek", ".chat-action-trigger"]) {
+      expect([part, await sidebar(page).locator(part).first().evaluate((node) => getComputedStyle(node).transitionDuration)]).toEqual([part, "0s"]);
+    }
   });
 }, 60_000);
 
