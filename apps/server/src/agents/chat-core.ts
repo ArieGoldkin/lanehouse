@@ -8,7 +8,7 @@ import { CHAT_APPROVAL_PAGE_BYTES, CHAT_APPROVAL_PAGE_UNITS, CHAT_STEP_OUTPUT_BY
 import { reportOf } from "../lanes/report-prompt.ts";
 import { parseReport } from "../lanes/report.ts";
 import type { StateStore } from "../store.ts";
-import type { Binding, BindingStopReason, CurrentBinding, QueuedMessage, SavedQuestion } from "./conversation-state.ts";
+import type { Binding, BindingStopReason, CurrentBinding, QueuedMessage, SavedPlan, SavedQuestion } from "./conversation-state.ts";
 import type { ChatClock } from "./claude/port.ts";
 import type { ClaudeModelCatalog } from "./claude/command-catalog.ts";
 import { replyAnswers, type HeldQuestions } from "./claude/requests.ts";
@@ -56,6 +56,11 @@ export function bindingStopMessage(reason: BindingStopReason | null, fresh = fal
   return `${detail} ${nextStep}`;
 }
 const RECOVERY_BLOCKED = "Claude chat sends are disabled because a previous chat process could not be verified.";
+export const MODE_ACCESS = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypass: 4 } as const;
+export type PlanParent = {
+  runningMode(id: string, atLaneStart: boolean): ChatSettings["mode"] | null;
+  canInheritFullAccess(id: string): boolean;
+};
 export type Workspace = { agent: Agent; cwd: string };
 export type Target = { agentId: string; sessionId: string };
 type PeekRead = { result: ChatPeekSummary; key: string };
@@ -109,6 +114,8 @@ export type LaneApproval = {
 };
 export type AskState = "answered" | "declined" | "cancelled" | "allowed" | "denied";
 type NativeStop = { turnId: string; unfinishedSteps: ReadonlySet<string> };
+// A finished turn has no live callback. Rebuild its approval details from the thread on load.
+type CompletedPlan = { ref: SavedPlan; review?: ReturnType<typeof approvalReview> };
 
 export type Turn = {
   retry?: ChatRetry;
@@ -132,6 +139,7 @@ export type Turn = {
   planWrites?: Map<string, string>;
   // The last plans-folder file this chat wrote or edited successfully in this turn (its ExitPlanMode plan).
   planWrite?: string;
+  proposal?: CompletedPlan;
   settings?: ChatSettings;
   approvals?: true;
   preparingFresh?: true;
@@ -216,6 +224,7 @@ export type Room<R, Res> = {
   turn?: Turn;
   asks: Map<string, Ask<R, Res>>;
   recoveredQuestions: Map<string, SavedQuestion>;
+  plan?: CompletedPlan;
   legacyRestored?: true;
   // Messages queued while Claude works. Paused after Stop, a failure or a restart. The items change only together with
   // their rows in the store (setQueue, admitHead, confirm, finish), so a restart or a crash finds the same queue.
@@ -318,6 +327,15 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         this.store.conversations.saveQuestion(question, room.generation);
         room.status = this.status("waiting_question", "protocol");
         this.putStatus(question.agentId, room.status);
+      }
+      if (this.profile === "codex-chat") for (const ref of this.store.conversations.savedPlans()) {
+        const agent = this.store.get("agent", ref.agentId);
+        const room = agent && this.runs(agent.id) && this.room(agent);
+        if (!room) continue;
+        room.plan = { ref };
+        this.store.conversations.savePlan(ref, room.generation);
+        room.status = this.status("waiting_approval", "protocol");
+        this.putStatus(ref.agentId, room.status);
       }
       this.recoverQueues();
     });
@@ -696,7 +714,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     const unavailable = (code: Extract<ChatApprovalPage, { state: "unavailable" }>["code"]): ChatPage =>
       ({ ...envelope, approvalDetail: { ...header, state: "unavailable", code } });
     if (this.closed || this.recoveryBlocked?.()) return unavailable("UNAVAILABLE");
-    const ask = this.liveApproval(room, target);
+    const ask = this.liveApproval(room, target) ?? this.planApproval(room, target);
     if (!ask) return unavailable("STALE_REQUEST");
     const detail = approvalPageText(ask.file, field, offset);
     if (!detail) return unavailable("INVALID_COMMAND");
@@ -741,10 +759,18 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         !room.binding.stopped && !this.store.conversations.handoff(room.binding.agentId)) return ask;
   }
 
+  protected planApproval(room: Room<R, Res>, target: Pick<Decide, "requestId" | "generation" | "revision">) {
+    const plan = room.plan;
+    if (plan && room.state === "ready" && !room.turn && !room.binding.stopped && room.generation === target.generation &&
+        target.revision === 0 && plan.ref.id === target.requestId && room.binding.turnId === plan.ref.turnId &&
+        room.binding.nativeId === plan.ref.nativeId && !this.store.conversations.handoff(room.binding.agentId)) return plan.review;
+  }
+
   laneApprovals(target: Target): LaneApproval[] {
     const room = this.rooms.get(target.agentId);
     if (!room || this.closed || this.stopping || room.stopsPending || !this.workspace(target) || this.recoveryBlocked?.()) return [];
     const cards: LaneApproval[] = [];
+    if (room.plan?.review) cards.push({ body: room.plan.review.body, programInput: false, fromSubagent: false });
     for (const { id, revision } of room.asks.values()) {
       const ask = this.liveApproval(room, { requestId: id, generation: room.generation, revision });
       if (!ask || !this.store.get("request", id)) continue;
@@ -868,7 +894,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if ((!intent && room.binding.stopped) || this.recoveryBlocked?.() || !this.available()) return { receipt: reject("UNAVAILABLE") };
     if (this.freshBusy(room) || (!resumeOnly && room.recoveredQuestions.size)) return { receipt: reject("SESSION_BUSY") };
     if (!target.text.trim()) return { receipt: reject("INVALID_COMMAND") };
-    const capacity = this.workingCapacity?.(room);
+    const capacity = this.workingCapacity?.(room, target);
     if (capacity) return { receipt: capacity };
     const turn: Turn = { id: crypto.randomUUID(), commandId, startedAt: room.timeline.timestamp(),
       resumeOnly, submitted: false, approvals: target.approvals, effort: target.effort, recovered, beforeSend: room.binding,
@@ -881,6 +907,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     if (intent) return this.reserveFresh!(room, target, space.cwd, turn, intent);
     turn.restartCut = this.store.conversations.restartCut(space.agent.id);
     if (turn.restartCut && !target.laneReport) this.store.conversations.markRestart(space.agent.id, null);
+    if (room.plan) this.discardPlan(room, target.sessionId);
     this.store.conversations.start(space.agent.id, turn.id, commandId);
     // So a restart that finds this prompt in the transcript removes the question with the confirmation.
     if (recovered) this.store.conversations.markAnswer(recovered.id, commandId);
@@ -889,6 +916,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
       status: "accepted", result: { ...targetIds(target), turnId: turn.id, entryId: commandId },
     };
     return { receipt, chatTitle: turn.title, turn, dispatch: () => {
+      room.plan = undefined;
       room.turn = turn;
       room.usage = undefined;
       room.binding = { ...room.binding, turnId: turn.id, commandId, outcome: "running" };
@@ -1107,6 +1135,10 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
         room.revision++;
       }
       if (room.turn) continue;
+      if (room.plan) {
+        this.store.write(() => this.discardPlan(room, sessionId));
+        room.plan = undefined;
+      }
       if (room.cwd) this.forgetWorkspace?.(room.cwd);
       if (room.runtime) await this.release(room, room.runtime);
       if (!room.runtime) this.rooms.delete(agentId);
@@ -1350,6 +1382,42 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     this.store.write(() => this.putStatus(room.binding.agentId, room.status, room.turn?.id));
   }
 
+  // A lane may restore only what it had before Plan and its parent still permits.
+  protected returnMode(room: Room<R, Res>, sessionId: string, provider?: (id: string) => PlanParent | undefined) {
+    const saved = this.store.planReturn(sessionId);
+    const earlier = saved?.mode ?? "default";
+    let wanted = saved?.picked ?? earlier;
+    const parentId = this.store.lanes.link(room.binding.agentId)?.parentAgentId;
+    if (parentId) {
+      const parent = this.store.get("agent", parentId);
+      const chats = provider?.(parentId);
+      const live = chats?.runningMode(parentId, true);
+      const inherited = live === null ? "plan" : live ?? (parent && this.store.get("session", parent.sessionId)?.chatSettings?.mode) ?? "default";
+      const limit = inherited === "plan" || (inherited === "bypass" && !chats?.canInheritFullAccess(parentId)) ? "default" : inherited;
+      const permitted = MODE_ACCESS[earlier] < MODE_ACCESS[limit] ? earlier : limit;
+      if (MODE_ACCESS[wanted] > MODE_ACCESS[permitted]) wanted = permitted;
+    }
+    return wanted === "plan" ? "default" : wanted;
+  }
+
+  protected savePlanDecisionMode(sessionId: string, mode: NonNullable<ChatSettings["mode"]>) {
+    const session = this.store.get("session", sessionId);
+    if (!session || session.closedAt) throw new Error("Plan approval chat is unavailable");
+    const saved = mode === "plan" ? this.store.planReturn(sessionId) : undefined;
+    if (session.chatSettings?.mode === mode && !saved?.picked) return;
+    this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode } } }, saved && { mode: saved.mode });
+  }
+
+  protected discardPlan(room: Room<R, Res>, sessionId: string) {
+    if (!room.plan) return;
+    const { id } = room.plan.ref;
+    this.store.conversations.settleApproval(room.binding, id, "cancelled");
+    this.store.conversations.removeRequest(id);
+    const saved = this.store.planReturn(sessionId);
+    const session = saved?.picked && this.store.get("session", sessionId);
+    if (session) this.store.put({ entity: "session", value: session }, { mode: saved.mode });
+  }
+
   protected finish(room: Room<R, Res>, outcome: Exclude<ChatTurnOutcome, "running">, fallback: Receipt,
     source?: "lost" | "result", pending?: Turn, nativeStop?: NativeStop) {
     const turn = room.turn;
@@ -1369,7 +1437,9 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
     for (const ask of keepWake ? [] : room.asks.values()) {
       this.settle(room, ask, "cancelled", this.endingResult?.(room, ask, turn, source), undefined, true);
     }
+    const plan = outcome === "completed" && !turn.interrupt && !room.binding.stopped && !pending ? turn.proposal : undefined;
     const status = room.binding.stopped ? this.stoppedStatus()
+      : plan ? this.status("waiting_approval", "protocol")
       : keepWake ? this.requestStatus(room)
       : pending ? this.status("working", "protocol")
       : room.recoveredQuestions.size ? this.status("waiting_question", "protocol")
@@ -1422,9 +1492,16 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
           }),
         } });
       }
+      if (plan) {
+        const { id, agentId } = plan.ref;
+        this.store.conversations.registerApproval(room.binding, id);
+        this.store.put({ entity: "request", value: { id, agentId, generation: room.generation, revision: 0, kind: "approval", surface: "typed" } });
+        this.store.conversations.savePlan(plan.ref, room.generation);
+      }
       if (!turn.own) this.updateReceipt(turn.commandId, fallback);
       this.putStatus(room.binding.agentId, status, pending?.id);
     });
+    room.plan = plan;
     room.turn = pending;
     room.status = status;
     if (returned) room.queue = { items: returned, paused: true };
@@ -1492,8 +1569,11 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
 
   protected rotateGeneration(room: Room<R, Res>) {
     room.generation = crypto.randomUUID();
-    if (!this.closed && room.recoveredQuestions.size) {
-      this.store.write(() => this.store.conversations.rebindQuestions(room.binding, room.generation));
+    if (!this.closed && (room.recoveredQuestions.size || room.plan)) {
+      this.store.write(() => {
+        if (room.plan) this.store.conversations.savePlan(room.plan.ref, room.generation);
+        this.store.conversations.rebindQuestions(room.binding, room.generation);
+      });
     }
   }
 
@@ -1502,7 +1582,7 @@ export abstract class ChatCore<R extends CoreRuntime, Res> {
   protected abstract readonly profile: string;
   // Whether the agent can run here at all.
   protected abstract available(): boolean;
-  protected workingCapacity?(room: Room<R, Res>): Receipt | undefined;
+  protected workingCapacity?(room: Room<R, Res>, target: Send): Receipt | undefined;
   // History: read the chat's history into the room, one page of a segment, the peek, whether the history exists,
   // and whether a prompt reached it before a restart.
   protected abstract load(room: Room<R, Res>, cwd: string): Promise<void>;
@@ -1616,6 +1696,10 @@ export function publicQueue(room: AnyRoom): ChatQueue | undefined {
 export function publicRequests(room: AnyRoom, question?: ChatQuestionRequest, approval?: ChatApprovalRequest) {
   const requests: ChatQuestionRequest[] = [];
   const approvals: ChatApprovalRequest[] = [];
+  if (room.state === "ready" && room.plan?.review) {
+    const { id, turnId, askedAt } = room.plan.ref;
+    approvals.push({ id, turnId, askedAt, revision: 0, state: "pending", ...room.plan.review.body });
+  }
   for (const ask of room.asks.values()) {
     const { id, revision, turnId, entryId, askedAt } = ask;
     const envelope = { id, revision, turnId, entryId, askedAt, state: "pending" as const };
@@ -1633,7 +1717,7 @@ export function publicRequests(room: AnyRoom, question?: ChatQuestionRequest, ap
   return {
     requests: requests.length ? requests : undefined,
     approvals: approvals.length ? approvals : undefined,
-    activeRequestId: room.asks.values().next().value?.id ?? recovered?.keys().next().value ?? question?.id ?? approval?.id,
+    activeRequestId: room.asks.values().next().value?.id ?? recovered?.keys().next().value ?? question?.id ?? approvals[0]?.id,
   };
 }
 

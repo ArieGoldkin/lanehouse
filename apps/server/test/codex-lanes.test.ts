@@ -547,3 +547,42 @@ test("lane send reaches a saved Codex lane whose load failed, once Codex is back
   expect(await lanehouse(lead, "lane", "send", lane, "again")).toMatchObject({ code: EXIT.ok, err: "" });
   expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "20")).out).toContain("DONE");
 }, 20_000);
+
+test("a completed Codex plan stays with the user and cannot restore more access than its lead", async () => {
+  const lead = await leadChat();
+  const pick = (chat: Chat, mode: "acceptEdits" | "plan" | "default") => world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation, mode }), serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+  }, true);
+  await pick(lead, "acceptEdits");
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "one");
+  const id = /lane (\S+) started/u.exec(started.out)![1]!;
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  const lane = await laneChat(started.out);
+  await pick(lane, "plan");
+  expect((await lanehouse(lead, "lane", "send", id, "Plan a garden")).code).toBe(EXIT.ok);
+  const waited = await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  expect(waited.out).toContain("Plan text not shown");
+  await restartLead(lead);
+  expect((await lanehouse(lead, "lane", "list")).out).toContain("permission card");
+  expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "10")).out).toContain("Plan text not shown");
+  expect((await lanehouse(lead, "lane", "read", id)).out).not.toContain("A small garden");
+  expect((await lanehouse(lead, "lane", "send", id, "Implement the plan.")).err).toContain("Only the user");
+  await pick(lead, "default");
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, lane);
+    const card = view.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...lane, generation: view.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ code: "FORBIDDEN" });
+  });
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, lane);
+    expect(view.settings?.mode).toBe("default");
+    const card = view.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...lane, generation: view.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  expect(fakeRecords(join(world.dir, "fake-codex-state.json"), "start").at(-1)).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
+}, 25_000);

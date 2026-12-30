@@ -918,7 +918,15 @@ export class LaneService implements AgentVerbs {
           }
           if (!lane || !binding?.turnId) this.clearHeldReport(laneId);
           if (!lane || !binding?.turnId || binding.outcome === "running" || binding.outcome === null) return this.succeeded(laneId);
-          if (lane.link.reportTurnId === binding.turnId) return this.succeeded(laneId);
+          if (lane.link.reportTurnId === binding.turnId) {
+            // A completed Codex plan can still need the user's decision. On the first lane
+            // command after restart, verify its saved reference before summarizing the card.
+            const agent = this.store.get("agent", laneId);
+            if (!this.recovering && agent?.profile === "codex-chat" && agent.status.value === "waiting_approval") {
+              await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
+            }
+            return this.succeeded(laneId);
+          }
           if (binding.outcome !== "completed") {
             const cause = this.commands.chatUnexpectedEnd(laneId, binding.turnId);
             const report: LaneReport = { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null };

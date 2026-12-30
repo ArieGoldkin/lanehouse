@@ -496,7 +496,7 @@ export class StateStore {
   }
 
   private select<Type extends EntityType>(type: Type, filter = "", params: SQLQueryBindings[] = []): Row<Type>[] {
-    const body = type === "request" ? "json_remove(body, '$.savedQuestion')" : "body";
+    const body = type === "request" ? "json_remove(body, '$.savedQuestion', '$.savedPlan')" : "body";
     return this.db.query<{ body: string }, SQLQueryBindings[]>(
       `SELECT ${body} AS body FROM ${table[type]} ${filter}`,
     ).all(...params).map(({ body }) => {

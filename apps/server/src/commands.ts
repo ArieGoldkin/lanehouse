@@ -174,7 +174,7 @@ export class CommandService {
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
-      () => this.laneCards?.settle());
+      () => this.laneCards?.settle(), (id) => this.chats(id), options.revokeAgentIdentity);
     if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
@@ -1474,6 +1474,7 @@ export class CommandService {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
       const chat = this.chats(command.args.agentId);
       if (chat instanceof AcpChats && !context.signedInPage) return reject("FORBIDDEN");
+      if (chat instanceof CodexChats) return chat.decide(command.args, context.isActive, context.signedInPage === true);
       return chat?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "lane.start") {

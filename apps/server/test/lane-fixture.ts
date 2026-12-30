@@ -65,6 +65,7 @@ export class LaneWorld {
         // A Codex chat lane runs on the fake app server.
         codexChat: { command: process.execPath, args: [join(import.meta.dir, "fake-app-server.ts")], unavailable: () => this.codexReason,
           terminalStop: () => this.codexTerminalStop,
+          nativePlan: () => true,
           // A fixed isolation; codex-isolation.test.ts reads the real one.
           env: () => ({ PATH: process.env.PATH ?? "", FAKE_STATE: join(this.dir, "fake-codex-state.json"),
             FAKE_INIT_FAIL: join(this.dir, "codex-init-fail"), FAKE_MODELS: join(this.dir, "codex-models.json") }) } },

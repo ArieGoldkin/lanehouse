@@ -603,6 +603,11 @@ export class Timeline {
     this.assistant(id, 0, text, streaming, turnId, at, this.timestamp());
   }
 
+  // Plans render as Markdown but never supply the last reply, the peek or a lane's STATUS.
+  plan(id: string, text: string, turnId?: string, at?: string) {
+    if (identifier(id) && text.trim()) this.assistant("plan:" + id, 0, "**Proposed plan**\n\n" + text, false, turnId, at, this.timestamp());
+  }
+
   // A tool row as plain fields rather than SDK blocks. Its approval or question, if any, stays.
   toolRow(id: string, name: string, inputSummary: string | undefined, status: NonNullable<ChatEntry["tool"]>["status"],
     output?: string, turnId?: string, at?: string, detail?: Partial<Tool>) {
@@ -755,7 +760,7 @@ export class Timeline {
         turnId ??= entry.turnId;
         break;
       }
-      if (entry.role !== "assistant" || entry.streaming) continue;
+      if (entry.role !== "assistant" || entry.streaming || entry.id.startsWith("plan:")) continue;
       const id = entry.id.slice(0, entry.id.lastIndexOf(":"));
       if (onlyMessage && id !== onlyMessage) continue;
       if (message !== undefined && id !== message) break;

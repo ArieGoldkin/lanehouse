@@ -286,6 +286,16 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
+  if (text.startsWith("Plan a garden") || text.startsWith("Keep planning.")) {
+    const item = { type: "plan", id: `plan-${turnId}`, startedAtMs: 1, completedAtMs: 2,
+      text: "# A small garden\n\n1. Mark the sunny edge of the bed.\n2. Plant the herbs.\n3. Water the seedlings." +
+        (text.endsWith("long") ? "\n\n- Water the mint.".repeat(900) : "") };
+    send({ method: "item/completed", params: { threadId, turnId, item } });
+    saved.items.push({ turnId, item });
+    save(saved);
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: text.endsWith("failed") ? "failed" : "completed" } } });
+    return;
+  }
   if (text.startsWith("Review fixture ")) {
     running = turnId;
     const fixture = text.slice("Review fixture ".length);

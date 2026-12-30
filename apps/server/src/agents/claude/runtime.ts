@@ -8,7 +8,7 @@ import { CHAT_MODEL_LIMIT, ChatPermissionModeSchema, CLAUDE_CHAT_DEFAULT, Claude
 import type { StateStore } from "../../store.ts";
 import { isWorkspaceCwd } from "../../workspace.ts";
 import type { Binding, BindingStopReason, CurrentBinding } from "../conversation-state.ts";
-import { ChatCore, beforeSegment, bindingStopMessage, earliestOrigin, jsonSize, PENDING_REQUEST_BYTES,
+import { ChatCore, MODE_ACCESS, beforeSegment, bindingStopMessage, earliestOrigin, jsonSize, PENDING_REQUEST_BYTES,
   previousCut, publicRequests, reject, segmentBoundary, segmentTail, targetIds, uncertain, VIEW_BYTES, viewEntries,
   type Answer, type ApprovalDetail, type Ask as CoreAsk, type AskState, type Decide, type FreshContext, type HistoryCut,
   type Room as CoreRoom, type Send, type SendAttempt, type Target, type Turn, type Workspace,
@@ -64,7 +64,6 @@ const REASON_CHARS = 300;
 const NOT_SENT = "Not sent: Claude's prompt check stopped this message before it reached the model. Your draft was kept.";
 const NEVER_STARTED = "Claude acknowledged this message but never started a turn for it. It may not have been sent. Send it again to retry.";
 const CONFIGURE_MS = 10_000;
-const MODE_ACCESS = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypass: 4 } as const;
 const HISTORY_MESSAGES = 24;
 const EXIT_UNCONFIRMED = "Claude's exit could not be confirmed. Restart Lanehouse before sending again.";
 const ACCESS_BUSY = "Wait for Claude to finish before changing access.";
@@ -532,21 +531,10 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   private planMode(room: Room, sessionId: string, cwd: string) {
-    const saved = this.store.planReturn(sessionId);
-    const earlier = saved?.mode ?? "default";
-    let wanted = saved?.picked ?? earlier;
-    const parentId = this.store.lanes.link(room.binding.agentId)?.parentAgentId;
-    if (parentId) {
-      const parent = this.store.get("agent", parentId);
-      const live = this.runningMode(parentId, true);
-      const inherited = live === null ? "plan" : live ?? (parent && this.store.get("session", parent.sessionId)?.chatSettings?.mode) ?? "default";
-      const limit = inherited === "plan" || (inherited === "bypass" && !this.canInheritFullAccess(parentId)) ? "default" : inherited;
-      const permitted = MODE_ACCESS[earlier] < MODE_ACCESS[limit] ? earlier : limit;
-      if (MODE_ACCESS[wanted] > MODE_ACCESS[permitted]) wanted = permitted;
-    }
+    const wanted = this.returnMode(room, sessionId, () => this);
     const catalog = this.availableModels(room, cwd);
     const chosen = selectedProviderModel(catalog, this.store.get("session", sessionId)?.chatSettings?.model);
-    const mode = chatPermissionMode({ mode: wanted === "plan" ? "default" : wanted }, chosen);
+    const mode = chatPermissionMode({ mode: wanted }, chosen);
     return chatPermissionMode({ mode }, selectedProviderModel(catalog, room.runtime?.model));
   }
 
@@ -565,14 +553,6 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     } finally {
       room.modeChange = undefined;
     }
-  }
-
-  private savePlanDecisionMode(sessionId: string, mode: NonNullable<ChatSettings["mode"]>) {
-    const session = this.store.get("session", sessionId);
-    if (!session || session.closedAt) throw new Error("Plan approval chat is unavailable");
-    const saved = mode === "plan" ? this.store.planReturn(sessionId) : undefined;
-    if (session.chatSettings?.mode === mode && !saved?.picked) return;
-    this.store.put({ entity: "session", value: { ...session, chatSettings: { ...session.chatSettings, mode } } }, saved && { mode: saved.mode });
   }
 
   protected discardedApproval(room: Room, ask: Extract<Ask, { kind: "approval" }>) {
