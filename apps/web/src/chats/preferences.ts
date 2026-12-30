@@ -27,8 +27,8 @@ const fullAccess = `Runs as you: your logins, tools and network. Does not ask fi
 const claudeModes: Record<ChatPermissionMode, string> = {
   default: "Can read. Asks before it changes a file or runs most commands, unless your own rules or hooks allow it.",
   acceptEdits: "Changes, moves and deletes files in this folder by itself. Asks before most other commands.",
-  plan: "Looks around and writes a plan. Changes your files only after you approve it.",
-  auto: "Works without asking you. Claude checks risky steps itself and can block them.",
+  plan: "Writes a plan and waits for your approval before it edits files. Commands it runs meanwhile can still change something.",
+  auto: "Works mostly without asking you. Claude checks risky steps itself and can block them.",
   bypass: fullAccess,
 };
 const codexModes: Record<ChatPermissionMode, string> = {

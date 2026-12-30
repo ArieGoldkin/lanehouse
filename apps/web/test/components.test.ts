@@ -1885,11 +1885,14 @@ test("every mode of a Claude chat says what it may do and when it asks", async (
   await settle();
   const modes = [...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"] .mode-two')]
     .map((item) => [...item.children].map((part) => part.textContent));
+  // A screen reader hears the mode's name, then its line.
+  expect([...document.querySelectorAll<HTMLElement>('[role="group"][aria-label="Mode"] [role="menuitemradio"]')]
+    .map((item) => [item.getAttribute("aria-label"), document.getElementById(item.getAttribute("aria-describedby")!)?.textContent])).toEqual(modes);
   expect(modes).toEqual([
     ["Ask permissions", "Can read. Asks before it changes a file or runs most commands, unless your own rules or hooks allow it."],
     ["Accept edits", "Changes, moves and deletes files in this folder by itself. Asks before most other commands."],
-    ["Plan", "Looks around and writes a plan. Changes your files only after you approve it."],
-    ["Auto", "Works without asking you. Claude checks risky steps itself and can block them."],
+    ["Plan", "Writes a plan and waits for your approval before it edits files. Commands it runs meanwhile can still change something."],
+    ["Auto", "Works mostly without asking you. Claude checks risky steps itself and can block them."],
     ["Full access", "Runs as you: your logins, tools and network. Does not ask first. A mistake can delete files or reach your accounts."],
   ]);
 });
@@ -5027,7 +5030,7 @@ test("New lane describes the chosen mode of the chosen agent", async () => {
   mode.value = "auto";
   mode.dispatchEvent(new window.Event("change", { bubbles: true }));
   await nextTick();
-  expect(line()).toBe("Works without asking you. Claude checks risky steps itself and can block them.");
+  expect(line()).toBe("Works mostly without asking you. Claude checks risky steps itself and can block them.");
   [...form.querySelectorAll("label")].find((label) => label.textContent!.includes("Codex"))!.querySelector("input")!.click();
   await nextTick();
   expect(line()).toBe("Changes files in this folder by itself. Codex's own review decides about anything beyond that.");
@@ -5991,7 +5994,7 @@ test("New chat describes the chosen mode of the chosen agent under the field", a
   mode.value = "plan";
   mode.dispatchEvent(new window.Event("change", { bubbles: true }));
   await nextTick();
-  expect(line()).toBe("Looks around and writes a plan. Changes your files only after you approve it.");
+  expect(line()).toBe("Writes a plan and waits for your approval before it edits files. Commands it runs meanwhile can still change something.");
   dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
   await nextTick();
   expect(line()).toBe("For planning. Can read, and asks before it changes a file or goes online.");
