@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { requireSupportedBun } from "../packages/bun-version.ts";
 import { BUN_RUNTIME_ARGS } from "../packages/bun-runtime.ts";
 import { readLiveLaunchState } from "../apps/server/src/state.ts";
+import { downloadVerified } from "./download-verified.ts";
 import { appName as name, bundledFiles, ELECTRON_VERSION, ownedApp, ownerFile, plistEntries, previewConfig, userDirectory } from "./desktop-bundle.ts";
 
 const root = resolve(import.meta.dir, "..");
@@ -17,22 +18,8 @@ async function run(args: string[]) {
   if (await child.exited !== 0) throw new Error(`Failed: ${args[0]}`);
 }
 
-async function verifiedArchive() {
-  const cache = join(root, ".develop/electron");
-  await mkdir(cache, { recursive: true, mode: 0o700 });
-  const path = join(cache, zip);
-  const archive = Bun.file(path);
-  if (!await archive.exists()) {
-    const response = await fetch(`https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${zip}`);
-    if (!response.ok) throw new Error("Could not download Electron from GitHub.");
-    await Bun.write(path, response);
-  }
-  if (Bun.CryptoHasher.hash("sha256", await archive.arrayBuffer(), "hex") !== sha256) {
-    await rm(path, { force: true });
-    throw new Error("Electron's archive does not match the published SHA-256.");
-  }
-  return path;
-}
+const verifiedArchive = () => downloadVerified(join(root, ".develop/electron", zip),
+  `https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${zip}`, sha256, "Electron");
 
 async function assemble(staging: string, archive: string) {
   await run(["ditto", "-x", "-k", archive, staging]);
