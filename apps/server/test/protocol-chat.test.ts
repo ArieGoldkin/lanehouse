@@ -8043,6 +8043,39 @@ test("new Claude folders share one private user command probe before any message
   expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
 });
 
+test.each(["late answer", "deadline"] as const)("the short Claude catalog stays provisional until the user probe's %s", async (outcome) => {
+  const startedUser = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = startedUser.resolve;
+  const { peer, ready } = await create();
+  await commandCatalog(peer, ready.watchId, "loading");
+  let publishedReady = false;
+  const firstReady = commandCatalog(peer, ready.watchId, "ready").then((catalog) => {
+    publishedReady = true;
+    return catalog;
+  });
+
+  const short = await fake.probe(0);
+  probeCatalog(short, "builtin");
+  const user = await Promise.race([
+    startedUser.promise, Bun.sleep(2_000).then(() => { throw new Error("User catalog probe did not start"); }),
+  ]);
+  expect(short.closed).toBe(true);
+  // Give the connection pump time to publish anything available while the user probe is running.
+  await Bun.sleep(200);
+  expect(publishedReady).toBe(false);
+
+  if (outcome === "late answer") {
+    probeCatalog(user, "plugin:review");
+    expect(await firstReady).toMatchObject({ state: "ready", source: "user", rows: [{ name: "plugin:review" }] });
+  } else {
+    clock.advance(25_000);
+    const fallback = await firstReady;
+    expect(user.closed).toBe(true);
+    expect(fallback).toMatchObject({ state: "ready", rows: [{ name: "builtin" }] });
+    expect(fallback.source).toBeUndefined();
+  }
+});
+
 test("a saved Claude list suppresses the user probe", async () => {
   await launch.stop();
   await writeFile(join(dir, "claude-commands.json"), JSON.stringify([[root, [{ name: "saved-command" }], false]]), { mode: 0o600 });

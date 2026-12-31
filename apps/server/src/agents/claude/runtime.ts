@@ -343,10 +343,12 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const live = room.runtime && !room.runtime.closing ? room.runtime.catalog : undefined;
     if (live) return live;
+    const saved = this.savedCommandCatalog(target, space.cwd);
+    if (saved) return saved;
     const user = this.catalogs.userCommands();
-    return this.savedCommandCatalog(target, space.cwd) ??
-      (user?.rows.length ? user : this.catalogs.get(space.cwd)) ??
-      (user?.state === "failed" ? user : LOADING_COMMANDS);
+    if (user?.rows.length) return user;
+    if (this.catalogs.userCommandsPending()) return LOADING_COMMANDS;
+    return this.catalogs.get(space.cwd) ?? (user?.state === "failed" ? user : LOADING_COMMANDS);
   }
 
   private savedCommandCatalog(target: Target, cwd: string) {

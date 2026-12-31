@@ -221,6 +221,11 @@ export class WorkspaceCommandCatalog {
     return this.user?.catalog;
   }
 
+  userCommandsPending() {
+    const probe = this.probe;
+    return !probe?.unconfirmed && ((probe?.cwd === USER_CATALOG && !probe.cancelled) || this.userPending.size > 0);
+  }
+
   requestUser(watch: object, request: Omit<ProbeRequest, "cwd">) {
     this.requestProbe(this.userPending, watch, { ...request, cwd: USER_CATALOG });
   }
