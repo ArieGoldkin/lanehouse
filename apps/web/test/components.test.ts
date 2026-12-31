@@ -1268,6 +1268,86 @@ function currentDeck(host: Element) {
   return element!;
 }
 
+test.each(["conversation", "codex-chat"])("the %s question deck advances without sending or losing drafts", async (profile) => {
+  const { host, runtime, update } = protocolRoom([], "working", profile);
+  const request = questionRequest();
+  const [fruit, size] = request.questions;
+  request.questions = [size!, fruit!, { ...size!, id: "q3", text: "Where to deliver?" }];
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const heading = () => deck.querySelector("h3")?.textContent;
+  expect(deck.textContent).toContain("Choose an answer or skip.");
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  expect(deck.querySelector('[role="status"]')?.textContent).toContain("Which fruit?");
+  expect(deck.contains(document.activeElement)).toBe(true);
+  const other = deck.querySelector<HTMLInputElement>('[aria-label="Other answer"]')!;
+  fill(other, "Kiwi");
+  await nextTick();
+  key(other, "Enter", { isComposing: true });
+  key(other, "Enter", { repeat: true });
+  expect(heading()).toBe("Which fruit?");
+  key(other, "Enter");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  named(deck, "Skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  expect(named(deck, "Send answers")).toBeDefined();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  expect(deck.querySelector('[aria-keyshortcuts="1"]')?.getAttribute("aria-pressed")).toBe("true");
+  key(deck, "2");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  key(deck, "1");
+  await nextTick();
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which size?");
+  named(deck, "Question 2, Answered").click();
+  await nextTick();
+  expect(deck.querySelector<HTMLInputElement>('input')?.value).toBe("Kiwi");
+  named(deck, "Skip").click();
+  await nextTick();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  named(deck, "Question 3, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  fill(deck.querySelector<HTMLInputElement>('input')!, "Kiwi");
+  await nextTick();
+  expect(runtime.command).not.toHaveBeenCalled();
+  named(deck, "Send answers").click();
+  await nextTick();
+  expect(runtime.command).toHaveBeenCalledTimes(1);
+});
+
+test("Enter from a selected multi-choice option advances the question deck", async () => {
+  const { host, runtime, update } = protocolRoom();
+  const request = questionRequest();
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const option = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="1"]')!;
+  option.focus();
+  option.click();
+  await nextTick();
+  expect(key(option, "Enter").defaultPrevented).toBe(true);
+  await nextTick();
+  expect(deck.querySelector("h3")?.textContent).toBe("Which size?");
+  expect(runtime.command).not.toHaveBeenCalled();
+});
+
 test("the question deck drafts picks, Other and skips, then sends once against the live revision", async () => {
   const { host, runtime, update, view } = protocolRoom();
   const request = questionRequest();
@@ -2044,7 +2124,7 @@ test.each(["Skip", "Decline"] as const)("question %s sends a decline for a whole
   expect(host.querySelector(".question-deck")).toBeNull();
   await update({ requests: [next] });
   expect(currentDeck(host).textContent).toContain("Another request");
-  expect((named(currentDeck(host), "Send answers") as HTMLButtonElement).disabled).toBe(true);
+  expect((named(currentDeck(host), "Next question") as HTMLButtonElement).disabled).toBe(true);
 });
 
 test.each([

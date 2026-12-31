@@ -446,6 +446,13 @@ saved output is unavailable or only the last 256 KiB are available.
 
 The newest long reply stays open. Older replies open folded, with **Read full reply**.
 
+### Answer questions
+
+When Claude or Codex asks several questions, choose a single answer by clicking it or pressing its number. The card
+moves to the next open question. For several choices or an **Other** answer, use **Next question** or press Enter when
+your answer is ready. Use Space on a focused choice to toggle it. **Skip** also moves on. Use the numbered buttons to review or change earlier answers.
+When every question is answered or skipped, choose **Send answers**.
+
 ### Approval details and CLI updates
 
 An approval card lists unfamiliar request details and tool options above its buttons. A shell approval also shows a
