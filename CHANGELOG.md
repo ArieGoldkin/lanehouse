@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+### New
+
+- Plan in a Codex chat now uses Codex’s own plan mode. Read its plan on a card, approve it, or keep planning with your feedback. The card is still there after a restart. An older Codex without this mode still plans with read-only access, without the card.
+- Choose Accept edits for Codex in New chat and New lane too. Codex then changes files in the folder by itself, and asks before it works elsewhere or goes online.
+- Every mode of Claude and Codex says in one line what the agent may do and when it asks.
+
+### Better
+
+- A project that remembers Accept edits now opens new Codex chats in that mode, not in Ask.
+- Settings opens and closes smoothly, and Home, projects and chats fade in when you switch.
+- The chats in the sidebar fade under the pointer, without blinking.
+- If Codex adds a mode that Lanehouse can’t use yet, the menu shows its name as unavailable.
+
 ## 0.3.0
 
 ### New
