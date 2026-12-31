@@ -650,14 +650,19 @@ watch(roomElement, (element, _, cleanup) => {
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
 // Another screen in the main area (Home, a project, another chat) fades in: opacity only, --d-m and --ease-out, --d-s with
-// reduced motion. When something stays on screen, as in a split, nothing does; nor on load, before the screen is known.
+// reduced motion. When something stays on screen, as in a split, nothing does. "Loading" and "closed" are no screens: the
+// next one is compared with the last real one, and the first one on load only appears.
 const screens = computed(() => form.value ? ["form"] : phoneList.value ? ["list"] : onHome.value ? ["home"]
   : openedChats.value.length ? openedChats.value : project.value ? [project.value.id] : []);
-watch(screens, (now, before) => {
-  if (!before.length || now.some((screen) => before.includes(screen))) return;
+let lastScreens: string[] | undefined;
+watch(screens, (now) => {
+  if (!now.length) return;
+  const before = lastScreens;
+  lastScreens = now;
+  if (!before || now.some((screen) => before.includes(screen))) return;
   const duration = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 140 : 220;
   roomElement.value?.animate?.({ opacity: [0, 1] }, { duration, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" });
-}, { flush: "post" });
+}, { flush: "post", immediate: true });
 const canOpenBeside = computed(() => live.value && !phone.value && !!selected.value);
 const focusedSlot = ref<RoomSlot>(0);
 const focusedChat = computed(() => split.value && focusedSlot.value === besideSlot.value ? beside.value : selected.value);

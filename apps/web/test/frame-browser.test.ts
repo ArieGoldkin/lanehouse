@@ -204,7 +204,7 @@ test("Settings eases in and out, and another screen fades in while a chat that s
       }, true);
       const animate = Element.prototype.animate;
       Element.prototype.animate = function (...args) {
-        if (this.matches(".main")) seen.push("screen");
+        if (this.matches(".main")) seen.push(this.querySelector("[data-home]") ? "home" : this.querySelector(".room-empty") ? "empty" : "screen");
         return animate.apply(this, args);
       };
     });
@@ -248,7 +248,7 @@ test("Settings eases in and out, and another screen fades in while a chat that s
     expect(await seen()).toEqual(["screen"]);
     await sidebar(page).getByRole("link", { name: "Home", exact: true }).click();
     await page.locator("[data-home] h1").waitFor();
-    expect(await seen()).toEqual(["screen"]);
+    expect(await seen()).toEqual(["home"]);
     await page.goBack();
     await heading("First notes").waitFor();
     expect(await seen()).toEqual(["screen"]);
