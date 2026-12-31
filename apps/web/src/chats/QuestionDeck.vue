@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useId } from "vue";
+import { computed, nextTick, ref, useId } from "vue";
 import { Check, CircleHelp, Minus } from "lucide-vue-next";
 import type { ChatQuestionReply, ChatQuestionRequest } from "@lanehouse/contracts";
 
@@ -9,7 +9,9 @@ const props = defineProps<{ request: ChatQuestionRequest; disabled: boolean; sen
 const emit = defineEmits<{ answer: [reply: ChatQuestionReply] }>();
 const deck = ref<HTMLElement>();
 const heading = useId();
+const actionHint = useId();
 const index = ref(0);
+let lastClick: { questionId: string; time: number; x: number; y: number } | undefined;
 const previews = ref(new Set<string>());
 const drafts = ref(props.request.questions.map(() => ({ optionIds: [] as string[], other: "", skipped: false })));
 const question = computed(() => props.request.questions[index.value]!);
@@ -29,6 +31,15 @@ const answers = computed(() => props.request.questions.map(({ id, options }, pos
 const progress = computed(() => answers.value.map(({ skipped, optionIds, other }) =>
   skipped ? "Skipped" : optionIds.length || other ? "Answered" : "Unanswered"));
 const ready = computed(() => progress.value.every((state) => state !== "Unanswered"));
+const multiQuestion = computed(() => props.request.questions.length > 1);
+const nextOpen = computed(() => {
+  const later = progress.value.findIndex((state, position) => position > index.value && state === "Unanswered");
+  if (later >= 0) return later;
+  const first = progress.value.indexOf("Unanswered");
+  return first < index.value ? first : -1;
+});
+const disabledHint = computed(() => props.sending ? "Sending your answers…" : props.disabled ? "This question can’t be answered right now."
+  : progress.value[index.value] === "Unanswered" ? "Choose an answer or skip." : undefined);
 const otherAnswer = computed({
   get: () => draft.value.other,
   set: (other: string) => {
@@ -49,20 +60,43 @@ function pick(id: string) {
   } else {
     current.optionIds = [id];
     current.other = "";
+    advance();
   }
 }
 
-function skip() {
-  drafts.value[index.value] = { optionIds: [], other: "", skipped: !draft.value.skipped };
+function advance() {
+  if (nextOpen.value < 0) return;
+  index.value = nextOpen.value;
+  void nextTick(() => deck.value?.focus({ preventScroll: true }));
+}
+
+function currentClick(event: MouseEvent) {
+  const element = event.currentTarget as HTMLElement;
+  const questionId = element.closest<HTMLElement>("[data-question-id]")?.dataset.questionId;
+  if (!questionId || questionId !== question.value.id) return false;
+  if (!multiQuestion.value || event.detail === 0) return true;
+  // A new button under the pointer can receive the second click with detail reset to 1.
+  if (event.detail > 1 || (lastClick && lastClick.questionId !== questionId && event.timeStamp - lastClick.time < 500 &&
+    Math.hypot(event.clientX - lastClick.x, event.clientY - lastClick.y) <= 5)) return false;
+  lastClick = { questionId, time: event.timeStamp, x: event.clientX, y: event.clientY };
+  return true;
+}
+
+function skip(event: MouseEvent) {
+  if (locked.value || !currentClick(event)) return;
+  const skipped = !draft.value.skipped;
+  drafts.value[index.value] = { optionIds: [], other: "", skipped };
+  if (skipped) advance();
 }
 
 function togglePreview(id: string) {
   if (!previews.value.delete(id)) previews.value.add(id);
 }
 
-function submit() {
-  if (locked.value || !ready.value) return;
-  emit("answer", answers.value.every(({ skipped }) => skipped) ? { kind: "decline" } : { kind: "answers", answers: answers.value });
+function mainAction() {
+  if (disabledHint.value) return;
+  if (!ready.value) advance();
+  else emit("answer", answers.value.every(({ skipped }) => skipped) ? { kind: "decline" } : { kind: "answers", answers: answers.value });
 }
 
 function onKey(event: KeyboardEvent) {
@@ -70,11 +104,16 @@ function onKey(event: KeyboardEvent) {
     event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const target = event.target as HTMLElement;
   if (event.key === "Enter") {
-    if (event.repeat || target.closest("input")) {
+    const button = target.closest("button");
+    if (event.repeat) {
       event.preventDefault();
-    } else if (!target.closest("button")) {
+    } else if (target.closest("input")) {
       event.preventDefault();
-      submit();
+      if (nextOpen.value >= 0) mainAction();
+    } else if (!button || (button.matches('.question-option[aria-pressed="true"]') && question.value.multiSelect &&
+      nextOpen.value >= 0 && !disabledHint.value)) {
+      event.preventDefault();
+      mainAction();
     }
     return;
   }
@@ -98,15 +137,16 @@ defineExpose({ focus, containsFocus, hasDraft });
       <CircleHelp :size="18" :stroke-width="1.75" aria-hidden="true" />
       <span>{{ agent ?? "Claude" }} asks</span>
       <span v-if="question.header" class="question-topic">{{ question.header }}</span>
-      <span v-if="request.questions.length > 1" class="question-position" role="status">
-        {{ index + 1 }} of {{ request.questions.length }}
+      <span v-if="multiQuestion" class="question-position" role="status" aria-atomic="true">
+        <span>{{ index + 1 }} of {{ request.questions.length }}</span>
+        <span class="sr-only">. {{ question.text }}</span>
       </span>
     </header>
     <div v-if="leadPass" class="question-body">
       <p>Passed by the lead. <span>{{ leadPass.reason }}</span></p>
       <p>Suggested answer: <span>{{ leadPass.suggestion }}</span></p>
     </div>
-    <nav v-if="request.questions.length > 1" class="question-nav" aria-label="Questions">
+    <nav v-if="multiQuestion" class="question-nav" aria-label="Questions">
       <button v-for="(state, position) in progress" :key="position" class="chats-ghost" type="button"
         :aria-current="index === position ? 'step' : undefined" :aria-label="`Question ${position + 1}, ${state}`"
         :disabled="locked" @click="index = position">
@@ -115,7 +155,7 @@ defineExpose({ focus, containsFocus, hasDraft });
         <Minus v-else-if="state === 'Skipped'" :size="13" aria-hidden="true" />
       </button>
     </nav>
-    <div :key="question.id" class="question-body">
+    <div :key="question.id" class="question-body" :data-question-id="question.id">
       <h3 :id="heading">{{ question.text }}</h3>
       <p v-if="question.context" class="question-context">{{ question.context }}</p>
       <p v-if="request.truncated" class="question-shortened">Part of the question was shortened.</p>
@@ -123,7 +163,7 @@ defineExpose({ focus, containsFocus, hasDraft });
       <ul class="question-options" aria-label="Options">
         <li v-for="(option, position) in question.options" :key="option.id">
           <button class="question-option" type="button" :aria-pressed="draft.optionIds.includes(option.id)"
-            :aria-keyshortcuts="String(position + 1)" :disabled="locked" @click="pick(option.id)">
+            :aria-keyshortcuts="String(position + 1)" :disabled="locked" @click="currentClick($event) && pick(option.id)">
             <span class="option-mark" :class="{ multiple: question.multiSelect }" aria-hidden="true">
               <Check v-if="question.multiSelect && draft.optionIds.includes(option.id)" :size="12" />
             </span>
@@ -145,15 +185,18 @@ defineExpose({ focus, containsFocus, hasDraft });
         <input v-model="otherAnswer" type="text" maxlength="2000" aria-label="Other answer" :disabled="locked" />
       </label>
     </div>
-    <footer class="question-footer">
+    <footer class="question-footer" :data-question-id="question.id">
       <p v-if="error" class="question-error" role="alert">{{ error }}</p>
       <div class="question-actions">
         <button class="chats-ghost" type="button" :disabled="locked" @click="skip">{{ draft.skipped ? 'Undo skip' : 'Skip' }}</button>
-        <button class="chats-ghost decline" type="button" :disabled="locked" @click="emit('answer', { kind: 'decline' })">Decline</button>
-        <button class="solid" type="button" :disabled="!ready || locked" @click="submit">
-          {{ sending ? 'Sending…' : 'Send answers' }}
+        <button class="chats-ghost decline" type="button" :disabled="locked"
+          @click="currentClick($event) && emit('answer', { kind: 'decline' })">Decline</button>
+        <button class="solid" type="button" :disabled="!!disabledHint" :aria-describedby="disabledHint ? actionHint : undefined"
+          @click="currentClick($event) && mainAction()">
+          {{ sending ? 'Sending…' : nextOpen >= 0 ? 'Next question' : 'Send answers' }}
         </button>
       </div>
+      <p v-if="disabledHint" :id="actionHint" class="question-hint">{{ disabledHint }}</p>
       <p class="question-hint">{{ recovered ? 'Your answer will be sent as a new message.' : 'Stop cancels this question.' }}</p>
     </footer>
   </section>

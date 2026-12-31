@@ -474,8 +474,14 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       if (text.includes("reviewed")) setTimeout(() => (withdrawn = true) && send({ method: "serverRequest/resolved", params: { threadId, requestId: "approve-1" } }), 100);
     }
     if (text.includes("ask")) {
-      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "call-q1", delivery: "async",
-        text: "Favourite colour?", startedAtMs: 1, completedAtMs: 2, questions: [{ title: "Favourite colour?", options: ["Red", "Blue"] }] } } });
+      const questions = text === "ask order questions" ? [
+        { title: "Which fruit should we order?", options: ["Pear", "Plum"] },
+        { title: "How should it be packed?", options: ["Paper", "Cloth"] },
+        { title: "Where should we deliver it?", options: ["Office", "Home"] },
+      ] : [{ title: "Favourite colour?", options: ["Red", "Blue"] }];
+      const id = questions.length > 1 ? `call-${turnId}` : "call-q1";
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id, delivery: "async",
+        text: questions[0]!.title, startedAtMs: 1, completedAtMs: 2, questions } } });
     }
     return;
   }

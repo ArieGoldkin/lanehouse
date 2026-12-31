@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { codexChatOptions } from "../src/agents/codex/options.ts";
 import { codexSupport, parseVersion, type Run } from "../src/agents/codex/version.ts";
 
 const dirs: string[] = [];
@@ -63,6 +64,30 @@ test("parseVersion reads the version codex prints", () => {
 
 test("no codex on the PATH is missing", async () => {
   expect(await codexSupport("codex", await stateDir(), async () => ({ code: null, stdout: "" }))).toEqual({ state: "missing" });
+});
+
+test.each(["PATH", "the home local bin"])("a missing Codex is found later on %s and keeps that executable", async (location) => {
+  const state = await stateDir();
+  const first = join(state, "first"), second = join(state, "second");
+  await mkdir(first);
+  await mkdir(second);
+  const path = `${first}:${second}`;
+  const local = join(state, ".local", "bin");
+  await mkdir(local, { recursive: true });
+  const options = codexChatOptions(state, { PATH: path, HOME: state }, () => ({}));
+  expect(options.unavailable()).toBe("Codex not found");
+  const { exec } = fakeCodex();
+  await codexSupport("fixture", state, exec);
+  const executable = join(location === "PATH" ? second : local, "codex");
+  await writeFile(executable, '#!/bin/sh\nprintf "%s\\n" "$1" >> "$0.launches"\nprintf "%s\\n" "codex-cli 0.177.4"\n', { mode: 0o700 });
+  expect(options.unavailable()).toBe("Checking Codex…");
+  const until = Date.now() + 3_000;
+  while (options.unavailable() === "Checking Codex…" && Date.now() < until) await Bun.sleep(10);
+  expect(options.unavailable()).toBeUndefined();
+  await writeFile(join(first, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  expect(options.unavailable()).toBeUndefined();
+  expect(options.command).toBe(executable);
+  expect(await Bun.file(`${executable}.launches`).text()).toBe("--version\n");
 });
 
 test("a full schema supports chats and a lead; the schema is kept per version, 0600 files in 0700 folders", async () => {

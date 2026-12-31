@@ -668,6 +668,15 @@ test("the + menu links to installation when Claude Code is not found", async () 
   expect(install?.getAttribute("role")).toBe("menuitem");
 });
 
+test("empty Home gives restart guidance under its install links", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat", unavailable: "Claude Code not found" },
+      { id: "codex-chat", label: "Codex", unavailable: "Codex not found" }];
+  });
+  await nextTick();
+  expect(host.querySelector(".home-empty")?.textContent).toContain("If it does not appear after you install it, restart Lanehouse.");
+});
+
 test("Projects + focuses a replacement path when the current folder is unavailable", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
   const { host } = chats("#/project/" + id, "live", [project, session], (runtime) => { runtime.command = command; });
@@ -1269,6 +1278,96 @@ function currentDeck(host: Element) {
   expect(element !== null).toBe(true);
   return element!;
 }
+
+test.each(["conversation", "codex-chat"])("the %s question deck advances without sending or losing drafts", async (profile) => {
+  const { host, runtime, update } = protocolRoom([], "working", profile);
+  const request = questionRequest();
+  const [fruit, size] = request.questions;
+  request.questions = [size!, fruit!, { ...size!, id: "q3", text: "Where to deliver?" }];
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const heading = () => deck.querySelector("h3")?.textContent;
+  expect(deck.textContent).toContain("Choose an answer or skip.");
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  expect(deck.querySelector('[role="status"]')?.textContent).toContain("Which fruit?");
+  expect(deck.contains(document.activeElement)).toBe(true);
+  const other = deck.querySelector<HTMLInputElement>('[aria-label="Other answer"]')!;
+  fill(other, "Kiwi");
+  await nextTick();
+  key(other, "Enter", { isComposing: true });
+  key(other, "Enter", { repeat: true });
+  expect(heading()).toBe("Which fruit?");
+  key(other, "Enter");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  const lastAction = named(deck, "Send answers") as HTMLButtonElement;
+  expect(lastAction.disabled).toBe(true);
+  expect(document.getElementById(lastAction.getAttribute("aria-describedby")!)?.textContent).toBe("Choose an answer or skip.");
+  named(deck, "Skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  expect(named(deck, "Send answers")).toBeDefined();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  expect(deck.querySelector('[aria-keyshortcuts="1"]')?.getAttribute("aria-pressed")).toBe("true");
+  key(deck, "2");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  key(deck, "1");
+  await nextTick();
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which size?");
+  named(deck, "Question 2, Answered").click();
+  await nextTick();
+  expect(deck.querySelector<HTMLInputElement>('input')?.value).toBe("Kiwi");
+  named(deck, "Skip").click();
+  await nextTick();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  named(deck, "Question 3, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  fill(deck.querySelector<HTMLInputElement>('input')!, "Kiwi");
+  await nextTick();
+  expect(runtime.command).not.toHaveBeenCalled();
+  named(deck, "Send answers").click();
+  await nextTick();
+  expect(runtime.command).toHaveBeenCalledTimes(1);
+});
+
+test("Enter from a selected multi-choice option advances the question deck", async () => {
+  const { host, runtime, update } = protocolRoom();
+  const request = questionRequest();
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const option = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="1"]')!;
+  option.focus();
+  option.click();
+  await nextTick();
+  const unselected = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="2"]')!;
+  unselected.focus();
+  expect(key(unselected, "Enter").defaultPrevented).toBe(false);
+  unselected.click(); // Native Enter activates the focused button in the browser.
+  await nextTick();
+  expect(unselected.getAttribute("aria-pressed")).toBe("true");
+  expect(deck.querySelector("h3")?.textContent).toBe("Which fruit?");
+  expect(key(option, "Enter").defaultPrevented).toBe(true);
+  await nextTick();
+  expect(deck.querySelector("h3")?.textContent).toBe("Which size?");
+  expect(runtime.command).not.toHaveBeenCalled();
+});
 
 test("the question deck drafts picks, Other and skips, then sends once against the live revision", async () => {
   const { host, runtime, update, view } = protocolRoom();
@@ -2087,7 +2186,7 @@ test.each(["Skip", "Decline"] as const)("question %s sends a decline for a whole
   expect(host.querySelector(".question-deck")).toBeNull();
   await update({ requests: [next] });
   expect(currentDeck(host).textContent).toContain("Another request");
-  expect((named(currentDeck(host), "Send answers") as HTMLButtonElement).disabled).toBe(true);
+  expect((named(currentDeck(host), "Next question") as HTMLButtonElement).disabled).toBe(true);
 });
 
 test.each([
@@ -6134,6 +6233,65 @@ test.each(["quick submit", "unavailable"] as const)("remembered separate copy ne
   await settleChatDialog();
   expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root });
   expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
+});
+
+test.each(["chosen", "opened"] as const)("New chat keeps the %s agent while it is unavailable", async (how) => {
+  const available = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  const profiles = shallowRef<readonly { id: string; label: string; unavailable?: string }[]>(available);
+  const start = mock<(...args: unknown[]) => void>(() => {});
+  const host = mount(() => h(NewChatDialog, { initialFolder: "/tmp/agent-choice", folders: [],
+    initialProfile: how === "opened" ? "codex-chat" : undefined, profiles: profiles.value,
+    canStart: true, busy: false, folderWasDisclosed: () => true, onStart: start }));
+  await nextTick();
+  const dialog = newChatDialog(host);
+  const selected = () => dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"]:checked')?.value;
+  if (how === "chosen") {
+    const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+    codex.checked = true;
+    codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  }
+  expect(selected()).toBe("codex-chat");
+  profiles.value = [available[0]!, { ...available[1]!, unavailable: "Codex not found" }];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect(dialog.textContent).toContain("Codex not found");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  submitNewChat(dialog);
+  expect(start).not.toHaveBeenCalled();
+  profiles.value = [available[0]!];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  profiles.value = available;
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(false);
+  submitNewChat(dialog);
+  expect(start.mock.calls[0]?.[3]).toBe("codex-chat");
+});
+
+test("New chat waits for another submit if the agent changes during the folder check", async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["probeGit"]>>>();
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = () => pending.promise;
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  });
+  const dialog = await openNewChat(host);
+  const root = "/tmp/agent-choice";
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, root);
+  submitNewChat(dialog);
+  await nextTick();
+  const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+  codex.checked = true;
+  codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  pending.resolve({ state: "not_repo", root });
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root, profile: "codex-chat" });
 });
 
 test("New chat rechecks a folder kept after setup failed and can start in it", async () => {

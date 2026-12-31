@@ -951,6 +951,107 @@ const fruitQuestion = {
   ],
 };
 
+test.each(["Claude", "Codex"] as const)("%s question deck advances through three questions without sending", async (agent) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-question-flow-")));
+  const project = await mkdtemp(join(dir, "project-"));
+  const ports = await reserveTestPorts();
+  const fake = new FakeClaude();
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  try {
+    const webRoot = join(dir, "web");
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+      claude: fake,
+      codexChat: { command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "../../server/test/fake-app-server.ts")],
+        unavailable: () => undefined, env: () => ({ FAKE_STATE: join(dir, "codex.json") }) },
+    } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage({ viewport: { width: 1280, height: 880 }, colorScheme: "light" });
+    page.setDefaultTimeout(8_000);
+    const sent: unknown[] = [];
+    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      const upstream = socket.connectToServer();
+      socket.onMessage((message) => {
+        if (typeof message === "string") {
+          const frame = JSON.parse(message);
+          if (frame.type === "command" && frame.op === "question.answer") sent.push(frame.args.reply);
+        }
+        upstream.send(message);
+      });
+    });
+    await page.goto(await pairingLink(dir));
+    await waitForLive(page);
+    const dialog = await openNewChatDialog(page);
+    await dialog.getByLabel("Folder", { exact: true }).fill(project);
+    await dialog.getByLabel("Name", { exact: true }).fill("Order questions");
+    await dialog.getByRole("radio", { name: agent === "Claude" ? "Claude Code" : "Codex", exact: true }).check();
+    await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    const questions = [fruitQuestion, { question: "How should it be packed?", options: [{ label: "Paper" }, { label: "Cloth" }] },
+      { question: "Where should we deliver it?", options: [{ label: "Office" }, { label: "Home" }] }];
+    const shots = agent === "Claude" ? process.env.LANEHOUSE_FIRST_START_SHOTS : undefined;
+    const reviewShots = agent === "Claude" ? process.env.LANEHOUSE_FIRST_START_REVIEW_SHOTS : undefined;
+    const deck = page.locator(".question-deck");
+    const shot = async (name: string, width: number, folder = shots) => {
+      if (!folder) return;
+      await mkdir(folder, { recursive: true });
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: join(folder, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
+      }
+      await page.emulateMedia({ colorScheme: "light" });
+    };
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 880 });
+      await composer.fill(agent === "Claude" ? "Ask before ordering" : "ask order questions");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      if (agent === "Claude") {
+        const query = await fake.liveQuery(0);
+        if (width === 1280) query.init();
+        query.echo((await query.nextPrompt())!);
+        void query.ask(questions);
+      }
+      await deck.getByRole("heading", { name: questions[0]!.question }).waitFor();
+      await deck.getByText("Choose an answer or skip.", { exact: true }).waitFor();
+      await shot("questions-first", width);
+      if (width === 1280) {
+        await deck.getByRole("button", { name: /Plum/ }).dblclick();
+      } else {
+        await deck.focus();
+        await page.keyboard.down("2");
+        await page.keyboard.down("2");
+        await page.keyboard.up("2");
+      }
+      await deck.getByRole("heading", { name: questions[1]!.question }).waitFor();
+      expect(await deck.getByRole("status").textContent()).toContain(questions[1]!.question);
+      expect(await deck.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+      expect(await deck.locator(".question-body").evaluate((element) => element.scrollTop)).toBe(0);
+      if (width === 1280) await deck.getByRole("button", { name: "Skip", exact: true }).dblclick();
+      else await deck.press("1");
+      await deck.getByRole("heading", { name: questions[2]!.question }).waitFor();
+      const send = deck.getByRole("button", { name: "Send answers", exact: true });
+      expect(await send.isDisabled()).toBe(true);
+      if (reviewShots) await shot("questions-last-open", width, reviewShots);
+      await deck.getByRole("button", { name: /Office/ }).click();
+      expect(await deck.getByRole("heading", { name: questions[2]!.question }).isVisible()).toBe(true);
+      await send.waitFor();
+      await shot("questions-last", width);
+      expect(sent).toHaveLength(width === 1280 ? 0 : 1);
+      await send.click();
+      await deck.waitFor({ state: "hidden" });
+      if (agent === "Claude") (await fake.liveQuery(0)).result();
+    }
+    expect(sent).toHaveLength(2);
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 65_000);
+
 async function createConversation(page: Page, project: string, title: string) {
   await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
   await openNewChatDialog(page);
@@ -2190,11 +2291,9 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
     expect(await pre.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
     await expectNoPhoneOverflow(page, deck);
 
-    await deck.getByRole("button", { name: "Question 2, Unanswered" }).click();
+    await deck.getByRole("button", { name: "Next question", exact: true }).click();
     await deck.getByRole("button", { name: /Tomorrow/ }).click();
-    await deck.getByRole("button", { name: "Question 3, Unanswered" }).click();
     await deck.getByRole("button", { name: "Skip", exact: true }).click();
-    await deck.getByRole("button", { name: "Question 4, Unanswered" }).click();
     const otherAnswer = deck.getByRole("textbox", { name: "Other answer" });
     await otherAnswer.fill("<Kitchen>");
     await otherAnswer.press("Enter");

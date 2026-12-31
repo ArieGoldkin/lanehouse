@@ -47,10 +47,12 @@ export async function rendered(page: Page, text: string) {
 
 export async function assertCleanAddress(page: Page) {
   assert.equal(new URL(page.url()).pathname, "/lanehouse/");
-  const paths = await page.locator("a[href]").evaluateAll((links) =>
-    links.map((link) => new URL((link as HTMLAnchorElement).href).pathname));
-  assert(paths.length > 0, "Expected links in the workspace");
-  assert(paths.every((path) => path === "/lanehouse/"), "A workspace link kept the pairing code");
+  const links = await page.locator("a[href]").evaluateAll((links) => links.map((link) => (link as HTMLAnchorElement).href));
+  // Without an agent, Home also links to the install pages.
+  const own = links.map((href) => new URL(href)).filter(({ origin }) => origin === new URL(page.url()).origin);
+  assert(own.length > 0, "Expected links in the workspace");
+  assert(own.every(({ pathname }) => pathname === "/lanehouse/") && !links.some((href) => href.includes("/pair/")),
+    "A workspace link kept the pairing code");
 }
 
 export async function assertRecovery(page: Page, kind: "everyday" | "preview" = "everyday") {
