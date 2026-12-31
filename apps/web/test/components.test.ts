@@ -6112,6 +6112,30 @@ test.each(["quick submit", "unavailable"] as const)("remembered separate copy ne
   expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
 });
 
+test("New chat waits for another submit if the agent changes during the folder check", async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["probeGit"]>>>();
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = () => pending.promise;
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  });
+  const dialog = await openNewChat(host);
+  const root = "/tmp/agent-choice";
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, root);
+  submitNewChat(dialog);
+  await nextTick();
+  const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+  codex.checked = true;
+  codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  pending.resolve({ state: "not_repo", root });
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root, profile: "codex-chat" });
+});
+
 test("New chat rechecks a folder kept after setup failed and can start in it", async () => {
   const root = project.value.root;
   const alias = "/tmp/shortcut-to-garden";

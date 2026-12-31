@@ -18,6 +18,7 @@ import SettingsDialog from "./chats/SettingsDialog.vue";
 import ChatsTower from "./chats/ChatsTower.vue";
 import CliCompatibilityNotice from "./chats/CliCompatibilityNotice.vue";
 import HomeView from "./chats/HomeView.vue";
+import { agentInstallLink } from "./chats/agent-install.ts";
 import NewChatDialog from "./chats/NewChatDialog.vue";
 import NewLaneDialog from "./chats/NewLaneDialog.vue";
 import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
@@ -30,7 +31,7 @@ import MergeDialog from "./chats/MergeDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
-import { canRemoveWorktree, countChats, laneDone, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
+import { canRemoveWorktree, countChats, laneDone, pendingRequest, profileLabel, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
 import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
@@ -509,6 +510,10 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
 const phoneBackId = ref<string>();
 const phoneBackChat = computed(() => phone.value && phoneBackId.value ? roster.value.chats.get(phoneBackId.value) : undefined);
 const noProfiles: readonly ChatProfile[] = [];
+const missingAgents = computed(() => {
+  const profiles = state.value.chatProfiles ?? noProfiles;
+  return profiles.every(agentInstallLink) ? profiles : noProfiles;
+});
 const listGuard = rowGuard();
 const homeGuard = rowGuard();
 // Something you do here moves this chat's row, so the rows around it do not ignore your clicks.
@@ -1646,7 +1651,15 @@ onUnmounted(() => {
           :push-label="pushLabel" @push="openPush" @open="openChat" @answer="answer" @list="navigate(listRoute)">
           <template #empty>
             <div class="room-empty home-empty">
-              <p>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
+              <template v-if="live && missingAgents.length">
+                <p>Install Claude Code or Codex to start a chat.</p>
+                <div class="home-install">
+                  <a v-for="profile in missingAgents" :key="profile.id" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
+                    Install {{ profileLabel(profile) }}
+                  </a>
+                </div>
+              </template>
+              <p v-else>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
               <div v-if="live" class="home-start">
                 <button class="solid" type="button" aria-haspopup="dialog" :disabled="!canCreateChat"
                   @click="newProject($event.currentTarget as HTMLElement)">New project</button>
@@ -1791,7 +1804,9 @@ onUnmounted(() => {
   padding: var(--chats-space-24) var(--thread-gutter);
   font-size: var(--chats-text-label);
 }
-.home-start { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-start, .home-install { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.home-install { margin-block: 4px 12px; column-gap: 16px; }
+.home-install a { color: var(--accent-foreground); }
 .home-start button { min-height: 44px; }
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {

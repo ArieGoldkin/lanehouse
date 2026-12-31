@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
@@ -20,13 +20,13 @@ beforeAll(async () => {
     new URL("../build.ts", import.meta.url).href, webRoot,
   ], { stdout: "inherit", stderr: "inherit" });
   expect(await build.exited).toBe(0);
-}, 90_000);
+}, 240_000);
 
 afterAll(async () => {
   if (webRoot) await rm(webRoot, { recursive: true, force: true });
 });
 
-async function withPage(run: (page: Page, parent: string) => Promise<void>) {
+async function withPage(run: (page: Page, parent: string) => Promise<void>, missingAgents = false) {
   const temp = process.platform === "darwin" ? "/tmp" : tmpdir();
   const scratch = await realpath(await mkdtemp(join(temp, "lanehouse-project-")));
   const ports = await reserveTestPorts();
@@ -36,11 +36,20 @@ async function withPage(run: (page: Page, parent: string) => Promise<void>) {
   try {
     const parent = join(scratch, "Projects");
     await mkdir(parent);
-    launch = await startServer({ stateDir, webRoot, ...ports.range, commands: { claude: new FakeClaude() } });
+    const path = join(scratch, "bin");
+    if (missingAgents) await mkdir(path);
+    launch = await startServer({ stateDir, webRoot, ...ports.range,
+      ...(missingAgents && { codexChats: true, terminalEnvironment: { PATH: path } }), commands: {
+        claude: new FakeClaude(),
+        ...(missingAgents && { resolveClaudeExecutable: () => {
+          const executable = Bun.which("claude", { PATH: path });
+          return executable ? { executable, path } : undefined;
+        } }),
+      } });
     browser = await launchHeadlessBrowser();
     if (!browser) throw new Error("An installed headless browser is required");
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-    page.setDefaultTimeout(5_000);
+    page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(stateDir));
     await waitForLive(page);
     await run(page, parent);
@@ -75,6 +84,70 @@ async function changeParent(dialog: Locator, parent: string) {
   await dialog.getByText("Change location", { exact: true }).click();
   await dialog.getByLabel("Parent folder", { exact: true }).fill(parent);
 }
+
+test("empty Home and both start forms explain missing agents and update when agents are found", async () => {
+  await withPage(async (page, parent) => {
+    const home = page.locator(".home-empty");
+    const help = home.getByText("Install Claude Code or Codex to start a chat.", { exact: true });
+    const profiles = [
+      { name: "Claude Code", url: "https://code.claude.com/docs/en/quickstart#step-1-install-claude-code" },
+      { name: "Codex", url: "https://learn.chatgpt.com/docs/codex/cli" },
+    ];
+    const shots = process.env.LANEHOUSE_FIRST_START_SHOTS;
+    const shot = async (name: string, width: number) => {
+      if (!shots) return;
+      await mkdir(shots, { recursive: true });
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: join(shots, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
+      }
+      await page.emulateMedia({ colorScheme: "light" });
+    };
+    await help.waitFor();
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 880 });
+      for (const { name, url } of profiles) {
+        expect(await home.getByRole("link", { name: `Install ${name}`, exact: true }).getAttribute("href")).toBe(url);
+      }
+      const copy = (await help.boundingBox())!;
+      const actions = (await home.locator(".home-start").boundingBox())!;
+      expect(Math.abs(copy.x + copy.width / 2 - actions.x - actions.width / 2)).toBeLessThanOrEqual(1);
+      await shot("home-no-agents", width);
+      for (const [trigger, title, filename] of [
+        ["Start a new chat", "New chat", "new-chat-no-agents"], ["New project", "New project", "new-project-no-agents"],
+      ] as const) {
+        await home.getByRole("button", { name: trigger, exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: title, exact: true });
+        await dialog.waitFor();
+        for (const { name, url } of profiles) {
+          expect(await dialog.getByRole("radio", { name, exact: true }).isDisabled()).toBe(true);
+          await dialog.getByText(`${name} not found`, { exact: true }).waitFor();
+          expect(await dialog.getByRole("link", { name: `Install ${name}`, exact: true }).getAttribute("href")).toBe(url);
+        }
+        if (shots && title === "New project") {
+          await changeParent(dialog, parent);
+          await dialog.getByText("Change location", { exact: true }).click();
+        }
+        await shot(filename, width);
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      }
+    }
+
+    await home.getByRole("button", { name: "Start a new chat", exact: true }).click();
+    const form = page.getByRole("dialog", { name: "New chat", exact: true });
+    const path = join(parent, "..", "bin");
+    await writeFile(join(path, "claude"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    await form.getByRole("radio", { name: "Claude Code", exact: true, disabled: false }).waitFor();
+    await form.getByText("Codex not found", { exact: true }).waitFor();
+    await form.getByRole("button", { name: "Cancel", exact: true }).click();
+    await home.getByText("Open a new chat to get started.", { exact: true }).waitFor();
+    await home.getByRole("button", { name: "New project", exact: true }).click();
+    const project = page.getByRole("dialog", { name: "New project", exact: true });
+    await writeFile(join(path, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    await project.getByText("Could not check Codex", { exact: true }).waitFor();
+    expect(await project.getByRole("link", { name: "Install Codex" }).count()).toBe(0);
+  }, true);
+}, 60_000);
 
 test("New project previews the named folder, creates on confirmation, and starts beside it next time", async () => {
   await withPage(async (page, parent) => {

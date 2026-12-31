@@ -20,6 +20,17 @@ import { UnixHolder } from "./unix-holder.ts";
 const webSource = fileURLToPath(new URL("../../web/", import.meta.url));
 const webRoot = join(webSource, "dist");
 const workspaceRoot = fileURLToPath(new URL("../../../", import.meta.url));
+const help = `Start, reopen or manage Lanehouse.
+
+  lanehouse [--no-open]       Start Lanehouse, optionally without opening the browser.
+  lanehouse open [--print]    Open the running app, or print a pairing link.
+  lanehouse pair              Print a pairing link for another browser.
+  lanehouse update            Update the running checkout.
+  lanehouse holder-stop       Stop the terminal holder.
+  lanehouse --version         Print the installed version.
+  lanehouse --help            Show this help.
+
+Usage guide: https://github.com/ArieGoldkin/lanehouse/blob/main/docs/usage.md`;
 
 export async function main(options: Pick<CommandOptions, "shell"> = {}) {
   requireSupportedBun();
@@ -34,6 +45,8 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     args: Bun.argv.slice(2),
     allowPositionals: true,
     options: {
+      help: { type: "boolean" },
+      version: { type: "boolean" },
       "no-open": { type: "boolean" },
       "desktop-update": { type: "string" },
       print: { type: "boolean" },
@@ -42,8 +55,10 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
       "state-dir": { type: "string", default: defaultStateDir },
     },
   });
-  const stateDir = resolve(values["state-dir"]);
   const command = positionals.length === 1 ? positionals[0] : undefined;
+  if (values.help || command === "help") return console.log(help);
+  if (values.version || command === "version") return console.log(version);
+  const stateDir = resolve(values["state-dir"]);
   if (command === "update") {
     const { updateCheckout } = await import("./update.ts");
     return updateCheckout(realpathSync(workspaceRoot), stateDir, version);
@@ -64,7 +79,7 @@ export async function main(options: Pick<CommandOptions, "shell"> = {}) {
     console.log(outcome === "stopped" ? "Lanehouse holder stopped." : "No Lanehouse holder is running for this state directory.");
     return;
   }
-  if (positionals.length) throw new Error("Unknown Lanehouse command");
+  if (positionals.length) throw new Error("Unknown Lanehouse command. Run lanehouse --help for usage.");
   if (values.print) throw new Error("Use --print with lanehouse open");
   const noOpen = values["no-open"];
   const projectRoot = noOpen ? undefined : invokingDirectory();

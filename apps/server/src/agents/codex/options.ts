@@ -20,13 +20,16 @@ const CHECK_MS = 60_000;
 
 export function codexChatOptions(stateDir: string, baseEnv: Record<string, string | undefined>,
   identity: (agentId: string) => Record<string, string>, serverUrl?: () => string | undefined) {
-  const command = Bun.which("codex", { PATH: baseEnv.PATH ?? "" }) ?? undefined;
+  let command: string | undefined;
   let support: CodexSupport | undefined;
   let checkedAt = 0;
   // The check running now, if any.
   let checking: Promise<void> | undefined;
   const check = () => {
-    if (!command || checking || Date.now() - checkedAt < CHECK_MS) return;
+    if (checking || Date.now() - checkedAt < CHECK_MS) return;
+    // Search the server's PATH while Codex is missing. Once found, keep using that executable.
+    command ??= Bun.which("codex", { PATH: baseEnv.PATH ?? "" }) ?? undefined;
+    if (!command) return;
     checking = codexSupport(command, stateDir).then((result) => { support = result; }, () => {}).finally(() => {
       checking = undefined;
       checkedAt = Date.now();
@@ -39,7 +42,7 @@ export function codexChatOptions(stateDir: string, baseEnv: Record<string, strin
     if (value !== undefined && !key.startsWith("LANEHOUSE_")) env[key] = value;
   }
   return {
-    command: command ?? "codex",
+    get command() { return command ?? "codex"; },
     terminalStop: () => support?.state === "supported" && support.terminalStop === true,
     nativePlan: () => support?.state === "supported" && support.nativePlan === true,
     modeList: () => support?.state === "supported" && support.modeList === true,

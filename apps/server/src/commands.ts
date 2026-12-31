@@ -173,7 +173,8 @@ export class CommandService {
     const codex = options.codexChat;
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
-      { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
+      { ...codex, get command() { return codex.command; }, supported: () => !codex.unavailable() },
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
       () => this.laneCards?.settle(), (id) => this.chats(id), options.revokeAgentIdentity);
     if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,

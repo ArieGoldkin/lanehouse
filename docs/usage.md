@@ -33,6 +33,10 @@ that chat. After a restart, opening either chat of a split brings both back. To 
 the sidebar or its **Lanehouse** mark, or choose Home in the command palette. On a phone, the arrow at the top of Home
 opens the list of projects and chats.
 
+If neither Claude Code nor Codex is installed, Home links to their installers. **New chat** and **New project** show
+why an agent is unavailable and offer the same install link when it is missing. An agent installed in a folder already
+on Lanehouse’s search path can appear while the page is open.
+
 The **Settings** gear at the foot of the sidebar or collapsed rail opens theme, colour, chat notifications,
 connection status and **Sign out**. On a phone the gear is in the Projects list. Connection warnings stay visible
 while you navigate. If the page and server use different versions, choose **Reload page**.
@@ -40,7 +44,8 @@ while you navigate. If the page and server use different versions, choose **Relo
 The command palette (Ctrl+K or Cmd+K) also starts a chat with Claude Code or Codex, or a lane, as the **+** menu does.
 
 Use `lanehouse --no-open` to start without opening the browser, or `lanehouse open` to open an active launch. From the
-checkout, `bun run start` also works.
+checkout, `bun run start` also works. Run `lanehouse --help` for a short command list or `lanehouse --version` to see
+the installed version.
 Launch state lives in `~/.lanehouse` by default. Use `--state-dir <path>` to choose another
 directory. An existing state directory must be owned by you and have mode `0700`.
 
