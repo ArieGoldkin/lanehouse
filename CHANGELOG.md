@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+### New
+
+- A new Claude chat offers your commands and plugin commands under `/` before your first message. The project's own commands follow with the first message.
+- Codex chats have a `/` list too, with your enabled skills. Choose one and add your words after it.
+- When an agent asks several questions, choosing an answer takes you to the next one. The numbers stay, so you can go back and change an answer before you send them all.
+- Without Claude Code or Codex, the first page links to their install pages, and the forms say why an agent is greyed out.
+- `lanehouse --help` lists the commands, and `lanehouse --version` prints the version.
+
+### Better
+
+- An agent you install while Lanehouse is open appears by itself when it is in a folder Lanehouse searches. For Codex that now includes `~/.local/bin`.
+- The `/` list says when it is still loading or could not load, and lets you try again.
+
 ## 0.4.1
 
 ### Fixed
