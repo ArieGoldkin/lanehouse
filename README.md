@@ -26,8 +26,8 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 - **Home**: every project's chats and lanes, with the ones that need you on top.
 - **Chats** with Claude Code and Codex: a message queue, questions and approvals as cards, plans you approve or send
   back, your own commands and skills under `/`, Stop, and the choice of model, effort and mode.
-- **Lanes**: a lead starts them, and you can too. Each one reports back with a STATUS line, and its questions go to the
-  lead first.
+- **Lanes**: a lead starts them, and you can too. Each one reports back with a STATUS line. Its questions go to the lead
+  first, and permission requests always come to you.
 - **Changes**: read what a lane changed, push it, open a pull or merge request, follow its checks and merge it, on
   GitHub and GitLab.
 - **Projects**: start one by its name. Lanehouse makes the folder and starts Git in it.
@@ -40,9 +40,10 @@ New chats and lanes start in **Full access**. The agent works as you, with your 
 ask first. A mistake can delete files or reach your accounts. If your own or managed Claude settings turn this off,
 Claude reviews risky steps instead, and the chat says so.
 
-To be asked first, choose **Ask permissions** in New chat or in the model and mode menu of a chat. Lanehouse remembers
-your last choice for each project, except Plan. **New lane** always opens in Full access, and a lane that a lead starts
-gets the lead's mode. [Every mode in detail](docs/usage.md#chats)
+To be asked first, choose **Ask permissions** in New chat or in the model and mode menu of a chat. The Mac app and
+each browser remember your last choice for each project, except Plan, but they do not share it: choose it again when you
+switch from one to the other. **New lane** always opens in Full access, and a lane that a lead starts gets the lead's
+mode. [Every mode in detail](docs/usage.md#chats)
 
 Lanehouse adds no sandbox of its own. Use it with projects you trust.
 
@@ -51,6 +52,7 @@ Lanehouse adds no sandbox of its own. Use it with projects you trust.
 - macOS. The part that owns the terminals does not run elsewhere.
 - [Bun](https://bun.sh) 1.4.5 or newer, and git.
 - Claude Code or Codex, installed and signed in by you. Lanehouse has no account and no login of its own.
+- Optional: `gh` for GitHub or `glab` for GitLab, signed in, to follow checks and merge from Lanehouse.
 
 ## Install
 
