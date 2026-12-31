@@ -513,8 +513,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const revision = this.skillsRevision;
     const request = this.lookupSkills(cwd, forceReload).then((skills) => {
       if (this.closed) return FAILED_SKILLS;
-      const current = this.skills.get(cwd);
-      if (skills.catalog.state === "failed" && current?.catalog.state === "ready") return current;
+      if (skills.catalog.state === "failed") {
+        const current = this.skills.get(cwd);
+        if (current?.catalog.state === "ready") return current;
+        if (cached?.catalog.state === "ready") return cached;
+      }
       // Existing callers keep their result after a close or refresh invalidates this cache write.
       if (this.readingSkills.get(cwd)?.request !== request) return skills;
       this.skills.delete(cwd);
@@ -564,8 +567,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const match = /^\/([\w:-]+)(?=\s|$)/u.exec(leading);
     const name = match?.[1];
     if (!match || !name || name.length > CHAT_COMMAND_NAME_BYTES || slashCommandTreatment(message)) return [textInput(message)];
+    const cached = this.skills.get(cwd) ?? FAILED_SKILLS;
     const timeout = Promise.withResolvers<Skills>();
-    const cancel = this.clock.after(SKILL_SEND_TIMEOUT_MS, () => timeout.resolve(this.skills.get(cwd) ?? FAILED_SKILLS));
+    const cancel = this.clock.after(SKILL_SEND_TIMEOUT_MS, () => timeout.resolve(cached));
     const { paths } = await Promise.race([this.readSkills(cwd), timeout.promise]).finally(cancel);
     const path = paths.get(name);
     if (!path) return [textInput(message)];

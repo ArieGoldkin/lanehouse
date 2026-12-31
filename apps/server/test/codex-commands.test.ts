@@ -376,6 +376,31 @@ test("a failed lookup superseded by refresh uses the last good skill paths for i
   await writeFile(state + ".skills-release", "");
 });
 
+test.each(["send deadline", "lookup failure"] as const)("a Codex send keeps known skill paths after a sibling closes before %s", async (ending) => {
+  const state = join(dir, "fake-state.json");
+  const path = join(root, "SKILL.md");
+  await writeFile(state + ".skills", JSON.stringify({ [root]: [{ name: "review", enabled: true, path }] }));
+  const other = await codexWatch();
+  const { target, generation } = await codexWatch();
+  service.requestChatCommands(target, 1);
+  await until(() => service.chatCommandCatalog(target)?.rows[0]?.name === "review" ? true : undefined);
+  service.requestChatCommands(other.target, 1);
+  clock.advance(300_000);
+  await writeFile(state + ".skills-fail-later", "");
+
+  const { watchId: _watch, ...chat } = target;
+  expect(await service.run({ ...command("chat.send", { ...chat, generation, text: "/review", effort: "default" }),
+    serverLaunchId: launchId }, { canControl: () => true })).toMatchObject({ status: "accepted" });
+  await until(() => fakeRecords(state, "skills")[1]);
+  expect(await service.run(command("session.close", { sessionId: other.target.sessionId }), { canControl: () => true }))
+    .toMatchObject({ status: "applied" });
+  expect(service.chatCommandCatalog(target)?.state).toBe("loading");
+  if (ending === "send deadline") clock.advance(3_000);
+  else await writeFile(state + ".skills-failure-release", "");
+  expect(await until(() => fakeRecords(state, "input")[0])).toEqual([{ type: "skill", name: "review", path }]);
+  expect(service.chatCommandCatalog(target)?.state).toBe("loading");
+});
+
 test("Codex offers a fresh lookup while retrying a failed skill list", async () => {
   const state = join(dir, "fake-state.json");
   await writeFile(state + ".skills", JSON.stringify({ [root]: [] }));

@@ -347,7 +347,7 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (saved) return saved;
     const user = this.catalogs.userCommands();
     if (user?.rows.length) return user;
-    if (!user && this.catalogs.userCommandsPending()) return LOADING_COMMANDS;
+    if (this.catalogs.userCommandsPending()) return LOADING_COMMANDS;
     return this.catalogs.get(space.cwd) ?? (user?.state === "failed" ? user : LOADING_COMMANDS);
   }
 

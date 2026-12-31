@@ -49,6 +49,10 @@ export function useSlashCommands({
   watch([enabled, () => draft().text], ([ready, text]) => {
     if (!ready || text !== inspectedText) candidate.value = undefined;
   });
+  watch(enabled, (ready) => {
+    const field = editor.value;
+    if (ready && field) inspectTextarea(field, true);
+  }, { flush: "post" });
   watch(() => !!trigger.value, (open) => {
     const field = editor.value;
     if (!open || !field || field.scrollHeight <= field.clientHeight) return;
@@ -156,18 +160,23 @@ export function useSlashCommands({
 
   function keydown(event: KeyboardEvent) {
     const current = trigger.value;
-    if (!current || event.isComposing || draft().composing || event.keyCode === 229 ||
+    if (event.isComposing || draft().composing || event.keyCode === 229 ||
         event.altKey || event.metaKey || event.ctrlKey) return;
     const { key, shiftKey } = event;
     if (key === "Escape") {
-      event.preventDefault();
-      dismissed.push({ start: current.start, word: draft().text.slice(current.start, current.end) });
+      const field = editor.value;
+      if (!field) return;
+      const match = current ?? (!enabled() && field.matches(":focus") && field.selectionStart === field.selectionEnd
+        ? findTrigger(field.value, field.selectionStart) : undefined);
+      if (!match) return;
+      if (current) event.preventDefault();
+      dismissed.push({ start: match.start, word: field.value.slice(match.start, match.end) });
       candidate.value = undefined;
-    } else if (!shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
+    } else if (current && !shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
       event.preventDefault();
       const count = matches.value.rows.length;
       active.value = (active.value + (key === "ArrowDown" ? 1 : -1) + count) % count;
-    } else if (!shiftKey && (key === "Enter" || key === "Tab")) {
+    } else if (current && !shiftKey && (key === "Enter" || key === "Tab")) {
       const row = matches.value.rows[active.value];
       if (!row) {
         if (key === "Enter") candidate.value = undefined;

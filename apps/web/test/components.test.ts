@@ -1955,6 +1955,34 @@ test("the command menu explains when a restart is required and offers refresh fo
   expect(runtime.requestChatCommands).toHaveBeenLastCalledWith(true);
 });
 
+test.each(["focused", "blurred", "composing", "dismissed"] as const)("readiness rechecks an early slash query in a %s composer", async (mode) => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  runtime.requestChatCommands = mock(() => {});
+  const draft = reactive<Draft>({ text: "" });
+  const view = ref<ChatView>({
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: "loading", status: chatAgent("ready").value.status, entries: [], truncated: false,
+  });
+  const host = mount(() => h(ConversationPanel, { view: view.value, runtime, draft, live: true, readOnly: false,
+    commandCatalog: { state: "ready", rows: [{ name: "plugin:review" }], overflow: false } }));
+  const box = composer(host);
+  box.focus();
+  box.value = "/plug";
+  box.setSelectionRange(4, 4);
+  box.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "k" }));
+  await nextTick();
+  expect(host.querySelector('[role="listbox"]')).toBeNull();
+
+  if (mode === "blurred") box.blur();
+  if (mode === "composing") compose(box, "compositionstart");
+  if (mode === "dismissed") key(box, "Escape");
+  view.value = { ...view.value, revision: 2, state: "ready" };
+  await nextTick();
+  expect(host.querySelector('[role="option"]')?.textContent).toBe(mode === "focused" ? "/plugin:review" : undefined);
+  expect(box.value).toBe("/plug");
+});
+
 test.each([
   [undefined, "Commands from plugins and this project show after the first message."],
   ["user", "This project's own commands show after the first message."],

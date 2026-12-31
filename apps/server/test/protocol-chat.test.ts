@@ -8078,6 +8078,28 @@ test.each(["late answer", "deadline", "failure"] as const)("the short Claude cat
   expect(existsSync(user.options.cwd!)).toBe(false);
 });
 
+test("a Claude user catalog retry goes back to loading until it settles", async () => {
+  shortCatalog();
+  const first = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = first.resolve;
+  const { peer, ready } = await create();
+  await commandCatalog(peer, ready.watchId, "loading");
+  (await first.promise).error();
+  const fallback = { state: "ready", rows: [{ name: "builtin" }] };
+  expect(await commandCatalog(peer, ready.watchId, "ready")).toMatchObject(fallback);
+
+  clock.advance(2_000);
+  const retry = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = retry.resolve;
+  peer.send({ type: "chat.commands.request", watchId: ready.watchId, refresh: true });
+  const running = await retry.promise;
+  expect(await commandCatalog(peer, ready.watchId, "loading")).toMatchObject({ rows: [] });
+  running.error();
+  const catalog = await commandCatalog(peer, ready.watchId, "ready");
+  expect(catalog).toMatchObject(fallback);
+  expect(catalog.source).toBeUndefined();
+});
+
 test("stopping Lanehouse removes the private folder of an active Claude user catalog probe", async () => {
   shortCatalog();
   const started = Promise.withResolvers<FakeQuery>();
@@ -8632,6 +8654,7 @@ test("a queued retry starts when the process ceiling frees without another reque
   const { peer, welcome } = await connect();
   const other = await openCatalogWorkspace(peer, welcome.chatProfiles![0]!.id);
   const watched = await watch(peer, other.target);
+  await commandCatalog(peer, watched.watchId, "loading");
   await fake.probe(0);
   clock.advance(25_000);
   await commandCatalog(peer, watched.watchId, "failed");
@@ -8639,7 +8662,7 @@ test("a queued retry starts when the process ceiling frees without another reque
   const probesAtCapacity = fake.probes.length;
   clock.advance(2_000);
   peer.send({ type: "chat.commands.request", watchId: watched.watchId, refresh: true });
-  await commandCatalog(peer, watched.watchId, "failed");
+  await commandCatalog(peer, watched.watchId, "loading");
   expect(fake.probes).toHaveLength(probesAtCapacity);
   const room = rooms[15]!;
   room.query.result();

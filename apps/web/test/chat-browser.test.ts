@@ -3030,6 +3030,16 @@ test("new Claude and Codex chats show their command menus before either sends a 
     if (!browser) throw new Error("An installed headless browser is required.");
     const page = await browser.newPage({ viewport: { width: 1280, height: 880 }, colorScheme: "light", reducedMotion: "reduce" });
     page.setDefaultTimeout(10_000);
+    let holdReady = true;
+    let releaseReady: (() => void) | undefined;
+    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      const upstream = socket.connectToServer();
+      upstream.onMessage((message) => {
+        const frame: ServerMessage | undefined = typeof message === "string" ? JSON.parse(message) : undefined;
+        if (holdReady && frame?.type === "chat.view" && frame.state === "ready") releaseReady = () => socket.send(message);
+        else socket.send(message);
+      });
+    });
     await page.goto(await pairingLink(dir));
     await waitForLive(page);
     for (const agent of ["Claude", "Codex"] as const) {
@@ -3041,9 +3051,20 @@ test("new Claude and Codex chats show their command menus before either sends a 
       await dialog.getByLabel("Folder", { exact: true }).fill(project);
       await dialog.getByLabel("Name", { exact: true }).fill(agent + " chat");
       await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
-      await visible(page, "Write a message to start the conversation.");
       const box = page.getByRole("textbox", { name: "Message" });
       const menu = page.getByRole("listbox", { name: agent === "Claude" ? "Claude commands" : "Codex skills", exact: true });
+      if (agent === "Claude") {
+        await visible(page, "Loading conversation…");
+        await box.pressSequentially("/work");
+        expect(await box.inputValue()).toBe("/work");
+        expect(await menu.count()).toBe(0);
+        holdReady = false;
+        releaseReady?.();
+        await visible(page, "Write a message to start the conversation.");
+        await menu.getByRole("option", { name: /workbench:review/ }).waitFor();
+      } else {
+        await visible(page, "Write a message to start the conversation.");
+      }
       for (const theme of ["Light", "Dark"] as const) {
         await page.setViewportSize({ width: 1280, height: 880 });
         await setTerminalTheme(page, theme);
