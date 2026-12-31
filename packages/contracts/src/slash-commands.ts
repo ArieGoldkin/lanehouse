@@ -30,7 +30,7 @@ export const ChatCommandPageSchema = v.strictObject({
   last: v.boolean(),
   state: v.picklist(["loading", "ready", "failed"]),
   overflow: v.boolean(),
-  source: v.optional(v.picklist(["live", "saved"])),
+  source: v.optional(v.picklist(["live", "saved", "user"])),
   restartRequired: v.optional(v.literal(true)),
   rows: v.pipe(v.array(ChatCommandRowSchema), v.maxLength(CHAT_COMMAND_ROWS)),
 });

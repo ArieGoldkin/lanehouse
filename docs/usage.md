@@ -404,10 +404,16 @@ while all 12 places are occupied. If Lanehouse ends idle background work to free
 the message or lane form keeps what you typed and asks you to try again after a turn finishes.
 
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
-it would open the keyboard. Type **/** at the start of the message or after a space or line break for commands.
-Lanehouse learns Claude’s plugin and project commands when a chat runs and keeps them when it goes quiet.
-In a quiet chat, **Refresh commands** keeps those entries until Claude reports its list again.
-A command in the middle goes to Claude as text, and Claude decides whether to use it. The model, effort and mode control sits next to the
+it would open the keyboard. Type **/** at the start of a message. Claude also completes commands after a space or line break.
+When a Claude chat opens, Lanehouse checks for saved commands first. If it has no saved list for the project, it asks Claude for
+your commands and plugin commands from a private temporary folder with hooks disabled. Your configured MCP servers may
+connect during that check. Claude reports the project's own commands when the chat runs, and Lanehouse saves that list.
+A command in the middle of a Claude message goes to Claude as text.
+
+Codex lists the folder's enabled skills when you open the chat. Choose a skill or type its full slash name at the start of
+a message. You can add instructions after it. The chat shows the slash name and your words, including for a queued turn.
+**Retry** asks again after a failed lookup, and **Refresh commands** asks for a fresh list. Older Codex versions without
+skill listing can still send messages. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 Choose **Dictate** to see English speech appear at the caret as you speak. Corrected words update in the message box, and your typing stays. Dictation uses the on-device speech helper when available and the browser’s on-device recognizer otherwise.
 Press Enter or the round button to finish and send or queue your draft, Escape to discard the active dictation, or **Stop** above the box to stop the reply. After ten minutes, the microphone stops and the draft stays in the box.

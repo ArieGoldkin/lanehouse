@@ -3,7 +3,7 @@ import {
   BROWSER_APP_PATH, BROWSER_SESSION_PATH, CHAT_APPROVAL_PAGE_UNITS, PROTOCOL_VERSION,
   type ChatView, type ClientMessage, type Command, type ServerMessage,
 } from "@lanehouse/contracts";
-import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import { STARTUP_MS } from "../../server/src/agents/claude/runtime.ts";
 import { startServer } from "../../server/src/server.ts";
 import { FakeClaude, FakeClock } from "../../server/test/fake-claude.ts";
 import { FakeHolder } from "../../server/test/fake-holder.ts";
+import { fakeRecords } from "../../server/test/fake-app-server-log.ts";
 import { reserveTestPorts } from "../../server/test/ports.ts";
 import { command, WireClient } from "../../server/test/wire-client.ts";
 import { createSession, pairingLink, visible, openNewChatDialog, openSettings, chooseRowAction, clickRow, sidebar, waitForLive } from "./browser-fixture.ts";
@@ -2997,6 +2998,91 @@ test("Claude approvals review exact text, page files and resolve across tabs, ro
   }
 }, 90_000);
 
+test("new Claude and Codex chats show their command menus before either sends a message", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-first-commands-")));
+  const project = await mkdtemp(join(dir, "project-"));
+  const webRoot = join(dir, "web");
+  const state = join(dir, "fake-codex.json");
+  const fake = new FakeClaude();
+  const commands = [
+    { name: "workbench:review", description: "Review changes in this folder" },
+    { name: "workbench:write-notes", description: "Draft a concise summary" },
+  ];
+  fake.onUserProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: commands });
+  fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: ["builtin"] });
+  const shots = process.env.LANEHOUSE_FIRST_COMMANDS_SCREENSHOTS;
+  const ports = await reserveTestPorts();
+  let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  try {
+    await writeFile(state + ".skills", JSON.stringify({
+      [project]: commands.map((command) => ({ ...command, enabled: true, path: join(project, command.name, "SKILL.md") })),
+    }));
+    if (shots) await mkdir(shots, { recursive: true, mode: 0o700 });
+    await copyTestWeb(webRoot);
+    server = await startServer({ stateDir: dir, webRoot, holder: new FakeHolder(), ...ports.range, commands: {
+      claude: fake, chatClock: new FakeClock(), codexChat: {
+        command: process.execPath, args: [fileURLToPath(new URL("../../server/test/fake-app-server.ts", import.meta.url))],
+        env: () => ({ FAKE_STATE: state }), unavailable: () => undefined,
+      },
+    } });
+    browser = await launchHeadlessBrowser();
+    if (!browser) throw new Error("An installed headless browser is required.");
+    const page = await browser.newPage({ viewport: { width: 1280, height: 880 }, colorScheme: "light", reducedMotion: "reduce" });
+    page.setDefaultTimeout(10_000);
+    await page.goto(await pairingLink(dir));
+    await waitForLive(page);
+    for (const agent of ["Claude", "Codex"] as const) {
+      await page.setViewportSize({ width: 1280, height: 880 });
+      await page.getByRole("link", { name: "Lanehouse", exact: true }).click();
+      await openNewChatDialog(page);
+      const dialog = page.getByRole("dialog", { name: "New chat" });
+      if (agent === "Codex") await dialog.getByRole("radio", { name: "Codex", exact: true }).check();
+      await dialog.getByLabel("Folder", { exact: true }).fill(project);
+      await dialog.getByLabel("Name", { exact: true }).fill(agent + " chat");
+      await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
+      await visible(page, "Write a message to start the conversation.");
+      const box = page.getByRole("textbox", { name: "Message" });
+      const menu = page.getByRole("listbox", { name: agent === "Claude" ? "Claude commands" : "Codex skills", exact: true });
+      for (const theme of ["Light", "Dark"] as const) {
+        await page.setViewportSize({ width: 1280, height: 880 });
+        await setTerminalTheme(page, theme);
+        await box.fill("");
+        await box.pressSequentially("/");
+        await menu.getByRole("option", { name: /workbench:review/ }).waitFor();
+        const form = page.locator(".conversation-composer");
+        if (shots) await page.screenshot({
+          path: join(shots, `${agent.toLowerCase()}-1280-${theme.toLowerCase()}.png`), animations: "disabled",
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await menu.getByRole("option", { name: /workbench:review/ }).waitFor();
+        await expectNoPhoneOverflow(page, form);
+        if (shots) await page.screenshot({
+          path: join(shots, `${agent.toLowerCase()}-390-${theme.toLowerCase()}.png`), animations: "disabled",
+        });
+      }
+      if (agent === "Claude") {
+        await visible(page, "This project's own commands show after the first message.");
+      } else {
+        expect(await menu.getByRole("option", { name: /\/(help|clear)/ }).count()).toBe(0);
+        await menu.getByRole("option", { name: /workbench:review/ }).click();
+        expect(await box.inputValue()).toBe("/workbench:review ");
+        await box.fill("/review");
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await visible(page, "This command is available in the command-line app. Your draft was kept.");
+        expect(await box.inputValue()).toBe("/review");
+      }
+    }
+    expect(fake.queries).toHaveLength(0);
+    expect(fakeRecords(state, "thread")).toHaveLength(0);
+  } finally {
+    await browser?.close();
+    await server?.stop();
+    ports.release();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45_000);
+
 test("Claude command completion selects with keyboard and tap and preserves manual refusals", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "lanehouse-slash-browser-")));
   const project = await mkdtemp(join(dir, "project-"));
@@ -3211,7 +3297,7 @@ test("a quiet Claude menu keeps plugin matches after Refresh commands", async ()
     const menu = page.getByRole("listbox", { name: "Claude commands" });
     await composer.pressSequentially("/bu");
     await menu.getByRole("option", { name: "/builtin", exact: true }).waitFor();
-    const coldHint = await page.getByText("This project's own commands show after the first message.", { exact: true }).isVisible();
+    const coldHint = await page.getByText("Commands from plugins and this project show after the first message.", { exact: true }).isVisible();
 
     await composer.fill("Load project commands.");
     await page.getByRole("button", { name: "Send", exact: true }).click();

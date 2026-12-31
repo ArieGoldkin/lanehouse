@@ -47,7 +47,7 @@ const statePath = process.env.FAKE_STATE;
 const threadId = process.env.FAKE_THREAD_ID ?? "thread-1";
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "skills" | "input" | "steer-input" | "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -206,6 +206,15 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       { mode: "bad\nmode" }, null,
     ] } });
   }
+  if (method === "skills/list") {
+    record("skills", { ...params, pid: process.pid });
+    if (existsSync(`${statePath}.skills-hang`)) return;
+    if (existsSync(`${statePath}.skills-fail`)) return send({ id, error: { code: -32000, message: "fixture lookup failed" } });
+    if (!existsSync(`${statePath}.skills`)) return send({ id, error: { code: -32601, message: "missing skills/list" } });
+    const fixtures = JSON.parse(readFileSync(`${statePath}.skills`, "utf8"));
+    const cwds = Array.isArray(params.cwds) ? params.cwds : [];
+    return send({ id, result: { data: cwds.map((cwd) => ({ cwd, skills: fixtures[cwd] ?? [] })) } });
+  }
   if (method === "model/list") {
     // A test's own list, when it wrote one.
     if (process.env.FAKE_MODELS && existsSync(process.env.FAKE_MODELS)) {
@@ -276,6 +285,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return;
   }
   if (method === "turn/steer" && running) {
+    record("steer-input", params.input);
     const answer = String((params.input as { text?: string }[])[0]?.text ?? "");
     send({ id, result: { turnId: running } });
     return complete(running, `chosen ${answer}`, saved);
@@ -287,13 +297,15 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   record("model", { model: params.model, effort: params.effort });
   if (typeof params.model === "string") saved.model = params.model;
   if (typeof params.effort === "string") saved.effort = params.effort;
-  const text = String((params.input as { text?: string }[])[0]?.text ?? "");
+  const input = params.input as { type: string; name?: string; text?: string }[];
+  record("input", input);
+  const text = input.map((item) => item.type === "skill" ? "/" + item.name : item.text ?? "").filter(Boolean).join(" ");
   record("collaboration", { text, collaborationMode: params.collaborationMode });
   if (text === "reject turn start" || (text === "Implement the plan." && existsSync(`${statePath}.refuse`))) {
     return send({ id, error: { code: -32602, message: "Turn refused" } });
   }
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
-  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
+  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);

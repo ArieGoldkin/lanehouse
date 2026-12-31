@@ -921,9 +921,11 @@ async function configureChat(patch: ChatSettingPatch) {
   }
 }
 
-// In a Codex chat a message that is nothing but a /command is refused, whatever its name: Codex would read it as text.
 function commandTreatment(text: string) {
-  return slashCommandTreatment(text) ?? (props.codex && /^\/[\w:-]+$/u.test(text.trim()) ? "terminal" : undefined);
+  const reserved = slashCommandTreatment(text);
+  if (reserved || !props.codex || props.commandCatalog?.state !== "ready") return reserved;
+  const bare = /^\/([\w:-]+)$/u.exec(text.trim());
+  if (bare && !props.commandCatalog.rows.some(({ name }) => name === bare[1])) return "terminal";
 }
 
 async function queueDraft(staleSend = false) {
@@ -1305,8 +1307,8 @@ function keydown(event: KeyboardEvent) {
   event.preventDefault();
   if (!repeat && !(trigger.value && matches.value.total)) enter();
 }
-// What a Codex chat's / menu says, and why it refuses /clear and the other commands.
-const CODEX_COMMANDS = "Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.";
+const TERMINAL_COMMAND_GUIDANCE = "This command is available in the command-line app. Your draft was kept.";
+const commandMenuLabel = computed(() => props.codex ? "Codex skills" : "Claude commands");
 const commandRefusal = ref<{ text: string; treatment: NonNullable<ReturnType<typeof slashCommandTreatment>> }>();
 const visibleRefusal = computed(() => commandRefusal.value?.text === props.draft.text ? commandRefusal.value : undefined);
 const commandEnabled = computed(() => canCompose.value && !props.draft.composing && !voice.active.value);
@@ -1319,16 +1321,17 @@ const commands = useSlashCommands({
 const { trigger, active, matches, hint, listId } = commands;
 watch(canRetry, (allowed) => { if (!allowed) confirmRetry.value = false; });
 const quietCommandNotice = computed(() => {
-  if (catalog.value?.state !== "ready" || catalog.value.source === "live") return;
+  if (props.codex || catalog.value?.state !== "ready" || catalog.value.source === "live") return;
   const hasMessages = before.value || entries.value.some(({ role }) => role === "user" || role === "assistant");
-  return catalog.value.source === "saved" ? "Commands from plugins and this project update when the chat next runs."
-    : `This project's own commands show after the ${hasMessages ? "next" : "first"} message.`;
+  if (catalog.value.source === "saved") return "Commands from plugins and this project update when the chat next runs.";
+  const commands = catalog.value.source === "user" ? "This project's own commands" : "Commands from plugins and this project";
+  return `${commands} show after the ${hasMessages ? "next" : "first"} message.`;
 });
 const commandStatus = computed(() => {
   if (catalog.value?.restartRequired) return "Claude commands need a Lanehouse restart to load.";
-  if (catalog.value?.state === "failed") return "Claude commands could not load.";
-  if (!catalog.value || catalog.value.state === "loading") return "Loading Claude commands…";
-  if (!matches.value.total) return "No matching commands.";
+  if (catalog.value?.state === "failed") return commandMenuLabel.value + " could not load.";
+  if (!catalog.value || catalog.value.state === "loading") return "Loading " + commandMenuLabel.value + "…";
+  if (!matches.value.total) return props.codex ? "No matching skills." : "No matching commands.";
   return matches.value.total + (matches.value.total === 1 ? " match" : " matches");
 });
 </script>
@@ -1492,19 +1495,16 @@ const commandStatus = computed(() => {
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
         :disabled="!live || readOnly || freshPending" @click="changeFreshContext('arm')">Start a fresh session</button>
       <p v-if="freshFeedback" class="composer-refusal" role="status">{{ freshFeedback }}</p>
-      <div v-if="codex && trigger && !visibleRefusal" class="command-menu">
-        <p role="status" class="command-status">{{ CODEX_COMMANDS }}</p>
-      </div>
-      <div v-else-if="!codex && trigger" class="command-menu">
+      <div v-if="trigger && !(codex && visibleRefusal)" class="command-menu">
         <div class="command-menu-heading">
-          <strong>Claude commands</strong>
+          <strong>{{ commandMenuLabel }}</strong>
           <button v-if="catalog?.source !== 'live' && !catalog?.restartRequired" class="chats-ghost" type="button"
             @click="runtime.requestChatCommands(true)">{{ catalog?.state === "failed" ? "Retry" : "Refresh commands" }}</button>
         </div>
         <p role="status" class="command-status" :class="{ 'sr-only': quietCommandNotice && matches.total }">{{ commandStatus }}</p>
         <p v-if="catalog?.source === 'live'" class="command-status">Claude updates this list when it loads command changes.</p>
         <p v-else-if="quietCommandNotice" class="command-status">{{ quietCommandNotice }}</p>
-        <ul :id="listId" role="listbox" aria-label="Claude commands">
+        <ul :id="listId" role="listbox" :aria-label="commandMenuLabel">
           <li v-for="(row, index) in matches.rows" :id="commands.optionId(row.name)" :key="row.name"
             role="option" :aria-selected="index === active" @pointermove="active = index"
             @mousedown.prevent @click="commands.choose(row)">
@@ -1524,15 +1524,15 @@ const commandStatus = computed(() => {
       </div>
       <label class="sr-only" :for="'conversation-message' + (idSuffix ?? '')">Message</label>
       <textarea :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
-        :aria-haspopup="commandEnabled && !codex ? 'listbox' : undefined"
-        :aria-controls="trigger && !codex ? listId : undefined" :aria-autocomplete="trigger && !codex ? 'list' : undefined"
+        :aria-haspopup="commandEnabled ? 'listbox' : undefined"
+        :aria-controls="trigger && !(codex && visibleRefusal) ? listId : undefined" :aria-autocomplete="trigger && !(codex && visibleRefusal) ? 'list' : undefined"
         :aria-activedescendant="trigger && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
         placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
         @focus="focusTextarea" @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"
         @compositionend="endComposition"></textarea>
       <p v-if="hint && !trigger" class="composer-message">{{ hint }}</p>
       <p v-if="visibleRefusal" class="composer-refusal" role="status">
-        {{ codex ? CODEX_COMMANDS : visibleRefusal.treatment === 'help' ? 'Type / to see available chat commands.' : 'This command is available in the command-line app. Your draft was kept.' }}
+        {{ !codex && visibleRefusal.treatment === 'help' ? 'Type / to see available chat commands.' : TERMINAL_COMMAND_GUIDANCE }}
       </p>
       <p v-if="voiceMessage" class="composer-message" :role="voice.active.value ? undefined : 'status'">{{ voiceMessage }}</p>
       <div v-if="canRetry && confirmRetry" class="composer-refusal" @keydown.esc.stop.prevent="cancelRetry">

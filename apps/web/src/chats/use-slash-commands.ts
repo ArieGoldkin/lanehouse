@@ -13,7 +13,7 @@ export function useSlashCommands({
 }: {
   draft: () => Draft;
   catalog: () => CommandCatalogState;
-  // A Codex chat has no commands here, neither Claude's nor Lanehouse's /clear and /help.
+  // Codex completes a leading skill token and leaves Lanehouse's Claude shortcuts out of the list.
   codex: () => boolean;
   enabled: () => boolean;
   editor: Ref<HTMLTextAreaElement | undefined>;
@@ -29,7 +29,7 @@ export function useSlashCommands({
   const middle = computed(() => !!candidate.value && !!draft().text.slice(0, candidate.value.start).trim());
   const matches = computed(() => {
     const rows = catalog()?.rows ?? [];
-    const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + " arg"))
+    const commands = codex() ? rows : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + " arg"))
       : [CLEAR_COMMAND, HELP_COMMAND, ...rows];
     return rankCommands(commands, candidate.value?.query ?? "", !middle.value);
   });
@@ -78,7 +78,7 @@ export function useSlashCommands({
 
   function isComplete(match: CommandTrigger) {
     const name = draft().text.slice(match.start + 1, match.end).toLowerCase();
-    return (!middle.value && (name === "clear" || CLEAR_COMMAND.aliases.includes(name))) ||
+    return (!codex() && !middle.value && (name === "clear" || name === "help" || CLEAR_COMMAND.aliases.includes(name))) ||
       catalog()?.rows.some((row) => row.name.toLowerCase() === name);
   }
 

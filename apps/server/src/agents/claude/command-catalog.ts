@@ -3,9 +3,10 @@ import { join } from "node:path";
 import { is } from "valibot";
 import {
   CHAT_COMMAND_DESCRIPTION_BYTES, CHAT_COMMAND_HINT_BYTES, CHAT_COMMAND_NAME_BYTES, CHAT_MODEL_LIMIT, ChatModelSchema, ClaudeEffortLevelSchema, LabelSchema,
-  CHAT_COMMAND_PAGE_BYTES, CHAT_COMMAND_ROWS, COMMAND_NAME, slashCommandTreatment,
-  type ChatCommandCatalog, type ChatCommandPage, type ChatCommandRow, type ChatModel, type EffortLevel,
+  CHAT_COMMAND_ROWS, COMMAND_NAME, slashCommandTreatment,
+  type ChatCommandCatalog, type ChatCommandRow, type ChatModel, type EffortLevel,
 } from "../../../../../packages/contracts/src/index.ts";
+import { boundedLine, FAILED_COMMANDS, jsonBytes, LOADING_COMMANDS } from "../command-catalog.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ChatClock, ClaudePort, QueryHandle } from "./port.ts";
 import { readUltracode } from "./settings.ts";
@@ -20,24 +21,7 @@ const RETENTION_MS = 600_000;
 const WORKSPACE_LIMIT = 16;
 const USER_CATALOG = ""; // An absolute workspace path never uses this key.
 const MODEL_CATALOG_BYTES = 8 * 1024;
-export const LOADING_COMMANDS: ChatCommandCatalog = { state: "loading", rows: [], overflow: false };
-export const FAILED_COMMANDS: ChatCommandCatalog = { state: "failed", rows: [], overflow: false };
 const RESTART_COMMANDS: ChatCommandCatalog = { ...FAILED_COMMANDS, restartRequired: true };
-
-function boundedLine(value: unknown, max: number) {
-  if (typeof value !== "string") return;
-  const newline = value.search(/[\r\n\u2028\u2029]/u);
-  const head = newline === -1 ? value : value.slice(0, newline);
-  let bytes = 0;
-  let line = "";
-  for (const character of head) {
-    if (/[\p{Cc}\p{Cf}\p{Cs}]/u.test(character)) continue;
-    bytes += Buffer.byteLength(character);
-    if (bytes > max) break;
-    line += character;
-  }
-  return line.trim() || undefined;
-}
 
 export function providerCatalog(value: unknown, source?: "live"): ChatCommandCatalog | undefined {
   if (!Array.isArray(value)) return;
@@ -183,35 +167,6 @@ export function queryCatalogMetadata(handle: QueryHandle) {
       : providerModels(models)),
   };
 }
-
-export function commandPages(
-  target: Pick<ChatCommandPage, "watchId" | "agentId" | "sessionId">,
-  revision: number, catalog: ChatCommandCatalog,
-): ChatCommandPage[] {
-  const pages: ChatCommandPage[] = [];
-  const makePage = (): ChatCommandPage => ({
-    type: "chat.commands", watchId: target.watchId, agentId: target.agentId, sessionId: target.sessionId,
-    revision, page: pages.length, last: false, state: catalog.state, overflow: catalog.overflow,
-    source: catalog.source, restartRequired: catalog.restartRequired, rows: [],
-  });
-  let page = makePage();
-  let bytes = jsonBytes(page);
-  for (const row of catalog.rows) {
-    const size = jsonBytes(row);
-    if (bytes + size + Number(page.rows.length > 0) > CHAT_COMMAND_PAGE_BYTES) {
-      pages.push(page);
-      page = makePage();
-      bytes = jsonBytes(page);
-    }
-    bytes += size + Number(page.rows.length > 0);
-    page.rows.push(row);
-  }
-  page.last = true;
-  pages.push(page);
-  return pages;
-}
-
-function jsonBytes(value: unknown) { return Buffer.byteLength(JSON.stringify(value)); }
 
 // settingsModel: the model a fresh CLI in this folder runs with no --model, as it reports it (getContextUsage, no model
 // call): the model Claude Code's settings name, learned without Lanehouse reading a settings file.
@@ -385,7 +340,8 @@ export class WorkspaceCommandCatalog {
           const failed = previous?.catalog.rows.length ? { ...previous.catalog, state: "failed" as const } : FAILED_COMMANDS;
           const retryDelay = catalog?.state === "ready" ? 0 :
             Math.min(MAX_RETRY_MS, Math.max(RETRY_MS, (previous?.retryDelay ?? 0) * 2));
-          this.user = { catalog: catalog?.state === "ready" ? catalog : failed, retryDelay, updated: this.clock.now() };
+          this.user = { catalog: catalog?.state === "ready" ? { ...catalog, source: "user" } : failed,
+            retryDelay, updated: this.clock.now() };
           this.pump();
           return;
         }

@@ -28,7 +28,7 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 58: signed-in project folder creation and folder readiness.
 // 59: Claude chat Ultracode setting and availability.
 // 60: chat profiles report native Codex Plan support.
-export const PROTOCOL_VERSION = 60;
+export const PROTOCOL_VERSION = 61;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;

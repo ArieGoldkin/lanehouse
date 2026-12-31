@@ -1,3 +1,4 @@
+import { CHAT_COMMAND_NAME_BYTES, COMMAND_NAME } from "../../../../../packages/contracts/src/index.ts";
 import { LABEL_MAX_LENGTH, type ChatEntry } from "../../../../../packages/contracts/src/index.ts";
 import { exitFailure, label, stepCommand, stepFailure, stepPath, stepText, stepTitle, type Timeline } from "../claude/timeline.ts";
 import type { CodexHelpers } from "./helpers.ts";
@@ -97,7 +98,13 @@ export class CodexTimeline {
         return;
       case "userMessage": {
         if (!replay) return;
-        const words = (Array.isArray(item.content) ? item.content : []).map((part) => text(record(part).text)).join("\n");
+        const parts = (Array.isArray(item.content) ? item.content : []).map(record);
+        const first = parts[0];
+        const name = first?.type === "skill" && typeof first.name === "string" && first.name.length <= CHAT_COMMAND_NAME_BYTES &&
+          COMMAND_NAME.test(first.name) ? first.name : undefined;
+        const typed = (name ? parts.slice(1) : parts).map((part) => text(part.text)).join("\n");
+        const separator = typed && !/^[\r\n]/u.test(typed) ? " " : "";
+        const words = name ? "/" + name + separator + typed : typed;
         this.timeline.user(id, words, turnId, at);
         return;
       }

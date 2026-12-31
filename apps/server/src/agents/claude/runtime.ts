@@ -14,8 +14,9 @@ import { ChatCore, MODE_ACCESS, beforeSegment, bindingStopMessage, earliestOrigi
   type Room as CoreRoom, type Send, type SendAttempt, type Target, type Turn, type Workspace,
 } from "../chat-core.ts";
 import type { AuthStatus, ChatClock, ClaudePort, QueryHandle } from "./port.ts";
-import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_COMMANDS, providerCatalog, queryCatalogMetadata,
+import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, providerCatalog, queryCatalogMetadata,
   selectedProviderModel, WorkspaceCommandCatalog, type ClaudeModelCatalog } from "./command-catalog.ts";
+import { FAILED_COMMANDS, LOADING_COMMANDS } from "../command-catalog.ts";
 import { SavedCommands } from "./saved-commands.ts";
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { knownClaudeMessage } from "./sdk-messages.ts";
@@ -375,14 +376,17 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     if (!eligible()) return;
     room.cwd = space.cwd;
     const verify = () => this.verifyCommandTarget(target, space.cwd);
-    if (!this.savedCommandCatalog(target, space.cwd)) {
+    const saved = this.savedCommandCatalog(target, space.cwd);
+    // Keep workspace model discovery first, so opening another probe cannot delay the first turn's model metadata.
+    if (!refresh || saved || !this.catalogs.userCommands()?.rows.length) {
+      this.catalogs.request(target, { cwd: space.cwd, order, refresh, eligible, verify });
+    }
+    if (!saved) {
       this.catalogs.requestUser(target, {
         order, refresh, verify,
         eligible: () => eligible() && !this.savedCommandCatalog(target, space.cwd),
       });
-      if (refresh && this.catalogs.userCommands()?.rows.length) return;
     }
-    this.catalogs.request(target, { cwd: space.cwd, order, refresh, eligible, verify });
   }
 
   pumpCommands() {
