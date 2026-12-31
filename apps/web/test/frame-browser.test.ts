@@ -258,6 +258,14 @@ test("Settings eases in and out, and another screen fades in while a chat that s
     await page.locator(".main").getByRole("textbox", { name: /Message/u }).first().click();
     await page.locator(".main").getByRole("textbox", { name: /Message/u }).last().click();
     expect(await seen()).toEqual([]);
+    // One of the two closes: the other stays, so nothing fades. Then the last one: Home fades in, not the note in between.
+    await chooseRowAction(page, "Second notes", "Close…");
+    await page.waitForFunction(() => document.querySelectorAll(".chat-item").length === 1);
+    expect(await seen()).toEqual([]);
+    await chooseRowAction(page, "First notes", "Close…");
+    await page.locator(".chat-item").waitFor({ state: "detached" });
+    await page.locator("[data-home]").waitFor();
+    expect(await seen()).toEqual(["home"]);
   });
 }, 35_000);
 
