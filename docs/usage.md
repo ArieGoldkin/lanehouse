@@ -35,7 +35,8 @@ opens the list of projects and chats.
 
 If neither Claude Code nor Codex is installed, Home links to their installers. **New chat** and **New project** show
 why an agent is unavailable and offer the same install link when it is missing. An agent installed in a folder already
-on Lanehouse’s search path can appear while the page is open.
+on Lanehouse’s search path, including `~/.local/bin`, can appear while the page is open. If it does not appear after
+you install it, restart Lanehouse.
 
 The **Settings** gear at the foot of the sidebar or collapsed rail opens theme, colour, chat notifications,
 connection status and **Sign out**. On a phone the gear is in the Projects list. Connection warnings stay visible

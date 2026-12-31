@@ -39,7 +39,7 @@ async function withPage(run: (page: Page, parent: string) => Promise<void>, miss
     const path = join(scratch, "bin");
     if (missingAgents) await mkdir(path);
     launch = await startServer({ stateDir, webRoot, ...ports.range,
-      ...(missingAgents && { codexChats: true, terminalEnvironment: { PATH: path } }), commands: {
+      ...(missingAgents && { codexChats: true, terminalEnvironment: { PATH: path, HOME: scratch } }), commands: {
         claude: new FakeClaude(),
         ...(missingAgents && { resolveClaudeExecutable: () => {
           const executable = Bun.which("claude", { PATH: path });
@@ -94,16 +94,17 @@ test("empty Home and both start forms explain missing agents and update when age
       { name: "Codex", url: "https://learn.chatgpt.com/docs/codex/cli" },
     ];
     const shots = process.env.LANEHOUSE_FIRST_START_SHOTS;
-    const shot = async (name: string, width: number) => {
-      if (!shots) return;
-      await mkdir(shots, { recursive: true });
+    const shot = async (name: string, width: number, folder = shots) => {
+      if (!folder) return;
+      await mkdir(folder, { recursive: true });
       for (const colorScheme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme });
-        await page.screenshot({ path: join(shots, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
+        await page.screenshot({ path: join(folder, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
       }
       await page.emulateMedia({ colorScheme: "light" });
     };
     await help.waitFor();
+    await home.getByText("If it does not appear after you install it, restart Lanehouse.", { exact: true }).waitFor();
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 880 });
       for (const { name, url } of profiles) {
@@ -113,6 +114,8 @@ test("empty Home and both start forms explain missing agents and update when age
       const actions = (await home.locator(".home-start").boundingBox())!;
       expect(Math.abs(copy.x + copy.width / 2 - actions.x - actions.width / 2)).toBeLessThanOrEqual(1);
       await shot("home-no-agents", width);
+      const reviewShots = process.env.LANEHOUSE_FIRST_START_REVIEW_SHOTS;
+      if (reviewShots) await shot("home-no-agents", width, reviewShots);
       for (const [trigger, title, filename] of [
         ["Start a new chat", "New chat", "new-chat-no-agents"], ["New project", "New project", "new-project-no-agents"],
       ] as const) {
@@ -143,7 +146,9 @@ test("empty Home and both start forms explain missing agents and update when age
     await home.getByText("Open a new chat to get started.", { exact: true }).waitFor();
     await home.getByRole("button", { name: "New project", exact: true }).click();
     const project = page.getByRole("dialog", { name: "New project", exact: true });
-    await writeFile(join(path, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const local = join(parent, "..", ".local", "bin");
+    await mkdir(local, { recursive: true });
+    await writeFile(join(local, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     await project.getByText("Could not check Codex", { exact: true }).waitFor();
     expect(await project.getByRole("link", { name: "Install Codex" }).count()).toBe(0);
   }, true);

@@ -115,8 +115,7 @@ function newChat(origin?: HTMLElement, profile?: string) {
 function newProject(origin?: HTMLElement) {
   if (!canCreateChat.value || chatDialog.value || showPalette.value) return;
   problem.value = undefined;
-  chatDialog.value = { root: "", origin, projectParent: defaultProjectParent(),
-    profile: state.value.chatProfiles?.find((profile) => !profile.unavailable)?.id };
+  chatDialog.value = { root: "", origin, projectParent: defaultProjectParent() };
 }
 
 function defaultProjectParent() {
@@ -1658,6 +1657,7 @@ onUnmounted(() => {
                     Install {{ profileLabel(profile) }}
                   </a>
                 </div>
+                <p class="home-install-note">If it does not appear after you install it, restart Lanehouse.</p>
               </template>
               <p v-else>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
               <div v-if="live" class="home-start">
@@ -1805,8 +1805,9 @@ onUnmounted(() => {
   font-size: var(--chats-text-label);
 }
 .home-start, .home-install { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.home-install { margin-block: 4px 12px; column-gap: 16px; }
+.home-install { margin-block: 4px; column-gap: 16px; }
 .home-install a { color: var(--accent-foreground); }
+.home-install-note { margin: 0 0 12px; font-size: var(--chats-text-small); }
 .home-start button { min-height: 44px; }
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {

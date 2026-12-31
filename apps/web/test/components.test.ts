@@ -668,6 +668,15 @@ test("the + menu links to installation when Claude Code is not found", async () 
   expect(install?.getAttribute("role")).toBe("menuitem");
 });
 
+test("empty Home gives restart guidance under its install links", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat", unavailable: "Claude Code not found" },
+      { id: "codex-chat", label: "Codex", unavailable: "Codex not found" }];
+  });
+  await nextTick();
+  expect(host.querySelector(".home-empty")?.textContent).toContain("If it does not appear after you install it, restart Lanehouse.");
+});
+
 test("Projects + focuses a replacement path when the current folder is unavailable", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
   const { host } = chats("#/project/" + id, "live", [project, session], (runtime) => { runtime.command = command; });
@@ -6120,6 +6129,41 @@ test.each(["quick submit", "unavailable"] as const)("remembered separate copy ne
   await settleChatDialog();
   expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root });
   expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
+});
+
+test.each(["chosen", "opened"] as const)("New chat keeps the %s agent while it is unavailable", async (how) => {
+  const available = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  const profiles = shallowRef<readonly { id: string; label: string; unavailable?: string }[]>(available);
+  const start = mock<(...args: unknown[]) => void>(() => {});
+  const host = mount(() => h(NewChatDialog, { initialFolder: "/tmp/agent-choice", folders: [],
+    initialProfile: how === "opened" ? "codex-chat" : undefined, profiles: profiles.value,
+    canStart: true, busy: false, folderWasDisclosed: () => true, onStart: start }));
+  await nextTick();
+  const dialog = newChatDialog(host);
+  const selected = () => dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"]:checked')?.value;
+  if (how === "chosen") {
+    const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+    codex.checked = true;
+    codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  }
+  expect(selected()).toBe("codex-chat");
+  profiles.value = [available[0]!, { ...available[1]!, unavailable: "Codex not found" }];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect(dialog.textContent).toContain("Codex not found");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  submitNewChat(dialog);
+  expect(start).not.toHaveBeenCalled();
+  profiles.value = [available[0]!];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  profiles.value = available;
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(false);
+  submitNewChat(dialog);
+  expect(start.mock.calls[0]?.[3]).toBe("codex-chat");
 });
 
 test("New chat waits for another submit if the agent changes during the folder check", async () => {

@@ -23,11 +23,18 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string];
   dismiss: []; edit: [] }>();
-const agent = ref(props.initialProfile ?? "conversation");
+const agent = ref(props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
+const agentChosen = ref(props.initialProfile !== undefined);
 const agentReasonId = useId();
-const agentUnavailable = computed(() => props.profiles?.find(({ id }) => id === agent.value)?.unavailable);
+const agentChoices = computed(() => {
+  const profiles = props.profiles ?? [];
+  if (!agentChosen.value || profiles.some(({ id }) => id === agent.value)) return profiles;
+  const label = agent.value === "codex-chat" ? "Codex" : agent.value;
+  return [...profiles, { id: agent.value, label, unavailable: "This agent is unavailable." }];
+});
+const agentUnavailable = computed(() => agentChoices.value.find(({ id }) => id === agent.value)?.unavailable);
 watch(() => props.profiles, (profiles) => {
-  if (profiles?.some(({ id, unavailable }) => id === agent.value && !unavailable)) return;
+  if (agentChosen.value || profiles?.some(({ id, unavailable }) => id === agent.value && !unavailable)) return;
   const available = profiles?.find(({ unavailable }) => !unavailable);
   if (available) agent.value = available.id;
 }, { immediate: true });
@@ -309,11 +316,12 @@ function wrapTab(event: KeyboardEvent) {
       <p v-if="(project || recoverFolder) && probe?.state === 'missing' && probe.insideProject" class="muted">
         This place is inside another project. That project will not include the new files.
       </p>
-      <fieldset v-if="(profiles?.length ?? 0) > 1 || profiles?.some(({ unavailable }) => unavailable)" class="field where" :disabled="busy">
+      <fieldset v-if="agentChoices.length > 1 || agentUnavailable" class="field where" :disabled="busy">
         <legend>Agent</legend>
         <div class="where-choices">
-          <div v-for="profile in profiles" :key="profile.id" class="agent-choice">
+          <div v-for="profile in agentChoices" :key="profile.id" class="agent-choice">
             <label><input v-model="agent" type="radio" name="new-chat-agent" :value="profile.id"
+              @click="agentChosen = true" @change="agentChosen = true"
               :disabled="!!profile.unavailable" :aria-describedby="profile.unavailable ? `${agentReasonId}-${profile.id}` : undefined">
               {{ profileLabel(profile) }}</label>
             <p v-if="profile.unavailable" :id="`${agentReasonId}-${profile.id}`" class="muted">{{ profile.unavailable }}</p>

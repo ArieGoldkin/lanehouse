@@ -66,17 +66,19 @@ test("no codex on the PATH is missing", async () => {
   expect(await codexSupport("codex", await stateDir(), async () => ({ code: null, stdout: "" }))).toEqual({ state: "missing" });
 });
 
-test("a missing Codex is found later on the existing PATH and keeps that executable", async () => {
+test.each(["PATH", "the home local bin"])("a missing Codex is found later on %s and keeps that executable", async (location) => {
   const state = await stateDir();
   const first = join(state, "first"), second = join(state, "second");
   await mkdir(first);
   await mkdir(second);
   const path = `${first}:${second}`;
-  const options = codexChatOptions(state, { PATH: path }, () => ({}));
+  const local = join(state, ".local", "bin");
+  await mkdir(local, { recursive: true });
+  const options = codexChatOptions(state, { PATH: path, HOME: state }, () => ({}));
   expect(options.unavailable()).toBe("Codex not found");
   const { exec } = fakeCodex();
   await codexSupport("fixture", state, exec);
-  const executable = join(second, "codex");
+  const executable = join(location === "PATH" ? second : local, "codex");
   await writeFile(executable, '#!/bin/sh\nprintf "%s\\n" "$1" >> "$0.launches"\nprintf "%s\\n" "codex-cli 0.177.4"\n', { mode: 0o700 });
   expect(options.unavailable()).toBe("Checking Codex…");
   const until = Date.now() + 3_000;
