@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- The Mac app installs on the first try. Before, its first install stopped because the downloaded Electron archive “does not match the published SHA-256”.
+
 ## 0.4.0
 
 ### New
