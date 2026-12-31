@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
 import { serverUrlEnvironment } from "../../lanes/identity.ts";
 import { codexSupport, type CodexSupport } from "./version.ts";
 
@@ -20,13 +22,19 @@ const CHECK_MS = 60_000;
 
 export function codexChatOptions(stateDir: string, baseEnv: Record<string, string | undefined>,
   identity: (agentId: string) => Record<string, string>, serverUrl?: () => string | undefined) {
-  const command = Bun.which("codex", { PATH: baseEnv.PATH ?? "" }) ?? undefined;
+  const home = baseEnv.HOME;
+  const localBin = join(home && isAbsolute(home) ? home : homedir(), ".local", "bin");
+  const searchPath = [baseEnv.PATH, localBin].filter(Boolean).join(delimiter);
+  let command: string | undefined;
   let support: CodexSupport | undefined;
   let checkedAt = 0;
   // The check running now, if any.
   let checking: Promise<void> | undefined;
   const check = () => {
-    if (!command || checking || Date.now() - checkedAt < CHECK_MS) return;
+    if (checking || Date.now() - checkedAt < CHECK_MS) return;
+    // Search PATH and the usual per-user install location while Codex is missing.
+    command ??= Bun.which("codex", { PATH: searchPath }) ?? undefined;
+    if (!command) return;
     checking = codexSupport(command, stateDir).then((result) => { support = result; }, () => {}).finally(() => {
       checking = undefined;
       checkedAt = Date.now();
@@ -39,7 +47,7 @@ export function codexChatOptions(stateDir: string, baseEnv: Record<string, strin
     if (value !== undefined && !key.startsWith("LANEHOUSE_")) env[key] = value;
   }
   return {
-    command: command ?? "codex",
+    get command() { return command ?? "codex"; },
     terminalStop: () => support?.state === "supported" && support.terminalStop === true,
     nativePlan: () => support?.state === "supported" && support.nativePlan === true,
     modeList: () => support?.state === "supported" && support.modeList === true,

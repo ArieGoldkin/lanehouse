@@ -112,6 +112,8 @@ export class FakeClaude implements ClaudePort {
   available = () => this.sdkAvailable;
   readonly queries: FakeQuery[] = [];
   readonly probes: FakeQuery[] = [];
+  readonly userProbes: FakeQuery[] = [];
+  onUserProbe?: (query: FakeQuery) => void;
   private readonly probeWaiters = new Map<number, PromiseWithResolvers<FakeQuery>>();
   private readonly queryWaiters = new Map<number, PromiseWithResolvers<FakeQuery>>();
   probe(index: number) {
@@ -146,6 +148,12 @@ export class FakeClaude implements ClaudePort {
   query({ prompt, options, exited }: Parameters<ClaudePort["query"]>[0]) {
     const fake = new FakeQuery(prompt, options, exited);
     const probe = options.persistSession === false;
+    if (probe && options.settingSources?.join() === "user") {
+      this.userProbes.push(fake);
+      if (this.onUserProbe) this.onUserProbe(fake);
+      else fake.emit({ type: "system", subtype: "init", cwd: options.cwd, slash_commands: [] });
+      return fake;
+    }
     const queries = probe ? this.probes : this.queries;
     const waiters = probe ? this.probeWaiters : this.queryWaiters;
     const index = queries.length;

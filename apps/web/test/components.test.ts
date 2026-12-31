@@ -668,6 +668,15 @@ test("the + menu links to installation when Claude Code is not found", async () 
   expect(install?.getAttribute("role")).toBe("menuitem");
 });
 
+test("empty Home gives restart guidance under its install links", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat", unavailable: "Claude Code not found" },
+      { id: "codex-chat", label: "Codex", unavailable: "Codex not found" }];
+  });
+  await nextTick();
+  expect(host.querySelector(".home-empty")?.textContent).toContain("If it does not appear after you install it, restart Lanehouse.");
+});
+
 test("Projects + focuses a replacement path when the current folder is unavailable", async () => {
   const command = mock<ClientRuntime["command"]>(async () => ({ ...openedChat, status: "rejected", code: "NOT_FOUND" }));
   const { host } = chats("#/project/" + id, "live", [project, session], (runtime) => { runtime.command = command; });
@@ -1187,12 +1196,14 @@ function protocolRoom(otherSessions: Entity[] = [], status: "ready" | "working" 
     revision: 1, state: "ready", status: target.status, entries: [], truncated: false,
   };
   let publish!: (view: ChatView) => void;
+  let publishCatalog: Parameters<ClientRuntime["watchChat"]>[3];
   let replaceWatch: ((watchId: string) => void) | undefined;
   const { host, runtime } = chats("#/chat/" + id, "live", [
     project, worktree, session, ...otherSessions, { entity: "agent", value: target },
     { entity: "terminal", value: { ...terminal.value, agentId: target.id } },
   ], (runtime) => {
-    runtime.watchChat = (_target, receive, onWatch) => {
+    runtime.watchChat = (_target, receive, onWatch, onCatalog) => {
+      publishCatalog = onCatalog;
       publish = receive;
       replaceWatch = onWatch;
       onWatch?.(base.watchId);
@@ -1206,7 +1217,7 @@ function protocolRoom(otherSessions: Entity[] = [], status: "ready" | "working" 
     publish({ ...base, activeRequestId, ...change });
     await nextTick();
   }
-  return { host, runtime, update, view: base, replaceWatch: (watchId: string) => replaceWatch?.(watchId) };
+  return { host, runtime, update, view: base, publishCatalog: (catalog: Parameters<NonNullable<typeof publishCatalog>>[0]) => publishCatalog?.(catalog), replaceWatch: (watchId: string) => replaceWatch?.(watchId) };
 }
 
 test("the conversation shows one CLI sign-in banner only while Claude reports signed out", async () => {
@@ -1267,6 +1278,96 @@ function currentDeck(host: Element) {
   expect(element !== null).toBe(true);
   return element!;
 }
+
+test.each(["conversation", "codex-chat"])("the %s question deck advances without sending or losing drafts", async (profile) => {
+  const { host, runtime, update } = protocolRoom([], "working", profile);
+  const request = questionRequest();
+  const [fruit, size] = request.questions;
+  request.questions = [size!, fruit!, { ...size!, id: "q3", text: "Where to deliver?" }];
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const heading = () => deck.querySelector("h3")?.textContent;
+  expect(deck.textContent).toContain("Choose an answer or skip.");
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  expect(deck.querySelector('[role="status"]')?.textContent).toContain("Which fruit?");
+  expect(deck.contains(document.activeElement)).toBe(true);
+  const other = deck.querySelector<HTMLInputElement>('[aria-label="Other answer"]')!;
+  fill(other, "Kiwi");
+  await nextTick();
+  key(other, "Enter", { isComposing: true });
+  key(other, "Enter", { repeat: true });
+  expect(heading()).toBe("Which fruit?");
+  key(other, "Enter");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  const lastAction = named(deck, "Send answers") as HTMLButtonElement;
+  expect(lastAction.disabled).toBe(true);
+  expect(document.getElementById(lastAction.getAttribute("aria-describedby")!)?.textContent).toBe("Choose an answer or skip.");
+  named(deck, "Skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  expect(named(deck, "Send answers")).toBeDefined();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  expect(deck.querySelector('[aria-keyshortcuts="1"]')?.getAttribute("aria-pressed")).toBe("true");
+  key(deck, "2");
+  await nextTick();
+  expect(heading()).toBe("Where to deliver?");
+  key(deck, "1");
+  await nextTick();
+  named(deck, "Question 1, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which size?");
+  named(deck, "Question 2, Answered").click();
+  await nextTick();
+  expect(deck.querySelector<HTMLInputElement>('input')?.value).toBe("Kiwi");
+  named(deck, "Skip").click();
+  await nextTick();
+  named(deck, "Undo skip").click();
+  await nextTick();
+  named(deck, "Question 3, Answered").click();
+  await nextTick();
+  key(deck, "1");
+  await nextTick();
+  expect(heading()).toBe("Which fruit?");
+  fill(deck.querySelector<HTMLInputElement>('input')!, "Kiwi");
+  await nextTick();
+  expect(runtime.command).not.toHaveBeenCalled();
+  named(deck, "Send answers").click();
+  await nextTick();
+  expect(runtime.command).toHaveBeenCalledTimes(1);
+});
+
+test("Enter from a selected multi-choice option advances the question deck", async () => {
+  const { host, runtime, update } = protocolRoom();
+  const request = questionRequest();
+  runtime.command = mock(async () => chatReceipt(id, { status: "applied" }));
+  await update({ requests: [request], turn: { id: request.turnId, outcome: "running" } });
+  const deck = currentDeck(host);
+  const option = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="1"]')!;
+  option.focus();
+  option.click();
+  await nextTick();
+  const unselected = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="2"]')!;
+  unselected.focus();
+  expect(key(unselected, "Enter").defaultPrevented).toBe(false);
+  unselected.click(); // Native Enter activates the focused button in the browser.
+  await nextTick();
+  expect(unselected.getAttribute("aria-pressed")).toBe("true");
+  expect(deck.querySelector("h3")?.textContent).toBe("Which fruit?");
+  expect(key(option, "Enter").defaultPrevented).toBe(true);
+  await nextTick();
+  expect(deck.querySelector("h3")?.textContent).toBe("Which size?");
+  expect(runtime.command).not.toHaveBeenCalled();
+});
 
 test("the question deck drafts picks, Other and skips, then sends once against the live revision", async () => {
   const { host, runtime, update, view } = protocolRoom();
@@ -1949,8 +2050,49 @@ test("the command menu explains when a restart is required and offers refresh fo
   catalog.restartRequired = undefined;
   await nextTick();
   expect(host.querySelector(".command-status")?.textContent).toBe("Claude commands could not load.");
-  named(host, "Refresh commands").click();
+  named(host, "Retry").click();
   expect(runtime.requestChatCommands).toHaveBeenLastCalledWith(true);
+});
+
+test.each(["focused", "blurred", "composing", "dismissed"] as const)("readiness rechecks an early slash query in a %s composer", async (mode) => {
+  const runtime = new ClientRuntime({ origin: "http://127.0.0.1:47260", fetch,
+    openSocket: () => { throw new Error("Unexpected socket"); } });
+  runtime.requestChatCommands = mock(() => {});
+  const draft = reactive<Draft>({ text: "" });
+  const view = ref<ChatView>({
+    type: "chat.view", agentId: id, sessionId: id, watchId: id, generation: id,
+    revision: 1, state: "loading", status: chatAgent("ready").value.status, entries: [], truncated: false,
+  });
+  const host = mount(() => h(ConversationPanel, { view: view.value, runtime, draft, live: true, readOnly: false,
+    commandCatalog: { state: "ready", rows: [{ name: "plugin:review" }], overflow: false } }));
+  const box = composer(host);
+  box.focus();
+  box.value = "/plug";
+  box.setSelectionRange(4, 4);
+  box.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "k" }));
+  await nextTick();
+  expect(host.querySelector('[role="listbox"]')).toBeNull();
+
+  if (mode === "blurred") box.blur();
+  if (mode === "composing") compose(box, "compositionstart");
+  if (mode === "dismissed") key(box, "Escape");
+  view.value = { ...view.value, revision: 2, state: "ready" };
+  await nextTick();
+  expect(host.querySelector('[role="option"]')?.textContent).toBe(mode === "focused" ? "/plugin:review" : undefined);
+  expect(box.value).toBe("/plug");
+});
+
+test.each([
+  [undefined, "Commands from plugins and this project show after the first message."],
+  ["user", "This project's own commands show after the first message."],
+] as const)("Claude explains which commands are still missing for catalog source %s", async (source, notice) => {
+  const { host, publishCatalog } = protocolRoom([], "ready");
+  publishCatalog({ state: "ready", source, rows: [{ name: "review" }], overflow: false });
+  const box = composer(host);
+  box.focus();
+  typeSlash(box);
+  await nextTick();
+  expect(host.querySelector(".command-menu")?.textContent).toContain(notice);
 });
 
 test.each([undefined, "saved"] as const)("a quiet command menu announces match counts with source %s", async (source) => {
@@ -2044,7 +2186,7 @@ test.each(["Skip", "Decline"] as const)("question %s sends a decline for a whole
   expect(host.querySelector(".question-deck")).toBeNull();
   await update({ requests: [next] });
   expect(currentDeck(host).textContent).toContain("Another request");
-  expect((named(currentDeck(host), "Send answers") as HTMLButtonElement).disabled).toBe(true);
+  expect((named(currentDeck(host), "Next question") as HTMLButtonElement).disabled).toBe(true);
 });
 
 test.each([
@@ -2229,21 +2371,70 @@ test("a Codex chat has the same context meter, with nothing about Claude in it",
   expect(host.querySelector(".context-note")?.textContent).toBe("New model applies from your next message");
 });
 
-test("a Codex chat's typed / menu has no Claude commands and says where Codex's run", async () => {
-  const { host, runtime } = protocolRoom([], "ready", "codex-chat");
+test("a Codex chat shows loading, retry, empty, and skills in the shared menu", async () => {
+  const { host, runtime, publishCatalog } = protocolRoom([], "ready", "codex-chat");
   runtime.requestChatCommands = mock(() => {});
-  expect(host.querySelector('button[aria-label="Commands"]')).toBeNull();
-  composer(host).focus();
-  typeSlash(composer(host));
+  const box = composer(host);
+  box.focus();
+  typeSlash(box);
   await nextTick();
-  expect(host.querySelector(".command-menu")?.textContent?.trim()).toBe("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
-  expect(host.querySelectorAll('.command-menu [role="option"]')).toHaveLength(0);
-  expect(composer(host).labels?.item(0)?.textContent).toBe("Message");
-  expect(runtime.requestChatCommands).not.toHaveBeenCalled();
+  const menu = () => host.querySelector(".command-menu");
+  const status = () => menu()?.querySelector('[role="status"]')?.textContent;
+  expect(status()).toBe("Loading Codex skills…");
+  publishCatalog({ state: "failed", rows: [], overflow: false });
+  await nextTick();
+  expect(status()).toBe("Codex skills could not load.");
+  named(host, "Retry").click();
+  expect(runtime.requestChatCommands).toHaveBeenCalledWith(true);
+  publishCatalog({ state: "ready", rows: [], overflow: false });
+  await nextTick();
+  expect(status()).toBe("No matching skills.");
+  publishCatalog({ state: "ready", rows: [{ name: "kit:review", description: "Review your changes" }], overflow: false });
+  await nextTick();
+  expect(menu()?.querySelector('[role="listbox"]')?.getAttribute("aria-label")).toBe("Codex skills");
+  expect([...menu()!.querySelectorAll(".command-name")].map((option) => option.textContent)).toEqual(["/kit:review"]);
+  expect(box.labels?.item(0)?.textContent).toBe("Message");
+  key(box, "Tab");
+  expect(box.value).toBe("/kit:review ");
+});
+
+test("a Codex refusal leaves visible keyboard choices and a valid active descendant", async () => {
+  const { host, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  publishCatalog({ state: "ready", rows: [{ name: "review" }], overflow: false });
+  await nextTick();
+  const box = composer(host);
+  box.focus();
+  box.value = "/revi";
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "i" }));
+  await nextTick();
+  expect(host.querySelector('[role="option"]')?.textContent).toContain("/review");
+  box.form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await nextTick();
+  expect(host.querySelector(".composer-refusal")?.textContent).toContain("Your draft was kept.");
+  const active = box.getAttribute("aria-activedescendant");
+  expect(active).toBeTruthy();
+  expect(host.ownerDocument.getElementById(active!)?.getAttribute("role")).toBe("option");
+  key(box, "Enter");
+  expect(box.value).toBe("/review ");
+});
+
+test("Codex's ready menu offers Refresh skills", async () => {
+  const { host, runtime, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  runtime.requestChatCommands = mock(() => {});
+  publishCatalog({ state: "ready", rows: [{ name: "review" }], overflow: false });
+  const box = composer(host);
+  box.focus();
+  typeSlash(box);
+  await nextTick();
+  named(host, "Refresh skills").click();
+  expect(runtime.requestChatCommands).toHaveBeenCalledWith(true);
 });
 
 test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /kit:review "])("a Codex chat refuses %s with that text, also while a turn runs", async (text) => {
-  const { host, runtime, update } = protocolRoom([], "ready", "codex-chat");
+  const { host, runtime, update, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  publishCatalog({ state: "ready", rows: [], overflow: false });
+  await nextTick();
   runtime.command = mock(async () => chatReceipt(crypto.randomUUID(), { status: "applied" }));
   runtime.sendChat = mock(() => ({ id, receipt: Promise.resolve(chatReceipt(id, { status: "applied" })) }));
   const input = composer(host);
@@ -2255,7 +2446,7 @@ test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /ki
   fill(input, text);
   await nextTick();
   await submit();
-  expect(refusal()?.textContent).toContain("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
+  expect(refusal()?.textContent).toContain("This command is available in the command-line app. Your draft was kept.");
   expect(refusal()?.querySelector("button")).toBeNull();
   fill(input, "");
   await nextTick();
@@ -2264,10 +2455,22 @@ test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /ki
   fill(input, text);
   await nextTick();
   await submit();
-  expect(refusal()?.textContent).toContain("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.");
+  expect(refusal()?.textContent).toContain("This command is available in the command-line app. Your draft was kept.");
   expect(input.value).toBe(text);
   expect(runtime.command).not.toHaveBeenCalled();
   expect(runtime.sendChat).not.toHaveBeenCalled();
+});
+
+test.each(["loading", "failed"] as const)("Codex sends a bare name while skills are %s", async (state) => {
+  const { host, runtime, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  publishCatalog({ state, rows: [], overflow: false });
+  runtime.sendChat = mock(() => ({ id, receipt: Promise.resolve(chatReceipt(id, { status: "applied" })) }));
+  const box = composer(host);
+  fill(box, "/kit:review");
+  await nextTick();
+  box.form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await nextTick();
+  expect(runtime.sendChat).toHaveBeenCalledTimes(1);
 });
 
 test.each([
@@ -6032,6 +6235,65 @@ test.each(["quick submit", "unavailable"] as const)("remembered separate copy ne
   expect(command.mock.calls[0]?.[0].args).not.toHaveProperty("workspace");
 });
 
+test.each(["chosen", "opened"] as const)("New chat keeps the %s agent while it is unavailable", async (how) => {
+  const available = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  const profiles = shallowRef<readonly { id: string; label: string; unavailable?: string }[]>(available);
+  const start = mock<(...args: unknown[]) => void>(() => {});
+  const host = mount(() => h(NewChatDialog, { initialFolder: "/tmp/agent-choice", folders: [],
+    initialProfile: how === "opened" ? "codex-chat" : undefined, profiles: profiles.value,
+    canStart: true, busy: false, folderWasDisclosed: () => true, onStart: start }));
+  await nextTick();
+  const dialog = newChatDialog(host);
+  const selected = () => dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"]:checked')?.value;
+  if (how === "chosen") {
+    const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+    codex.checked = true;
+    codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  }
+  expect(selected()).toBe("codex-chat");
+  profiles.value = [available[0]!, { ...available[1]!, unavailable: "Codex not found" }];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect(dialog.textContent).toContain("Codex not found");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  submitNewChat(dialog);
+  expect(start).not.toHaveBeenCalled();
+  profiles.value = [available[0]!];
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(true);
+  profiles.value = available;
+  await nextTick();
+  expect(selected()).toBe("codex-chat");
+  expect((named(dialog, "Start chat") as HTMLButtonElement).disabled).toBe(false);
+  submitNewChat(dialog);
+  expect(start.mock.calls[0]?.[3]).toBe("codex-chat");
+});
+
+test("New chat waits for another submit if the agent changes during the folder check", async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["probeGit"]>>>();
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.command = command;
+    runtime.probeGit = () => pending.promise;
+    runtime.state.chatProfiles = [{ id: "conversation", label: "Claude Code" }, { id: "codex-chat", label: "Codex" }];
+  });
+  const dialog = await openNewChat(host);
+  const root = "/tmp/agent-choice";
+  fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, root);
+  submitNewChat(dialog);
+  await nextTick();
+  const codex = dialog.querySelector<HTMLInputElement>('[name="new-chat-agent"][value="codex-chat"]')!;
+  codex.checked = true;
+  codex.dispatchEvent(new window.Event("change", { bubbles: true }));
+  pending.resolve({ state: "not_repo", root });
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command.mock.calls[0]?.[0].args).toMatchObject({ projectRoot: root, profile: "codex-chat" });
+});
+
 test("New chat rechecks a folder kept after setup failed and can start in it", async () => {
   const root = project.value.root;
   const alias = "/tmp/shortcut-to-garden";
@@ -7726,13 +7988,14 @@ test("with text typed, Stop waits in the Working line and hands its focus back w
 });
 
 test("a Codex chat's refusal of /compact says its sentence once", async () => {
-  const { host } = protocolRoom([], "ready", "codex-chat");
+  const { host, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  publishCatalog({ state: "ready", rows: [], overflow: false });
   composer(host).focus();
   fill(composer(host), "/compact");
   await nextTick();
   composer(host).form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
   await nextTick();
-  expect(host.textContent!.split("Codex slash commands are available in the command-line app. For sandbox limits, switch to Full access.")).toHaveLength(2);
+  expect(host.textContent!.split("This command is available in the command-line app. Your draft was kept.")).toHaveLength(2);
   expect(host.querySelector(".composer-refusal button")).toBeNull();
 });
 

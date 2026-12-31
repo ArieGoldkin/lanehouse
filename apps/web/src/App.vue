@@ -18,6 +18,7 @@ import SettingsDialog from "./chats/SettingsDialog.vue";
 import ChatsTower from "./chats/ChatsTower.vue";
 import CliCompatibilityNotice from "./chats/CliCompatibilityNotice.vue";
 import HomeView from "./chats/HomeView.vue";
+import { agentInstallLink } from "./chats/agent-install.ts";
 import NewChatDialog from "./chats/NewChatDialog.vue";
 import NewLaneDialog from "./chats/NewLaneDialog.vue";
 import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
@@ -30,7 +31,7 @@ import MergeDialog from "./chats/MergeDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
-import { canRemoveWorktree, countChats, laneDone, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
+import { canRemoveWorktree, countChats, laneDone, pendingRequest, profileLabel, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
 import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
@@ -114,8 +115,7 @@ function newChat(origin?: HTMLElement, profile?: string) {
 function newProject(origin?: HTMLElement) {
   if (!canCreateChat.value || chatDialog.value || showPalette.value) return;
   problem.value = undefined;
-  chatDialog.value = { root: "", origin, projectParent: defaultProjectParent(),
-    profile: state.value.chatProfiles?.find((profile) => !profile.unavailable)?.id };
+  chatDialog.value = { root: "", origin, projectParent: defaultProjectParent() };
 }
 
 function defaultProjectParent() {
@@ -509,6 +509,10 @@ async function runPush(action: "confirm" | "check", form: PushForm, waiting: () 
 const phoneBackId = ref<string>();
 const phoneBackChat = computed(() => phone.value && phoneBackId.value ? roster.value.chats.get(phoneBackId.value) : undefined);
 const noProfiles: readonly ChatProfile[] = [];
+const missingAgents = computed(() => {
+  const profiles = state.value.chatProfiles ?? noProfiles;
+  return profiles.every(agentInstallLink) ? profiles : noProfiles;
+});
 const listGuard = rowGuard();
 const homeGuard = rowGuard();
 // Something you do here moves this chat's row, so the rows around it do not ignore your clicks.
@@ -1646,7 +1650,16 @@ onUnmounted(() => {
           :push-label="pushLabel" @push="openPush" @open="openChat" @answer="answer" @list="navigate(listRoute)">
           <template #empty>
             <div class="room-empty home-empty">
-              <p>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
+              <template v-if="live && missingAgents.length">
+                <p>Install Claude Code or Codex to start a chat.</p>
+                <div class="home-install">
+                  <a v-for="profile in missingAgents" :key="profile.id" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
+                    Install {{ profileLabel(profile) }}
+                  </a>
+                </div>
+                <p class="home-install-note">If it does not appear after you install it, restart Lanehouse.</p>
+              </template>
+              <p v-else>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
               <div v-if="live" class="home-start">
                 <button class="solid" type="button" aria-haspopup="dialog" :disabled="!canCreateChat"
                   @click="newProject($event.currentTarget as HTMLElement)">New project</button>
@@ -1791,7 +1804,10 @@ onUnmounted(() => {
   padding: var(--chats-space-24) var(--thread-gutter);
   font-size: var(--chats-text-label);
 }
-.home-start { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-start, .home-install { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.home-install { margin-block: 4px; column-gap: 16px; }
+.home-install a { color: var(--accent-foreground); }
+.home-install-note { margin: 0 0 12px; font-size: var(--chats-text-small); }
 .home-start button { min-height: 44px; }
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {

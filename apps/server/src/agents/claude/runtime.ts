@@ -14,8 +14,9 @@ import { ChatCore, MODE_ACCESS, beforeSegment, bindingStopMessage, earliestOrigi
   type Room as CoreRoom, type Send, type SendAttempt, type Target, type Turn, type Workspace,
 } from "../chat-core.ts";
 import type { AuthStatus, ChatClock, ClaudePort, QueryHandle } from "./port.ts";
-import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, FAILED_COMMANDS, LOADING_COMMANDS, providerCatalog, queryCatalogMetadata,
+import { CATALOG_DISCOVERY_MS, CLAUDE_SETTING_SOURCES, providerCatalog, queryCatalogMetadata,
   selectedProviderModel, WorkspaceCommandCatalog, type ClaudeModelCatalog } from "./command-catalog.ts";
+import { FAILED_COMMANDS, LOADING_COMMANDS } from "../command-catalog.ts";
 import { SavedCommands } from "./saved-commands.ts";
 import { CLAUDE_UNAVAILABLE } from "./sdk.ts";
 import { knownClaudeMessage } from "./sdk-messages.ts";
@@ -342,10 +343,18 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const live = room.runtime && !room.runtime.closing ? room.runtime.catalog : undefined;
     if (live) return live;
+    const saved = this.savedCommandCatalog(target, space.cwd);
+    if (saved) return saved;
+    const user = this.catalogs.userCommands();
+    if (user?.rows.length) return user;
+    if (this.catalogs.userCommandsPending()) return LOADING_COMMANDS;
+    return this.catalogs.get(space.cwd) ?? (user?.state === "failed" ? user : LOADING_COMMANDS);
+  }
+
+  private savedCommandCatalog(target: Target, cwd: string) {
     const projectId = this.store.get("session", target.sessionId)?.projectId;
-    const saved = this.savedCommands.get(space.cwd, (folder) => !!projectId && (
+    return this.savedCommands.get(cwd, (folder) => !!projectId && (
       !!this.store.findWorktree(projectId, folder) || this.store.get("project", projectId)?.root === folder));
-    return saved ?? this.catalogs.get(space.cwd) ?? LOADING_COMMANDS;
   }
 
   async verifyCommandTarget(target: Target, probeCwd?: string) {
@@ -368,10 +377,18 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       && this.workspace(target)?.cwd === space.cwd;
     if (!eligible()) return;
     room.cwd = space.cwd;
-    this.catalogs.request(target, {
-      cwd: space.cwd, order, refresh, eligible,
-      verify: () => this.verifyCommandTarget(target, space.cwd),
-    });
+    const verify = () => this.verifyCommandTarget(target, space.cwd);
+    const saved = this.savedCommandCatalog(target, space.cwd);
+    // Keep workspace model discovery first, so opening another probe cannot delay the first turn's model metadata.
+    if (!refresh || saved || !this.catalogs.userCommands()?.rows.length) {
+      this.catalogs.request(target, { cwd: space.cwd, order, refresh, eligible, verify });
+    }
+    if (!saved) {
+      this.catalogs.requestUser(target, {
+        order, refresh, verify,
+        eligible: () => eligible() && !this.savedCommandCatalog(target, space.cwd),
+      });
+    }
   }
 
   pumpCommands() {

@@ -33,6 +33,11 @@ that chat. After a restart, opening either chat of a split brings both back. To 
 the sidebar or its **Lanehouse** mark, or choose Home in the command palette. On a phone, the arrow at the top of Home
 opens the list of projects and chats.
 
+If neither Claude Code nor Codex is installed, Home links to their installers. **New chat** and **New project** show
+why an agent is unavailable and offer the same install link when it is missing. An agent installed in a folder already
+on Lanehouse’s search path, including `~/.local/bin`, can appear while the page is open. If it does not appear after
+you install it, restart Lanehouse.
+
 The **Settings** gear at the foot of the sidebar or collapsed rail opens theme, colour, chat notifications,
 connection status and **Sign out**. On a phone the gear is in the Projects list. Connection warnings stay visible
 while you navigate. If the page and server use different versions, choose **Reload page**.
@@ -40,7 +45,8 @@ while you navigate. If the page and server use different versions, choose **Relo
 The command palette (Ctrl+K or Cmd+K) also starts a chat with Claude Code or Codex, or a lane, as the **+** menu does.
 
 Use `lanehouse --no-open` to start without opening the browser, or `lanehouse open` to open an active launch. From the
-checkout, `bun run start` also works.
+checkout, `bun run start` also works. Run `lanehouse --help` for a short command list or `lanehouse --version` to see
+the installed version.
 Launch state lives in `~/.lanehouse` by default. Use `--state-dir <path>` to choose another
 directory. An existing state directory must be owned by you and have mode `0700`.
 
@@ -404,10 +410,16 @@ while all 12 places are occupied. If Lanehouse ends idle background work to free
 the message or lane form keeps what you typed and asks you to try again after a turn finishes.
 
 **Writing in a chat.** A new chat and a lane you start have the cursor in the message box, except in the phone layout, where
-it would open the keyboard. Type **/** at the start of the message or after a space or line break for commands.
-Lanehouse learns Claude’s plugin and project commands when a chat runs and keeps them when it goes quiet.
-In a quiet chat, **Refresh commands** keeps those entries until Claude reports its list again.
-A command in the middle goes to Claude as text, and Claude decides whether to use it. The model, effort and mode control sits next to the
+it would open the keyboard. Type **/** at the start of a message. Claude also completes commands after a space or line break.
+When a Claude chat opens, Lanehouse checks for saved commands first. If it has no saved list for the project, it asks Claude for
+your commands and plugin commands from a private temporary folder with hooks disabled. Your configured MCP servers may
+connect during that check. Claude reports the project's own commands when the chat runs, and Lanehouse saves that list.
+A command in the middle of a Claude message goes to Claude as text.
+
+Codex lists the folder's enabled skills when you open the chat. Choose a skill or type its full slash name at the start of
+a message. You can add instructions after it. The chat shows the slash name and your words, including for a queued turn.
+**Retry** asks again after a failed lookup. **Refresh commands** updates Claude's list, and **Refresh skills** asks Codex
+to rescan the folder. Older Codex versions without skill listing can still send messages. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 Choose **Dictate** to see English speech appear at the caret as you speak. Corrected words update in the message box, and your typing stays. Dictation uses the on-device speech helper when available and the browser’s on-device recognizer otherwise.
 Press Enter or the round button to finish and send or queue your draft, Escape to discard the active dictation, or **Stop** above the box to stop the reply. After ten minutes, the microphone stops and the draft stays in the box.
@@ -445,6 +457,15 @@ provider already cut is marked **Part of the output** and opens with **Open save
 saved output is unavailable or only the last 256 KiB are available.
 
 The newest long reply stays open. Older replies open folded, with **Read full reply**.
+
+### Answer questions
+
+When Claude or Codex asks several questions, choose a single answer by clicking it or pressing its number. The card
+moves to the next open question. On a question with several choices, Enter on an unselected option selects it. Enter
+on a selected option moves on when another question is open. You can also use **Next question** or press Enter in the
+**Other** field after entering your answer. **Skip** moves on too. Use the numbered buttons to review or change earlier
+answers. When no other question is open, the main button says **Send answers**. It becomes available once every
+question is answered or skipped.
 
 ### Approval details and CLI updates
 

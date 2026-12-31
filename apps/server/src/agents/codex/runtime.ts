@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import * as v from "valibot";
-import type { ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
-import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema, LabelSchema, UNAVAILABLE_MODE_LIMIT } from "../../../../../packages/contracts/src/index.ts";
+import type { ChatCommandCatalog, ChatCommandRow, ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_COMMAND_DESCRIPTION_BYTES, CHAT_COMMAND_NAME_BYTES, CHAT_COMMAND_ROWS, COMMAND_NAME, slashCommandTreatment, CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema, LabelSchema, UNAVAILABLE_MODE_LIMIT } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
+import { boundedLine, FAILED_COMMANDS, LOADING_COMMANDS } from "../command-catalog.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
 import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
@@ -27,6 +28,11 @@ import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, 
 // native id. It covers the turn, its timeline, Stop, release, history, approvals and questions.
 
 const REQUEST_MS = 60_000;
+const SKILLS_MENU_TIMEOUT_MS = 15_000;
+const SKILL_SEND_TIMEOUT_MS = 3_000;
+const SKILLS_CACHE_MS = 300_000;
+const SKILLS_FOLDER_LIMIT = 16;
+const SKILL_PATH_BYTES = 4096;
 const HISTORY_ITEMS = 100;
 const PEEK_ITEMS = 20;
 const READER_IDLE_MS = 300_000;
@@ -105,6 +111,46 @@ function codexRetryReason(info: unknown): ChatRetry["reason"] {
   if (["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"]
     .some((reason) => Object.hasOwn(record(info), reason))) return "connection";
   return "temporary";
+}
+
+type SkillInput = { type: "skill"; name: string; path: string };
+type TextInput = { type: "text"; text: string; text_elements: [] };
+type Skills = { catalog: ChatCommandCatalog; paths: ReadonlyMap<string, string> };
+type CachedSkills = Skills & { expires: number; revision: number };
+type SkillLookup = { request: Promise<Skills>; forceReload: boolean };
+const EMPTY_SKILLS: Skills = { catalog: { state: "ready", rows: [], overflow: false }, paths: new Map() };
+const FAILED_SKILLS: Skills = { catalog: FAILED_COMMANDS, paths: new Map() };
+
+function folderSkills(result: unknown, cwd: string): Skills {
+  const { data } = record(result);
+  if (!Array.isArray(data)) return FAILED_SKILLS;
+  const { skills } = record(data.find((folder) => record(folder).cwd === cwd));
+  if (!Array.isArray(skills)) return FAILED_SKILLS;
+
+  const candidates = new Map<string, { path: string; row: ChatCommandRow } | undefined>();
+  let overflow = false;
+  for (const raw of skills) {
+    const { enabled, name, path, description } = record(raw);
+    if (enabled !== true || typeof name !== "string" || name.length > CHAT_COMMAND_NAME_BYTES || !COMMAND_NAME.test(name) ||
+        slashCommandTreatment("/" + name) || slashCommandTreatment("/" + name + " words")) continue;
+    if (typeof path !== "string" || !isAbsolute(path) || Buffer.byteLength(path) > SKILL_PATH_BYTES ||
+        /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(path)) continue;
+    if (candidates.has(name)) {
+      if (candidates.get(name)?.path !== path) candidates.set(name, undefined);
+    } else if (candidates.size >= CHAT_COMMAND_ROWS) {
+      overflow = true;
+    } else {
+      candidates.set(name, { path, row: { name, description: boundedLine(description, CHAT_COMMAND_DESCRIPTION_BYTES) } });
+    }
+  }
+  const rows: ChatCommandRow[] = [];
+  const paths = new Map<string, string>();
+  for (const entry of candidates.values()) {
+    if (!entry) continue;
+    rows.push(entry.row);
+    paths.set(entry.row.name, entry.path);
+  }
+  return { catalog: { state: "ready", rows, overflow }, paths };
 }
 
 export type CodexOptions = {
@@ -189,7 +235,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private modesAsked = false;
   unavailableModes?: string[];
   private readonly roles = new RoleNotices(this.store);
-  // The app server that reads closed chats' threads for the peek.
+  private readonly skills = new Map<string, CachedSkills>();
+  private readonly skillWatches = new Map<Target, string>();
+  private readonly readingSkills = new Map<string, SkillLookup>();
+  private readonly withoutSkillsList = new WeakSet<AppServer>();
+  private skillsRevision = 0;
+  // One app server reads closed threads and provider metadata without starting a chat.
   private reader?: { server: AppServer; ready: Promise<void>; idle?: ReturnType<typeof setTimeout> };
   private readonly outputAnchors = new Map<string, string>();
 
@@ -413,6 +464,120 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return segmentTail(timeline, binding, VIEW_BYTES);
   }
 
+  commandCatalog(target: Target): ChatCommandCatalog {
+    const space = this.workspace(target);
+    if (!space || this.closed || this.recoveryBlocked?.() || !this.available() ||
+        this.rooms.get(space.agent.id)?.binding.stopped) return FAILED_COMMANDS;
+    const catalog = this.skills.get(space.cwd)?.catalog;
+    if (catalog?.state === "failed" && this.readingSkills.has(space.cwd)) return LOADING_COMMANDS;
+    return catalog ?? LOADING_COMMANDS;
+  }
+
+  async verifyCommandTarget(target: Target) {
+    const space = this.workspace(target);
+    return !!space && !this.closed && await this.verifyWorkspace(space.cwd).catch(() => false) &&
+      !this.closed && this.workspace(target)?.cwd === space.cwd;
+  }
+
+  requestCommands(target: Target, _order: number, refresh?: boolean) {
+    const space = this.workspace(target);
+    const room = space && this.rooms.get(space.agent.id);
+    if (!space || this.closed || this.recoveryBlocked?.() || !this.available() || room?.binding.stopped) return;
+    if (room) room.cwd = space.cwd;
+    this.skillWatches.set(target, space.cwd);
+    void this.readSkills(space.cwd, refresh);
+  }
+
+  unwatchCommands(target: Target) {
+    if (this.skillWatches.delete(target)) this.trimSkills();
+  }
+
+  protected forgetWorkspace(cwd: string) {
+    this.skills.delete(cwd);
+    this.readingSkills.delete(cwd);
+  }
+
+  // Only idle folders count toward the limit. An open watch must keep its catalog when another folder opens.
+  private trimSkills() {
+    const pinned = new Set(this.skillWatches.values());
+    const idle = [...this.skills.keys()].filter((cwd) => !pinned.has(cwd));
+    for (const cwd of idle.slice(0, Math.max(0, idle.length - SKILLS_FOLDER_LIMIT))) this.skills.delete(cwd);
+  }
+
+  private readSkills(cwd: string, forceReload = false): Promise<Skills> {
+    const reading = this.readingSkills.get(cwd);
+    if (reading && (!forceReload || reading.forceReload)) return reading.request;
+    const cached = this.skills.get(cwd);
+    if (!forceReload && cached?.revision === this.skillsRevision && cached.expires > this.clock.now()) return Promise.resolve(cached);
+    if ((!reading && this.readingSkills.size >= SKILLS_FOLDER_LIMIT) || this.closed) return Promise.resolve(FAILED_SKILLS);
+    const revision = this.skillsRevision;
+    const request = this.lookupSkills(cwd, forceReload).then((skills) => {
+      if (this.closed) return FAILED_SKILLS;
+      if (skills.catalog.state === "failed") {
+        const current = this.skills.get(cwd);
+        if (current?.catalog.state === "ready") return current;
+        if (cached?.catalog.state === "ready") return cached;
+      }
+      // Existing callers keep their result after a close or refresh invalidates this cache write.
+      if (this.readingSkills.get(cwd)?.request !== request) return skills;
+      this.skills.delete(cwd);
+      const expires = this.clock.now() + (skills.catalog.state === "ready" ? SKILLS_CACHE_MS : 0);
+      this.skills.set(cwd, { ...skills, revision, expires });
+      this.trimSkills();
+      return skills;
+    }).finally(() => {
+      if (this.readingSkills.get(cwd)?.request === request) this.readingSkills.delete(cwd);
+    });
+    this.readingSkills.set(cwd, { request, forceReload });
+    return request;
+  }
+
+  private lookupSkills(cwd: string, forceReload: boolean): Promise<Skills> {
+    const controller = new AbortController();
+    const timeout = Promise.withResolvers<Skills>();
+    const cancel = this.clock.after(SKILLS_MENU_TIMEOUT_MS, () => {
+      controller.abort();
+      timeout.resolve(FAILED_SKILLS);
+    });
+    return Promise.race([this.listSkills(cwd, forceReload, controller.signal), timeout.promise]).finally(cancel);
+  }
+
+  private async listSkills(cwd: string, forceReload: boolean, signal: AbortSignal): Promise<Skills> {
+    try {
+      if (!await this.verifyWorkspace(cwd) || this.closed || signal.aborted) return FAILED_SKILLS;
+      const server = await this.peekReader(cwd);
+      if (this.closed || signal.aborted) return FAILED_SKILLS;
+      if (this.withoutSkillsList.has(server)) return EMPTY_SKILLS;
+      const params = { cwds: [cwd], ...(forceReload && { forceReload: true }) };
+      const result = await server.request("skills/list", params, SKILLS_MENU_TIMEOUT_MS).catch((error: unknown) => {
+        if (!(error instanceof AppServerError) || error.code !== -32601) throw error;
+        this.withoutSkillsList.add(server);
+        return undefined;
+      });
+      if (!await this.verifyWorkspace(cwd)) return FAILED_SKILLS;
+      return this.withoutSkillsList.has(server) && result === undefined ? EMPTY_SKILLS : folderSkills(result, cwd);
+    } catch {
+      return FAILED_SKILLS;
+    }
+  }
+
+  private async turnInput(cwd: string, message: string): Promise<(SkillInput | TextInput)[]> {
+    const textInput = (text: string): TextInput => ({ type: "text", text, text_elements: [] });
+    const leading = message.trimStart();
+    const match = /^\/([\w:-]+)(?=\s|$)/u.exec(leading);
+    const name = match?.[1];
+    if (!match || !name || name.length > CHAT_COMMAND_NAME_BYTES || slashCommandTreatment(message)) return [textInput(message)];
+    const cached = this.skills.get(cwd) ?? FAILED_SKILLS;
+    const timeout = Promise.withResolvers<Skills>();
+    const cancel = this.clock.after(SKILL_SEND_TIMEOUT_MS, () => timeout.resolve(cached));
+    const { paths } = await Promise.race([this.readSkills(cwd), timeout.promise]).finally(cancel);
+    const path = paths.get(name);
+    if (!path) return [textInput(message)];
+    const words = leading.slice(match[0].length).replace(/^[ \t]/u, "");
+    const skill: SkillInput = { type: "skill", name, path };
+    return words.trim() ? [skill, textInput(words)] : [skill];
+  }
+
   // A closed chat's last reply, read from its thread without loading it (no writer lock, so a terminal holding the
   // thread is not disturbed). One reader app server serves every peek; starting one takes about 0.6 s, so it stays
   // up while peeks keep coming and the first peek after a quiet spell may time out.
@@ -441,11 +606,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return reader.server;
     }
     const server = new AppServer({ command: this.codex.command, args: this.codex.args, cwd, env: this.codex.env(),
-      onNotification: () => {}, onRequest: async (method) => method === "item/tool/requestUserInput"
+      onNotification: (method) => { if (method === "skills/changed") this.skillsRevision++; },
+      onRequest: async (method) => method === "item/tool/requestUserInput"
         ? { answers: {} } : { decision: "cancel" }, onExit: () => {} });
     const ready = server.request("initialize", {
       clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
-    }, REQUEST_MS).then(() => {}, (error: unknown) => {
+    }, REQUEST_MS).then(() => server.notify("initialized"), (error: unknown) => {
       // A reader that never initialized is closed and not reused: the next peek starts a fresh one.
       if (this.reader?.server === server) {
         clearTimeout(this.reader.idle);
@@ -576,8 +742,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
     runtime.fullAccess = sandbox === "danger-full-access";
     runtime.planning = collaborationMode?.mode === "plan";
+    const input = await this.turnInput(cwd, target.text);
+    if (!this.active(room, turn) || turn.interrupt) return;
     const started = record(await runtime.server.request("turn/start", {
-      threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
+      threadId: runtime.threadId, input,
       ...named, collaborationMode,
       approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
@@ -1040,7 +1208,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       server: new AppServer({
         command: this.codex.command, cwd, env: this.codex.env(room.binding.agentId),
         args: [...this.codex.args ?? ["app-server"], ...codexTrustArgs(this.trustedWorktree(room.binding.agentId)), ...CODEX_SHELL_ARGS],
-        onNotification: (method, params) => this.event(room, runtime, method, params),
+        onNotification: (method, params) => {
+          if (method === "skills/changed") this.skillsRevision++;
+          else this.event(room, runtime, method, params);
+        },
         onRequest: (method, params, id) => this.request(room, runtime, method, params, id),
         onExit: () => { if (room.runtime === runtime && !runtime.closing) this.lost(room, runtime); },
       }),

@@ -9,6 +9,22 @@ const fresh = () => {
   return { timeline, codex: new CodexTimeline(timeline) };
 };
 
+test("replayed Codex skill input shows its slash name and words without its path", () => {
+  const { timeline, codex } = fresh();
+  const skill = { type: "skill", name: "kit:review", path: "/private/skills/review/SKILL.md" };
+  codex.item({ type: "userMessage", id: "one", content: [skill] }, "turn-one", true);
+  codex.item({ type: "userMessage", id: "two", content: [
+    skill, { type: "text", text: "Keep  spaces\nand lines" },
+  ] }, "turn-two", true);
+  codex.item({ type: "userMessage", id: "three", content: [
+    skill, { type: "text", text: "\n\n    keep indentation" },
+  ] }, "turn-three", true);
+  expect(timeline.rows.map(({ text }) => text)).toEqual([
+    "/kit:review", "/kit:review Keep  spaces\nand lines", "/kit:review\n\n    keep indentation",
+  ]);
+  expect(JSON.stringify(timeline.rows)).not.toContain(skill.path);
+});
+
 test("completed plans are Markdown history, never a lane reply or STATUS report", () => {
   for (const replay of [false, true]) {
     const { timeline, codex } = fresh();

@@ -173,7 +173,8 @@ export class CommandService {
     const codex = options.codexChat;
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
-      { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
+      { ...codex, get command() { return codex.command; }, supported: () => !codex.unavailable() },
+      options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
       () => this.laneCards?.settle(), (id) => this.chats(id), options.revokeAgentIdentity);
     if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
@@ -333,7 +334,7 @@ export class CommandService {
     return profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.conversations;
   }
 
-  // The slash-command catalog and /clear are Claude's; a Codex chat has neither, so neither reaches Claude.
+  // Claude's fresh-context actions must not reach another driver.
   private claudeChats(agentId: string) {
     const chats = this.chats(agentId);
     return chats === this.conversations ? this.conversations : undefined;
@@ -362,16 +363,20 @@ export class CommandService {
     return this.chats(agentId)?.canInheritFullAccess(agentId) ?? false;
   }
 
+  private commandCatalogDriver(agentId: string) {
+    return this.store.get("agent", agentId)?.profile === CODEX_CHAT_PROFILE.id ? this.codexChats : this.claudeChats(agentId);
+  }
+
   chatCommandCatalog(target: Parameters<ClaudeChats["commandCatalog"]>[0]) {
-    return this.claudeChats(target.agentId)?.commandCatalog(target);
+    return this.commandCatalogDriver(target.agentId)?.commandCatalog(target);
   }
 
   verifyChatCommandTarget(target: Parameters<ClaudeChats["verifyCommandTarget"]>[0]) {
-    return this.claudeChats(target.agentId)?.verifyCommandTarget(target);
+    return this.commandCatalogDriver(target.agentId)?.verifyCommandTarget(target);
   }
 
   requestChatCommands(target: Parameters<ClaudeChats["requestCommands"]>[0], order: number, refresh?: boolean) {
-    this.claudeChats(target.agentId)?.requestCommands(target, order, refresh);
+    this.commandCatalogDriver(target.agentId)?.requestCommands(target, order, refresh);
   }
 
   pumpChatCommands() {
@@ -384,6 +389,7 @@ export class CommandService {
 
   unwatchChatCommands(target: Parameters<ClaudeChats["unwatchCommands"]>[0]) {
     this.conversations?.unwatchCommands(target);
+    this.codexChats?.unwatchCommands(target);
   }
 
   chatPage(target: { sessionId: string; agentId: string; watchId: string; before: string }) {

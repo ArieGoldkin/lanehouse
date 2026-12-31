@@ -4,6 +4,7 @@ import { ExternalLink, Folder, FolderPlus, ListPlus, MessageSquare, Plus, Square
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import type { ChatProfile } from "@lanehouse/contracts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
+import { agentInstallLink } from "./agent-install.ts";
 import { profileLabel } from "./model.ts";
 import { TERMINAL_ACTION_LABELS } from "./palette.ts";
 
@@ -17,15 +18,6 @@ const emit = defineEmits<{ choose: [choice: NewChatChoice] }>();
 const open = ref(false);
 const button = ref<InstanceType<typeof DropdownMenuTrigger>>();
 defineExpose({ button });
-
-function installPage(profile: ChatProfile) {
-  if (profile.id === "conversation" && profile.unavailable === "Claude Code not found") {
-    return "https://code.claude.com/docs/en/quickstart#step-1-install-claude-code";
-  }
-  if (profile.id === "codex-chat" && profile.unavailable === "Codex not found") {
-    return "https://learn.chatgpt.com/docs/codex/cli";
-  }
-}
 
 function choose(choice: NewChatChoice) {
   open.value = false;
@@ -64,8 +56,8 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key, true));
           <span class="new-chat-two"><span>{{ profileLabel(profile) }}</span><small v-if="profile.unavailable">{{ profile.unavailable }}</small></span>
           <kbd v-if="!profile.unavailable && index < 9" class="new-chat-key">{{ index + 1 }}</kbd>
         </DropdownMenuItem>
-        <DropdownMenuItem v-if="installPage(profile)" as-child class="item">
-          <a :href="installPage(profile)" target="_blank" rel="noreferrer">
+        <DropdownMenuItem v-if="agentInstallLink(profile)" as-child class="item">
+          <a :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
             <ExternalLink :size="15" :stroke-width="1.75" aria-hidden="true" />Install {{ profileLabel(profile) }}
           </a>
         </DropdownMenuItem>

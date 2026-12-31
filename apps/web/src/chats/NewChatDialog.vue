@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
 import { is } from "valibot";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
+import { agentInstallLink } from "./agent-install.ts";
+import { profileLabel } from "./model.ts";
 import { chatModeChoices, modeDescription, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
 const props = defineProps<{
@@ -21,7 +23,21 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string];
   dismiss: []; edit: [] }>();
-const agent = ref(props.initialProfile ?? "conversation");
+const agent = ref(props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
+const agentChosen = ref(props.initialProfile !== undefined);
+const agentReasonId = useId();
+const agentChoices = computed(() => {
+  const profiles = props.profiles ?? [];
+  if (!agentChosen.value || profiles.some(({ id }) => id === agent.value)) return profiles;
+  const label = agent.value === "codex-chat" ? "Codex" : agent.value;
+  return [...profiles, { id: agent.value, label, unavailable: "This agent is unavailable." }];
+});
+const agentUnavailable = computed(() => agentChoices.value.find(({ id }) => id === agent.value)?.unavailable);
+watch(() => props.profiles, (profiles) => {
+  if (agentChosen.value || profiles?.some(({ id, unavailable }) => id === agent.value && !unavailable)) return;
+  const available = profiles?.find(({ unavailable }) => !unavailable);
+  if (available) agent.value = available.id;
+}, { immediate: true });
 const dialog = ref<HTMLDialogElement>();
 const folderInput = ref<HTMLInputElement>();
 const nameInput = ref<HTMLInputElement>();
@@ -157,7 +173,7 @@ const folderProblem = computed(() => {
 const nameInvalid = computed(() => props.problem?.field === "name" || (project && !!name.value && !validName.value));
 const startLabel = computed(() => project ? "Start project"
   : checkingFolder.value ? "Checking folder…" : props.busy && where.value === "new_worktree" ? "Creating separate copy…" : "Start chat");
-const canSubmit = computed(() => props.canStart && !checkingFolder.value && (!project || !!missingRoot.value) &&
+const canSubmit = computed(() => props.canStart && !agentUnavailable.value && !checkingFolder.value && (!project || !!missingRoot.value) &&
   !copyBlocked.value && !(probePending.value && wherePicked.value && where.value === "new_worktree"));
 
 onMounted(() => {
@@ -214,11 +230,13 @@ async function submit() {
   }
   const typed = root.value;
   const shown = chosenAccess.value;
+  const chosenAgent = agent.value;
   if (props.probe && !probed.value && (!canonical.value || where.value === "new_worktree")) {
     const seq = probeSeq;
     checkingFolder.value = true;
     await readProbe(typed, seq).finally(() => { checkingFolder.value = false; });
-    if (seq !== probeSeq || typed !== root.value || !dialog.value?.isConnected || !props.canStart) return;
+    if (seq !== probeSeq || typed !== root.value || !dialog.value?.isConnected || !props.canStart ||
+      agent.value !== chosenAgent || agentUnavailable.value) return;
     if (chosenAccess.value !== shown) {
       dialog.value.querySelector<HTMLElement>("#new-chat-mode")?.focus();
       return;
@@ -298,11 +316,19 @@ function wrapTab(event: KeyboardEvent) {
       <p v-if="(project || recoverFolder) && probe?.state === 'missing' && probe.insideProject" class="muted">
         This place is inside another project. That project will not include the new files.
       </p>
-      <fieldset v-if="(profiles?.length ?? 0) > 1" class="field where" :disabled="busy">
+      <fieldset v-if="agentChoices.length > 1 || agentUnavailable" class="field where" :disabled="busy">
         <legend>Agent</legend>
         <div class="where-choices">
-          <label v-for="profile in profiles" :key="profile.id"><input v-model="agent" type="radio" name="new-chat-agent"
-            :value="profile.id" :disabled="!!profile.unavailable"> {{ profile.id === "conversation" ? "Claude Code" : profile.label }}</label>
+          <div v-for="profile in agentChoices" :key="profile.id" class="agent-choice">
+            <label><input v-model="agent" type="radio" name="new-chat-agent" :value="profile.id"
+              @click="agentChosen = true" @change="agentChosen = true"
+              :disabled="!!profile.unavailable" :aria-describedby="profile.unavailable ? `${agentReasonId}-${profile.id}` : undefined">
+              {{ profileLabel(profile) }}</label>
+            <p v-if="profile.unavailable" :id="`${agentReasonId}-${profile.id}`" class="muted">{{ profile.unavailable }}</p>
+            <a v-if="agentInstallLink(profile)" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
+              Install {{ profileLabel(profile) }}
+            </a>
+          </div>
         </div>
       </fieldset>
       <div v-if="!project" class="field">
@@ -375,6 +401,8 @@ summary { cursor: pointer; width: fit-content; }
 .where-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .where-choices label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-weight: 400; }
 .where-choices input { width: auto; min-height: 0; }
+.agent-choice { display: grid; align-content: start; }
+.agent-choice a { color: var(--accent-foreground); }
 .where-switch { justify-self: start; min-height: 44px; }
 .detail { margin-top: 4px; overflow-wrap: anywhere; font-family: var(--mono); }
 input {

@@ -30,11 +30,11 @@ test("a trust part for a worktree Lanehouse made, escaped as a TOML basic string
 
 test("the Codex reader has no identity and a chat receives only its own Lanehouse values", () => {
   let url: string | undefined;
-  const options = codexChatOptions("/fixture/state", { PATH: "/fixture/bin", LANEHOUSE_PRIVATE: "private", LANEHOUSE_URL: "fabricated" },
+  const options = codexChatOptions("/fixture/state", { PATH: "/fixture/bin", HOME: "/fixture/home", LANEHOUSE_PRIVATE: "private", LANEHOUSE_URL: "fabricated" },
     (agentId) => ({ LANEHOUSE_AGENT_TOKEN_FILE: `/fixture/${agentId}.token` }), () => url);
-  expect(options.env()).toEqual({ PATH: "/fixture/bin" });
+  expect(options.env()).toEqual({ PATH: "/fixture/bin", HOME: "/fixture/home" });
   url = "http://127.0.0.1:47240/";
-  expect(options.env("chat")).toEqual({ PATH: "/fixture/bin", LANEHOUSE_URL: url, LANEHOUSE_AGENT_TOKEN_FILE: "/fixture/chat.token" });
+  expect(options.env("chat")).toEqual({ PATH: "/fixture/bin", HOME: "/fixture/home", LANEHOUSE_URL: url, LANEHOUSE_AGENT_TOKEN_FILE: "/fixture/chat.token" });
   url = "http://example.invalid/";
   expect(options.env("chat")).not.toHaveProperty("LANEHOUSE_URL");
 });
