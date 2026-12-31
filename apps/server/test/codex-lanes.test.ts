@@ -6,6 +6,8 @@ import type { ServerMessage } from "../../../packages/contracts/src/index.ts";
 import { AppServer } from "../src/agents/codex/app-server.ts";
 import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
 import { CommandService } from "../src/commands.ts";
+import { AgentIdentities } from "../src/lanes/identity.ts";
+import { StateStore } from "../src/store.ts";
 import { LaneService } from "../src/lanes/service.ts";
 import { fakeRecords } from "./fake-app-server-log.ts";
 import { type Chat, LaneWorld } from "./lane-fixture.ts";
@@ -547,3 +549,203 @@ test("lane send reaches a saved Codex lane whose load failed, once Codex is back
   expect(await lanehouse(lead, "lane", "send", lane, "again")).toMatchObject({ code: EXIT.ok, err: "" });
   expect((await lanehouse(lead, "lane", "wait", lane, "--timeout", "20")).out).toContain("DONE");
 }, 20_000);
+
+const pick = (chat: Chat, mode: "acceptEdits" | "plan" | "default" | "auto" | "bypass") =>
+  world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, chat);
+    expect(await peer.command({ ...command("chat.configure", { ...chat, generation, mode }), serverLaunchId }))
+      .toMatchObject({ status: "applied" });
+  }, true);
+
+test("a completed Codex plan stays with the user and cannot restore more access than its lead", async () => {
+  const lead = await leadChat();
+  await pick(lead, "acceptEdits");
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "one");
+  const id = /lane (\S+) started/u.exec(started.out)![1]!;
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  const lane = await laneChat(started.out);
+  await pick(lane, "plan");
+  expect((await lanehouse(lead, "lane", "send", id, "Plan a garden")).code).toBe(EXIT.ok);
+  const waited = await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  expect(waited.out).toContain("Plan text not shown");
+  await restartLead(lead);
+  expect((await lanehouse(lead, "lane", "list")).out).toContain("permission card");
+  expect((await lanehouse(lead, "lane", "wait", id, "--timeout", "10")).out).toContain("Plan text not shown");
+  expect((await lanehouse(lead, "lane", "read", id)).out).not.toContain("A small garden");
+  expect((await lanehouse(lead, "lane", "send", id, "Implement the plan.")).err).toContain("Only the user");
+  await pick(lead, "default");
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, lane);
+    const card = view.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...lane, generation: view.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ code: "FORBIDDEN" });
+  });
+  await world.wire(async (peer, serverLaunchId) => {
+    const view = await world.view(peer, lane);
+    expect(view.settings?.mode).toBe("default");
+    const card = view.approvals![0]!;
+    expect(await peer.command({ ...command("approval.decide", { ...lane, generation: view.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  await lanehouse(lead, "lane", "wait", id, "--timeout", "10");
+  expect(fakeRecords(join(world.dir, "fake-codex-state.json"), "start").at(-1)).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
+}, 25_000);
+
+// Seed the binding directly. This checkout's project.set_lead only selects Claude chats.
+async function codexLead() {
+  const lead = await world.wire(async (peer) => {
+    const opened = await peer.command(command("session.open", { projectRoot: world.root, profile: "codex-chat", title: "Lead" }));
+    expect(opened.status).toBe("applied");
+    return { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+  });
+  const project = await world.projectId();
+  await world.launch.stop();
+  const store = new StateStore(world.dir);
+  try {
+    store.write(() => store.setProjectLead(project, lead.agentId));
+    new AgentIdentities(store, world.dir).ensureToken(lead.agentId);
+    world.codexLeadId = lead.agentId;
+  } finally { store.close(); }
+  await world.start();
+  return lead;
+}
+
+type ChatFrame = Extract<ServerMessage, { type: "chat.view" }>;
+const codexState = () => join(world.dir, "fake-lead.json");
+const leadView = (lead: Chat) => world.wire((peer) => world.view(peer, lead));
+async function sendCodex(lead: Chat, text: string, during?: () => Promise<void>) {
+  return world.wire(async (peer, serverLaunchId) => {
+    const { generation, watchId } = await world.view(peer, lead);
+    const sent = await peer.command({ ...command("chat.send", { ...lead, generation, text, effort: "default", approvals: true }), serverLaunchId });
+    expect(sent.status).toBe("accepted");
+    if (during) {
+      await peer.find((frame): frame is ChatFrame => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+        frame.watchId === watchId && frame.turn?.id === sent.result?.turnId && !!frame.turn?.delivered);
+      await during();
+      await writeFile(codexState() + ".account", JSON.stringify({ result: { account: { type: "apiKey" } }, finishTurn: true }));
+      await leadView(lead);
+    }
+    return peer.find((frame): frame is ChatFrame => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === watchId && frame.turn?.id === sent.result?.turnId && frame.turn?.outcome === "completed");
+  }, true);
+}
+
+async function expectReadOnlyLane() {
+  const starts = () => fakeRecords(join(world.dir, "fake-codex-state.json"), "start");
+  for (let i = 0; i < 300 && !starts().length; i++) await Bun.sleep(10);
+  expect(starts()).toMatchObject([{ sandboxPolicy: { type: "readOnly" } }]);
+}
+
+test.each(["acceptEdits", "auto"] as const)("a Codex lead previewing %s starts a read-only lane while its plan waits", async (preview) => {
+  const lead = await codexLead();
+  await pick(lead, "acceptEdits");
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden");
+  expect(plan.activeRequestId).toBeDefined();
+  if (preview === "auto") await pick(lead, "auto");
+  expect((await leadView(lead)).settings?.mode).toBe(preview);
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", "codex", "--message", "hang");
+  expect(started.code).toBe(EXIT.ok);
+  expect(await laneSettings(started.out)).toMatchObject({ mode: "plan" });
+  await expectReadOnlyLane();
+  expect((await leadView(lead)).activeRequestId).toBe(plan.activeRequestId);
+}, 15_000);
+
+test("a draft made during a Codex planning turn can start while the plan waits", async () => {
+  const lead = await codexLead();
+  await pick(lead, "acceptEdits");
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden held", async () => {
+    const draft = await lanehouse(lead, "lane", "draft", "--role", "build", "--here", "--agent", "codex", "--message", "hang");
+    expect(draft.code).toBe(EXIT.ok);
+  });
+  expect(plan.settings?.mode).toBe("acceptEdits");
+  const draft = plan.laneDrafts![0]!;
+  expect(draft.mode).toBe("plan");
+  await world.wire(async (peer, serverLaunchId) => {
+    const started = await peer.command({ ...command("lane.start", { leadSessionId: lead.sessionId, draftId: draft.id,
+      role: draft.role, agent: draft.agent, task: draft.task, worktree: draft.worktree }), serverLaunchId });
+    expect(started).toMatchObject({ status: "applied" });
+  }, true);
+  await expectReadOnlyLane();
+}, 15_000);
+
+async function approveCodex(lead: Chat, plan: ChatFrame) {
+  const card = plan.approvals![0]!;
+  return world.wire(async (peer, serverLaunchId) => {
+    const { watchId } = await world.view(peer, lead);
+    const decision = await peer.command({ ...command("approval.decide", { ...lead, generation: plan.generation,
+      requestId: card.id, revision: card.revision, decision: "allow_once" }), serverLaunchId });
+    expect(decision.status).toBe("applied");
+    return peer.find((frame): frame is ChatFrame => !(frame instanceof Uint8Array) && frame.type === "chat.view" &&
+      frame.watchId === watchId && frame.turn?.id !== plan.turn?.id && !!frame.turn?.delivered);
+  }, true);
+}
+
+test("a Codex lead renews its identity and gets Full access only on approval", async () => {
+  const lead = await codexLead();
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden");
+  const renew = spyOn(AgentIdentities.prototype, "renew");
+  try {
+    await pick(lead, "bypass");
+    expect(renew).not.toHaveBeenCalled();
+    const result = await approveCodex(lead, plan);
+    expect(renew).toHaveBeenCalledWith(lead.agentId);
+    expect(result.settings?.mode).toBe("bypass");
+    expect(fakeRecords(codexState(), "start").at(-1)).toMatchObject({ sandboxPolicy: { type: "dangerFullAccess" } });
+  } finally { renew.mockRestore(); }
+}, 15_000);
+
+test("closing a Codex chat with a waiting plan removes its request across restart", async () => {
+  const lead = await codexLead();
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden");
+  expect(plan.activeRequestId).toBeDefined();
+  await world.closeChat(lead);
+  await world.launch.stop();
+  const store = new StateStore(world.dir);
+  try {
+    expect(store.get("request", plan.activeRequestId!)).toBeUndefined();
+    expect(store.conversations.savedPlans()).toEqual([]);
+  } finally { store.close(); }
+  await world.start();
+  expect(fakeRecords(codexState(), "start")).toHaveLength(1);
+}, 15_000);
+
+test.each(["report", "question"])("a lane %s waits for the Codex lead to approve or write a message", async (kind) => {
+  const lead = await codexLead();
+  await pick(lead, "plan");
+  const plan = await sendCodex(lead, "Plan a garden");
+  expect(plan.activeRequestId).toBeDefined();
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "Count beds");
+  expect(started.code).toBe(EXIT.ok);
+  const lane = await laneChat(started.out);
+  if (kind === "report") {
+    await world.reply(lane, "STATUS: DONE Seven beds", 0);
+  } else {
+    const query = await world.fake.liveQuery(0);
+    query.init();
+    query.echo((await query.nextPrompt())!);
+    void query.ask([{ question: "Which bed?", header: "Bed", multiSelect: false,
+      options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }] }]);
+  }
+  const ready = () => world.wire(async (_peer, _launch, rows) => rows.some((row) =>
+    row.entity === "lane" && row.value.id === lane.agentId && row.value.state === (kind === "report" ? "reported" : "waiting_on_you")));
+  for (let i = 0; i < 200 && !await ready(); i++) await Bun.sleep(10);
+  expect(await ready()).toBe(true);
+  await Bun.sleep(60);
+  const turns = () => fakeRecords<{ text: string }>(codexState(), "collaboration").map(({ text }) => text);
+  expect((await leadView(lead)).activeRequestId).toBe(plan.activeRequestId);
+  expect(turns()).toEqual(["Plan a garden"]);
+
+  if (kind === "report") await approveCodex(lead, plan);
+  else await world.wire(async (peer, serverLaunchId) => {
+    const sent = await peer.command({ ...command("chat.send", { ...lead, generation: plan.generation,
+      text: "Try a smaller garden", effort: "default" }), serverLaunchId });
+    expect(sent.status).toBe("accepted");
+  });
+  for (let i = 0; i < 300 && turns().length < 3; i++) await Bun.sleep(10);
+  expect(turns()).toEqual(["Plan a garden", kind === "report" ? "Implement the plan." : "Try a smaller garden",
+    expect.stringContaining(kind === "report" ? "STATUS: DONE Seven beds" : "Which bed?")]);
+}, 15_000);

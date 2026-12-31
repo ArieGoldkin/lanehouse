@@ -918,7 +918,15 @@ export class LaneService implements AgentVerbs {
           }
           if (!lane || !binding?.turnId) this.clearHeldReport(laneId);
           if (!lane || !binding?.turnId || binding.outcome === "running" || binding.outcome === null) return this.succeeded(laneId);
-          if (lane.link.reportTurnId === binding.turnId) return this.succeeded(laneId);
+          if (lane.link.reportTurnId === binding.turnId) {
+            // A completed Codex plan can still need the user's decision. On the first lane
+            // command after restart, verify its saved reference before summarizing the card.
+            const agent = this.store.get("agent", laneId);
+            if (!this.recovering && agent?.profile === "codex-chat" && agent.status.value === "waiting_approval") {
+              await this.commands.chatLastReply({ sessionId: lane.sessionId, agentId: laneId });
+            }
+            return this.succeeded(laneId);
+          }
           if (binding.outcome !== "completed") {
             const cause = this.commands.chatUnexpectedEnd(laneId, binding.turnId);
             const report: LaneReport = { turnId: binding.turnId, report: "STOPPED", line: null, resultPath: null };
@@ -1179,6 +1187,11 @@ export class LaneService implements AgentVerbs {
     return { ok: true, text: this.questionPrompt(ask, laneId, state) + cards };
   }
 
+  // Codex ends the planning turn before the user decides. Automatic messages must wait too.
+  private awaitingApproval(agentId: string) {
+    return this.store.get("agent", agentId)?.status.value === "waiting_approval";
+  }
+
   private deliverQuestions() {
     const sending = new Set([...this.asks.values()].filter(({ sending }) => sending).map(({ lead }) => lead));
     for (const ask of this.asks.values()) {
@@ -1190,7 +1203,7 @@ export class LaneService implements AgentVerbs {
         continue;
       }
       if (sending.has(to) || [...this.waiting].some((wait) => wait.caller === to) ||
-          this.store.conversations.get(to)?.outcome === "running") continue;
+          this.store.conversations.get(to)?.outcome === "running" || this.awaitingApproval(to)) continue;
       const sent = this.wakes.get(to)?.get(ask.agentId) ?? 0;
       if (!agent || this.closing.has(to) || sent >= WAKE_LIMIT || this.commands.chatBusy(agent.sessionId) || this.commands.claudeLaneCapacity()) {
         ask.released = true;
@@ -1214,7 +1227,8 @@ export class LaneService implements AgentVerbs {
         delete ask.sending;
         if (receipt?.status === "accepted" && receipt.result?.turnId) {
           this.received(ask, receipt.result.turnId);
-        } else if (receipt?.code !== "SESSION_BUSY" || this.store.conversations.get(to)?.outcome !== "running") ask.released = true;
+        } else if (receipt?.code !== "SESSION_BUSY" ||
+            (this.store.conversations.get(to)?.outcome !== "running" && !this.awaitingApproval(to))) ask.released = true;
         this.settle();
       });
     }
@@ -1308,7 +1322,8 @@ export class LaneService implements AgentVerbs {
   }
 
   private reportBlocked(agentId: string, laneId: string) {
-    return this.closing.has(agentId) || [...this.waiting].some((wait) => wait.caller === agentId && wait.laneId === laneId);
+    return this.closing.has(agentId) || this.awaitingApproval(agentId) ||
+      [...this.waiting].some((wait) => wait.caller === agentId && wait.laneId === laneId);
   }
 
   private deliverRestart() {

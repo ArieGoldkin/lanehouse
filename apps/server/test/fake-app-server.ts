@@ -44,9 +44,10 @@ process.stdin.on("end", () => stuck ? setInterval(() => {}, 1000) : process.exit
 // `model` and `effort` are the thread's, kept from the last turn that named one, as Codex keeps them.
 type Saved = { items: { turnId: string; item: Record<string, unknown> }[]; model?: string; effort?: string };
 const statePath = process.env.FAKE_STATE;
+const threadId = process.env.FAKE_THREAD_ID ?? "thread-1";
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -71,12 +72,13 @@ const commandItem = (id: string, processId: string, status: string, extra = {}) 
 let fixtureTerminal: { turnId: string; item: ReturnType<typeof commandItem> } | undefined;
 const fixtureDone = () => existsSync(`${statePath}.helper-end`);
 
+function when(file: string, run: () => void) {
+  const timer = setInterval(() => { if (existsSync(`${statePath}.${file}`)) { clearInterval(timer); run(); } }, 10);
+  timer.unref();
+}
+
 function helperFixture(text: string, turnId: string, saved: Saved, threadId: string) {
   const notify = (method: string, item: Record<string, unknown>) => send({ method, params: { threadId, turnId, item } });
-  const when = (file: string, run: () => void) => {
-    const timer = setInterval(() => { if (existsSync(`${statePath}.${file}`)) { clearInterval(timer); run(); } }, 10);
-    timer.unref();
-  };
   const marked = (name: string) => existsSync(`${statePath}.${name}`);
   when("app-exit", () => process.exit(0));
   for (let n = 1; n <= 4; n++) when(`helper-event-${n}`, () => {
@@ -125,7 +127,6 @@ let reviewSteps: ReviewStep[] = [];
 let reviewIndex = 0;
 
 function nextReview(turnId: string) {
-  const threadId = "thread-1";
   while (reviewSteps.length) {
     const { item, method, request, replacement } = reviewSteps.shift()!;
     if (item) {
@@ -147,7 +148,6 @@ function nextReview(turnId: string) {
   complete(turnId, "Review finished", load());
 }
 function codex(id: number | string, method: string, params: Record<string, unknown>) {
-  const threadId = "thread-1";
   const saved = load();
   if (method === "initialize") {
     record("init", process.env.FAKE_WHO ?? null);
@@ -196,6 +196,15 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     if (notify && accountNotices++ < 4) send({ method: "account/updated", params: { authMode: "apiKey" } });
     if (delay) return void setTimeout(() => send({ id, ...response }), delay);
     return send({ id, ...response });
+  }
+  if (method === "collaborationMode/list") {
+    record("modes", {});
+    if (existsSync(`${statePath}.modes-fail`)) return send({ id, error: { code: -32603, message: "Modes unavailable" } });
+    return send({ id, result: { data: [
+      { mode: "plan", name: "Plan", reasoning_effort: "medium" }, { mode: "default", name: "Default" },
+      { mode: "explore", name: "Explore" }, { mode: "explore", name: "Explore" }, { name: "Missing ID" },
+      { mode: "bad\nmode" }, null,
+    ] } });
   }
   if (method === "model/list") {
     // A test's own list, when it wrote one.
@@ -279,12 +288,29 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (typeof params.model === "string") saved.model = params.model;
   if (typeof params.effort === "string") saved.effort = params.effort;
   const text = String((params.input as { text?: string }[])[0]?.text ?? "");
-  if (text === "reject turn start") return send({ id, error: { code: -32602, message: "Turn refused" } });
+  record("collaboration", { text, collaborationMode: params.collaborationMode });
+  if (text === "reject turn start" || (text === "Implement the plan." && existsSync(`${statePath}.refuse`))) {
+    return send({ id, error: { code: -32602, message: "Turn refused" } });
+  }
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: [{ type: "text", text }] } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
+  if (text.startsWith("Plan a garden") || text.startsWith("Keep planning.")) {
+    const item = { type: "plan", id: `plan-${turnId}`, startedAtMs: 1, completedAtMs: 2,
+      text: text.endsWith("invisible") ? "(name) => `\u200B``Goodbye ${name}``\u200B`"
+        : text.endsWith("oversized") ? "# A large garden\n\n" + "Plant mint.\n".repeat(12_000)
+        : "# A small garden\n\n1. Mark the sunny edge of the bed.\n2. Plant the herbs.\n3. Water the seedlings." +
+        (text.endsWith("long") ? "\n\n- Water the mint.".repeat(900) : "") };
+    send({ method: "item/completed", params: { threadId, turnId, item } });
+    saved.items.push({ turnId, item });
+    save(saved);
+    if (text.endsWith("held")) { running = turnId; return; }
+    if (text.endsWith("exit")) when("app-exit", () => process.exit(0));
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: text.endsWith("failed") ? "failed" : "completed" } } });
+    return;
+  }
   if (text.startsWith("Review fixture ")) {
     running = turnId;
     const fixture = text.slice("Review fixture ".length);
@@ -446,7 +472,6 @@ const authError = {
 };
 
 function authFailure(turnId: string, finish = true, error: { message: string; codexErrorInfo: unknown } = authError) {
-  const threadId = "thread-1";
   send({ method: "error", params: { threadId, turnId, willRetry: true,
     error: { message: authError.message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } } } });
   send({ method: "error", params: { threadId, turnId, willRetry: false, error } });
@@ -454,11 +479,10 @@ function authFailure(turnId: string, finish = true, error: { message: string; co
 }
 
 function finishAuthFailure(turnId: string, error: { message: string; codexErrorInfo: unknown } = authError) {
-  send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: turnId, status: "failed", error } } });
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
 }
 
 function complete(turnId: string, words: string, saved: Saved) {
-  const threadId = "thread-1";
   const reply = { type: "agentMessage", id: `msg-${turnId}`, text: words, startedAtMs: 1, completedAtMs: 2 };
   send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: reply.id, delta: "Reply" } });
   send({ method: "item/completed", params: { threadId, turnId, item: reply } });
@@ -471,7 +495,7 @@ function complete(turnId: string, words: string, saved: Saved) {
 function approved(result: { decision?: string } | undefined) {
   if (!running) return;
   const accepted = result?.decision === "accept";
-  send({ method: "item/completed", params: { threadId: "thread-1", turnId: running, item: { type: "commandExecution", id: "exec-1",
+  send({ method: "item/completed", params: { threadId, turnId: running, item: { type: "commandExecution", id: "exec-1",
     command: "touch x", commandActions: [{ type: "unknown", command: "touch x" }], status: accepted ? "completed" : "declined",
     exitCode: accepted ? 0 : null, aggregatedOutput: "" } } });
   complete(running, accepted ? "Made x" : "Not allowed", load());

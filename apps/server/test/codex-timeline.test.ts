@@ -9,6 +9,20 @@ const fresh = () => {
   return { timeline, codex: new CodexTimeline(timeline) };
 };
 
+test("completed plans are Markdown history, never a lane reply or STATUS report", () => {
+  for (const replay of [false, true]) {
+    const { timeline, codex } = fresh();
+    timeline.reply("message", "I have a proposal.", false, "turn");
+    const item = { type: "plan", id: "p1", text: "# Garden\n\nSTATUS: DONE" };
+    codex.item(item, "turn", false);
+    expect(timeline.rows).toHaveLength(1);
+    codex.item(item, "turn", replay, false, !replay);
+    expect(timeline.rows.at(-1)).toMatchObject({ role: "assistant", text: expect.stringContaining(item.text) });
+    expect(timeline.lastReply()?.full).toBe("I have a proposal.");
+    expect(timeline.latestReply?.text).toBe("I have a proposal.");
+  }
+});
+
 test("oversized Codex display items fit the unchanged entry schema", () => {
   const { timeline, codex } = fresh();
   const long = "Long provider text ".repeat(1200);

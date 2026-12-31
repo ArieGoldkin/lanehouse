@@ -172,7 +172,7 @@ defineExpose({ focus: () => task.value?.focus() });
         </span>
       </div>
     </div>
-    <p v-if="mode" :id="`${ids}-mode-note`" class="lane-card-note">{{ modeDescription(mode, card.agent === "codex") }}</p>
+    <p v-if="mode" :id="`${ids}-mode-note`" class="lane-card-note">{{ modeDescription(mode, card.agent === "codex", codexProfile?.nativePlan) }}</p>
     <div class="lane-card-actions">
       <span class="lane-card-note">{{ card.draftId ? "The lead fills this in; you can edit it. " : "" }}The lane gets only this task.</span>
       <button class="chats-ghost" type="button" :disabled="card.starting || (disabled && !!card.draftId)" @click="cancel">Cancel</button>

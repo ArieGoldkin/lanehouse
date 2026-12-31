@@ -332,6 +332,15 @@ function fileInvalid(parts: string[]): ReviewCause | undefined {
   if (parts.some((part) => unsafe.test(part) && unsafe.test(part.replace(emojiSequences, "⭐")))) return "unsupported_input";
 }
 
+// Only for display when approval does not send the reviewed text back to the agent.
+// Match accepted emoji first so their joiners and selectors stay intact.
+const reviewTokens = new RegExp(`(${emojiSequences.source})|${unsafe.source}`, "gu");
+export function visibleReviewText(text: string) {
+  if (fileInvalid([text]) !== "unsupported_input") return text;
+  return text.replace(reviewTokens, (match, emoji) => emoji ?? Array.from(match, (char) =>
+    `[U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}]`).join(""));
+}
+
 function filePart(text: string) {
   return { bytes: Buffer.byteLength(text), units: text.length, excerpt: text.slice(0, boundary(text, 400)) };
 }

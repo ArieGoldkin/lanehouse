@@ -41,7 +41,8 @@ const facts = computed(() => {
   ];
 });
 const summary = computed(() => props.request.reviewable ? props.request.summary : undefined);
-const isPlan = computed(() => summary.value?.kind === "plan");
+const unavailablePlan = computed(() => props.appServer && !props.request.reviewable && props.request.tool === "Proposed plan");
+const isPlan = computed(() => summary.value?.kind === "plan" || unavailablePlan.value);
 const isCommand = computed(() => summary.value?.kind === "command");
 const isInput = computed(() => props.request.tool === "Program input");
 const inputLabel = computed(() => isInput.value ? "Input (quoted)" : "Command");
@@ -170,6 +171,7 @@ defineExpose({ focus, containsFocus });
               :file-body="fileText[field] !== undefined" />
           </template>
         </template>
+        <p v-else-if="unavailablePlan">This plan is too long to approve here. Read it above and reply with a message.</p>
         <template v-else-if="!request.reviewable">
           <p>{{ approvalCause(request.cause) }}</p>
           <ApprovalText v-if="request.excerpt" :text="request.excerpt" label="Request preview" />
@@ -231,7 +233,8 @@ defineExpose({ focus, containsFocus });
         </button>
       </div>
       <p v-if="summary?.kind === 'network'">Any port on this host, until this chat's Claude restarts.</p>
-      <p v-else>Stop cancels this approval.</p>
+      <p v-else-if="appServer && summary?.kind === 'plan'">Sending a message dismisses this plan.</p>
+      <p v-else-if="!unavailablePlan">Stop cancels this approval.</p>
     </footer>
   </section>
 </template>

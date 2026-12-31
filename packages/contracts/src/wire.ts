@@ -27,7 +27,8 @@ export const SUBPROTOCOL = "lanehouse.v1";
 // 57: model lists and chat settings support Codex Ultra and Persistent, and model lists show unfamiliar effort names.
 // 58: signed-in project folder creation and folder readiness.
 // 59: Claude chat Ultracode setting and availability.
-export const PROTOCOL_VERSION = 59;
+// 60: chat profiles report native Codex Plan support.
+export const PROTOCOL_VERSION = 60;
 export const DICTATION_PATH = "/api/dictation";
 export const DICTATION_CHUNK_BYTES = 1280;
 export const DICTATION_SECONDS = 600;

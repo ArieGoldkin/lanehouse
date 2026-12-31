@@ -111,9 +111,11 @@ export function useApprovalReview(runtime: () => ClientRuntime, view: Ref<ChatVi
     } else if (decision.value === pending) {
       if (receipt?.status === "rejected") {
         decision.value = undefined;
-        error.value = "The decision was not sent. Try again.";
+        error.value = receipt.code === "SIGN_IN_REQUIRED" ? "Sign in to Codex and try again."
+          : receipt.detail ?? "The decision was not sent. Try again.";
       } else {
-        error.value = "Decision unconfirmed. Stop cancels this approval.";
+        error.value = current.value?.chat.turn?.outcome === "running"
+          ? "Decision unconfirmed. Stop cancels this approval." : "Decision unconfirmed. Check the chat before trying again.";
       }
     }
   }

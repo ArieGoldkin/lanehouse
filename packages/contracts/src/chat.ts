@@ -23,6 +23,7 @@ export const ChatWatchFields = { ...ChatTargetFields, watchId: IdSchema };
 // A chat agent the + menu offers. `unavailable` is why it cannot start a chat here (shown greyed), when it cannot.
 export const CHAT_MODEL_LIMIT = 32;
 export const UNAVAILABLE_EFFORT_LIMIT = 8;
+export const UNAVAILABLE_MODE_LIMIT = 8;
 export const ChatModelSchema = v.strictObject({
   id: LabelSchema, label: LabelSchema, supportsAutoMode: v.optional(v.boolean()),
   // The effort levels the SDK reports for this model, in its order; absent when the model takes none.
@@ -33,6 +34,8 @@ export const ChatModelSchema = v.strictObject({
 export type ChatModel = v.InferOutput<typeof ChatModelSchema>;
 // `models`: Codex's list, for the Start a lane card; absent until its first chat has read it.
 export const ChatProfileSchema = v.strictObject({ id: KeySchema, label: LabelSchema, unavailable: v.optional(LabelSchema),
+  nativePlan: v.optional(v.literal(true)),
+  unavailableModes: v.optional(v.pipe(v.array(LabelSchema), v.minLength(1), v.maxLength(UNAVAILABLE_MODE_LIMIT))),
   models: v.optional(v.pipe(v.array(ChatModelSchema), v.maxLength(CHAT_MODEL_LIMIT))) });
 const toolPreview = v.pipe(v.string(), v.maxLength(1200));
 const historyCursor = v.strictObject({ revision: IdSchema, before: v.optional(IdSchema) });

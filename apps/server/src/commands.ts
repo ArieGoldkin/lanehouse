@@ -174,7 +174,7 @@ export class CommandService {
     if (codex) this.codexChats = new CodexChats(store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       { ...codex, supported: () => !codex.unavailable() }, options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId),
-      () => this.laneCards?.settle());
+      () => this.laneCards?.settle(), (id) => this.chats(id), options.revokeAgentIdentity);
     if (options.acpTest) this.acpChats = new AcpChats(options.acpTest, store, options.chatClock ?? chatClock, (target) => this.chatWorkspace(target),
       async (root) => (await options.chatWorkspaceGate?.(root) ?? true) && (await canonicalDirectory(root).catch(() => undefined)) === root,
       options.chatRecoveryBlocked, (sessionId) => this.removingSessions.has(sessionId));
@@ -313,7 +313,9 @@ export class CommandService {
     const listed = this.conversations?.listedModels();
     return [...(claudeMissing ? [{ ...CONVERSATION_PROFILE, unavailable: "Claude Code not found" }]
       : this.options.claude?.available() ? [{ ...CONVERSATION_PROFILE, ...(listed && { models: listed }) }] : []),
-      ...(this.options.codexChat ? [{ ...CODEX_CHAT_PROFILE, ...(unavailable && { unavailable }), ...(models && { models }) }] : [])];
+      ...(this.options.codexChat ? [{ ...CODEX_CHAT_PROFILE, ...(unavailable && { unavailable }), ...(models && { models }),
+        ...(this.options.codexChat.nativePlan?.() && { nativePlan: true as const }),
+        ...(this.codexChats?.unavailableModes && { unavailableModes: this.codexChats.unavailableModes }) }] : [])];
   }
 
   cliCompatibilityNotices(profiles: readonly ChatProfile[]) {
@@ -466,13 +468,12 @@ export class CommandService {
     return this.codexChats?.laneSignedOut(target);
   }
 
-  // A project lead is a Claude chat, so only Claude's rooms keep drafted lanes.
   laneDrafts(agentId: string) {
-    return this.conversations?.laneDrafts(agentId) ?? [];
+    return this.chats(agentId)?.laneDrafts(agentId) ?? [];
   }
 
   setLaneDrafts(...args: Parameters<ClaudeChats["setLaneDrafts"]>) {
-    return this.conversations?.setLaneDrafts(...args) ?? false;
+    return this.chats(args[0])?.setLaneDrafts(...args) ?? false;
   }
 
   chatBusy(sessionId: string) {
@@ -1069,9 +1070,12 @@ export class CommandService {
       case "chat.configure":
         if (command.serverLaunchId !== this.launchId) return { receipt: reject("WRONG_LAUNCH") };
         const previous = this.store.get("session", command.args.sessionId)?.chatSettings?.mode;
-        const configured = this.chats(command.args.agentId)?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
-        if (configured.receipt.status === "applied" && "mode" in command.args && (previous === "bypass") !== (command.args.mode === "bypass")) {
-          this.options.revokeAgentIdentity?.(command.args.agentId);
+        const chat = this.chats(command.args.agentId);
+        const configured = chat?.configure(command.args) ?? { receipt: reject("UNSUPPORTED_OPERATION") };
+        if (configured.receipt.status === "applied" && "mode" in command.args) {
+          // A Codex plan can defer a mode pick until approval. Renew only on an actual transition.
+          const next = chat instanceof CodexChats ? this.store.get("session", command.args.sessionId)?.chatSettings?.mode : command.args.mode;
+          if ((previous === "bypass") !== (next === "bypass")) this.options.revokeAgentIdentity?.(command.args.agentId);
         }
         return configured;
     }
@@ -1474,6 +1478,7 @@ export class CommandService {
       if (!("sessionId" in command.args)) return reject("UNSUPPORTED_OPERATION");
       const chat = this.chats(command.args.agentId);
       if (chat instanceof AcpChats && !context.signedInPage) return reject("FORBIDDEN");
+      if (chat instanceof CodexChats) return chat.decide(command.args, context.isActive, context.signedInPage === true);
       return chat?.decide(command.args, context.isActive) ?? reject("UNSUPPORTED_OPERATION");
     }
     if (command.op === "lane.start") {

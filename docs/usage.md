@@ -347,12 +347,18 @@ choose another mode. The menu, **New chat** and **New lane** say in one line wha
 Claude uses its own settings, tools, and permission prompts in each mode. If a managed or user setting turns off bypass,
 Claude reviews risky steps in Auto and the chat tells you why.
 
-Codex **Ask** and **Plan** use its built-in read-only mode with approvals on request: Codex can read, and asks before it
-changes a file or goes online. **Accept edits** uses workspace write and asks you before anything beyond it.
+Codex **Ask** and **Plan** use read-only access. Codex asks before it changes a file or goes online.
+**Accept edits** uses workspace write and asks you before anything beyond it.
 **Auto** uses workspace write and Codex's automatic review. These built-in limits include restricted network access
 and writes to `.git`. **Full access** uses Codex's unrestricted mode. Lanehouse commits a restricted Codex lane's work
 when it reports DONE.
 Workspace-write turns use Codex's standard writable locations and disabled network access because the turn protocol requires both settings.
+
+When your version of Codex supports **Plan**, it can ask questions and then show a proposed plan. **Approve**
+asks Codex to implement it. **Keep planning** asks Codex to revise it, with any feedback you enter. Sending a
+message instead dismisses the card. The plan remains in the thread. Older versions still use read-only access
+for planning, without the plan card. If Codex reports a mode Lanehouse doesn't support yet, the menu shows
+its name and marks it **Unavailable in Lanehouse**.
 
 This browser remembers your last chat mode per project, excluding **Plan**. Approving a plan returns the chat to its
 earlier mode, or Ask permissions when no earlier mode can be used. During review, the menu shows the mode approval would

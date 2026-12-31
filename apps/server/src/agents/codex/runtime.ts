@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import * as v from "valibot";
 import type { ChatHelpers, ChatModel, ChatPeekSummary, ChatRetry, ChatSettings, ChatUsageLimit, ChatView, Command, EffortLevel, Receipt, SentEffort } from "../../../../../packages/contracts/src/index.ts";
-import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema } from "../../../../../packages/contracts/src/index.ts";
+import { CHAT_MODEL_LIMIT, ChatModelSchema, EffortLevelSchema, LabelSchema, UNAVAILABLE_MODE_LIMIT } from "../../../../../packages/contracts/src/index.ts";
 import type { StateStore } from "../../store.ts";
 import { reportedEfforts } from "../effort.ts";
 import type { ApprovalOutcome, Binding, CurrentBinding } from "../conversation-state.ts";
 import { ChatCore, PENDING_REQUEST_BYTES, VIEW_BYTES, jsonSize, publicRequests, segmentTail, reject, uncertain, type Answer, type Decide, type Ask as CoreAsk, type AskState, type CoreRuntime, type HistoryCut,
-  type Room as CoreRoom, type Target, type Turn, type Workspace } from "../chat-core.ts";
+  type PlanParent, type Room as CoreRoom, type Send, type Target, type Turn, type Workspace } from "../chat-core.ts";
 import type { ChatClock } from "../claude/port.ts";
 import { Timeline } from "../claude/timeline.ts";
 import { BACKGROUND_WAKE_GRACE_MS } from "../claude/helper-activity.ts";
@@ -18,7 +18,7 @@ import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
 import { RoleNotices } from "../../roles/notices.ts";
-import { APPROVAL_BYTES, APPROVAL_REFUSAL, approvalForBudget, approvalReview, approvalRow, fallback, type ApprovalBody } from "../claude/approvals.ts";
+import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, visibleReviewText, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, displayedCommand, requestReview,
   type RunningProgram } from "./approvals.ts";
@@ -38,6 +38,7 @@ const AUTH_MS = 4_000;
 const AUTH_POLL_MS = 10_000;
 const SIGNED_OUT = { state: "signed_out", label: "Codex signed out", hint: "Run codex login in the shell, then retry." } as const;
 const SIGNED_IN = { state: "signed_in", label: "Codex signed in" } as const;
+const PLAN_MODEL_REQUIRED = "Codex did not report a model for Plan. Choose a model and send again. Your draft was kept.";
 
 // A chat's app server, one per Codex chat that has run a turn. Unlike a Claude chat's runtime it is not evicted
 // when idle, and there is no cap on how many run: it ends when its chat closes or the server
@@ -57,6 +58,7 @@ export type CodexRuntime = CoreRuntime & {
   turnModel?: string;
   // Codex's own id for the running turn.
   codexTurn?: string;
+  planning?: boolean;
   authFailedTurn?: string;
   ready?: Promise<CodexRuntime>;
   authRead?: Promise<boolean>;
@@ -75,6 +77,7 @@ export type CodexRuntime = CoreRuntime & {
 // What an ask is answered with: an approval decision, or the text that answers a question.
 export type CodexAnswer = { decision: "accept" | "decline" | "cancel" } | { text: string };
 type Room = CoreRoom<CodexRuntime, CodexAnswer> & {
+  planPreview?: ChatSettings["mode"];
   limitId?: string; authChecked?: number; authRefused?: true; authQueue?: true; needsLogin?: boolean;
   helpers?: CodexHelpers; terminalCheck?: Promise<unknown>;
 };
@@ -113,6 +116,8 @@ export type CodexOptions = {
   // Whether this Codex passed the version check (version.ts).
   supported(): boolean;
   terminalStop?(): boolean;
+  nativePlan?(): boolean;
+  modeList?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -169,6 +174,11 @@ function rejectsEffort(model: ChatModel | undefined, effort: SentEffort | undefi
 const isAuthFailure = (error: unknown) => record(error).codexErrorInfo === "unauthorized" ||
   Object.values(record(record(error).codexErrorInfo)).some((info) => record(info).httpStatusCode === 401);
 
+// Approve sends only "Implement the plan." The original plan stays in the thread.
+function planReview(text: string) {
+  return approvalReview(PLAN_EXIT_TOOL, { plan: visibleReviewText(text) }, {});
+}
+
 export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   protected readonly profile = "codex-chat";
   private models?: ChatModel[];
@@ -176,6 +186,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private defaults: { model?: string; efforts: Map<string, string> } = { efforts: new Map() };
   private modelsReading?: Promise<void>;
   private modelsAsked = false;
+  private modesAsked = false;
+  unavailableModes?: string[];
   private readonly roles = new RoleNotices(this.store);
   // The app server that reads closed chats' threads for the peek.
   private reader?: { server: AppServer; ready: Promise<void>; idle?: ReturnType<typeof setTimeout> };
@@ -190,6 +202,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     recoveryBlocked?: () => boolean,
     sessionBlocked?: (sessionId: string) => boolean,
     private readonly tasksChanged?: () => void,
+    private readonly parentChats?: (id: string) => PlanParent | undefined,
+    private readonly revokeIdentity?: (id: string) => void,
   ) {
     super(store, clock, workspace, verifyWorkspace, recoveryBlocked, sessionBlocked);
   }
@@ -215,6 +229,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         await this.thread(room, runtime, cwd);
         const listed = record(await runtime.server.request("thread/items/list",
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
+        if (this.closed || room.history !== history || room.runtime !== runtime) return;
+        if (room.plan) this.restorePlan(room, listed);
         timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding)) > 0;
       }
       if (this.closed || room.history !== history) return;
@@ -235,8 +251,37 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   override view(target: Target & { watchId: string }) {
     const view = super.view(target);
+    const plan = this.rooms.get(target.agentId)?.plan;
+    const card = plan && view.approvals?.find(({ id }) => id === plan.ref.id);
+    if (plan && card) {
+      card.tool = "Proposed plan";
+      if (card.reviewable) view.entries = view.entries.filter(({ id }) => id !== `plan:${plan.ref.itemId}:0`);
+    }
     if (view.state === "ready" && (this.rooms.get(target.agentId) as Room | undefined)?.helpers?.listed.length) view.helperDetails = true;
     return view;
+  }
+
+  // Replaying history never creates an approval. Only an unchanged, still-current reference can restore one.
+  private restorePlan(room: Room, listed: Record<string, unknown>) {
+    const plan = room.plan!;
+    const { agentId, providerTurn, itemId } = plan.ref;
+    const rows = Array.isArray(listed.data) ? listed.data.map(record) : [];
+    const latest = rows.find((row) => record(row.item).type === "plan");
+    const item = record(latest?.item);
+    if (rows[0]?.turnId === providerTurn && latest?.turnId === providerTurn && item.id === itemId &&
+        typeof item.text === "string" && item.text.trim() && (!this.available() || this.codex.nativePlan?.())) {
+      plan.review = planReview(item.text);
+      return;
+    }
+    const agent = this.store.get("agent", agentId);
+    if (!agent) return;
+    const status = this.status("ready", "protocol");
+    this.store.write(() => {
+      this.discardPlan(room, agent.sessionId);
+      this.putStatus(agentId, status);
+    });
+    room.plan = undefined;
+    room.status = status;
   }
 
   liveTasks(agentId: string) {
@@ -396,7 +441,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return reader.server;
     }
     const server = new AppServer({ command: this.codex.command, args: this.codex.args, cwd, env: this.codex.env(),
-      onNotification: () => {}, onRequest: async () => ({ decision: "cancel" }), onExit: () => {} });
+      onNotification: () => {}, onRequest: async (method) => method === "item/tool/requestUserInput"
+        ? { answers: {} } : { decision: "cancel" }, onExit: () => {} });
     const ready = server.request("initialize", {
       clientInfo: { name: "lanehouse", title: "Lanehouse", version: "0" }, capabilities: { experimentalApi: true },
     }, REQUEST_MS).then(() => {}, (error: unknown) => {
@@ -488,6 +534,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   protected override finish(...args: Parameters<ChatCore<CodexRuntime, CodexAnswer>["finish"]>) {
     const [room, outcome, receipt, source] = args;
+    const turn = room.turn;
+    if (outcome === "failed" && turn?.approvedPlan && !turn.interrupt && !turn.submitted && !turn.delivered) {
+      room.timeline.notice("The plan was approved, but Codex did not start. Write a message to continue.", turn.id);
+    }
     // A transport or startup failure can end the turn without a turn/completed notification.
     if (outcome !== "completed" && source !== "result" && receipt.code !== "SIGN_IN_REQUIRED") delete (room as Room).authQueue;
     super.finish(...args);
@@ -512,19 +562,23 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       return this.finish(room, "failed", { ...reject("SIGN_IN_REQUIRED"), detail: SIGNED_OUT.hint });
     }
     const { named, stillRuns } = this.naming(runtime, turn.settings?.model, turn.effort);
+    const planning = turn.settings?.mode === "plan";
+    const nativePlan = this.codex.nativePlan?.();
+    const collaborationMode = nativePlan ? this.collaboration(runtime, named, planning) : undefined;
+    if (nativePlan && planning && !collaborationMode) {
+      return this.finish(room, "failed", { ...reject("INVALID_COMMAND"), detail: PLAN_MODEL_REQUIRED });
+    }
     // The saved effort was either checked when chosen or left to Codex before discovery.
     // A queued prompt can still carry a different effort after the chat changes model.
-    const model = listed?.find(({ id }) => id === (turn.settings?.model ?? "default"));
-    if (turn.effort !== turn.settings?.effort && model && rejectsEffort(model, turn.effort)) {
-      return this.finish(room, "failed", { ...reject("INVALID_COMMAND"),
-        detail: `${model.label} does not take ${turn.effort} effort. Check the effort in the menu, then send again. Your draft was kept.` });
-    }
+    const refusal = this.effortRefusal(listed, turn.settings, turn.effort);
+    if (refusal) return this.finish(room, "failed", refusal);
     runtime.turnModel = stillRuns?.model ?? turn.settings?.model ?? "default";
     const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
     runtime.fullAccess = sandbox === "danger-full-access";
+    runtime.planning = collaborationMode?.mode === "plan";
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input: [{ type: "text", text: target.text, text_elements: [] }],
-      ...named,
+      ...named, collaborationMode,
       approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
     turn.submitted = true;
@@ -559,11 +613,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   // Allow once or Deny on a held approval: the decision is saved first, then Codex gets accept or decline. The
   // command must still be authorized after the awaited workspace check, as in a Claude chat.
-  async decide(target: Decide, isActive?: () => boolean): Promise<Receipt> {
+  async decide(target: Decide, isActive?: () => boolean, signedInPage = true): Promise<Receipt> {
     const space = this.workspace(target);
     if (!space || !await this.verifyWorkspace(space.cwd) || this.workspace(target)?.cwd !== space.cwd) return reject("FORBIDDEN");
     if (isActive?.() === false || this.closed || this.recoveryBlocked?.()) return reject("UNAVAILABLE");
     const room = this.rooms.get(space.agent.id);
+    if (room?.plan) return signedInPage ? this.decidePlan(room, target) : reject("FORBIDDEN");
     const ask = room && this.liveApproval(room, target);
     if (!room || !ask) return reject("STALE_REQUEST");
     const outcome = target.decision === "allow_once" ? "allowed" : "denied";
@@ -583,6 +638,68 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     }
     this.settle(room, ask, outcome, { decision: outcome === "allowed" ? "accept" : "decline" });
     return { status: "applied" };
+  }
+
+  private effortRefusal(listed: ChatModel[] | undefined, settings: ChatSettings | undefined, effort?: SentEffort): Receipt | undefined {
+    const model = listed?.find(({ id }) => id === (settings?.model ?? "default"));
+    if (effort !== settings?.effort && model && rejectsEffort(model, effort)) {
+      return { ...reject("INVALID_COMMAND"),
+        detail: `${model.label} does not take ${effort} effort. Check the effort in the menu, then send again. Your draft was kept.` };
+    }
+  }
+
+  // Check known refusals before a message or decision consumes a finished plan. On approval
+  // the transaction already holds the return mode, which can run without a known model.
+  protected workingCapacity(room: Room, target: Send): Receipt | undefined {
+    if (!room.plan) return;
+    if (room.auth === SIGNED_OUT) return reject("SIGN_IN_REQUIRED");
+    const settings = this.store.get("session", target.sessionId)?.chatSettings;
+    if (settings?.mode === "plan" && this.codex.nativePlan?.() && room.runtime &&
+        !this.collaboration(room.runtime, this.naming(room.runtime, settings.model).named, true)) {
+      return { ...reject("INVALID_COMMAND"), detail: PLAN_MODEL_REQUIRED };
+    }
+    return this.effortRefusal(this.models, settings, target.effort);
+  }
+
+  // There is no provider callback after turn/completed. Claim the decision and reserve exactly one
+  // new prompt in the same transaction. A refused reservation rolls back the mode and the claim.
+  private decidePlan(room: Room, target: Decide): Receipt {
+    const review = this.planApproval(room, target);
+    if (!review || !this.store.get("request", target.requestId)) return reject("STALE_REQUEST");
+    if (!this.available() || !this.codex.nativePlan?.() || !room.runtime?.server.running || room.runtime.closing) {
+      return reject("UNAVAILABLE");
+    }
+    const approve = target.decision === "allow_once";
+    if (approve && (!review.body.reviewable || target.reason !== undefined)) return reject("INVALID_COMMAND");
+    const { sessionId, agentId, generation } = target;
+    if (this.sessionBlocked?.(sessionId)) return reject("SESSION_BUSY");
+    const settings = this.store.get("session", sessionId)?.chatSettings;
+    if (settings?.mode !== "plan") return reject("STALE_REQUEST");
+    const mode = approve ? this.returnMode(room, sessionId, this.parentChats) : "plan";
+    const reason = target.reason?.trim();
+    const text = approve ? "Implement the plan." : reason ? "Keep planning.\n\n" + reason : "Keep planning.";
+    let refused: Receipt | undefined;
+    try {
+      return this.store.write(() => {
+        if (!this.store.conversations.settleApproval(room.binding, target.requestId, approve ? "allowed" : "denied")) {
+          return { receipt: reject("STALE_REQUEST") };
+        }
+        this.savePlanDecisionMode(sessionId, mode);
+        const attempt = this.reserve({ sessionId, agentId, generation, text, approvals: true,
+          effort: settings.effort ?? "default" }, crypto.randomUUID());
+        if (!attempt.turn) {
+          refused = attempt.receipt;
+          throw new Error("Plan follow-up refused");
+        }
+        if (approve) attempt.turn.approvedPlan = true;
+        return { receipt: { status: "applied" as const }, dispatch: attempt.dispatch };
+      }, (attempt) => {
+        if (attempt.dispatch && mode === "bypass") this.revokeIdentity?.(agentId);
+        attempt.dispatch?.();
+      }).receipt;
+    } catch {
+      return refused ?? reject("UNAVAILABLE");
+    }
   }
 
   // The chat's mode as app-server fields, from the table the Codex lane uses too (permissions.ts). A turn uses the
@@ -614,6 +731,16 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return { named, ...((stillRuns.model || stillRuns.effort) && { stillRuns }) };
   }
 
+  // Codex keeps Plan until a turn explicitly selects Default. Its nested settings override the
+  // turn's own, so fill in the values this turn would have kept, including on a resumed thread.
+  private collaboration(runtime: CodexRuntime, named: { model?: string; effort?: string }, planning: boolean) {
+    const model = named.model ?? runtime.thread.model ?? runtime.config.model ?? this.defaults.model;
+    if (!model || model === "default") return;
+    const effort = named.effort ?? runtime.thread.effort ?? runtime.config.effort ?? this.defaults.efforts.get(model);
+    return { mode: planning ? "plan" : "default",
+      settings: { model, reasoning_effort: effort ?? null, developer_instructions: null } };
+  }
+
   canInheritFullAccess(agentId: string) {
     const room = this.rooms.get(agentId);
     return room?.turn ? room.turn.settings?.mode === "bypass" && room.runtime?.fullAccess === true
@@ -623,6 +750,14 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // A request from the app server: an approval becomes a card; anything else is declined.
   private async request(room: Room, runtime: CodexRuntime, method: string, params: unknown, requestId: number | string) {
     const turn = room.turn;
+    if (method === "item/tool/requestUserInput") {
+      // The request may contain secrets. Never turn it into a saved question or echo its contents.
+      if (turn && !turn.interrupt && !this.closed && room.runtime === runtime) {
+        room.timeline.notice("Codex asked a question in a way Lanehouse cannot show.", turn.id);
+        room.revision++;
+      }
+      return { answers: {} };
+    }
     const event = record(params);
     const itemId = typeof event.itemId === "string" && /^[\w-]{1,159}$/u.test(event.itemId) ? event.itemId : undefined;
     if (!turn || !itemId || this.closed || room.runtime !== runtime || turn.interrupt) return { decision: "cancel" };
@@ -729,7 +864,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       void this.checkAuth(room, runtime);
     }
     if (!room.binding.delivered) this.listModels(room, cwd);
-    const settings: ChatView["settings"] = this.store.get("session", sessionId)?.chatSettings;
+    const saved = this.store.get("session", sessionId)?.chatSettings;
+    const preview = saved?.mode === "plan" && room.plan?.review?.body.reviewable
+      ? this.returnMode(room, sessionId, this.parentChats) : undefined;
+    if (preview !== room.planPreview) { room.planPreview = preview; room.revision++; }
+    const settings = preview ? { ...saved, mode: preview } : saved;
     const selectedModel = this.models?.find(({ id }) => id === (settings?.model ?? "default"));
     // A chat not resumed yet learns its thread's model before its next turn goes out.
     const stillRuns = room.runtime && this.naming(room.runtime, settings?.model, settings?.effort).stillRuns;
@@ -760,9 +899,16 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       if (room.turn && target.mode !== (settings.mode ?? "default")) {
         return { receipt: reject("SESSION_BUSY") };
       }
+      if (room.plan) {
+        const mode = this.store.planReturn(session.id)?.mode ?? "default";
+        this.store.put({ entity: "session", value: session }, { mode, picked: target.mode === "plan" ? undefined : target.mode });
+        return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
+      }
       settings.mode = target.mode;
     }
-    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } });
+    const before = session.chatSettings?.mode;
+    this.store.put({ entity: "session", value: { ...session, chatSettings: settings } },
+      settings.mode === "plan" && before !== "plan" ? { mode: before ?? "default" } : undefined);
     return { receipt: { status: "applied" }, dispatch: () => { room.revision++; } };
   }
 
@@ -793,9 +939,31 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return this.models;
   }
 
+  // Display names only. An unfamiliar mode must never become a permission setting.
+  private async readModes(server: AppServer) {
+    if (this.modesAsked || !this.codex.modeList?.()) return;
+    this.modesAsked = true;
+    const listed = record(await server.request("collaborationMode/list", {}, REQUEST_MS).catch(() => undefined));
+    if (!Array.isArray(listed.data)) {
+      this.modesAsked = false;
+      return;
+    }
+    const names = new Set<string>();
+    for (const row of listed.data) {
+      const { mode, name } = record(row);
+      const id = word(mode);
+      if (!id || id === "plan" || id === "default") continue;
+      const label = typeof name === "string" && name.trim() ? name.trim() : id;
+      if (v.is(LabelSchema, label)) names.add(label);
+      if (names.size === UNAVAILABLE_MODE_LIMIT) break;
+    }
+    if (names.size) this.unavailableModes = [...names];
+  }
+
   // Codex's model list, read once from the first app server that starts.
   // The list starts with Default, Codex's own default model, whose efforts the menu shows under it.
   private async readModels(server: AppServer) {
+    void this.readModes(server);
     if (this.models) return;
     try {
       const listed = record(await server.request("model/list", {}, REQUEST_MS));
@@ -976,6 +1144,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       case "item/started":
       case "item/completed":
         const item = record(event.item);
+        if (item.type === "plan" && method === "item/completed" && current && runtime.planning && turn && !turn.interrupt &&
+            typeof item.id === "string" && item.id.length > 0 && item.id.length < 160 && typeof item.text === "string" && item.text.trim()) {
+          this.modelProof(room, runtime, turn);
+          turn.proposal = { ref: { id: crypto.randomUUID(), agentId: room.binding.agentId, nativeId: room.binding.nativeId,
+            turnId: turn.id, providerTurn: runtime.codexTurn!, itemId: item.id, askedAt: room.timeline.timestamp() },
+            review: planReview(item.text) };
+        }
         if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {
           if (method === "item/completed") runtime.programs.delete(item.id);
@@ -1147,6 +1322,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // The app server ended by itself: the running turn has failed and the next send starts a new one.
   private lost(room: Room, runtime: CodexRuntime) {
     if (room.turn) this.finish(room, "failed", room.turn.submitted ? uncertain() : reject("UNAVAILABLE"), "lost");
+    if (room.plan?.review) {
+      room.plan.review = undefined;
+      room.loading = undefined;
+    }
     void this.release(room, runtime);
   }
 }

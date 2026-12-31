@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, toRef, watch } from "vue";
 import { ChevronRight, FileText, Globe, Mic, MicOff, Pencil, Search, Terminal, TriangleAlert } from "lucide-vue-next";
 import { CHAT_QUEUE_LIMIT, chatPromptCommandId, slashCommandTreatment, statusDescription, type ChatActivity, type ChatEntry, type ChatPermissionMode, type EffortLevel,
-  type ChatQuestionReply, type ChatQuestionRequest, type ChatView, type Lane, type Session } from "@lanehouse/contracts";
+  type ChatProfile, type ChatQuestionReply, type ChatQuestionRequest, type ChatView, type Lane, type Session } from "@lanehouse/contracts";
 import type { ClientRuntime, CommandCatalogState } from "../runtime.ts";
 import {
   MAX_DRAFT, answerDeliveryFor, editWait, finishComposition, messageQueued, observeDraft, pendingChatPrompt, createMarkdownCache, longReply, sendMessage, shownText, takeBackText, threadRows, trackChatSend, trackRestoredEdit,
@@ -56,6 +56,7 @@ const props = withDefaults(defineProps<{
   projectLanes?: readonly Lane[];
   // A Codex chat, whose mode menu offers Codex's modes.
   codex?: boolean;
+  profile?: ChatProfile;
   lane?: boolean;
   projectRoot?: string;
 }>(), { tasksReady: true });
@@ -1562,7 +1563,7 @@ const commandStatus = computed(() => {
         <span v-if="modelWaits" class="composer-message context-note">New model applies from your next message</span>
         <div class="composer-controls">
           <ContextRing v-if="view?.context || details.length" :context="view?.context" :details="details" />
-          <ChatModelModeMenu v-if="!readOnly" :codex="codex" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
+          <ChatModelModeMenu v-if="!readOnly" :codex="codex" :profile="profile" :settings="view?.settings" :models="view?.availableModels" :selected-model="view?.selectedModel" :still-runs="view?.stillRuns" :access-review="view?.accessReview"
             :disabled="!live || view?.state !== 'ready'" :pending="settingsPending"
             :ultracode-available="view?.ultracodeAvailable" :ultracode-refused="view?.ultracodeRefused"
             @model="configureChat({ model: $event })" @mode="configureChat({ mode: $event })"

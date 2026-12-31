@@ -92,6 +92,9 @@ export class CodexTimeline {
       ? new Date(item.startedAtMs).toISOString() : undefined;
     const tracked = this.helpers?.item(item, this.timeline, item.type === "commandExecution" ? providerTurn : turnId, replay, at);
     switch (item.type) {
+      case "plan":
+        if (completed || replay) this.timeline.plan(id, text(item.text), turnId, at);
+        return;
       case "userMessage": {
         if (!replay) return;
         const words = (Array.isArray(item.content) ? item.content : []).map((part) => text(record(part).text)).join("\n");
@@ -143,7 +146,7 @@ export class CodexTimeline {
           this.timeline.compact(id, {}, turnId, at);
         }
         return;
-      // reasoning, plan, sleep and the rest are turn activity, not entries.
+      // reasoning, sleep and the rest are turn activity, not entries.
     }
   }
 

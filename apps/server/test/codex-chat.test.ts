@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { EffortLevel, SentEffort } from "../../../packages/contracts/src/index.ts";
 import { projectChats } from "../../web/src/chats/model.ts";
+import { visibleReviewText } from "../src/agents/claude/approvals.ts";
 import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
 import { CommandService } from "../src/commands.ts";
@@ -35,7 +36,7 @@ afterEach(async () => {
 });
 
 // A chat row made the usual way; the Codex driver runs it.
-async function chat(verify: () => Promise<boolean> = async () => true, title?: string) {
+async function chat(verify: () => Promise<boolean> = async () => true, title?: string, nativePlan = false) {
   const service = new CommandService(store, new HolderProjection(store), crypto.randomUUID(), { claude: new FakeClaude(), claudeChatDefaults: {} });
   const { result } = await service.run(command("session.open", { projectRoot: root, profile: "conversation", title }),
     { canControl: () => false });
@@ -43,7 +44,7 @@ async function chat(verify: () => Promise<boolean> = async () => true, title?: s
   const agent = store.get("agent", target.agentId)!;
   const driver = (clock = new FakeClock(), supported = () => true) => {
     const chats = new CodexChats(store, clock, () => ({ agent, cwd: root }), verify, {
-      command: process.execPath, args: [FAKE], supported,
+      command: process.execPath, args: [FAKE], supported, nativePlan: () => nativePlan, modeList: () => nativePlan,
       env: (agentId) => (envFor.push(agentId), { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_STATE: join(dir, "fake-state.json"),
         FAKE_INIT_FAIL: join(dir, "init-fail"), FAKE_INIT_DELAY: join(dir, "init-delay"),
         FAKE_MODELS: join(dir, "models.json"), FAKE_CONFIG: join(dir, "config.json"), FAKE_WHO: agentId ?? "reader" }),
@@ -73,6 +74,151 @@ const accountReads = () => fakeRecords(fakeState(), "account").length;
 const say = (chats: CodexChats, target: { agentId: string; sessionId: string }, generation: string, text: string) =>
   store.write(() => chats.reserve({ ...target, generation, text, effort: "default" }, crypto.randomUUID())).dispatch?.();
 const nativeStarts = () => fakeRecords(fakeState(), "start").length;
+
+async function propose(text = "Plan a garden", verify?: () => Promise<boolean>) {
+  const { target, driver } = await chat(verify, undefined, true);
+  const agent = store.get("agent", target.agentId)!;
+  store.write(() => store.put({ entity: "agent", value: { ...agent, profile: "codex-chat" } }));
+  let chats = driver();
+  const view = (watchId = "first") => chats.view({ ...target, watchId });
+  const { generation } = await until(view, (v) => v.state === "ready");
+  const pick = (mode: "plan" | "acceptEdits" | "auto" | "bypass") => {
+    const made = store.write(() => chats.configure({ ...target, generation: view().generation, mode }));
+    expect(made.receipt.status).toBe("applied");
+    made.dispatch?.();
+  };
+  pick("acceptEdits");
+  pick("plan");
+  say(chats, target, generation, text);
+  const ended = await until(view, (v) => !!v.turn && v.turn.outcome !== "running");
+  const card = ended.approvals?.[0];
+  const decision = () => ({ ...target, generation: view().generation, requestId: card!.id, revision: card!.revision });
+  return { target, view, pick, ended, decision, get chats() { return chats; },
+    async restart(change?: () => Promise<void>) {
+      await chats.close();
+      await change?.();
+      chats = driver();
+      await chats.recover();
+      return until(view, (v) => v.state === "ready");
+    } };
+}
+
+test("Codex retries a failed mode list on the next server even with models cached", async () => {
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const failure = fakeState() + ".modes-fail";
+  await writeFile(failure, "");
+  await until(() => chats.listedModels(), Boolean);
+  expect(fakeRecords(fakeState(), "modes")).toHaveLength(1);
+  expect(chats.unavailableModes).toBeUndefined();
+  await rm(failure);
+  const view = () => chats.view({ ...target, watchId: "models" });
+  const { generation } = await until(view, (v) => v.state === "ready");
+  say(chats, target, generation, "Count the herbs");
+  await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "modes")).toHaveLength(2);
+  expect(chats.unavailableModes).toEqual(["Explore"]);
+});
+
+test("Codex plan markers preserve emoji and line breaks and name each rejected code point", () => {
+  const kept = "👩‍💻 ⚠️\t\r\n";
+  expect(visibleReviewText(kept + "\r\u202E\u{E0001}a\u0301\u0302\u0303\u0304"))
+    .toBe(kept + "[U+000D][U+202E][U+E0001]a[U+0301][U+0302][U+0303][U+0304]");
+});
+
+test.each(["live", "restored"])("a %s Codex plan shows invisible characters around nested backticks", async (state) => {
+  const p = await propose("Plan a garden invisible");
+  const shown = state === "live" ? p.ended : await p.restart();
+  const visible = "(name) => `[U+200B]``Goodbye ${name}``[U+200B]`";
+  expect(shown.approvals?.[0]).toMatchObject({ reviewable: true,
+    summary: { kind: "plan", plan: { excerpt: visible, units: visible.length } } });
+  const target = p.decision();
+  const detail = await p.chats.approvalDetail({ ...target, type: "chat.approval.detail", watchId: shown.watchId, field: "plan", offset: 0 });
+  expect(detail?.approvalDetail).toMatchObject({ state: "ready", text: visible });
+  expect((await p.chats.decide({ ...target, decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "collaboration").at(-1)).toMatchObject({ text: "Implement the plan." });
+});
+
+test("an oversized Codex plan remains in history and cannot be approved", async () => {
+  const p = await propose("Plan a garden oversized");
+  expect(p.ended.approvals?.[0]).toMatchObject({ tool: "Proposed plan", reviewable: false, cause: "too_large", actions: ["deny"] });
+  expect(p.ended.entries.some(({ text }) => text.includes("A large garden"))).toBe(true);
+  expect((await p.chats.decide({ ...p.decision(), decision: "allow_once" })).code).toBe("INVALID_COMMAND");
+  expect(nativeStarts()).toBe(1);
+});
+
+test("finished Codex plan survives restart, pages the same text, and two pages start one implementation", async () => {
+  const p = await propose("Plan a garden long");
+  expect(p.ended).toMatchObject({ status: { value: "waiting_approval" }, turn: { outcome: "completed" },
+    settings: { mode: "acceptEdits" }, approvals: [{ reviewable: true, summary: { kind: "plan" } }] });
+  expect(p.view("second").activeRequestId).toBe(p.ended.activeRequestId);
+  expect(p.ended.entries.some(({ text }) => text.includes("A small garden"))).toBe(false);
+  expect(JSON.stringify(store.snapshot())).not.toContain("A small garden");
+  expect(p.chats.laneApprovals(p.target)[0]?.body.tool).toBe("ExitPlanMode");
+  p.pick("auto");
+  expect(p.view().settings?.mode).toBe("auto");
+  expect(store.get("session", p.target.sessionId)?.chatSettings?.mode).toBe("plan");
+  const old = p.decision();
+  const restored = await p.restart();
+  expect(restored.activeRequestId).toBe(old.requestId);
+  expect(restored.settings?.mode).toBe("auto");
+  expect((await p.chats.decide({ ...old, decision: "allow_once" })).code).toBe("STALE_REQUEST");
+  const target = p.decision();
+  const detail = await p.chats.approvalDetail({ ...target, type: "chat.approval.detail", watchId: restored.watchId, field: "plan", offset: 0 });
+  expect(detail?.approvalDetail).toMatchObject({ state: "ready", text: expect.stringContaining("A small garden"), nextOffset: expect.any(Number) });
+  const results = await Promise.all(["allow_once", "deny"].map((decision) =>
+    p.chats.decide({ ...target, decision: decision as "allow_once" | "deny" })));
+  expect(results.map((r) => r.code ?? r.status)).toEqual(["applied", "STALE_REQUEST"]);
+  const shown = await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(shown.approvals).toBeUndefined();
+  expect(shown.entries.filter(({ text }) => text.includes("A small garden"))).toHaveLength(1);
+  expect(shown.entries.filter(({ role }) => role === "user").at(-1)?.text).toBe("Implement the plan.");
+  expect(fakeRecords(fakeState(), "start")).toMatchObject([{ sandboxPolicy: { type: "readOnly" } },
+    { sandboxPolicy: { type: "workspaceWrite" }, approvalsReviewer: "auto_review" }]);
+  expect(store.planReturn(p.target.sessionId)).toBeUndefined();
+  expect((await p.restart()).approvals).toBeUndefined();
+});
+
+test("Keep planning sends feedback once and clears the picked mode, writing retires the new plan", async () => {
+  const p = await propose();
+  expect(p.ended.approvals).toHaveLength(1);
+  const old = p.decision();
+  p.pick("bypass");
+  expect((await p.chats.decide({ ...old, decision: "deny", reason: "  Add mint  " })).status).toBe("applied");
+  const next = await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(next.approvals?.[0]?.id).toBeDefined();
+  expect(next.activeRequestId).not.toBe(old.requestId);
+  expect(next.settings?.mode).toBe("acceptEdits");
+  expect(next.entries.filter(({ role }) => role === "user").at(-1)?.text).toBe("Keep planning.\n\nAdd mint");
+  expect(fakeRecords(fakeState(), "start")).toMatchObject([{ sandboxPolicy: { type: "readOnly" } }, { sandboxPolicy: { type: "readOnly" } }]);
+  const target = { ...old, requestId: next.activeRequestId! };
+  say(p.chats, p.target, next.generation, "What about the shade?");
+  expect(p.view().approvals).toBeUndefined();
+  expect((await p.chats.decide({ ...target, decision: "allow_once" })).code).toBe("STALE_REQUEST");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect((await p.restart()).approvals).toBeUndefined();
+});
+
+test.each(["missing", "advanced"])("a saved plan is no longer actionable when history is %s", async (change) => {
+  const p = await propose();
+  expect(p.ended.activeRequestId).toBeDefined();
+  const shown = await p.restart(async () => {
+    const history = await Bun.file(fakeState()).json() as { items: object[] };
+    if (change === "missing") history.items.pop();
+    else history.items.push({ turnId: "external", item: { type: "userMessage", id: "later", content: [{ text: "later" }] } });
+    await writeFile(fakeState(), JSON.stringify(history));
+  });
+  expect(shown.approvals).toBeUndefined();
+  expect(shown.status.value).toBe("ready");
+  expect(store.get("request", p.ended.activeRequestId!)).toBeUndefined();
+});
+
+test("a failed planning turn leaves history without an approval", async () => {
+  const p = await propose("Plan a garden failed");
+  expect(p.ended.approvals).toBeUndefined();
+  expect(p.ended.entries.at(-1)?.text).toContain("A small garden");
+});
 
 test("a signed-out reading during output holds both queued prompts until a fresh check finds login", async () => {
   const { target, driver } = await chat();
@@ -822,16 +968,16 @@ const listed = (isDefault: boolean) => [
   { id: "astra", displayName: "Astra", hidden: false, isDefault: false, defaultReasoningEffort: "low",
     supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
 ];
-async function stickyChat(models: object[] = listed(true), config: object = {}) {
+async function stickyChat(models: object[] = listed(true), config: object = {}, nativePlan = false) {
   await writeFile(join(dir, "config.json"), JSON.stringify(config));
   await writeFile(join(dir, "models.json"), JSON.stringify(models));
-  const { target, driver } = await chat();
+  const { target, driver } = await chat(undefined, undefined, nativePlan);
   let chats = driver();
   const view = () => chats.view({ ...target, watchId: "w" });
   const ready = () => until(view, (shown) => shown.state === "ready" && !!shown.availableModels);
   return {
     target, view, ready,
-    set: async (change: { model: string } | { effort: SentEffort }) => {
+    set: async (change: { model: string } | { effort: SentEffort } | { mode: "plan" | "acceptEdits" }) => {
       const { generation } = await ready();
       const { receipt, dispatch } = store.write(() => chats.configure({ ...target, generation, ...change }));
       expect(receipt.status).toBe("applied");
@@ -1804,4 +1950,186 @@ test.each([
   const { view } = await running(fixture([{ item, method, request }]));
   const card = (await until(view, (value) => !!value.approvals?.length)).approvals![0]!;
   expect(card).toMatchObject({ reviewable: false, cause, actions: ["deny"] });
+});
+
+test("native Plan and Default keep the effective model and effort on entry, exit and resume", async () => {
+  const { set, turn, view, restart } = await stickyChat(listed(true), { model: "astra", model_reasoning_effort: "high" }, true);
+  await set({ mode: "plan" });
+  await turn("first");
+  await set({ model: "sol" });
+  await set({ effort: "medium" });
+  await turn("second");
+  await set({ mode: "acceptEdits" });
+  expect(view().settings).toMatchObject({ model: "sol", effort: "medium" });
+  await turn("third");
+  await set({ model: "default" });
+  await set({ effort: "default" });
+  await restart();
+  await turn("fourth");
+  const high = { model: "astra", reasoning_effort: "high", developer_instructions: null };
+  const medium = { model: "sol", reasoning_effort: "medium", developer_instructions: null };
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([
+    { text: "first", collaborationMode: { mode: "plan", settings: high } },
+    { text: "second", collaborationMode: { mode: "plan", settings: medium } },
+    { text: "third", collaborationMode: { mode: "default", settings: medium } },
+    { text: "fourth", collaborationMode: { mode: "default", settings: high } },
+  ]);
+  expect(fakeRecords(fakeState(), "start")[0]).toMatchObject({ sandboxPolicy: { type: "readOnly", networkAccess: false },
+    approvalPolicy: "on-request", approvalsReviewer: "user" });
+  expect(fakeRecords(fakeState(), "start")[2]).toMatchObject({ sandboxPolicy: { type: "workspaceWrite" } });
+});
+
+test("native Plan needs a known model, an ordinary turn can still start without one", async () => {
+  await writeFile(join(dir, "config.json"), JSON.stringify({ model: "" }));
+  await writeFile(join(dir, "models.json"), "[]");
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "w" });
+  const { generation } = await until(view, (v) => v.state === "ready" && !!v.availableModels);
+  store.write(() => chats.configure({ ...target, generation, mode: "plan" })).dispatch?.();
+  say(chats, target, generation, "keep this draft");
+  const ended = await until(view, (v) => !!v.turn && v.turn.outcome !== "running");
+  expect(ended.turn?.outcome).toBe("failed");
+  expect(ended.entries).toEqual([]);
+  expect(nativeStarts()).toBe(0);
+  store.write(() => chats.configure({ ...target, generation, mode: "default" })).dispatch?.();
+  say(chats, target, generation, "ordinary");
+  await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([{ text: "ordinary" }]);
+});
+
+test("a Codex without native Plan keeps its read-only turn and omits collaborationMode", async () => {
+  const { set, turn } = await stickyChat();
+  await set({ mode: "plan" });
+  await turn("legacy");
+  expect(fakeRecords(fakeState(), "collaboration")).toEqual([{ text: "legacy" }]);
+  expect(fakeRecords(fakeState(), "start")[0]).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
+});
+
+test("unsupported Codex requestUserInput returns empty answers and only a generic notice", async () => {
+  const secret = "private fixture question";
+  await writeFile(fakeState() + ".review", JSON.stringify([{ method: "item/tool/requestUserInput",
+    request: { questions: [{ id: "one", question: secret, isSecret: true }] } }]));
+  const { view } = await running("Review fixture file");
+  const ended = await until(view, (v) => v.turn?.outcome === "completed");
+  expect(fakeRecords(fakeState(), "approval-decision")).toEqual([{ id: "fixture-1", result: { answers: {} } }]);
+  expect(ended.entries.filter(({ role }) => role === "notice").map(({ text }) => text)).toEqual([
+    "Codex asked a question in a way Lanehouse cannot show.",
+  ]);
+  expect(ended.requests).toBeUndefined();
+  expect(JSON.stringify([ended, store.snapshot(), store.conversations.savedQuestions()])).not.toContain(secret);
+});
+
+test("a queued Codex turn consumes a finished plan, even before any page decides", async () => {
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "queued" });
+  const { generation } = await until(view, (v) => v.state === "ready");
+  store.write(() => chats.configure({ ...target, generation, mode: "plan" })).dispatch?.();
+  say(chats, target, generation, "Plan a garden");
+  expect(chats.enqueue({ ...target, generation, text: "Consider shade", effort: "default" }, crypto.randomUUID()).status).toBe("applied");
+  const result = await until(view, (v) => !v.queue && v.turn?.outcome === "completed");
+  expect(result.entries.filter(({ text }) => text.includes("A small garden"))).toHaveLength(1);
+  expect(result.approvals).toBeUndefined();
+  expect(store.snapshot().rows.filter(({ entity }) => entity === "request")).toEqual([]);
+});
+
+test.each(["turn/start", "workspace"])("an approved Codex plan explains a %s failure before the follow-up starts", async (cause) => {
+  let remaining = Infinity;
+  const p = await propose("Plan a garden", async () => remaining-- > 0);
+  if (cause === "workspace") remaining = 1; // Pass the decision check, fail the send.
+  else await writeFile(fakeState() + ".refuse", "");
+  const decision = { ...p.decision(), decision: "allow_once" as const };
+  expect((await p.chats.decide(decision)).status).toBe("applied");
+  const shown = await until(p.view, (v) => v.turn?.outcome === "failed");
+  expect(shown.activeRequestId).toBeUndefined();
+  expect(nativeStarts()).toBe(cause === "workspace" ? 1 : 2);
+  expect(shown.entries.filter(({ role, text }) => role === "notice" &&
+    text === "The plan was approved, but Codex did not start. Write a message to continue.")).toHaveLength(1);
+});
+
+test("a Codex app server exit while a plan waits restores the same card and rejects the old decision", async () => {
+  const p = await propose("Plan a garden exit");
+  const old = p.decision();
+  await writeFile(fakeState() + ".app-exit", "");
+  const restored = await until(p.view, (v) => v.generation !== old.generation && v.activeRequestId === old.requestId);
+  expect(restored.approvals).toMatchObject([{ reviewable: true, summary: { kind: "plan" } }]);
+  expect((await p.chats.decide({ ...old, decision: "allow_once" })).code).toBe("STALE_REQUEST");
+  expect((await p.chats.decide({ ...p.decision(), decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(nativeStarts()).toBe(2);
+});
+
+test("Codex plan decisions preserve the pending request if the follow-up cannot be admitted", async () => {
+  const p = await propose();
+  const target = p.decision();
+  p.pick("auto");
+  const original = p.chats.reserve;
+  p.chats.reserve = () => ({ receipt: { status: "rejected", code: "SESSION_BUSY" } });
+  expect(await p.chats.decide({ ...target, decision: "allow_once" })).toMatchObject({ status: "rejected", code: "SESSION_BUSY" });
+  expect(store.get("request", target.requestId)).toBeDefined();
+  expect(store.planReturn(target.sessionId)).toEqual({ mode: "acceptEdits", picked: "auto" });
+  expect(nativeStarts()).toBe(1);
+  p.chats.reserve = original;
+  expect((await p.chats.decide({ ...target, decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(nativeStarts()).toBe(2);
+});
+
+test("Codex recovery keeps the waiting plan while provider discovery is pending", async () => {
+  const p = await propose();
+  const request = p.decision();
+  await p.chats.close();
+  const reopened = new CodexChats(store, new FakeClock(), () => ({ agent: store.get("agent", p.target.agentId)!, cwd: root }),
+    async () => true, { command: process.execPath, args: ["--no-env-file", FAKE], supported: () => false, nativePlan: () => false,
+      env: () => ({ FAKE_STATE: fakeState() }) });
+  open.push(reopened);
+  await reopened.recover();
+  const shown = await until(() => reopened.view({ ...p.target, watchId: "after" }), (v) => v.state === "ready");
+  expect(shown.activeRequestId).toBe(request.requestId);
+  expect((await reopened.decide({ ...request, generation: shown.generation, decision: "allow_once" })).status).toBe("rejected");
+  expect(store.get("request", request.requestId)).toBeDefined();
+});
+
+test("a signed-out Codex chat keeps the plan and mode until it can send the decision", async () => {
+  const p = await propose();
+  await p.restart(logOut);
+  await until(p.view, (v) => v.auth?.state === "signed_out");
+  const target = p.decision();
+  expect(await p.chats.decide({ ...target, decision: "allow_once" })).toMatchObject({ code: "SIGN_IN_REQUIRED" });
+  expect(p.view().activeRequestId).toBe(target.requestId);
+  expect(store.get("session", p.target.sessionId)?.chatSettings?.mode).toBe("plan");
+  await logIn();
+  await until(() => p.view("again"), (v) => v.auth?.state === "signed_in");
+  expect((await p.chats.decide({ ...target, decision: "allow_once" })).status).toBe("applied");
+  await until(p.view, (v) => v.turn?.outcome === "completed");
+  expect(nativeStarts()).toBe(2);
+});
+
+test("Keep planning with no model after resume preserves the Codex plan", async () => {
+  const p = await propose();
+  await p.restart(async () => {
+    const history = await Bun.file(fakeState()).json();
+    await writeFile(fakeState(), JSON.stringify({ ...history, model: "" }));
+    await writeFile(join(dir, "models.json"), "[]");
+  });
+  const target = p.decision();
+  expect(await p.chats.decide({ ...target, decision: "deny", reason: "Add mint" })).toMatchObject({ code: "INVALID_COMMAND" });
+  expect(p.view().activeRequestId).toBe(target.requestId);
+  expect(nativeStarts()).toBe(1);
+});
+
+test("an incompatible queued effort pauses without consuming a finished Codex plan", async () => {
+  await writeFile(join(dir, "models.json"), JSON.stringify(listed(true)));
+  const { target, driver } = await chat(undefined, undefined, true);
+  const chats = driver();
+  const view = () => chats.view({ ...target, watchId: "queued" });
+  const { generation } = await until(view, (v) => v.state === "ready" && !!v.availableModels);
+  store.write(() => chats.configure({ ...target, generation, mode: "plan" })).dispatch?.();
+  say(chats, target, generation, "Plan a garden");
+  expect(chats.enqueue({ ...target, generation, text: "Add mint", effort: "medium" }, crypto.randomUUID()).status).toBe("applied");
+  store.write(() => chats.configure({ ...target, generation, model: "astra" })).dispatch?.();
+  const shown = await until(view, (v) => !!v.queue?.paused);
+  expect(nativeStarts()).toBe(1);
+  expect(shown.approvals?.[0]).toMatchObject({ summary: { kind: "plan" } });
 });

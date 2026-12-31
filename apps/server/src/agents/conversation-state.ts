@@ -3,6 +3,10 @@ import type { ChatQuestionRequest, ChatTurnOutcome, ChatUsage, ChatView, SentEff
 
 export type BindingStopReason = "conversation_reset" | "workspace_changed" | "session_changed";
 export type ApprovalOutcome = "pending" | "allowed" | "denied" | "cancelled";
+// The plan text stays in the provider's thread. This reference alone survives the end of the turn.
+export type SavedPlan = {
+  id: string; agentId: string; nativeId: string; turnId: string; providerTurn: string; itemId: string; askedAt: string;
+};
 export type SavedQuestion = ChatQuestionRequest & {
   agentId: string;
   nativeId: string;
@@ -188,7 +192,19 @@ export class ConversationState {
       AND NOT EXISTS (SELECT 1 FROM protocol_chats c JOIN agents a ON c.agent_id = a.id
         JOIN sessions s ON a.session_id = s.id WHERE c.agent_id = requests.agent_id AND c.stopped = 0
         AND a.ended_at IS NULL AND s.closed_at IS NULL
-        AND c.native_id = json_extract(requests.body, '$.savedQuestion.nativeId'))`);
+        AND (c.native_id = json_extract(requests.body, '$.savedQuestion.nativeId') OR
+          (c.native_id = json_extract(requests.body, '$.savedPlan.nativeId') AND c.outcome = 'completed'
+            AND c.turn_id = json_extract(requests.body, '$.savedPlan.turnId') AND json_extract(s.body, '$.chatSettings.mode') = 'plan')))`);
+  }
+
+  savePlan(plan: SavedPlan, generation: string) {
+    this.db.run(`UPDATE requests SET body = json_set(body, '$.generation', ?, '$.savedPlan', json(?)) WHERE id = ?`,
+      [generation, JSON.stringify(plan), plan.id]);
+  }
+
+  savedPlans(): SavedPlan[] {
+    return this.db.query<{ plan: string }, []>(`SELECT json_extract(body, '$.savedPlan') AS plan
+      FROM requests WHERE json_type(body, '$.savedPlan') = 'object'`).all().map(({ plan }) => JSON.parse(plan));
   }
 
   saveQuestion(question: SavedQuestion, generation: string) {
