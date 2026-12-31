@@ -218,12 +218,74 @@ test("a row that moves keeps the keyboard's focus, and a click on it at once doe
   });
 }, 60_000);
 
+test("a row keeps its highlight across its buttons and the space to the next row, and its age and buttons cross-fade", async () => {
+  await launch({ width: 1440, height: 900 }, async (page) => {
+    const item = (title: string) => sidebar(page).locator(".chat-item").filter({ has: page.getByRole("link", { name: title, exact: true }) });
+    const look = (title: string) => item(title).evaluate((node) => {
+      const style = (part: string) => getComputedStyle(node.querySelector(part)!);
+      return { row: style(".chat-row").backgroundColor, age: style(".row-end").opacity,
+        buttons: [".chat-action-trigger", ".row-peek"].map((part) => style(part).opacity) };
+    });
+    const settled = () => sidebar(page).evaluate(async (list) => { await Promise.all(list.getAnimations({ subtree: true })
+      .filter((animation) => animation instanceof CSSTransition).map(({ finished }) => finished)); });
+    const title = "Fix the lane label";
+    await row(page, title).waitFor();
+    const rest = await look(title);
+    expect(rest).toMatchObject({ age: "1", buttons: ["0", "0"] });
+    // Each part fades there, not at once. The browser says so itself, so a slow machine cannot miss it.
+    const parts = [".chat-row", ".row-end", ".chat-action-trigger", ".row-peek"];
+    await item(title).evaluate((node, parts) => {
+      node.addEventListener("transitionend", ({ target }) => {
+        const part = parts.find((name) => (target as Element).matches(name));
+        if (part) (target as HTMLElement).dataset.faded = "";
+      });
+    }, parts);
+    await row(page, title).locator(".row-title").hover();
+    for (const part of parts) await item(title).locator(`${part}[data-faded]`).waitFor({ state: "attached" });
+    await settled();
+    const over = await look(title);
+    expect(over).toMatchObject({ age: "0", buttons: ["1", "1"] });
+    expect(over.row).not.toBe(rest.row);
+    // The two buttons are one pair: same size, height and background.
+    const pair = await item(title).locator(".chat-action-trigger, .row-peek").evaluateAll((buttons) => buttons.map((button) => {
+      const { top, width, height } = button.getBoundingClientRect();
+      return [top, width, height, getComputedStyle(button).backgroundColor];
+    }));
+    expect(pair[0]).toEqual(pair[1]!);
+    // Each button answers the pointer with the same chip, and the row keeps its highlight.
+    const chips: string[] = [];
+    for (const part of [".chat-action-trigger", ".row-peek"]) {
+      const button = item(title).locator(part);
+      await button.hover();
+      await page.waitForFunction((name) => document.querySelector(`.chat-item:hover ${name}:hover`), part);
+      await settled();
+      chips.push(await button.evaluate((node) => getComputedStyle(node).backgroundColor));
+      expect((await look(title)).row).toBe(over.row);
+    }
+    expect(chips[0]).toBe(chips[1]!);
+    expect(chips[0]).not.toBe(over.row);
+    // No pixel between two rows belongs to neither of them.
+    const gaps = await sidebar(page).locator(".project ul").first().evaluate((list) => {
+      const rows = [...list.children].map((node) => node.getBoundingClientRect());
+      return rows.slice(1).map((next, index) => next.top - rows[index]!.bottom);
+    });
+    expect(gaps.length).toBeGreaterThan(2);
+    expect(gaps.every((gap) => gap === 0)).toBe(true);
+    await page.mouse.move(900, 500);
+    await page.waitForFunction(() => !document.querySelector(".chat-item:hover"));
+    await settled();
+    expect(await look(title)).toEqual(rest);
+  });
+}, 60_000);
+
 test("with reduced motion nothing in the sidebar moves", async () => {
   await launch({ width: 1440, height: 900 }, async (page) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     expect(await sidebar(page).locator("*").evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node))
       .filter(({ animationName, animationIterationCount }) => animationName !== "none" && animationIterationCount === "infinite").length)).toBe(0);
-    expect(await sidebar(page).locator(".fold-mark").first().evaluate((node) => getComputedStyle(node).transitionDuration)).toBe("0s");
+    for (const part of [".fold-mark", ".home-link", ".project-link", ".chat-row", ".row-end", ".row-peek", ".chat-action-trigger"]) {
+      expect([part, await sidebar(page).locator(part).first().evaluate((node) => getComputedStyle(node).transitionDuration)]).toEqual([part, "0s"]);
+    }
   });
 }, 60_000);
 

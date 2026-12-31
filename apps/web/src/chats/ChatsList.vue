@@ -319,7 +319,7 @@ function rowProps(chat: Chat, lanes: readonly Chat[] = []) {
 .home-link {
   display: flex; flex: none; align-items: center; gap: var(--chats-space-8); min-height: 34px; margin-block-end: var(--chats-space-8);
   padding: 0 var(--chats-space-8); border: 1px solid transparent; border-radius: var(--chats-radius-surface);
-  color: var(--text); font: var(--chats-text-label) var(--sans);
+  color: var(--text); font: var(--chats-text-label) var(--sans); transition: background var(--d-s) var(--ease);
 }
 .home-link:hover { background: var(--hover); }
 .home-link[aria-current] { border-color: var(--line); background: var(--active); }
@@ -338,12 +338,12 @@ nav { padding-block-end: var(--chats-space-12); }
 .project { padding-block-start: var(--chats-space-8); }
 :is(h2, h3) { margin: 0; }
 h2 { display: flex; }
-ul { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+ul { display: grid; margin: 0; padding: 0; list-style: none; }
 ul[hidden] { display: none; }
 .project-fold, .project-link, .chats-fold {
   display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 0 var(--chats-space-8);
   border-radius: var(--chats-radius-control); color: var(--muted); font: 500 var(--chats-text-label)/1.3 var(--sans);
-  text-align: start; cursor: pointer;
+  text-align: start; cursor: pointer; transition: background var(--d-s) var(--ease), color var(--d-s) var(--ease);
 }
 .project-fold { flex: none; justify-content: center; width: 24px; padding: 0; }
 .project-link { flex: 1; min-width: 0; padding-inline-start: var(--chats-space-4); }
@@ -353,7 +353,7 @@ ul[hidden] { display: none; }
 :is(.project-fold, .project-link, .chats-fold):not([aria-disabled]):hover { background: var(--hover); color: var(--text); }
 .fold-mark { flex: none; transition: transform var(--d-s) var(--ease-out); }
 [aria-expanded="true"] > .fold-mark { transform: rotate(90deg); }
-@media (prefers-reduced-motion: reduce) { .fold-mark { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .fold-mark, .home-link, .project-fold, .project-link, .chats-fold { transition: none; } }
 .project-mark { flex: none; width: 8px; height: 8px; border-radius: var(--chats-radius-swatch); background: var(--project-hue); }
 .project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-summary {
