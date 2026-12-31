@@ -6,7 +6,7 @@ import {
   type ChatActivityFrame, type ChatCommandCatalog, type ChatCommandPage, type ChatEntry, type ClientMessage, type ErrorCode, type ChatPage, type ChatPeekView, type ChatView,
   type PushRequest, type PushResponse, type Receipt, type ServerMessage,
 } from "../../../packages/contracts/src/index.ts";
-import { commandPages, FAILED_COMMANDS, LOADING_COMMANDS } from "./agents/claude/command-catalog.ts";
+import { commandPages, FAILED_COMMANDS, LOADING_COMMANDS } from "./agents/command-catalog.ts";
 import type { CommandService } from "./commands.ts";
 import type { Dictation } from "./dictation.ts";
 import type { HolderProjection } from "./holder.ts";

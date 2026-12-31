@@ -13,7 +13,7 @@ export function useSlashCommands({
 }: {
   draft: () => Draft;
   catalog: () => CommandCatalogState;
-  // A Codex chat has no commands here, neither Claude's nor Lanehouse's /clear and /help.
+  // Codex completes a leading skill token and leaves Lanehouse's Claude shortcuts out of the list.
   codex: () => boolean;
   enabled: () => boolean;
   editor: Ref<HTMLTextAreaElement | undefined>;
@@ -29,7 +29,7 @@ export function useSlashCommands({
   const middle = computed(() => !!candidate.value && !!draft().text.slice(0, candidate.value.start).trim());
   const matches = computed(() => {
     const rows = catalog()?.rows ?? [];
-    const commands = codex() ? [] : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + " arg"))
+    const commands = codex() ? rows : middle.value ? rows.filter(({ name }) => !slashCommandTreatment("/" + name + " arg"))
       : [CLEAR_COMMAND, HELP_COMMAND, ...rows];
     return rankCommands(commands, candidate.value?.query ?? "", !middle.value);
   });
@@ -49,6 +49,10 @@ export function useSlashCommands({
   watch([enabled, () => draft().text], ([ready, text]) => {
     if (!ready || text !== inspectedText) candidate.value = undefined;
   });
+  watch(enabled, (ready) => {
+    const field = editor.value;
+    if (ready && field) inspectTextarea(field, true);
+  }, { flush: "post" });
   watch(() => !!trigger.value, (open) => {
     const field = editor.value;
     if (!open || !field || field.scrollHeight <= field.clientHeight) return;
@@ -78,7 +82,7 @@ export function useSlashCommands({
 
   function isComplete(match: CommandTrigger) {
     const name = draft().text.slice(match.start + 1, match.end).toLowerCase();
-    return (!middle.value && (name === "clear" || CLEAR_COMMAND.aliases.includes(name))) ||
+    return (!codex() && !middle.value && (name === "clear" || name === "help" || CLEAR_COMMAND.aliases.includes(name))) ||
       catalog()?.rows.some((row) => row.name.toLowerCase() === name);
   }
 
@@ -156,18 +160,23 @@ export function useSlashCommands({
 
   function keydown(event: KeyboardEvent) {
     const current = trigger.value;
-    if (!current || event.isComposing || draft().composing || event.keyCode === 229 ||
+    if (event.isComposing || draft().composing || event.keyCode === 229 ||
         event.altKey || event.metaKey || event.ctrlKey) return;
     const { key, shiftKey } = event;
     if (key === "Escape") {
-      event.preventDefault();
-      dismissed.push({ start: current.start, word: draft().text.slice(current.start, current.end) });
+      const field = editor.value;
+      if (!field) return;
+      const match = current ?? (!enabled() && field.matches(":focus") && field.selectionStart === field.selectionEnd
+        ? findTrigger(field.value, field.selectionStart) : undefined);
+      if (!match) return;
+      if (current) event.preventDefault();
+      dismissed.push({ start: match.start, word: field.value.slice(match.start, match.end) });
       candidate.value = undefined;
-    } else if (!shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
+    } else if (current && !shiftKey && (key === "ArrowDown" || key === "ArrowUp") && matches.value.rows.length) {
       event.preventDefault();
       const count = matches.value.rows.length;
       active.value = (active.value + (key === "ArrowDown" ? 1 : -1) + count) % count;
-    } else if (!shiftKey && (key === "Enter" || key === "Tab")) {
+    } else if (current && !shiftKey && (key === "Enter" || key === "Tab")) {
       const row = matches.value.rows[active.value];
       if (!row) {
         if (key === "Enter") candidate.value = undefined;
