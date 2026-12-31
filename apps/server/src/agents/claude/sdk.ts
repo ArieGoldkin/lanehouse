@@ -100,7 +100,7 @@ export class InstalledClaude implements ClaudePort {
     return serverUrlEnvironment(env?.[TOKEN_FILE_ENV] ? this.options.serverUrl?.() : undefined);
   }
 
-  query({ prompt, options, owner, exited }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
+  query({ prompt, options, userCommandDiscovery, owner, exited }: Parameters<ClaudePort["query"]>[0]): QueryHandle {
     const sdk = this.requireSdk();
     const location = this.resolveExecutable();
     if (!location) throw new Error("Claude CLI unavailable");
@@ -112,8 +112,8 @@ export class InstalledClaude implements ClaudePort {
       prompt,
       options: {
         ...options,
-        // Cold catalogue discovery needs native metadata but must never start configured MCP servers.
-        ...(options.persistSession === false && { extraArgs: { ...options.extraArgs, "safe-mode": null } }),
+        // The workspace probe uses safe mode. The user command probe runs outside all chat folders.
+        ...(options.persistSession === false && !userCommandDiscovery && { extraArgs: { ...options.extraArgs, "safe-mode": null } }),
         pathToClaudeCodeExecutable: location.executable,
         // CTK_CONTRACT=off: Lanehouse gives its chats their contract, so a plugin that adds its own at the session's
         // start leaves it out when it reads this. A plain value: without such a plugin nothing reads it.

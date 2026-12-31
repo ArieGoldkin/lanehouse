@@ -63,12 +63,14 @@ test("command pages validate complete target metadata and bound fields in UTF-8"
   expect(safeParse(ChatCommandPageSchema, { ...page, rows: Array.from({length: 513}, () => ({ name: "x" })) }).success).toBe(false);
 });
 
-test("protocol 58 distinguishes saved command pages from live reports", () => {
+test("protocol 61 distinguishes live, saved and user command pages", () => {
   const id = crypto.randomUUID();
   const page = { type: "chat.commands", watchId: id, agentId: id, sessionId: id, revision: 1,
     page: 0, last: true, state: "ready", overflow: false, rows: [{ name: "plugin:review" }] };
-  expect(safeParse(ChatCommandPageSchema, { ...page, source: "saved" }).success).toBe(true);
-  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(57);
+  for (const source of ["live", "saved", "user"]) {
+    expect(safeParse(ChatCommandPageSchema, { ...page, source }).success).toBe(true);
+  }
+  expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(61);
 });
 
 test("only exact terminal-owned tokens and management forms are refused", () => {

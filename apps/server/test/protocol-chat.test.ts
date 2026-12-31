@@ -8003,6 +8003,130 @@ test("a Stop on a started prompt that is not yet echoed ends cancelled and relea
   expect((await settle(peer, request.commandId)).status).not.toBe("rejected");
 });
 
+test("new Claude folders share one private user command probe before any message", async () => {
+  shortCatalog();
+  const probe = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = probe.resolve;
+  const first = await create();
+  const second = await connect();
+  const workspace = await openCatalogWorkspace(second.peer, second.welcome.chatProfiles![0]!.id);
+  const secondView = await watch(second.peer, workspace.target);
+  const user = await Promise.race([probe.promise, Bun.sleep(800).then(() => undefined)]);
+  expect(user).toBeDefined();
+  expect(user!.options).toMatchObject({
+    persistSession: false, settingSources: ["user"], tools: [], allowedTools: [],
+    settings: { disableAllHooks: true },
+  });
+  expect(user!.options.cwd).not.toBe(root);
+  expect(user!.options.cwd).not.toBe(workspace.cwd);
+  expect((await fs.stat(user!.options.cwd!)).mode & 0o777).toBe(0o700);
+  expect(await readdir(user!.options.cwd!)).toEqual([]);
+  user!.emit({ type: "system", subtype: "init", cwd: user!.options.cwd, slash_commands: ["plugin:user-command"] });
+  for (const [peer, watchId] of [[first.peer, first.ready.watchId], [second.peer, secondView.watchId]] as const) {
+    const catalog = await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.commands" }> =>
+      !(frame instanceof Uint8Array) && frame.type === "chat.commands" && frame.watchId === watchId && frame.rows.some(({ name }) => name === "plugin:user-command"));
+    expect(catalog).toBeDefined();
+  }
+  expect(await user!.nextPrompt()).toBeUndefined();
+  expect(fake.queries).toHaveLength(0);
+  expect(fake.userProbes).toHaveLength(1);
+  expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
+
+  const nextProbe = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = nextProbe.resolve;
+  first.peer.send({ type: "chat.commands.request", watchId: first.ready.watchId, refresh: true });
+  const refreshed = await nextProbe.promise;
+  refreshed.emit({ type: "system", subtype: "init", cwd: refreshed.options.cwd, slash_commands: ["plugin:updated"] });
+  await first.peer.find((frame): frame is Extract<ServerMessage, { type: "chat.commands" }> =>
+    !(frame instanceof Uint8Array) && frame.type === "chat.commands" && frame.watchId === first.ready.watchId && frame.rows.some(({ name }) => name === "plugin:updated"));
+  expect(fake.userProbes).toHaveLength(2);
+  expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
+});
+
+test.each(["late answer", "deadline", "failure"] as const)("the short Claude catalog stays provisional until the user probe's %s", async (outcome) => {
+  const startedUser = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = startedUser.resolve;
+  const { peer, ready } = await create();
+  await commandCatalog(peer, ready.watchId, "loading");
+  let publishedReady = false;
+  const firstReady = commandCatalog(peer, ready.watchId, "ready").then((catalog) => {
+    publishedReady = true;
+    return catalog;
+  });
+
+  const short = await fake.probe(0);
+  probeCatalog(short, "builtin");
+  const user = await Promise.race([
+    startedUser.promise, Bun.sleep(2_000).then(() => { throw new Error("User catalog probe did not start"); }),
+  ]);
+  expect(short.closed).toBe(true);
+  // Give the connection pump time to publish anything available while the user probe is running.
+  await Bun.sleep(200);
+  expect(publishedReady).toBe(false);
+
+  if (outcome === "late answer") {
+    probeCatalog(user, "plugin:review");
+    expect(await firstReady).toMatchObject({ state: "ready", source: "user", rows: [{ name: "plugin:review" }] });
+  } else {
+    if (outcome === "deadline") clock.advance(25_000);
+    else user.error();
+    const fallback = await firstReady;
+    expect(user.closed).toBe(true);
+    expect(fallback).toMatchObject({ state: "ready", rows: [{ name: "builtin" }] });
+    expect(fallback.source).toBeUndefined();
+  }
+  expect(existsSync(user.options.cwd!)).toBe(false);
+});
+
+test("a Claude user catalog retry goes back to loading until it settles", async () => {
+  shortCatalog();
+  const first = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = first.resolve;
+  const { peer, ready } = await create();
+  await commandCatalog(peer, ready.watchId, "loading");
+  (await first.promise).error();
+  const fallback = { state: "ready", rows: [{ name: "builtin" }] };
+  expect(await commandCatalog(peer, ready.watchId, "ready")).toMatchObject(fallback);
+
+  clock.advance(2_000);
+  const retry = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = retry.resolve;
+  peer.send({ type: "chat.commands.request", watchId: ready.watchId, refresh: true });
+  const running = await retry.promise;
+  expect(await commandCatalog(peer, ready.watchId, "loading")).toMatchObject({ rows: [] });
+  running.error();
+  const catalog = await commandCatalog(peer, ready.watchId, "ready");
+  expect(catalog).toMatchObject(fallback);
+  expect(catalog.source).toBeUndefined();
+});
+
+test("stopping Lanehouse removes the private folder of an active Claude user catalog probe", async () => {
+  shortCatalog();
+  const started = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = started.resolve;
+  await create();
+  const user = await Promise.race([
+    started.promise, Bun.sleep(2_000).then(() => { throw new Error("User catalog probe did not start"); }),
+  ]);
+  const folder = user.options.cwd!;
+  expect(existsSync(folder)).toBe(true);
+  await launch.stop();
+  expect(user.closed).toBe(true);
+  expect(existsSync(folder)).toBe(false);
+});
+
+test("a saved Claude list suppresses the user probe", async () => {
+  await launch.stop();
+  await writeFile(join(dir, "claude-commands.json"), JSON.stringify([[root, [{ name: "saved-command" }], false]]), { mode: 0o600 });
+  fake = new FakeClaude();
+  shortCatalog();
+  await start();
+  const { peer, ready } = await create();
+  expect(await commandCatalog(peer, ready.watchId, "ready")).toMatchObject({ source: "saved", rows: [{ name: "saved-command" }] });
+  await fake.probe(0);
+  expect(fake.userProbes).toHaveLength(0);
+});
+
 test("shares one nonpersisting catalog probe and prefers verified live replacements", async () => {
   const { peer, target, ready, send } = await create();
   const cold = await fake.probe(0);
@@ -8530,6 +8654,7 @@ test("a queued retry starts when the process ceiling frees without another reque
   const { peer, welcome } = await connect();
   const other = await openCatalogWorkspace(peer, welcome.chatProfiles![0]!.id);
   const watched = await watch(peer, other.target);
+  await commandCatalog(peer, watched.watchId, "loading");
   await fake.probe(0);
   clock.advance(25_000);
   await commandCatalog(peer, watched.watchId, "failed");
@@ -8537,7 +8662,7 @@ test("a queued retry starts when the process ceiling frees without another reque
   const probesAtCapacity = fake.probes.length;
   clock.advance(2_000);
   peer.send({ type: "chat.commands.request", watchId: watched.watchId, refresh: true });
-  await commandCatalog(peer, watched.watchId, "failed");
+  await commandCatalog(peer, watched.watchId, "loading");
   expect(fake.probes).toHaveLength(probesAtCapacity);
   const room = rooms[15]!;
   room.query.result();
