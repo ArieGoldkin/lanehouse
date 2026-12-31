@@ -868,7 +868,7 @@ async function withInstallerFixture(run: (scratch: string, invoke: (...args: str
   const scratch = await mkdtemp("/tmp/lh-desktop-installer-");
   try {
     for (const dir of ["scripts", "packages", "apps/server/src", ".develop/electron"]) await mkdir(join(scratch, dir), { recursive: true });
-    for (const file of ["scripts/install-desktop.ts", "scripts/desktop-bundle.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json",
+    for (const file of ["scripts/install-desktop.ts", "scripts/download-verified.ts", "scripts/desktop-bundle.ts", "packages/bun-version.ts", "packages/bun-runtime.ts", "package.json",
       "apps/server/src/state.ts", "apps/server/src/owner.ts"]) {
       await copyFile(join(root, file), join(scratch, file));
     }
