@@ -454,9 +454,11 @@ The newest long reply stays open. Older replies open folded, with **Read full re
 ### Answer questions
 
 When Claude or Codex asks several questions, choose a single answer by clicking it or pressing its number. The card
-moves to the next open question. For several choices or an **Other** answer, use **Next question** or press Enter when
-your answer is ready. Use Space on a focused choice to toggle it. **Skip** also moves on. Use the numbered buttons to review or change earlier answers.
-When every question is answered or skipped, choose **Send answers**.
+moves to the next open question. On a question with several choices, Enter on an unselected option selects it. Enter
+on a selected option moves on when another question is open. You can also use **Next question** or press Enter in the
+**Other** field after entering your answer. **Skip** moves on too. Use the numbered buttons to review or change earlier
+answers. When no other question is open, the main button says **Send answers**. It becomes available once every
+question is answered or skipped.
 
 ### Approval details and CLI updates
 

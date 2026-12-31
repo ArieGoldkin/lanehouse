@@ -1292,6 +1292,9 @@ test.each(["conversation", "codex-chat"])("the %s question deck advances without
   key(other, "Enter");
   await nextTick();
   expect(heading()).toBe("Where to deliver?");
+  const lastAction = named(deck, "Send answers") as HTMLButtonElement;
+  expect(lastAction.disabled).toBe(true);
+  expect(document.getElementById(lastAction.getAttribute("aria-describedby")!)?.textContent).toBe("Choose an answer or skip.");
   named(deck, "Skip").click();
   await nextTick();
   expect(heading()).toBe("Where to deliver?");
@@ -1342,6 +1345,13 @@ test("Enter from a selected multi-choice option advances the question deck", asy
   option.focus();
   option.click();
   await nextTick();
+  const unselected = deck.querySelector<HTMLButtonElement>('.question-option[aria-keyshortcuts="2"]')!;
+  unselected.focus();
+  expect(key(unselected, "Enter").defaultPrevented).toBe(false);
+  unselected.click(); // Native Enter activates the focused button in the browser.
+  await nextTick();
+  expect(unselected.getAttribute("aria-pressed")).toBe("true");
+  expect(deck.querySelector("h3")?.textContent).toBe("Which fruit?");
   expect(key(option, "Enter").defaultPrevented).toBe(true);
   await nextTick();
   expect(deck.querySelector("h3")?.textContent).toBe("Which size?");

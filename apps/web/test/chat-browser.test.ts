@@ -991,13 +991,14 @@ test.each(["Claude", "Codex"] as const)("%s question deck advances through three
     const questions = [fruitQuestion, { question: "How should it be packed?", options: [{ label: "Paper" }, { label: "Cloth" }] },
       { question: "Where should we deliver it?", options: [{ label: "Office" }, { label: "Home" }] }];
     const shots = agent === "Claude" ? process.env.LANEHOUSE_FIRST_START_SHOTS : undefined;
+    const reviewShots = agent === "Claude" ? process.env.LANEHOUSE_FIRST_START_REVIEW_SHOTS : undefined;
     const deck = page.locator(".question-deck");
-    const shot = async (name: string, width: number) => {
-      if (!shots) return;
-      await mkdir(shots, { recursive: true });
+    const shot = async (name: string, width: number, folder = shots) => {
+      if (!folder) return;
+      await mkdir(folder, { recursive: true });
       for (const colorScheme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme });
-        await page.screenshot({ path: join(shots, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
+        await page.screenshot({ path: join(folder, `${name}-${width}-${colorScheme}.png`), animations: "disabled" });
       }
       await page.emulateMedia({ colorScheme: "light" });
     };
@@ -1029,9 +1030,11 @@ test.each(["Claude", "Codex"] as const)("%s question deck advances through three
       if (width === 1280) await deck.getByRole("button", { name: "Skip", exact: true }).dblclick();
       else await deck.press("1");
       await deck.getByRole("heading", { name: questions[2]!.question }).waitFor();
+      const send = deck.getByRole("button", { name: "Send answers", exact: true });
+      expect(await send.isDisabled()).toBe(true);
+      if (reviewShots) await shot("questions-last-open", width, reviewShots);
       await deck.getByRole("button", { name: /Office/ }).click();
       expect(await deck.getByRole("heading", { name: questions[2]!.question }).isVisible()).toBe(true);
-      const send = deck.getByRole("button", { name: "Send answers", exact: true });
       await send.waitFor();
       await shot("questions-last", width);
       expect(sent).toHaveLength(width === 1280 ? 0 : 1);
@@ -2251,7 +2254,9 @@ test("Claude questions work in the room, phone and Peek, and the first answer wi
     expect(await deck.getByRole("button", { name: /Pear\s+Recommended/ }).getAttribute("aria-pressed")).toBe("true");
     const apricot = deck.getByRole("button", { name: /Apricot/ });
     await apricot.focus();
-    await page.keyboard.press("Space");
+    await page.keyboard.down("Enter");
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
     expect(await apricot.getAttribute("aria-pressed")).toBe("true");
     await deck.getByRole("textbox", { name: "Other answer" }).fill("Kiwi");
     await deck.getByText("Part of the question was shortened.").waitFor();

@@ -110,7 +110,7 @@ function onKey(event: KeyboardEvent) {
     } else if (target.closest("input")) {
       event.preventDefault();
       if (nextOpen.value >= 0) mainAction();
-    } else if (!button || (button.classList.contains("question-option") && question.value.multiSelect &&
+    } else if (!button || (button.matches('.question-option[aria-pressed="true"]') && question.value.multiSelect &&
       nextOpen.value >= 0 && !disabledHint.value)) {
       event.preventDefault();
       mainAction();
@@ -193,7 +193,7 @@ defineExpose({ focus, containsFocus, hasDraft });
           @click="currentClick($event) && emit('answer', { kind: 'decline' })">Decline</button>
         <button class="solid" type="button" :disabled="!!disabledHint" :aria-describedby="disabledHint ? actionHint : undefined"
           @click="currentClick($event) && mainAction()">
-          {{ sending ? 'Sending…' : multiQuestion && !ready ? 'Next question' : 'Send answers' }}
+          {{ sending ? 'Sending…' : nextOpen >= 0 ? 'Next question' : 'Send answers' }}
         </button>
       </div>
       <p v-if="disabledHint" :id="actionHint" class="question-hint">{{ disabledHint }}</p>
