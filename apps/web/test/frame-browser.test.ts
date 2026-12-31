@@ -194,6 +194,81 @@ test("a tap through the phone Projects notice opens Home", async () => {
   }, 390);
 }, 30_000);
 
+test("Settings eases in and out, and another screen fades in while a chat that stays does not", async () => {
+  await withFrame(async (page, root, pair) => {
+    await page.addInitScript(() => {
+      const seen: string[] = [];
+      Object.assign(window, { seen });
+      document.addEventListener("animationend", ({ target, animationName }) => {
+        if ((target as Element).matches(".settings-dialog")) seen.push(animationName);
+      }, true);
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        if (this.matches(".main")) seen.push(this.querySelector("[data-home]") ? "home" : this.querySelector(".room-empty") ? "empty" : "screen");
+        return animate.apply(this, args);
+      };
+    });
+    const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen.splice(0));
+    await page.goto(pair);
+    await startChat(page, root, "First notes");
+    await startChat(page, root, "Second notes");
+    await seen();
+    const dialog = await openSettings(page);
+    const durations = () => page.locator(".settings-dialog, .settings-backdrop").evaluateAll((parts) => parts.map((part) => getComputedStyle(part).animationDuration));
+    expect(await durations()).toEqual(["0.14s", "0.14s"]);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    expect(await durations()).toEqual(["0.22s", "0.22s"]);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(() => (window as unknown as { seen: string[] }).seen.includes("chats-pop"));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator(".settings-backdrop").waitFor({ state: "detached" });
+    const played = await seen();
+    expect([played[0], played.at(-1)]).toEqual(["chats-pop", "chats-fade-out"]);
+    // Opened again while it still fades out, it has the focus.
+    await page.evaluate(() => {
+      const slow = new CSSStyleSheet();
+      slow.replaceSync('.settings-dialog[data-state="closed"], .settings-backdrop[data-state="closed"] { animation-duration: 5s !important; }');
+      document.adoptedStyleSheets.push(slow);
+    });
+    await openSettings(page);
+    await page.keyboard.press("Escape");
+    await page.locator('.settings-dialog[data-state="closed"]').waitFor();
+    await page.locator(".settings-gear:focus").press("Enter");
+    await page.locator('.settings-dialog[data-state="open"]').waitFor();
+    await page.waitForFunction(() => document.querySelector(".settings-dialog")?.contains(document.activeElement));
+    await page.locator('.settings-dialog[data-state="open"]').getByRole("button", { name: "Close Settings" }).click();
+    await page.reload();
+    await sidebar(page).getByRole("link", { name: "First notes", exact: true }).waitFor();
+    // A page that loads replays nothing.
+    expect(await seen()).toEqual([]);
+    const heading = (name: string) => page.locator(".main").getByRole("heading", { name, exact: true });
+    await sidebar(page).getByRole("link", { name: "First notes", exact: true }).click();
+    await heading("First notes").waitFor();
+    expect(await seen()).toEqual(["screen"]);
+    await sidebar(page).getByRole("link", { name: "Home", exact: true }).click();
+    await page.locator("[data-home] h1").waitFor();
+    expect(await seen()).toEqual(["home"]);
+    await page.goBack();
+    await heading("First notes").waitFor();
+    expect(await seen()).toEqual(["screen"]);
+    // Beside it: the first chat stays, so nothing fades, and the focus may move between the two.
+    await chooseRowAction(page, "Second notes", "Open beside");
+    await heading("Second notes").waitFor();
+    await page.locator(".main").getByRole("textbox", { name: /Message/u }).first().click();
+    await page.locator(".main").getByRole("textbox", { name: /Message/u }).last().click();
+    expect(await seen()).toEqual([]);
+    // One of the two closes: the other stays, so nothing fades. Then the last one: Home fades in, not the note in between.
+    await chooseRowAction(page, "Second notes", "Close…");
+    await page.waitForFunction(() => document.querySelectorAll(".chat-item").length === 1);
+    expect(await seen()).toEqual([]);
+    await chooseRowAction(page, "First notes", "Close…");
+    await page.locator(".chat-item").waitFor({ state: "detached" });
+    await page.locator("[data-home]").waitFor();
+    expect(await seen()).toEqual(["home"]);
+  });
+}, 35_000);
+
 test("Settings is one window and returns focus to its gear", async () => {
   await withFrame(async (page, root, pair) => {
     await page.goto(pair);

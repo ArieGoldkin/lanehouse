@@ -73,10 +73,10 @@ async function withChat(run: (page: Page, fake: FakeClaude) => Promise<void>, re
 function recordTravel() {
   const events: string[] = [];
   Object.assign(window, { __travel: events, __moves: 0 });
-  // Rows that move to a new place do so with element.animate.
+  // Rows that move to a new place do so with element.animate. So does the fade of a whole screen (.main), which moves nothing.
   const animate = Element.prototype.animate;
   Element.prototype.animate = function (...args) {
-    (window as unknown as { __moves: number }).__moves++;
+    if (!this.matches(".main")) (window as unknown as { __moves: number }).__moves++;
     return animate.apply(this, args);
   };
   for (const type of ["animationstart", "animationend", "animationcancel"] as const) {

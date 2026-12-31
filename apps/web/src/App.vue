@@ -649,6 +649,20 @@ watch(roomElement, (element, _, cleanup) => {
   cleanup(() => observer.disconnect());
 });
 const openedChats = computed(() => [selected.value, split.value ? beside.value : undefined].flatMap((chat) => chat ? [chat.id] : []));
+// Another screen in the main area (Home, a project, another chat) fades in: opacity only, --d-m and --ease-out, --d-s with
+// reduced motion. When something stays on screen, as in a split, nothing does. "Loading" and "closed" are no screens: the
+// next one is compared with the last real one, and the first one on load only appears.
+const screens = computed(() => form.value ? ["form"] : phoneList.value ? ["list"] : onHome.value ? ["home"]
+  : openedChats.value.length ? openedChats.value : project.value ? [project.value.id] : []);
+let lastScreens: string[] | undefined;
+watch(screens, (now) => {
+  if (!now.length) return;
+  const before = lastScreens;
+  lastScreens = now;
+  if (!before || now.some((screen) => before.includes(screen))) return;
+  const duration = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 140 : 220;
+  roomElement.value?.animate?.({ opacity: [0, 1] }, { duration, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)" });
+}, { flush: "post", immediate: true });
 const canOpenBeside = computed(() => live.value && !phone.value && !!selected.value);
 const focusedSlot = ref<RoomSlot>(0);
 const focusedChat = computed(() => split.value && focusedSlot.value === besideSlot.value ? beside.value : selected.value);
@@ -760,7 +774,10 @@ watch(() => state.value.connection, (connection) => { if (connection === "live")
 const refreshOnline = () => { online.value = navigator.onLine; if (online.value) void refreshRelease(); };
 const releaseTimer = window.setInterval(() => void refreshRelease(), 30 * 60_000);
 const signOutError = ref("");
+// A new window each time, also while the last one still fades out: only then it takes the focus.
+const settingsRun = ref(0);
 function openSettings(event: MouseEvent) {
+  settingsRun.value++;
   signOutError.value = "";
   updatesError.value = "";
   settingsOrigin.value = event.currentTarget as HTMLButtonElement;
@@ -1548,7 +1565,7 @@ onUnmounted(() => {
           </button>
         </template>
       </ChatsList>
-      <SettingsDialog v-if="settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
+      <SettingsDialog :key="settingsRun" :open="!!settingsOrigin" :theme="theme" :palette="palette" :notification-support="notificationSupport"
         :app-version="appVersion"
         :updates-enabled="updates?.enabled" :updates-disabled="!live || savingUpdates" :updates-error="updatesError" @updates="refreshRelease"
         :notifications="notificationsEnabled" :connection="statusLabel[state.connection]" :sign-out-disabled="!live || busy" :sign-out-error="signOutError" :reload="mustReload"
