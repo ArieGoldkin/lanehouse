@@ -3008,7 +3008,8 @@ test("Claude command completion selects with keyboard and tap and preserves manu
     { name: "kit:automate", description: "Automation example" },
     { name: "resume", description: "Resume a previous session" },
   ];
-  fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: rows });
+  fake.onUserProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: rows });
+  fake.onProbe = (query) => query.emit({ type: "system", subtype: "init", cwd: query.options.cwd, slash_commands: ["builtin"] });
   let browser: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   try {
@@ -3210,7 +3211,7 @@ test("a quiet Claude menu keeps plugin matches after Refresh commands", async ()
     const menu = page.getByRole("listbox", { name: "Claude commands" });
     await composer.pressSequentially("/bu");
     await menu.getByRole("option", { name: "/builtin", exact: true }).waitFor();
-    const coldHint = await page.getByText("Commands from plugins and this project show after the first message.", { exact: true }).isVisible();
+    const coldHint = await page.getByText("This project's own commands show after the first message.", { exact: true }).isVisible();
 
     await composer.fill("Load project commands.");
     await page.getByRole("button", { name: "Send", exact: true }).click();

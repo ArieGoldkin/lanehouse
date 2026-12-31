@@ -342,10 +342,16 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     }
     const live = room.runtime && !room.runtime.closing ? room.runtime.catalog : undefined;
     if (live) return live;
+    const user = this.catalogs.userCommands();
+    return this.savedCommandCatalog(target, space.cwd) ??
+      (user?.rows.length ? user : this.catalogs.get(space.cwd)) ??
+      (user?.state === "failed" ? user : LOADING_COMMANDS);
+  }
+
+  private savedCommandCatalog(target: Target, cwd: string) {
     const projectId = this.store.get("session", target.sessionId)?.projectId;
-    const saved = this.savedCommands.get(space.cwd, (folder) => !!projectId && (
+    return this.savedCommands.get(cwd, (folder) => !!projectId && (
       !!this.store.findWorktree(projectId, folder) || this.store.get("project", projectId)?.root === folder));
-    return saved ?? this.catalogs.get(space.cwd) ?? LOADING_COMMANDS;
   }
 
   async verifyCommandTarget(target: Target, probeCwd?: string) {
@@ -368,10 +374,15 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
       && this.workspace(target)?.cwd === space.cwd;
     if (!eligible()) return;
     room.cwd = space.cwd;
-    this.catalogs.request(target, {
-      cwd: space.cwd, order, refresh, eligible,
-      verify: () => this.verifyCommandTarget(target, space.cwd),
-    });
+    const verify = () => this.verifyCommandTarget(target, space.cwd);
+    if (!this.savedCommandCatalog(target, space.cwd)) {
+      this.catalogs.requestUser(target, {
+        order, refresh, verify,
+        eligible: () => eligible() && !this.savedCommandCatalog(target, space.cwd),
+      });
+      if (refresh && this.catalogs.userCommands()?.rows.length) return;
+    }
+    this.catalogs.request(target, { cwd: space.cwd, order, refresh, eligible, verify });
   }
 
   pumpCommands() {

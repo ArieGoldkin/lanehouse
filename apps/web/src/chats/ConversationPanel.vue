@@ -1322,7 +1322,7 @@ const quietCommandNotice = computed(() => {
   if (catalog.value?.state !== "ready" || catalog.value.source === "live") return;
   const hasMessages = before.value || entries.value.some(({ role }) => role === "user" || role === "assistant");
   return catalog.value.source === "saved" ? "Commands from plugins and this project update when the chat next runs."
-    : `Commands from plugins and this project show after the ${hasMessages ? "next" : "first"} message.`;
+    : `This project's own commands show after the ${hasMessages ? "next" : "first"} message.`;
 });
 const commandStatus = computed(() => {
   if (catalog.value?.restartRequired) return "Claude commands need a Lanehouse restart to load.";
@@ -1499,7 +1499,7 @@ const commandStatus = computed(() => {
         <div class="command-menu-heading">
           <strong>Claude commands</strong>
           <button v-if="catalog?.source !== 'live' && !catalog?.restartRequired" class="chats-ghost" type="button"
-            @click="runtime.requestChatCommands(true)">Refresh commands</button>
+            @click="runtime.requestChatCommands(true)">{{ catalog?.state === "failed" ? "Retry" : "Refresh commands" }}</button>
         </div>
         <p role="status" class="command-status" :class="{ 'sr-only': quietCommandNotice && matches.total }">{{ commandStatus }}</p>
         <p v-if="catalog?.source === 'live'" class="command-status">Claude updates this list when it loads command changes.</p>

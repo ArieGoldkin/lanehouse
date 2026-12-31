@@ -8003,6 +8003,58 @@ test("a Stop on a started prompt that is not yet echoed ends cancelled and relea
   expect((await settle(peer, request.commandId)).status).not.toBe("rejected");
 });
 
+test("new Claude folders share one private user command probe before any message", async () => {
+  shortCatalog();
+  const probe = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = probe.resolve;
+  const first = await create();
+  const second = await connect();
+  const workspace = await openCatalogWorkspace(second.peer, second.welcome.chatProfiles![0]!.id);
+  const secondView = await watch(second.peer, workspace.target);
+  const user = await Promise.race([probe.promise, Bun.sleep(800).then(() => undefined)]);
+  expect(user).toBeDefined();
+  expect(user!.options).toMatchObject({
+    persistSession: false, settingSources: ["user"], tools: [], allowedTools: [],
+    settings: { disableAllHooks: true },
+  });
+  expect(user!.options.cwd).not.toBe(root);
+  expect(user!.options.cwd).not.toBe(workspace.cwd);
+  expect((await fs.stat(user!.options.cwd!)).mode & 0o777).toBe(0o700);
+  expect(await readdir(user!.options.cwd!)).toEqual([]);
+  user!.emit({ type: "system", subtype: "init", cwd: user!.options.cwd, slash_commands: ["plugin:user-command"] });
+  for (const [peer, watchId] of [[first.peer, first.ready.watchId], [second.peer, secondView.watchId]] as const) {
+    const catalog = await peer.find((frame): frame is Extract<ServerMessage, { type: "chat.commands" }> =>
+      !(frame instanceof Uint8Array) && frame.type === "chat.commands" && frame.watchId === watchId && frame.rows.some(({ name }) => name === "plugin:user-command"));
+    expect(catalog).toBeDefined();
+  }
+  expect(await user!.nextPrompt()).toBeUndefined();
+  expect(fake.queries).toHaveLength(0);
+  expect(fake.userProbes).toHaveLength(1);
+  expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
+
+  const nextProbe = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = nextProbe.resolve;
+  first.peer.send({ type: "chat.commands.request", watchId: first.ready.watchId, refresh: true });
+  const refreshed = await nextProbe.promise;
+  refreshed.emit({ type: "system", subtype: "init", cwd: refreshed.options.cwd, slash_commands: ["plugin:updated"] });
+  await first.peer.find((frame): frame is Extract<ServerMessage, { type: "chat.commands" }> =>
+    !(frame instanceof Uint8Array) && frame.type === "chat.commands" && frame.watchId === first.ready.watchId && frame.rows.some(({ name }) => name === "plugin:updated"));
+  expect(fake.userProbes).toHaveLength(2);
+  expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
+});
+
+test("a saved Claude list suppresses the user probe", async () => {
+  await launch.stop();
+  await writeFile(join(dir, "claude-commands.json"), JSON.stringify([[root, [{ name: "saved-command" }], false]]), { mode: 0o600 });
+  fake = new FakeClaude();
+  shortCatalog();
+  await start();
+  const { peer, ready } = await create();
+  expect(await commandCatalog(peer, ready.watchId, "ready")).toMatchObject({ source: "saved", rows: [{ name: "saved-command" }] });
+  await fake.probe(0);
+  expect(fake.userProbes).toHaveLength(0);
+});
+
 test("shares one nonpersisting catalog probe and prefers verified live replacements", async () => {
   const { peer, target, ready, send } = await create();
   const cold = await fake.probe(0);

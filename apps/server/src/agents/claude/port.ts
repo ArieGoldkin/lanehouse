@@ -31,6 +31,7 @@ export interface ClaudePort {
   query(input: {
     prompt: AsyncIterable<SDKUserMessage>;
     options: Options;
+    userCommandDiscovery?: true;
     owner: { agentId: string; generation: string };
     exited(): void;
   }): QueryHandle;
