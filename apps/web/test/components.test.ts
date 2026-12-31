@@ -2271,6 +2271,39 @@ test("a Codex chat shows loading, retry, empty, and skills in the shared menu", 
   expect(box.value).toBe("/kit:review ");
 });
 
+test("a Codex refusal leaves visible keyboard choices and a valid active descendant", async () => {
+  const { host, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  publishCatalog({ state: "ready", rows: [{ name: "review" }], overflow: false });
+  await nextTick();
+  const box = composer(host);
+  box.focus();
+  box.value = "/revi";
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.dispatchEvent(new window.InputEvent("input", { bubbles: true, inputType: "insertText", data: "i" }));
+  await nextTick();
+  expect(host.querySelector('[role="option"]')?.textContent).toContain("/review");
+  box.form!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await nextTick();
+  expect(host.querySelector(".composer-refusal")?.textContent).toContain("Your draft was kept.");
+  const active = box.getAttribute("aria-activedescendant");
+  expect(active).toBeTruthy();
+  expect(host.ownerDocument.getElementById(active!)?.getAttribute("role")).toBe("option");
+  key(box, "Enter");
+  expect(box.value).toBe("/review ");
+});
+
+test("Codex's ready menu offers Refresh skills", async () => {
+  const { host, runtime, publishCatalog } = protocolRoom([], "ready", "codex-chat");
+  runtime.requestChatCommands = mock(() => {});
+  publishCatalog({ state: "ready", rows: [{ name: "review" }], overflow: false });
+  const box = composer(host);
+  box.focus();
+  typeSlash(box);
+  await nextTick();
+  named(host, "Refresh skills").click();
+  expect(runtime.requestChatCommands).toHaveBeenCalledWith(true);
+});
+
 test.each(["/clear", "/new", "/clear now", "/help", "/status", "/compact", " /kit:review "])("a Codex chat refuses %s with that text, also while a turn runs", async (text) => {
   const { host, runtime, update, publishCatalog } = protocolRoom([], "ready", "codex-chat");
   publishCatalog({ state: "ready", rows: [], overflow: false });

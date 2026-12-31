@@ -28,7 +28,8 @@ import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, 
 // native id. It covers the turn, its timeline, Stop, release, history, approvals and questions.
 
 const REQUEST_MS = 60_000;
-const SKILLS_TIMEOUT_MS = 3_000;
+const SKILLS_MENU_TIMEOUT_MS = 15_000;
+const SKILL_SEND_TIMEOUT_MS = 3_000;
 const SKILLS_CACHE_MS = 300_000;
 const SKILLS_FOLDER_LIMIT = 16;
 const SKILL_PATH_BYTES = 4096;
@@ -116,6 +117,7 @@ type SkillInput = { type: "skill"; name: string; path: string };
 type TextInput = { type: "text"; text: string; text_elements: [] };
 type Skills = { catalog: ChatCommandCatalog; paths: ReadonlyMap<string, string> };
 type CachedSkills = Skills & { expires: number; revision: number };
+type SkillLookup = { request: Promise<Skills>; forceReload: boolean };
 const EMPTY_SKILLS: Skills = { catalog: { state: "ready", rows: [], overflow: false }, paths: new Map() };
 const FAILED_SKILLS: Skills = { catalog: FAILED_COMMANDS, paths: new Map() };
 
@@ -235,7 +237,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   private readonly roles = new RoleNotices(this.store);
   private readonly skills = new Map<string, CachedSkills>();
   private readonly skillWatches = new Map<Target, string>();
-  private readonly readingSkills = new Map<string, Promise<Skills>>();
+  private readonly readingSkills = new Map<string, SkillLookup>();
   private readonly withoutSkillsList = new WeakSet<AppServer>();
   private skillsRevision = 0;
   // One app server reads closed threads and provider metadata without starting a chat.
@@ -466,7 +468,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const space = this.workspace(target);
     if (!space || this.closed || this.recoveryBlocked?.() || !this.available() ||
         this.rooms.get(space.agent.id)?.binding.stopped) return FAILED_COMMANDS;
-    return this.skills.get(space.cwd)?.catalog ?? LOADING_COMMANDS;
+    const catalog = this.skills.get(space.cwd)?.catalog;
+    if (catalog?.state === "failed" && this.readingSkills.has(space.cwd)) return LOADING_COMMANDS;
+    return catalog ?? LOADING_COMMANDS;
   }
 
   async verifyCommandTarget(target: Target) {
@@ -500,45 +504,49 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     for (const cwd of idle.slice(0, Math.max(0, idle.length - SKILLS_FOLDER_LIMIT))) this.skills.delete(cwd);
   }
 
-  private readSkills(cwd: string, refresh?: boolean): Promise<Skills> {
+  private readSkills(cwd: string, forceReload = false): Promise<Skills> {
     const reading = this.readingSkills.get(cwd);
-    if (reading) return reading;
+    if (reading && (!forceReload || reading.forceReload)) return reading.request;
     const cached = this.skills.get(cwd);
-    if (!refresh && cached?.revision === this.skillsRevision && cached.expires > this.clock.now()) return Promise.resolve(cached);
-    if (this.readingSkills.size >= SKILLS_FOLDER_LIMIT || this.closed) return Promise.resolve(FAILED_SKILLS);
+    if (!forceReload && cached?.revision === this.skillsRevision && cached.expires > this.clock.now()) return Promise.resolve(cached);
+    if ((!reading && this.readingSkills.size >= SKILLS_FOLDER_LIMIT) || this.closed) return Promise.resolve(FAILED_SKILLS);
     const revision = this.skillsRevision;
-    const request = this.lookupSkills(cwd).then((skills) => {
-      if (this.closed || this.readingSkills.get(cwd) !== request) return FAILED_SKILLS;
-      if (skills.catalog.state === "failed" && cached?.catalog.state === "ready") return cached;
+    const request = this.lookupSkills(cwd, forceReload).then((skills) => {
+      if (this.closed) return FAILED_SKILLS;
+      const current = this.skills.get(cwd);
+      if (skills.catalog.state === "failed" && current?.catalog.state === "ready") return current;
+      // Existing callers keep their result after a close or refresh invalidates this cache write.
+      if (this.readingSkills.get(cwd)?.request !== request) return skills;
       this.skills.delete(cwd);
       const expires = this.clock.now() + (skills.catalog.state === "ready" ? SKILLS_CACHE_MS : 0);
       this.skills.set(cwd, { ...skills, revision, expires });
       this.trimSkills();
       return skills;
     }).finally(() => {
-      if (this.readingSkills.get(cwd) === request) this.readingSkills.delete(cwd);
+      if (this.readingSkills.get(cwd)?.request === request) this.readingSkills.delete(cwd);
     });
-    this.readingSkills.set(cwd, request);
+    this.readingSkills.set(cwd, { request, forceReload });
     return request;
   }
 
-  private lookupSkills(cwd: string): Promise<Skills> {
+  private lookupSkills(cwd: string, forceReload: boolean): Promise<Skills> {
     const controller = new AbortController();
     const timeout = Promise.withResolvers<Skills>();
-    const cancel = this.clock.after(SKILLS_TIMEOUT_MS, () => {
+    const cancel = this.clock.after(SKILLS_MENU_TIMEOUT_MS, () => {
       controller.abort();
       timeout.resolve(FAILED_SKILLS);
     });
-    return Promise.race([this.listSkills(cwd, controller.signal), timeout.promise]).finally(cancel);
+    return Promise.race([this.listSkills(cwd, forceReload, controller.signal), timeout.promise]).finally(cancel);
   }
 
-  private async listSkills(cwd: string, signal: AbortSignal): Promise<Skills> {
+  private async listSkills(cwd: string, forceReload: boolean, signal: AbortSignal): Promise<Skills> {
     try {
       if (!await this.verifyWorkspace(cwd) || this.closed || signal.aborted) return FAILED_SKILLS;
       const server = await this.peekReader(cwd);
       if (this.closed || signal.aborted) return FAILED_SKILLS;
       if (this.withoutSkillsList.has(server)) return EMPTY_SKILLS;
-      const result = await server.request("skills/list", { cwds: [cwd] }, SKILLS_TIMEOUT_MS).catch((error: unknown) => {
+      const params = { cwds: [cwd], ...(forceReload && { forceReload: true }) };
+      const result = await server.request("skills/list", params, SKILLS_MENU_TIMEOUT_MS).catch((error: unknown) => {
         if (!(error instanceof AppServerError) || error.code !== -32601) throw error;
         this.withoutSkillsList.add(server);
         return undefined;
@@ -556,7 +564,9 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const match = /^\/([\w:-]+)(?=\s|$)/u.exec(leading);
     const name = match?.[1];
     if (!match || !name || name.length > CHAT_COMMAND_NAME_BYTES || slashCommandTreatment(message)) return [textInput(message)];
-    const { paths } = await this.readSkills(cwd);
+    const timeout = Promise.withResolvers<Skills>();
+    const cancel = this.clock.after(SKILL_SEND_TIMEOUT_MS, () => timeout.resolve(this.skills.get(cwd) ?? FAILED_SKILLS));
+    const { paths } = await Promise.race([this.readSkills(cwd), timeout.promise]).finally(cancel);
     const path = paths.get(name);
     if (!path) return [textInput(message)];
     const words = leading.slice(match[0].length).replace(/^[ \t]/u, "");

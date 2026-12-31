@@ -1495,11 +1495,11 @@ const commandStatus = computed(() => {
       <button v-else-if="view?.canRecoverFresh" class="chats-ghost composer-recovery-action" type="button"
         :disabled="!live || readOnly || freshPending" @click="changeFreshContext('arm')">Start a fresh session</button>
       <p v-if="freshFeedback" class="composer-refusal" role="status">{{ freshFeedback }}</p>
-      <div v-if="trigger && !(codex && visibleRefusal)" class="command-menu">
+      <div v-if="trigger" class="command-menu">
         <div class="command-menu-heading">
           <strong>{{ commandMenuLabel }}</strong>
           <button v-if="catalog?.source !== 'live' && !catalog?.restartRequired" class="chats-ghost" type="button"
-            @click="runtime.requestChatCommands(true)">{{ catalog?.state === "failed" ? "Retry" : "Refresh commands" }}</button>
+            @click="runtime.requestChatCommands(true)">{{ catalog?.state === "failed" ? "Retry" : codex ? "Refresh skills" : "Refresh commands" }}</button>
         </div>
         <p role="status" class="command-status" :class="{ 'sr-only': quietCommandNotice && matches.total }">{{ commandStatus }}</p>
         <p v-if="catalog?.source === 'live'" class="command-status">Claude updates this list when it loads command changes.</p>
@@ -1525,7 +1525,7 @@ const commandStatus = computed(() => {
       <label class="sr-only" :for="'conversation-message' + (idSuffix ?? '')">Message</label>
       <textarea :id="'conversation-message' + (idSuffix ?? '')" ref="editor" v-model="draft.text" :maxlength="MAX_DRAFT" rows="2" :disabled="readOnly || stopped"
         :aria-haspopup="commandEnabled ? 'listbox' : undefined"
-        :aria-controls="trigger && !(codex && visibleRefusal) ? listId : undefined" :aria-autocomplete="trigger && !(codex && visibleRefusal) ? 'list' : undefined"
+        :aria-controls="trigger ? listId : undefined" :aria-autocomplete="trigger ? 'list' : undefined"
         :aria-activedescendant="trigger && matches.rows[active] ? commands.optionId(matches.rows[active]!.name) : undefined"
         placeholder="Ask anything. / for commands" @beforeinput="beforeTextareaInput" @input="textareaInput" @click="commands.fromTextarea"
         @focus="focusTextarea" @keyup="commands.fromTextarea" @select="commands.fromTextarea" @keydown="keydown" @compositionstart="startComposition"

@@ -8043,7 +8043,7 @@ test("new Claude folders share one private user command probe before any message
   expect(existsSync(join(dir, "claude-commands.json"))).toBe(false);
 });
 
-test.each(["late answer", "deadline"] as const)("the short Claude catalog stays provisional until the user probe's %s", async (outcome) => {
+test.each(["late answer", "deadline", "failure"] as const)("the short Claude catalog stays provisional until the user probe's %s", async (outcome) => {
   const startedUser = Promise.withResolvers<FakeQuery>();
   fake.onUserProbe = startedUser.resolve;
   const { peer, ready } = await create();
@@ -8068,12 +8068,29 @@ test.each(["late answer", "deadline"] as const)("the short Claude catalog stays 
     probeCatalog(user, "plugin:review");
     expect(await firstReady).toMatchObject({ state: "ready", source: "user", rows: [{ name: "plugin:review" }] });
   } else {
-    clock.advance(25_000);
+    if (outcome === "deadline") clock.advance(25_000);
+    else user.error();
     const fallback = await firstReady;
     expect(user.closed).toBe(true);
     expect(fallback).toMatchObject({ state: "ready", rows: [{ name: "builtin" }] });
     expect(fallback.source).toBeUndefined();
   }
+  expect(existsSync(user.options.cwd!)).toBe(false);
+});
+
+test("stopping Lanehouse removes the private folder of an active Claude user catalog probe", async () => {
+  shortCatalog();
+  const started = Promise.withResolvers<FakeQuery>();
+  fake.onUserProbe = started.resolve;
+  await create();
+  const user = await Promise.race([
+    started.promise, Bun.sleep(2_000).then(() => { throw new Error("User catalog probe did not start"); }),
+  ]);
+  const folder = user.options.cwd!;
+  expect(existsSync(folder)).toBe(true);
+  await launch.stop();
+  expect(user.closed).toBe(true);
+  expect(existsSync(folder)).toBe(false);
 });
 
 test("a saved Claude list suppresses the user probe", async () => {

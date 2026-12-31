@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,7 +122,8 @@ test("older Codex still opens, has an empty skill list and keeps /clear out of C
 });
 
 async function until<T>(read: () => T | undefined): Promise<T> {
-  for (let attempt = 0; attempt < 150; attempt++) {
+  const deadline = performance.now() + 5_000;
+  while (performance.now() < deadline) {
     const result = read();
     if (result !== undefined) return result;
     await Bun.sleep(10);
@@ -328,6 +329,112 @@ test.each(["deadline", "stop"] as const)("Codex settles a send with no reader an
     ]);
     await until(() => store.conversations.get(chat.agentId)?.outcome === "completed" ? true : undefined);
   }
+});
+
+test("a Codex skill wait already in progress survives another chat closing in that folder", async () => {
+  const state = join(dir, "fake-state.json");
+  const path = join(root, "SKILL.md");
+  await writeFile(state + ".skills", JSON.stringify({ [root]: [{ name: "review", enabled: true, path }] }));
+  await writeFile(state + ".skills-wait", "");
+  const other = await codexWatch();
+  const { target, generation } = await codexWatch();
+  const { watchId: _watch, ...chat } = target;
+  expect(await service.run({ ...command("chat.send", { ...chat, generation, text: "/review", effort: "default" }),
+    serverLaunchId: launchId }, { canControl: () => true })).toMatchObject({ status: "accepted" });
+  await until(() => fakeRecords(state, "skills")[0]);
+  service.requestChatCommands(other.target, 1);
+  expect(await service.run(command("session.close", { sessionId: other.target.sessionId }), { canControl: () => true }))
+    .toMatchObject({ status: "applied" });
+  service.unwatchChatCommands(other.target);
+  await writeFile(state + ".skills-release", "");
+  expect(await until(() => fakeRecords(state, "input")[0])).toEqual([{ type: "skill", name: "review", path }]);
+  expect(fakeRecords(state, "skills")).toHaveLength(1);
+  expect(service.chatCommandCatalog(target)?.state).toBe("loading");
+});
+
+test("a failed lookup superseded by refresh uses the last good skill paths for its waiting send", async () => {
+  const state = join(dir, "fake-state.json");
+  const path = join(root, "SKILL.md");
+  await writeFile(state + ".skills", JSON.stringify({ [root]: [{ name: "review", enabled: true, path }] }));
+  const { target, generation } = await codexWatch();
+  service.requestChatCommands(target, 1);
+  await until(() => service.chatCommandCatalog(target)?.rows[0]?.name === "review" ? true : undefined);
+  clock.advance(300_000);
+  await writeFile(state + ".skills-fail-later", "");
+  await writeFile(state + ".skills-wait", "");
+
+  const { watchId: _watch, ...chat } = target;
+  expect(await service.run({ ...command("chat.send", { ...chat, generation, text: "/review", effort: "default" }),
+    serverLaunchId: launchId }, { canControl: () => true })).toMatchObject({ status: "accepted" });
+  await until(() => fakeRecords(state, "skills")[1]);
+  service.requestChatCommands(target, 1, true);
+  const refresh = await until(() => fakeRecords(state, "skills")[2]);
+  expect(refresh).toMatchObject({ forceReload: true });
+  await writeFile(state + ".skills-failure-release", "");
+
+  expect(await until(() => fakeRecords(state, "input")[0])).toEqual([{ type: "skill", name: "review", path }]);
+  await writeFile(state + ".skills-release", "");
+});
+
+test("Codex offers a fresh lookup while retrying a failed skill list", async () => {
+  const state = join(dir, "fake-state.json");
+  await writeFile(state + ".skills", JSON.stringify({ [root]: [] }));
+  await writeFile(state + ".skills-fail", "");
+  const { target } = await codexWatch();
+  service.requestChatCommands(target, 1);
+  await until(() => service.chatCommandCatalog(target)?.state === "failed" ? true : undefined);
+  await rm(state + ".skills-fail");
+  await writeFile(state + ".skills-wait", "");
+  service.requestChatCommands(target, 1, true);
+  expect(service.chatCommandCatalog(target)?.state).toBe("loading");
+  await writeFile(state + ".skills-release", "");
+  expect(await until(() => service.chatCommandCatalog(target)?.state === "ready" ? true : undefined)).toBe(true);
+});
+
+test("Codex asks the provider to bypass the cache only for an explicit skill refresh", async () => {
+  const state = join(dir, "fake-state.json");
+  const writeSkills = (name: string) => writeFile(state + ".skills", JSON.stringify({
+    [root]: [{ name, enabled: true, path: join(root, "SKILL.md") }],
+  }));
+  const { target } = await codexWatch();
+  await writeSkills("before");
+  service.requestChatCommands(target, 1);
+  await until(() => service.chatCommandCatalog(target)?.rows[0]?.name === "before" ? true : undefined);
+  await writeSkills("after");
+  service.requestChatCommands(target, 1, true);
+  await until(() => service.chatCommandCatalog(target)?.rows[0]?.name === "after" ? true : undefined);
+  const lookups = fakeRecords<{ cwds: string[]; forceReload?: boolean }>(state, "skills");
+  expect(lookups).toHaveLength(2);
+  expect(lookups[0]).not.toHaveProperty("forceReload");
+  expect(lookups[1]).toMatchObject({ forceReload: true });
+});
+
+test("Codex keeps the late skill list after the first turn gives up waiting", async () => {
+  const state = join(dir, "fake-state.json");
+  const path = join(root, "SKILL.md");
+  await writeFile(state + ".skills", JSON.stringify({ [root]: [{ name: "review", enabled: true, path }] }));
+  await writeFile(state + ".skills-wait", "");
+  const { target, generation } = await codexWatch();
+  service.requestChatCommands(target, 1);
+  await until(() => fakeRecords(state, "skills")[0]);
+  const after = spyOn(clock, "after");
+  const { watchId: _watch, ...chat } = target;
+  try {
+    expect(await service.run({ ...command("chat.send", { ...chat, generation, text: "/review", effort: "default" }),
+      serverLaunchId: launchId }, { canControl: () => true })).toMatchObject({ status: "accepted" });
+    await until(() => after.mock.calls.some(([delay]) => delay === 3_000) ? true : undefined);
+  } finally {
+    after.mockRestore();
+  }
+  clock.advance(3_000);
+  expect(await until(() => fakeRecords(state, "input")[0])).toEqual([{ type: "text", text: "/review", text_elements: [] }]);
+  await until(() => store.conversations.get(chat.agentId)?.outcome === "completed" ? true : undefined);
+  expect(service.chatCommandCatalog(target)?.state).toBe("loading");
+
+  clock.advance(8_000);
+  await writeFile(state + ".skills-release", "");
+  await until(() => service.chatCommandCatalog(target)?.rows[0]?.name === "review" ? true : undefined);
+  expect(fakeRecords(state, "skills")).toHaveLength(1);
 });
 
 test("a Codex catalog can retry a provider error and keeps turns available", async () => {

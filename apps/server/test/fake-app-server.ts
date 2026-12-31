@@ -208,12 +208,17 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   }
   if (method === "skills/list") {
     record("skills", { ...params, pid: process.pid });
+    if (params.forceReload !== true && existsSync(`${statePath}.skills-fail-later`)) {
+      return when("skills-failure-release", () => send({ id, error: { code: -32000, message: "fixture lookup failed" } }));
+    }
     if (existsSync(`${statePath}.skills-hang`)) return;
     if (existsSync(`${statePath}.skills-fail`)) return send({ id, error: { code: -32000, message: "fixture lookup failed" } });
     if (!existsSync(`${statePath}.skills`)) return send({ id, error: { code: -32601, message: "missing skills/list" } });
     const fixtures = JSON.parse(readFileSync(`${statePath}.skills`, "utf8"));
     const cwds = Array.isArray(params.cwds) ? params.cwds : [];
-    return send({ id, result: { data: cwds.map((cwd) => ({ cwd, skills: fixtures[cwd] ?? [] })) } });
+    const reply = () => send({ id, result: { data: cwds.map((cwd) => ({ cwd, skills: fixtures[cwd] ?? [] })) } });
+    if (existsSync(`${statePath}.skills-wait`)) return when("skills-release", reply);
+    return reply();
   }
   if (method === "model/list") {
     // A test's own list, when it wrote one.

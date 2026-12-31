@@ -412,8 +412,8 @@ A command in the middle of a Claude message goes to Claude as text.
 
 Codex lists the folder's enabled skills when you open the chat. Choose a skill or type its full slash name at the start of
 a message. You can add instructions after it. The chat shows the slash name and your words, including for a queued turn.
-**Retry** asks again after a failed lookup, and **Refresh commands** asks for a fresh list. Older Codex versions without
-skill listing can still send messages. The model, effort and mode control sits next to the
+**Retry** asks again after a failed lookup. **Refresh commands** updates Claude's list, and **Refresh skills** asks Codex
+to rescan the folder. Older Codex versions without skill listing can still send messages. The model, effort and mode control sits next to the
 microphone and round button. The round button sends, stops the reply, or queues your message behind it.
 Choose **Dictate** to see English speech appear at the caret as you speak. Corrected words update in the message box, and your typing stays. Dictation uses the on-device speech helper when available and the browser’s on-device recognizer otherwise.
 Press Enter or the round button to finish and send or queue your draft, Escape to discard the active dictation, or **Stop** above the box to stop the reply. After ten minutes, the microphone stops and the draft stays in the box.
