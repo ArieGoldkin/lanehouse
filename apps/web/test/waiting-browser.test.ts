@@ -127,7 +127,8 @@ for (const width of [390, 1280]) for (const theme of ["light", "dark"] as const)
       query.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour",
         resetsAt: tomorrow.getTime() / 1000 } });
       await limit.getByText("Claude’s 5-hour limit is reached.", { exact: true }).waitFor();
-      const day = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" }).format(tomorrow);
+      const day = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric",
+        ...(tomorrow.getUTCFullYear() !== new Date().getUTCFullYear() && { year: "numeric" }) }).format(tomorrow);
       expect(await limit.innerText()).toContain(`It opens again on ${day} at 16:20.`);
       expect(await retry.innerText()).toContain("Trying again…");
       await capture("limit");

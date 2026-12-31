@@ -5,7 +5,7 @@ import { X } from "lucide-vue-next";
 import Dialog from "./ui/Dialog.vue";
 import { PALETTES, THEMES, paletteWord, themeWord, type PaletteChoice, type ThemeChoice } from "./theme.ts";
 
-defineProps<{ theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
+defineProps<{ open: boolean; theme: ThemeChoice; palette: PaletteChoice; notificationSupport: boolean; notifications: boolean;
   connection: string; signOutDisabled: boolean; signOutError: string; reload: boolean; appVersion?: string;
   updatesEnabled?: boolean; updatesDisabled: boolean; updatesError: string }>();
 const emit = defineEmits<{ dismiss: []; theme: [ThemeChoice]; palette: [PaletteChoice]; notifications: []; signOut: []; reload: []; updates: [boolean] }>();
@@ -13,7 +13,7 @@ const id = useId();
 </script>
 
 <template>
-  <Dialog open @update:open="(open) => { if (!open) emit('dismiss'); }">
+  <Dialog :open="open" @update:open="(open) => { if (!open) emit('dismiss'); }">
     <DialogOverlay class="settings-backdrop" />
     <DialogContent class="settings-dialog" :aria-describedby="undefined" @close-auto-focus.prevent>
       <header>

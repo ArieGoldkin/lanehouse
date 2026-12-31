@@ -206,7 +206,7 @@ test("a chat that is closed or gone leaves no rows", async () => {
   // Closed with rows left, which only a crash or an older state can leave.
   using db = new Database(path);
   db.exec("PRAGMA foreign_keys=ON");
-  db.run("UPDATE sessions SET closed_at = '2026-12-01T00:00:00.000Z' WHERE id = ?", [ready.chat.sessionId]);
+  db.run("UPDATE sessions SET closed_at = ? WHERE id = ?", [new Date().toISOString(), ready.chat.sessionId]);
   await start();
   expect(rows()).toEqual([]);
   await launch!.stop();

@@ -5166,7 +5166,7 @@ test("the sidebar's rows, folds and row buttons get the 40 px phone sizes", asyn
     return source.slice(source.indexOf("@media (max-width: 700px)"));
   };
   expect(await phone("ChatsList")).toMatch(/\.home-link, \.project-fold, \.project-link, \.chats-fold,[^{]*\{ min-width: 40px; min-height: 40px; \}/u);
-  expect(await phone("ChatRow")).toMatch(/\.row-peek,[^{]*chat-action-trigger\) \{[^}]*height: 40px;/u);
+  expect(await phone("ChatRow")).toMatch(/\.row-peek,[^{]*chat-action-trigger\)\) \{[^}]*height: 40px;/u);
 });
 
 test("a direct link opens its chat, and a stale one offers a way out", async () => {
