@@ -6,8 +6,8 @@ Lanehouse runs several coding agents side by side on your Mac, in an app window 
 already have installed, with your own login.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/desktop-dark.png">
-  <img src="docs/brand/desktop-light.png" alt="Lanehouse Preview with a sample coding chat">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/home-dark.png">
+  <img src="docs/brand/home-light.png" alt="Home: two chats need you, others work on their own or are finished">
 </picture>
 
 ## The problem
@@ -16,20 +16,43 @@ One coding agent in one terminal is easy to follow. Five are not: one waits for 
 hour ago, and two edit the same folder. Lanehouse shows them all in one place, puts what needs you first, and lets one
 chat, the project's **lead**, start other chats, called **lanes**, each in its own git worktree.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lead-and-lane-dark.png">
+  <img src="docs/brand/lead-and-lane-light.png" alt="A finished Codex lane beside the Claude chat that leads it">
+</picture>
+
 ## What works
 
-- **Chats** with Claude Code and Codex: messages, a queue, questions, approvals, Stop, and the choice of model and effort.
 - **Home**: every project's chats and lanes, with the ones that need you on top.
-- **Lanes**: a lead starts them, you can too; each reports back with a STATUS line.
-- **Changes**: the files a lane changed, beside its chat.
+- **Chats** with Claude Code and Codex: a message queue, questions and approvals as cards, plans you approve or send
+  back, your own commands and skills under `/`, Stop, and the choice of model, effort and mode.
+- **Lanes**: a lead starts them, and you can too. Each one reports back with a STATUS line. Its questions go to the lead
+  first, and permission requests always come to you.
+- **Changes**: read what a lane changed, push it, open a pull or merge request, follow its checks and merge it, on
+  GitHub and GitLab.
+- **Projects**: start one by its name. Lanehouse makes the folder and starts Git in it.
 - **Terminals** that keep running while the Lanehouse server restarts.
-- **Split view**, a command palette, light and dark, and a phone layout.
+- **Split view**, a command palette, dictation in English, light and dark, and a phone layout.
+
+## Before you start: Full access
+
+New chats and lanes start in **Full access**. The agent works as you, with your files, logins and network, and does not
+ask first. A mistake can delete files or reach your accounts. If your own or managed Claude settings turn this off,
+Claude reviews risky steps instead, and the chat says so.
+
+To be asked first, choose **Ask permissions** in New chat or in the model and mode menu of a chat. The Mac app and
+each browser remember your last choice for each project, except Plan, but they do not share it: choose it again when you
+switch from one to the other. **New lane** always opens in Full access, and a lane that a lead starts gets the lead's
+mode. [Every mode in detail](docs/usage.md#chats)
+
+Lanehouse adds no sandbox of its own. Use it with projects you trust.
 
 ## Requirements
 
 - macOS. The part that owns the terminals does not run elsewhere.
 - [Bun](https://bun.sh) 1.4.5 or newer, and git.
 - Claude Code or Codex, installed and signed in by you. Lanehouse has no account and no login of its own.
+- Optional: `gh` for GitHub or `glab` for GitLab, signed in, to follow checks and merge from Lanehouse.
 
 ## Install
 
@@ -93,11 +116,8 @@ lanehouse
 This starts the server on `127.0.0.1` and opens your browser, signed in. `lanehouse open` opens it again, and
 `lanehouse --no-open` starts without a browser. State is kept in `~/.lanehouse`.
 
-## Chat access
-
-Chats use the agent's own modes and settings. Permission requests reach the signed-in page.
-**Open terminal** opens your shell in the chat’s folder while the conversation stays open.
-[Chat access and Lanehouse's Git](docs/isolation.md) explains those permissions and the safeguards for Git operations.
+**Open terminal** opens your shell in a chat's folder while the conversation stays open.
+[Chat access and Lanehouse's Git](docs/isolation.md) explains permission prompts and the safeguards for Git operations.
 
 ## State of the project
 
