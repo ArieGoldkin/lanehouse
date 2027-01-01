@@ -17,7 +17,8 @@
   background: transparent; color: var(--muted); font: 500 12px var(--sans); cursor: pointer; text-decoration: none;
 }
 .chats-view .header-actions :is(.ghost, .chats-ghost) { padding-inline: var(--chats-space-4); }
-.chats-view :is(.ghost, .chats-ghost):not(:disabled):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
+/* A selected one keeps its own look under the mouse. */
+.chats-view :is(.ghost, .chats-ghost):not(:disabled, [aria-pressed='true'], [aria-current='true']):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
 .chats-view :is(.ghost, .chats-ghost):disabled, .chats-view .queue-actions [aria-disabled] { opacity: 0.55; cursor: default; }
 .chats-view :is(.ghost, .chats-ghost) svg { flex: none; }
 .chats-view .solid { font: 500 13px var(--sans); min-height: 36px; padding: 0 12px; border-radius: var(--chats-radius-control); border: 0; background: var(--accent); color: var(--on-accent); cursor: pointer; }
@@ -51,8 +52,13 @@
 .chats-view input:is([type="radio"], [type="checkbox"]):focus-visible { outline-offset: 2px; }
 /* An accent ring inside an accent fill cannot be seen: a filled button has its ring outside, with a gap. */
 .chats-view .solid:not(.chats-ghost):focus-visible { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
-/* A selected item already has an accent edge, so its focus ring takes the text color. */
-.chats-view :is([aria-current]:not([aria-current="false"]), [aria-pressed="true"]:not(.solid)):focus-visible { outline-color: var(--text); }
+/* A selected item already has an accent edge, so its focus ring takes the text color and sits inside that edge. */
+.chats-view :is([aria-current]:not([aria-current="false"]), [aria-pressed="true"]:not(.solid)):focus-visible { outline-color: var(--text); outline-offset: -3px; }
+/* Forced colors drop fills and shadows, so a selected item without a border gets an outline there. */
+@media (forced-colors: active) {
+  .chats-view :is(.project-link[aria-current], .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
+    .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :focus-within) { outline: 1px solid Highlight; outline-offset: -1px; }
+}
 .chats-view .main {
   --thread-gutter: calc(2 * var(--chats-space-24));
   grid-column: 3; grid-row: 1; position: relative; display: flex; flex-direction: column;

@@ -70,6 +70,7 @@ function mixes(css: string, token: string) {
   return pairs;
 }
 
+// What the numbers allow; accent-states-browser.test.ts reads what the page paints.
 test("selected items are readable and have a visible edge in every palette and scheme", async () => {
   const css = await Bun.file(new URL("tokens.css", source)).text();
   const base = tokenBlock(css, ":root");
@@ -88,9 +89,24 @@ test("selected items are readable and have a visible edge in every palette and s
         const ratio = contrast(colors(token, ...layers)[index]!, fill);
         if (ratio < 4.5) failures.push(`${palette} ${token} on selected (${scheme}): ${ratio.toFixed(2)}`);
       }
+      // A pressed header button shows its icon in the accent.
+      const icon = contrast(colors("accent-foreground", ...layers)[index]!, fill);
+      if (icon < 3) failures.push(`${palette} icon on selected (${scheme}): ${icon.toFixed(2)}`);
     }
   }
   expect(failures).toEqual([]);
+});
+
+test("a text field has a visible edge on every surface that holds one", async () => {
+  const css = await Bun.file(new URL("tokens.css", source)).text();
+  const base = tokenBlock(css, ":root");
+  const [, light, rgb, alpha] = /--field: light-dark\((#[a-f0-9]{6}), rgba\(([\d, ]+), ([\d.]+)\)\);/.exec(base)!;
+  const dark = "#" + rgb!.split(", ").map((value) => Number(value).toString(16).padStart(2, "0")).join("");
+  for (const surface of ["bg", "panel", "float", "sidebar"]) {
+    const [onLight, onDark] = colors(surface, base);
+    expect(contrast(light!, onLight), `light ${surface}`).toBeGreaterThanOrEqual(3);
+    expect(contrast(mixed(Number(alpha) * 100, dark, onDark), onDark), `dark ${surface}`).toBeGreaterThanOrEqual(3);
+  }
 });
 
 test("web source has no declarations or reads of the retired tokens", async () => {

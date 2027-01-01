@@ -9,9 +9,6 @@
   --agent-bg: light-dark(#fbfbfd, #20222a);
   --hover: light-dark(rgba(52, 72, 130, 0.07), rgba(178, 192, 230, 0.08));
   --active: light-dark(#ffffff, rgba(178, 192, 230, 0.16));
-  /* The one you are in: a tint of the accent and an edge that reaches 3:1 on the sidebar. */
-  --selected: light-dark(color-mix(in srgb, var(--accent) 11%, #f1f2f6), color-mix(in srgb, var(--accent) 20%, #20222a));
-  --selected-line: light-dark(color-mix(in srgb, var(--accent) 72%, #f1f2f6), color-mix(in srgb, var(--accent) 72%, #20222a));
   --message: light-dark(#e8ebf3, #2a2e39);
   --bubble: var(--message);
   --glass: light-dark(rgba(255, 255, 255, 0.85), rgba(37, 41, 50, 0.86));
@@ -27,8 +24,8 @@
   --border: light-dark(#d3d6df, rgba(242, 240, 235, 0.13));
   --border-soft: light-dark(#e1e4ea, rgba(242, 240, 235, 0.09));
   --input: light-dark(#a9aebd, rgba(242, 240, 235, 0.26));
-  /* The edge of a text field: 3:1 on every surface. */
-  --field: light-dark(#8388a0, rgba(242, 240, 235, 0.4));
+  /* The edge of a text field: 3:1 on the page, sidebar, panels and floating surfaces. */
+  --field: light-dark(#8388a0, rgba(242, 240, 235, 0.43));
   --line: var(--border);
   --line-strong: var(--input);
   --amber: light-dark(#855000, #e6b566);
@@ -145,6 +142,10 @@
   --link: var(--accent-foreground);
   --compose-focus: var(--accent);
   --unseen: var(--accent);
+  /* The one you are in: a tint of the palette's accent and an edge that reaches 3:1 on the sidebar. A property keeps the
+     accent of the element that declares it, so each palette declares them again. */
+  --selected: light-dark(color-mix(in srgb, var(--accent) 11%, #f1f2f6), color-mix(in srgb, var(--accent) 20%, #20222a));
+  --selected-line: light-dark(color-mix(in srgb, var(--accent) 72%, #f1f2f6), color-mix(in srgb, var(--accent) 72%, #20222a));
 }
 
 @source inline("bg-background text-muted-foreground border-border");

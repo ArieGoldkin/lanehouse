@@ -132,15 +132,15 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
   verifyAssets();
 
   const terminalRows = first.locator(".xterm-rows");
-  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 24, 27)");
+  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 25, 31)");
   const darkSettings = await openSettings(first);
   await darkSettings.getByRole("radio", { name: "Dark", exact: true }).check();
   await darkSettings.getByRole("button", { name: "Close Settings" }).click();
-  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(245, 245, 245)");
+  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(242, 240, 235)");
   const lightSettings = await openSettings(first);
   await lightSettings.getByRole("radio", { name: "Light", exact: true }).check();
   await lightSettings.getByRole("button", { name: "Close Settings" }).click();
-  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 24, 27)");
+  assert.equal(await terminalRows.evaluate((row) => getComputedStyle(row).color), "rgb(24, 25, 31)");
   assert.equal(await first.locator("html").getAttribute("data-theme-observers"), "1");
 
   await first.getByRole("button", { name: "Command palette" }).click();
@@ -190,7 +190,7 @@ async function exercise(browser: Browser, holder: EchoHolder, dir: string) {
   await visible(second, "Read-only · Another viewer has control");
   await rendered(second, "a4-smoke");
   assert.equal(await second.evaluate(() => document.documentElement.scrollWidth <= 375), true);
-  assert.equal(await second.evaluate(() => getComputedStyle(document.documentElement).backgroundColor), "rgb(0, 0, 0)");
+  assert.equal(await second.evaluate(() => getComputedStyle(document.documentElement).backgroundColor), "rgb(27, 29, 36)");
   await second.keyboard.type("blocked");
   assert.equal(holder.inputs.length, beforeReplay, "A viewer without the lease sent input");
   await second.reload();

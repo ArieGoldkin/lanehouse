@@ -302,7 +302,7 @@ defineExpose({ focus, containsFocus });
   box-sizing: border-box;
   width: 100%;
   padding: var(--chats-space-4) var(--chats-space-8);
-  border: 1px solid var(--input);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-surface);
   background: var(--panel);
   color: var(--text);

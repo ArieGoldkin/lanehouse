@@ -199,7 +199,17 @@ test("Home, Lanes and Changes offer the same keyboard-accessible push preview an
       const shown = page.getByRole("dialog", { name: heading, exact: true });
       await shown.getByRole("button", { name: primary, exact: true }).waitFor();
       if (kind === "gitlab") {
-        expect(await shown.getByRole("checkbox", { name: "Draft" }).isChecked()).toBe(true);
+        const draft = shown.getByRole("checkbox", { name: "Draft" });
+        expect(await draft.isChecked()).toBe(true);
+        // The focus ring reaches 4 px past the checkbox; the scrolling body must not cut it off.
+        await draft.focus();
+        await page.keyboard.press("Shift");
+        expect(await draft.evaluate((box) => {
+          const style = getComputedStyle(box);
+          const reach = Number.parseFloat(style.outlineWidth) + Number.parseFloat(style.outlineOffset);
+          const [inner, outer] = [box.getBoundingClientRect(), box.closest(".push-body")!.getBoundingClientRect()];
+          return { reach, room: inner.left - outer.left >= reach };
+        })).toEqual({ reach: 4, room: true });
         expect(await shown.getByText("This project uses its own login", { exact: true }).count()).toBe(0);
       }
       if (kind === "update") expect(await shown.getByRole("textbox").count()).toBe(0);

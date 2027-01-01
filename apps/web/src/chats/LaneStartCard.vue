@@ -226,7 +226,7 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-option code { font: 12px var(--mono); }
 .lane-card-option small { margin-inline-start: auto; font-size: var(--chats-text-meta); }
 .lane-card-option:has(> input:checked) {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  border-color: var(--selected-line); background: var(--selected);
 }
 .lane-card-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 .lane-card-option:has(:disabled) { cursor: default; }

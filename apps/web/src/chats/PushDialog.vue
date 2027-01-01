@@ -139,7 +139,8 @@ async function copy() {
 form, .push-body, footer, label { display: grid; gap: var(--chats-space-8); }
 form { grid-template-rows: auto minmax(0, 1fr) auto; max-height: calc(100dvh - 58px); font-size: var(--chats-text-label); overflow-wrap: anywhere; }
 h2 { font-size: 18px; font-weight: 600; outline: none; }
-.push-body { min-height: 0; overflow: auto; padding: 2px; align-content: start; }
+/* The padding leaves room for a focus ring at the edge. */
+.push-body { min-height: 0; overflow: auto; padding: 4px; align-content: start; }
 dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px var(--chats-space-16); }
 dt, .file-tail { color: var(--muted); }
 dd { min-width: 0; }
@@ -154,7 +155,7 @@ dd { min-width: 0; }
 .file-tail { display: flex; align-items: center; gap: var(--chats-space-8); }
 .green { color: var(--green); }
 .red { color: var(--red); }
-input, textarea { width: 100%; padding: var(--chats-space-8); border: 1px solid var(--line-strong); border-radius: var(--chats-radius-control); }
+input, textarea { width: 100%; padding: var(--chats-space-8); border: 1px solid var(--field); border-radius: var(--chats-radius-control); }
 .draft { display: flex; align-items: center; }
 .draft input { width: auto; }
 .push-warning { color: var(--amber); }

@@ -405,7 +405,7 @@ summary { cursor: pointer; width: fit-content; }
 .agent-choice a { color: var(--accent-foreground); }
 .where-switch { justify-self: start; min-height: 44px; }
 .detail { margin-top: 4px; overflow-wrap: anywhere; font-family: var(--mono); }
-input {
+input, select {
   width: 100%;
   min-width: 0;
   min-height: 44px;

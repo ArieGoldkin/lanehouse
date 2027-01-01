@@ -562,7 +562,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   color: var(--muted);
   font-size: var(--chats-text-small);
 }
-.terminal-choices select { border: 1px solid var(--input); border-radius: var(--chats-radius-control); }
+.terminal-choices select { border: 1px solid var(--field); border-radius: var(--chats-radius-control); }
 .room-content { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .room-content.with-details {
   --thread-gutter: var(--chats-space-24);

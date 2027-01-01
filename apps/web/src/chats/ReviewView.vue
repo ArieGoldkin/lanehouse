@@ -322,7 +322,7 @@ const editorIsAttached = computed(() => {
 .review-head h2 { flex: 1; min-width: 0; font-size: var(--chats-text-title); overflow-wrap: anywhere; }
 .review-modes { display: flex; gap: var(--chats-space-4); border: 1px solid var(--line); border-radius: var(--chats-radius-control); }
 .review-modes > [aria-pressed="true"] { background: var(--active); color: var(--text); font-weight: 600; }
-.review-files > [aria-current="true"] { background: var(--selected); color: var(--text); box-shadow: inset 0 0 0 1px var(--selected-line); }
+.review-files > [aria-current="true"] { border-color: var(--selected-line); background: var(--selected); color: var(--text); }
 .review-status, .review-empty, .file-caption, .muted, .review-send { color: var(--muted); font-size: var(--chats-text-small); }
 .review-empty { margin: var(--chats-space-16); }
 .review-body { display: grid; grid-template-columns: minmax(8rem, 23%) minmax(0, 1fr); flex: 1; min-height: 0; }
@@ -351,7 +351,7 @@ const editorIsAttached = computed(() => {
   border: 1px solid var(--line); border-radius: var(--chats-radius-control); background: var(--panel); color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anywhere; }
 .review-note p { margin: var(--chats-space-4) 0 0; color: var(--text); white-space: pre-wrap; }
 .review-editor textarea { display: block; width: 100%; min-height: 3rem; margin-bottom: var(--chats-space-4); padding: var(--chats-space-4);
-  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-control); color: var(--text); background: var(--bg); resize: vertical; }
+  border: 1px solid var(--field); border-radius: var(--chats-radius-control); color: var(--text); background: var(--bg); resize: vertical; }
 .review-note.detached { margin-inline: var(--chats-space-12); }
 .review-send { justify-content: end; border-top: 1px solid var(--line); border-bottom: 0; }
 .review-send > span:first-child { margin-inline-end: auto; }

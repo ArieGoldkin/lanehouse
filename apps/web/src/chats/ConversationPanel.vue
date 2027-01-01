@@ -1702,7 +1702,7 @@ const commandStatus = computed(() => {
   gap: var(--chats-space-8);
   margin-block-end: var(--chats-space-24);
   padding: var(--chats-space-12);
-  border: 1px solid var(--input);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-bubble);
   background: var(--glass);
   box-shadow: 0 1px 2px var(--shadow);
