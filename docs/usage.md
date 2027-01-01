@@ -372,9 +372,10 @@ use. **New lane** opens in Full access. An agent-started lane
 inherits the starter's mode. A lead's draft shows its inherited mode and lets you choose a different one before
 starting it.
 
-**Model and effort.** Every new Claude chat, lead and lane starts on Opus 5.5 at medium effort, chosen by Lanehouse
-itself; your Claude Code settings are not read or changed for it. Where Claude's model list has no `opus` (another
-provider's model names), a chat goes on Claude Code's setting instead. The menu shows it as "Opus 5.5 1M · Medium" once
+**Model and effort.** Every new Claude chat, lead and lane starts on Claude Code's `opus` model, such as Opus 5.6,
+at medium effort. Lanehouse chooses this itself; your Claude Code settings are not read or changed for it. Where
+Claude's model list has no `opus` (another provider's model names), a chat goes on Claude Code's setting instead.
+The menu shows it as "Opus 5.6 1M · Medium" once
 this account has measured the model's 1M window. A lane started with `--model` but no `--effort` gets medium when that
 model takes it. Chats made before that default came keep what they had. **Claude Code's setting** in the menu is the
 model your
@@ -486,7 +487,8 @@ bring the notice back.
 
 A lane that another lane started is one step in under it, in the sidebar and in the **Lanes** view; in the sidebar the
 two go by the more urgent of them. Once its parent closes, it moves to the top level and still says where it
-came from. Its questions and approvals come to you, never to its parent.
+came from. Its questions go first to the lane that started it, or to the project's lead once that lane is closed. Only
+you can answer its permission cards.
 
 The lead's chat has a **Lanes** button in its top bar. Press it again to return to the conversation. **Lanes** opens a table of the project's open lanes, in
 the sidebar's order and with its phrases: the lane, what it waits on (with its result path and Copy, and
