@@ -241,6 +241,7 @@ defineExpose({ focus, containsFocus, hasDraft });
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
+  margin: -1px;
   padding: 1px;
 }
 .question-body h3, p, pre { margin: 0; }

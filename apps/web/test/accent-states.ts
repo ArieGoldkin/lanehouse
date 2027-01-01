@@ -310,7 +310,7 @@ function checks(page: Page, place: string) {
 for (const palette of PALETTES) {
   test(`selected items, hover, focus and fields: ${palette}, ${scheme}`, async () => {
     await shownIn(scheme, palette, async (page) => {
-      const { selected, field, focus } = checks(page, `${palette} ${scheme}`);
+      const { label, selected, field, focus } = checks(page, `${palette} ${scheme}`);
       const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
 
       await selected("Home", page.locator(".home-link[aria-current]"));
@@ -329,6 +329,8 @@ for (const palette of PALETTES) {
       if (await option.getAttribute("aria-pressed") !== "true") await option.click();
       await selected("answer", option);
       await focus("answer", option);
+      const start = (selector: string) => page.locator(selector).last().evaluate((item) => item.getBoundingClientRect().left);
+      expect(await start(".question-body h3"), label("the question and its hint start at one line")).toBe(await start(".question-footer .question-hint"));
       await focus("other choice", page.locator(".question-option").nth(1));
       const other = page.getByRole("textbox", { name: "Other answer" });
       await field("other answer", other);
@@ -342,6 +344,8 @@ for (const palette of PALETTES) {
       await focus("other question number", page.locator(".question-nav button:not([aria-current])"));
 
       await row("Test run").click();
+      const left = (selector: string) => page.locator(selector).first().evaluate((item) => item.getBoundingClientRect().left);
+      expect(await left(".approval-content > *"), label("the request and its buttons start at one line")).toBe(await left(".approval-actions"));
       await focus("Allow once", page.getByRole("button", { name: "Allow once", exact: true }));
       await focus("Deny", page.getByRole("button", { name: "Deny", exact: true }));
 
@@ -355,6 +359,7 @@ for (const palette of PALETTES) {
       await page.keyboard.press("Escape");
 
       await row("Menu filter").click();
+      await field("helper tray", page.locator(".helper-tray"));
       await page.locator(".room-header").getByRole("button", { name: "Actions for Menu filter", exact: true }).press("Enter");
       await page.getByRole("menuitem", { name: "Helpers and commands", exact: true }).press("Enter");
       const helper = page.locator('.helper-list button[aria-pressed="true"]');
@@ -376,6 +381,15 @@ for (const palette of PALETTES) {
       await chat.getByLabel("Folder", { exact: true }).fill(world.root);
       await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>("dialog[open] button[type=submit]")?.disabled);
       await field("name", chat.getByLabel("Name", { exact: true }));
+      const hint = await chat.getByLabel("Name", { exact: true }).evaluate((input) => {
+        const probe = input.parentElement!.appendChild(document.createElement("i"));
+        probe.style.color = "var(--muted)";
+        const colors = [getComputedStyle(input, "::placeholder").color, getComputedStyle(probe).color];
+        probe.remove();
+        return colors;
+      });
+      expect(hint[0], label("the hint in an empty field has the color of secondary text")).toBe(hint[1]!);
+      expect(await chat.getByRole("heading").first().evaluate((title) => getComputedStyle(title).fontWeight), label("dialog title")).toBe("600");
       await field("mode", chat.getByLabel("Mode", { exact: true }));
       await focus("Start chat", chat.getByRole("button", { name: "Start chat", exact: true }));
       await page.keyboard.press("Escape");
@@ -480,19 +494,49 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
     // Focus stays where the mouse put it: a click focuses an item without showing a focus ring.
     const highlight = await checks(page, scheme).system("Highlight");
+    const near = (color: string) => rgb(color).every((value, index) => Math.abs(value - rgb(highlight)[index]!) <= 24);
     const marked = async (what: string, chosen: Locator, other?: Locator) => {
       await rest(page);
       const first = await painted(page, chosen);
       expect(contrast(first.edge, first.outside), `${what} edge`).toBeGreaterThanOrEqual(3);
       // The highlight can be see-through, so it is darker where it lies over a border, and it blends a little where an item
       // sits between two pixels. A plain border is black or white.
-      const close = (color: string) => rgb(color).every((value, index) => Math.abs(value - rgb(highlight)[index]!) <= 24);
-      expect(first.top.some(close), `${what} has the highlight color ${highlight}: ${first.top.join(" ")}`).toBe(true);
+      expect(near(first.fill) || first.top.some(near), `${what} has the highlight color ${highlight}: ${first.fill}, ${first.top.join(" ")}`).toBe(true);
       if (other) expect(first.edge, `${what} against its neighbor`).not.toBe((await painted(page, other)).edge);
+    };
+    // Chosen and focused are two marks: the focus must show on a chosen item, and the chosen item must stay marked under it.
+    async function focusedToo(what: string, chosen: Locator, other: Locator | undefined, holder = chosen) {
+      await rest(page);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const all = async () => {
+        const { box, taken } = await steady(chosen, (at) => picture(page, at));
+        const [width, height] = [Math.ceil(box.width) + 2 * PAD, Math.ceil(box.height) + 2 * PAD];
+        return pixels(taken, Array.from({ length: width * height }, (_, at): [number, number] => [at % width, Math.floor(at / width)]));
+      };
+      const before = await all();
+      await holder.focus();
+      await page.keyboard.press("Shift");
+      expect(await holder.evaluate((item) => item.matches(":focus-visible")), `${what} has keyboard focus`).toBe(true);
+      expect((await all()).filter((color, at) => contrast(color, before[at]!) >= 3).length, `${what}: pixels that show its focus`).toBeGreaterThanOrEqual(40);
+      const under = await painted(page, chosen, 5);
+      expect(near(under.fill) || under.top.some(near), `${what} stays marked under its focus: ${under.fill}, ${under.top.join(" ")}`).toBe(true);
+      // A focused item that is not chosen: its ring has gaps, so it is not the mark of a chosen one.
+      if (other) {
+        await other.focus();
+        await page.keyboard.press("Shift");
+        expect(await other.evaluate((item) => getComputedStyle(item).outlineStyle), `${what}: ring of its neighbor`).toBe("dashed");
+        expect(near((await painted(page, other, 5)).fill), `${what}: its focused neighbor is not filled`).toBe(false);
+      }
+    }
+    const filled = async (what: string, button: Locator) => {
+      await rest(page);
+      const { fill, outside } = await painted(page, button);
+      expect(contrast(fill, outside), `${what} is a filled button: ${fill} on ${outside}`).toBeGreaterThanOrEqual(3);
     };
     await marked("Home", page.locator(".home-link[aria-current]"));
     await row("Opening days").click();
     await marked("open chat", row("Opening days"), row("Test run"));
+    await focusedToo("open chat", row("Opening days"), row("Test run"));
     const options = page.locator(".question-option");
     for (const [chosen, other] of [[0, 1], [1, 0]] as const) {
       if (await options.nth(chosen).getAttribute("aria-pressed") !== "true") await options.nth(chosen).click();
@@ -512,8 +556,12 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     expect(await dot(options.nth(0)), "dot of the answer chosen by keyboard").toBeGreaterThanOrEqual(3);
     expect(await dot(options.nth(1)), "dot of the other answer").toBeLessThan(1.5);
 
+    await filled("Send answers", page.getByRole("button", { name: "Send answers", exact: true }));
+    await row("Test run").click();
+    await filled("Allow once", page.getByRole("button", { name: "Allow once", exact: true }));
     await row("Delivery times").click();
     await marked("question number", page.locator(".question-nav [aria-current]"), page.locator(".question-nav button:not([aria-current])"));
+    await focusedToo("question number", page.locator(".question-nav [aria-current]"), page.locator(".question-nav button:not([aria-current])"));
 
     const grip = page.getByRole("separator", { name: "Resize projects", exact: true });
     // One row of pixels across its middle: the grip is as tall as the page.
@@ -556,6 +604,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await marked("changed file", page.locator('.review-files > [aria-current="true"]'));
     await page.locator('.review-modes > [aria-pressed="true"]').click();
     await marked("review mode", page.locator('.review-modes > [aria-pressed="true"]'));
+    await focusedToo("review mode", page.locator('.review-modes > [aria-pressed="true"]'), undefined);
 
     await row("Website lead").click();
     await openNewLaneDialog(page);
@@ -585,6 +634,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     const ultracode = page.getByRole("menuitemcheckbox", { name: "Ultracode", exact: true });
     await switches("Ultracode", ultracode, ultracode.locator(".ultracode-switch"));
     await marked("effort", page.locator('.effort-level[aria-checked="true"]'), page.locator('.effort-level[aria-checked="false"]').last());
+    await focusedToo("effort", page.locator('.effort-level[aria-checked="true"]'), page.locator('.effort-level[aria-checked="false"]').last());
     await page.keyboard.press("Escape");
 
     const settings = await openSettings(page);
@@ -592,6 +642,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await switches("notifications", notifications, notifications.locator("i"));
     await settings.locator(".theme-options .chosen").click();
     await marked("theme", settings.locator(".theme-options .chosen"), settings.locator(".theme-options label:not(.chosen)").first());
+    await focusedToo("theme", settings.locator(".theme-options .chosen"), undefined, settings.locator(".theme-options .chosen input"));
     await page.keyboard.press("Escape");
 
     await page.locator(".project-link").first().click();

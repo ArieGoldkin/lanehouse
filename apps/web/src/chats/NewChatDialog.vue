@@ -390,7 +390,7 @@ function wrapTab(event: KeyboardEvent) {
 
 .new-chat-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 form { display: grid; gap: 14px; padding: 20px; }
-h2 { margin: 0; font-size: 20px; }
+h2 { margin: 0; font-size: 20px; font-weight: 600; }
 .field { display: grid; gap: 5px; min-width: 0; }
 label { font-size: 13px; font-weight: 600; }
 .where { margin: 0; padding: 0; border: 0; }
