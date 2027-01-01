@@ -198,7 +198,7 @@ function showStartingWindow() {
   const page = readFileSync(join(__dirname, "starting.html"), "utf8");
   const view = new BrowserWindow({
     title: "Lanehouse Preview", ...windowSize(), show: false,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fcfcfc",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#1b1d24" : "#fbfbfd",
     webPreferences: { partition: "lanehouse-starting", javascript: false, sandbox: true },
   });
   if (!hidden) view.once("ready-to-show", () => view.show());

@@ -1812,7 +1812,7 @@ onUnmounted(() => {
 .lead-confirm-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 45%); }
 .chats-view .lead-confirm {
   position: fixed; z-index: 31; inset: 20vh 0 auto; width: min(440px, calc(100% - 32px));
-  margin-inline: auto; padding: var(--chats-space-16); border-radius: var(--chats-radius-bubble); font-size: var(--chats-text-label);
+  margin-inline: auto; padding: var(--chats-space-16); border-radius: var(--chats-radius-bubble); background: var(--float); box-shadow: var(--float-shadow); font-size: var(--chats-text-label);
 }
 .lead-confirm h2 { font-size: var(--chats-text-base); }
 .lead-confirm p { margin-block: var(--chats-space-8) var(--chats-space-16); overflow-wrap: anywhere; }

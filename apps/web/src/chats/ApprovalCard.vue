@@ -266,6 +266,8 @@ defineExpose({ focus, containsFocus });
   min-block-size: var(--chats-space-24);
   overflow: auto;
   overscroll-behavior: contain;
+  /* Room for a focus ring, without moving the text off the line of the buttons. */
+  margin: -2px;
   padding: 2px;
 }
 .approval-content, .approval-feedback-row {
@@ -302,7 +304,7 @@ defineExpose({ focus, containsFocus });
   box-sizing: border-box;
   width: 100%;
   padding: var(--chats-space-4) var(--chats-space-8);
-  border: 1px solid var(--input);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-surface);
   background: var(--panel);
   color: var(--text);

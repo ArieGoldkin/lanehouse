@@ -115,9 +115,10 @@ function onOpen(event: MouseEvent) {
 /* A lane another lane started is one step in, under it. */
 .lane-child .chat-row { padding-inline-start: 38px; }
 .chat-item:is(:hover, :has(:focus-visible)) .chat-row:not([aria-current]) { background: var(--hover); }
-.chat-row[aria-current] { border-color: var(--line); background: var(--active); }
+.chat-row[aria-current] { border-color: var(--selected-line); background: var(--selected); }
+.chat-row[aria-current] .row-title { font-weight: 600; }
 .row-title, .row-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-item:not(.lead-item) .chat-row:not([data-group="needs"], [aria-current]) .row-title { color: var(--muted); }
+.chat-item:not(.lead-item) .chat-row:not([data-group="needs"], [aria-current]) .row-title { color: var(--text-2); }
 .row-end { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--chats-text-small); transition: opacity var(--d-s) var(--ease); }
 time { font-variant-numeric: tabular-nums; }
 .row-line { grid-column: 2 / 4; display: flex; align-items: center; gap: 0.35em; min-height: 1.35em; color: var(--muted); font-size: var(--chats-text-small); }

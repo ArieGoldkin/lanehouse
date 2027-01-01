@@ -233,7 +233,7 @@ defineExpose({ focus, containsFocus, hasDraft });
 .question-topic, .question-position, .question-hint, .option-description { color: var(--muted); font-weight: 400; }
 .question-position { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .question-nav button { display: inline-flex; align-items: center; justify-content: center; gap: var(--chats-space-4); }
-.question-nav [aria-current] { border-color: var(--accent-foreground); color: var(--accent-foreground); }
+.question-nav [aria-current] { border-color: var(--selected-line); background: var(--selected); color: var(--text); }
 .question-body {
   display: grid;
   align-content: start;
@@ -241,6 +241,7 @@ defineExpose({ focus, containsFocus, hasDraft });
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
+  margin: -1px;
   padding: 1px;
 }
 .question-body h3, p, pre { margin: 0; }
@@ -271,10 +272,10 @@ defineExpose({ focus, containsFocus, hasDraft });
   text-align: start;
   cursor: pointer;
 }
-.question-option:hover:enabled { background: var(--hover); }
+.question-option:not([aria-pressed="true"]):hover:enabled { background: var(--hover); }
 .question-option[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border-color: var(--selected-line);
+  background: var(--selected);
 }
 .question-option:disabled { cursor: default; }
 .option-mark {
@@ -297,6 +298,8 @@ defineExpose({ focus, containsFocus, hasDraft });
   background: currentColor;
   content: "";
 }
+/* Forced colors paint the dot like its background otherwise. */
+@media (forced-colors: active) { [aria-pressed="true"] .option-mark:not(.multiple)::after { background: CanvasText; } }
 .option-copy { flex: 1; min-width: 0; }
 .option-copy strong { font-weight: 600; }
 .option-recommended {
@@ -330,7 +333,7 @@ kbd {
   min-width: 0;
   min-height: var(--chats-compact-row-height);
   padding-inline: var(--chats-space-8);
-  border: 1px solid var(--input);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-control);
   background: var(--panel);
   color: var(--text);

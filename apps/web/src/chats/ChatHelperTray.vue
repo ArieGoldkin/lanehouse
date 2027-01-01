@@ -107,7 +107,7 @@ watch(open, async (expanded, _, cleanup) => {
 .helper-tray {
   display: flex; flex-direction: column; flex: 0 1000 auto; min-height: 41px;
   width: min(calc(100% - 2 * var(--thread-gutter) - 2 * var(--chats-space-12)), calc(var(--chat-column) - 2 * var(--chats-space-12)));
-  margin-inline: auto; border: 1px solid var(--input); border-bottom: 0;
+  margin-inline: auto; border: 1px solid var(--field); border-bottom: 0;
   border-radius: var(--chats-radius-control) var(--chats-radius-control) 0 0; background: var(--glass);
   font-size: var(--chats-text-small);
 }

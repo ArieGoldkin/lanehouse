@@ -98,7 +98,7 @@
 .new-session { display: grid; align-content: start; gap: .55rem; width: min(100%, 29rem); }
 .new-session h2 { font-size: 1.45rem; font-weight: 650; letter-spacing: -.03em; }
 .new-session label { font-size: .86rem; font-weight: 600; margin-top: .37rem; }
-.new-session input { min-height: 2.65rem; padding: .5rem .65rem; border: 1px solid var(--border); border-radius: var(--chats-radius-control); background: var(--panel); width: 100%; }
+.new-session input { min-height: 2.65rem; padding: .5rem .65rem; border: 1px solid var(--field); border-radius: var(--chats-radius-control); background: var(--panel); width: 100%; }
 .action-error { color: var(--red); margin-bottom: .75rem; }
 
 .terminal-view {

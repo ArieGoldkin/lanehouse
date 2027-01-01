@@ -195,7 +195,7 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-label { font: 500 var(--chats-text-small) var(--sans); color: var(--muted); }
 .lane-card-field {
   box-sizing: border-box; width: 100%; padding: 8px 10px; resize: none; color: var(--text); background: var(--bg);
-  border: 1px solid var(--input); border-radius: var(--chats-radius-control); font: var(--chats-text-label)/1.5 var(--sans);
+  border: 1px solid var(--field); border-radius: var(--chats-radius-control); font: var(--chats-text-label)/1.5 var(--sans);
 }
 .lane-card-field:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .lane-card-choices, .lane-card-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--chats-space-16); }
@@ -226,9 +226,10 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-option code { font: 12px var(--mono); }
 .lane-card-option small { margin-inline-start: auto; font-size: var(--chats-text-meta); }
 .lane-card-option:has(> input:checked) {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  border-color: var(--selected-line); background: var(--selected);
 }
 .lane-card-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lane-card-option:has(> input:checked):has(:focus-visible) { outline-color: var(--text); outline-offset: -3px; }
 .lane-card-option:has(:disabled) { cursor: default; }
 .lane-card-option.off { color: var(--muted); }
 .lane-card-changed { margin: 0; color: var(--amber); font: var(--chats-text-small)/1.45 var(--sans); overflow-wrap: anywhere; }

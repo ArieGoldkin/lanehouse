@@ -78,7 +78,7 @@ const close = () => emit("dismiss", result.value.state === "merged" ? "heading" 
 
 <style scoped>
 .merge-dialog { position: fixed; inset: 0; width: min(560px, calc(100% - 24px)); max-height: calc(100% - 24px); margin: auto;
-  padding: var(--chats-space-16); overflow: auto; overflow-wrap: anywhere; color: var(--text); background: var(--panel);
+  padding: var(--chats-space-16); overflow: auto; overflow-wrap: anywhere; color: var(--text); background: var(--float); box-shadow: var(--float-shadow);
   border: 1px solid var(--line-strong); border-radius: var(--chats-radius-control); }
 .merge-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 h2 { font-size: 18px; }

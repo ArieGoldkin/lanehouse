@@ -383,14 +383,14 @@ function wrapTab(event: KeyboardEvent) {
   padding: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--chats-radius-bubble);
-  background: var(--panel);
+  background: var(--float);
   color: var(--text);
-  box-shadow: 0 22px 70px var(--shadow);
+  box-shadow: var(--float-shadow);
 }
 
 .new-chat-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 form { display: grid; gap: 14px; padding: 20px; }
-h2 { margin: 0; font-size: 20px; }
+h2 { margin: 0; font-size: 20px; font-weight: 600; }
 .field { display: grid; gap: 5px; min-width: 0; }
 label { font-size: 13px; font-weight: 600; }
 .where { margin: 0; padding: 0; border: 0; }
@@ -405,12 +405,12 @@ summary { cursor: pointer; width: fit-content; }
 .agent-choice a { color: var(--accent-foreground); }
 .where-switch { justify-self: start; min-height: 44px; }
 .detail { margin-top: 4px; overflow-wrap: anywhere; font-family: var(--mono); }
-input {
+input, select {
   width: 100%;
   min-width: 0;
   min-height: 44px;
   padding: 8px 10px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-surface);
   background: var(--panel);
   color: var(--text);

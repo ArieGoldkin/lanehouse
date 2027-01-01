@@ -210,7 +210,7 @@ td.lane-changes { font: var(--chats-text-small) var(--mono); }
   min-height: 34px; padding: 0 13px; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-surface);
   background: var(--bg); font: 500 var(--chats-text-label) var(--sans); white-space: nowrap; cursor: pointer;
 }
-.lane-action:not(:disabled):hover { background: var(--active); }
+.lane-action:not(:disabled):hover { background: var(--hover); }
 .lane-action:disabled { opacity: 0.55; cursor: default; }
 .lane-result { display: flex; align-items: center; gap: var(--chats-space-8); min-width: 0; margin: 2px 0 0 24px; font-size: var(--chats-text-small); }
 .lane-result > span { flex: none; color: var(--muted); }

@@ -165,7 +165,7 @@ onUnmounted(() => { closed = true; clearInterval(timer); });
 <style scoped>
 .helper-list, .helper-steps { list-style: none; padding: 0; margin: 0; }
 .helper-list button { display: flex; width: 100%; min-width: 0; min-height: 32px; justify-content: start; gap: var(--chats-space-8); text-align: start; }
-.helper-list button[aria-pressed="true"] { background: var(--active); color: var(--text); }
+.helper-list button[aria-pressed="true"] { border-color: var(--selected-line); background: var(--selected); color: var(--text); }
 .helper-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .helper-list [data-lamp-status="working"] { margin-inline: 1.5px; }
 .helper-list small, .helper-list svg, .helper-steps svg { color: var(--muted); flex: none; }

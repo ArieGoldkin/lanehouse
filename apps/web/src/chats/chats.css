@@ -4,7 +4,7 @@
 }
 .chats-view .it { position: relative; display: flex; flex: none; align-items: center; gap: var(--chats-space-8); width: 100%; min-height: 36px; padding: var(--chats-row-padding); border: 1px solid transparent; border-radius: var(--chats-radius-surface); background: transparent; color: var(--text); font: 13px/1.25 var(--sans); text-align: left; cursor: pointer; }
 .chats-view .it:hover { background: var(--hover); }
-.chats-view .it[aria-current] { border-color: var(--line); background: var(--active); }
+.chats-view .it[aria-current] { border-color: var(--selected-line); background: var(--selected); }
 .chats-view .it .t { flex: 1; min-width: 0; }
 .chats-tower .session-title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chats-view .it .s { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -17,15 +17,16 @@
   background: transparent; color: var(--muted); font: 500 12px var(--sans); cursor: pointer; text-decoration: none;
 }
 .chats-view .header-actions :is(.ghost, .chats-ghost) { padding-inline: var(--chats-space-4); }
-.chats-view :is(.ghost, .chats-ghost):not(:disabled):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
+/* A selected one keeps its own look under the mouse. */
+.chats-view :is(.ghost, .chats-ghost):not(:disabled, [aria-pressed='true'], [aria-current='true'], [aria-current='step']):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
 .chats-view :is(.ghost, .chats-ghost):disabled, .chats-view .queue-actions [aria-disabled] { opacity: 0.55; cursor: default; }
 .chats-view :is(.ghost, .chats-ghost) svg { flex: none; }
 .chats-view .solid { font: 500 13px var(--sans); min-height: 36px; padding: 0 12px; border-radius: var(--chats-radius-control); border: 0; background: var(--accent); color: var(--on-accent); cursor: pointer; }
 .chats-view .phone-back { display: none; }
 .chats-view .chats-popover {
   z-index: 10; box-sizing: border-box; overflow: auto; overscroll-behavior: contain;
-  border: 1px solid var(--line); border-radius: var(--chats-radius-surface); background: var(--panel); color: var(--text);
-  box-shadow: 0 12px 32px var(--shadow);
+  border: 1px solid var(--line); border-radius: var(--chats-radius-surface); background: var(--float); color: var(--text);
+  box-shadow: var(--float-shadow);
 }
 .theme-menu .group-name { padding: 6px var(--chats-space-8) var(--chats-space-4); color: var(--muted); font: 500 var(--chats-text-meta) var(--sans); }
 .theme-menu .item {
@@ -35,7 +36,8 @@
 }
 .theme-menu .item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .theme-menu .item:hover { background: var(--hover); color: var(--text); }
-.theme-menu .item[aria-checked='true'] { color: var(--text); font-weight: 500; }
+.theme-menu .item[aria-checked='true'] { color: var(--text); font-weight: 600; }
+.theme-menu .item[aria-checked='true'] svg { color: var(--accent-foreground); }
 .theme-menu .check { display: inline-flex; width: var(--chats-space-12); flex: none; }
 .theme-menu .separator { height: 0; margin: 6px 4px; border: 0; border-top: 1px solid var(--line); }
 .chats-view .chats-popover.model-mode-menu {
@@ -47,6 +49,49 @@
   --chats-row-padding: 7px 10px;
 }
 .chats-view :is(button, a, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.chats-view input:is([type="radio"], [type="checkbox"]):focus-visible { outline-offset: 2px; }
+/* An accent ring inside an accent fill cannot be seen: a filled button has its ring outside, with a gap. */
+.chats-view .solid:not(.chats-ghost):focus-visible { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
+/* A selected item already has an accent edge, so its focus ring takes the text color and sits inside that edge. */
+.chats-view :is([aria-current]:not([aria-current="false"]), [aria-pressed="true"]:not(.solid)):focus-visible { outline-color: var(--text); outline-offset: -3px; }
+/* Forced colors drop fills and shadows and give every border one color, so a selected item gets an outline there. */
+@media (forced-colors: active) {
+  .chats-view :is(.chat-row[aria-current], .home-link[aria-current], .project-link[aria-current], .rail-project[aria-current], .it[aria-current],
+    .room-header [aria-pressed="true"], .question-option[aria-pressed="true"], .lane-card-option:has(> input:checked),
+    .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
+    .question-nav [aria-current], .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :has(:focus-visible)) {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+  /* The focus ring would take the same color, and a theme can make its colors nearly equal. So they differ in shape: a
+     chosen item is filled or keeps a highlighted border, and the focus ring is dashed. */
+  .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]),
+  .chats-view .lane-card-option:has(> input:checked) { border-color: Highlight; }
+  .chats-view :is(.review-modes > [aria-pressed="true"], .question-nav [aria-current], .theme-options label.chosen, .effort-level[aria-checked="true"]) {
+    forced-color-adjust: none; background: Highlight; box-shadow: none; color: HighlightText;
+  }
+  .chats-view :is(button, a, [role^="menuitem"], [role="option"]):focus-visible, .chats-view label:has(> input:focus-visible) {
+    outline: 2px dashed CanvasText !important;
+  }
+  .chats-view .project-link { border: 1px solid; }
+  /* Room between the highlighted border and the ring. */
+  .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]):focus-visible,
+  .chats-view .lane-card-option:has(> input:checked):has(> input:focus-visible) { outline-offset: -5px; }
+  .chats-view :is(.room-header [aria-pressed="true"], .review-modes > [aria-pressed="true"], .question-nav [aria-current], .effort-level[aria-checked="true"]):focus-visible,
+  .chats-view .theme-options .chosen:has(> input:focus-visible) { outline-color: HighlightText !important; }
+  /* A filled button has no border, so without its fill it would look like plain text. */
+  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button, .line-plus) { border: 1px solid; }
+  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button, .line-plus):not(:disabled) {
+    forced-color-adjust: none; border-color: ButtonText; background: ButtonText; color: ButtonFace;
+  }
+  /* These show focus or their state by a fill or a shadow alone. */
+  .chats-view :is(.chat-search, .conversation-composer):focus-within { outline: 2px solid Highlight; }
+  .chats-view .notification-switch i { border: 1px solid; }
+  .chats-view .notification-switch i::after { background: CanvasText; }
+  .chats-view .notification-switch[aria-checked="true"] i { background: Highlight; }
+  .chats-view .notification-switch[aria-checked="true"] i::after { background: HighlightText; }
+  .chats-view .colour-options i { forced-color-adjust: none; }
+}
+.chats-view :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }
 .chats-view .main {
   --thread-gutter: calc(2 * var(--chats-space-24));
   grid-column: 3; grid-row: 1; position: relative; display: flex; flex-direction: column;
@@ -60,6 +105,8 @@
 }
 .chats-view .panel-grip { width: 5px; min-height: 0; cursor: col-resize; touch-action: none; z-index: 2; }
 .chats-view .panel-grip:is(:hover, :focus-visible, :active) { background: var(--accent); outline: none; }
+/* After the rule above, which takes the outline away. */
+@media (forced-colors: active) { .chats-view .panel-grip:focus-visible { outline: 2px solid Highlight; } }
 .chats-view .list-grip { grid-column: 2; grid-row: 1; width: var(--list-grip); }
 .chats-view .side-surface { grid-column: 4; min-width: 0; min-height: 0; display: flex; }
 .chats-view .side-grip { flex: none; }

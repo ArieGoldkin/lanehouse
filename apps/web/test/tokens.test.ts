@@ -27,7 +27,7 @@ test("the tokens meet normal text contrast in both schemes", async () => {
   const css = await Bun.file(new URL("tokens.css", source)).text();
   const base = tokenBlock(css, ":root");
   const colored = tokenBlock(css, '[data-chats-palette]:not([data-chats-palette="graphite"])');
-  const surfaces = ["bg", "panel", "message", "sidebar"];
+  const surfaces = ["bg", "panel", "float", "message", "sidebar"];
   const failures: string[] = [];
 
   function check(label: string, foreground: [string, string], background: [string, string], minimum = 4.5) {
@@ -39,6 +39,7 @@ test("the tokens meet normal text contrast in both schemes", async () => {
 
   for (const surface of surfaces) {
     check(`muted on ${surface}`, colors("muted", base), colors(surface, base));
+    check(`titles on ${surface}`, colors("text-2", base), colors(surface, base), 7);
     check(`grey lamp on ${surface}`, colors("grey", base), colors(surface, base), 3);
   }
   for (const palette of PALETTES) {
@@ -53,6 +54,59 @@ test("the tokens meet normal text contrast in both schemes", async () => {
   }
 
   expect(failures).toEqual([]);
+});
+
+// color-mix(in srgb, accent N%, base), as the browser mixes it.
+function mixed(percent: number, accent: string, base: string): string {
+  const channel = (hex: string, index: number) => Number.parseInt(hex.slice(1 + 2 * index, 3 + 2 * index), 16);
+  return "#" + [0, 1, 2].map((index) => Math.round(channel(accent, index) * percent / 100 + channel(base, index) * (1 - percent / 100))
+    .toString(16).padStart(2, "0")).join("");
+}
+
+function mixes(css: string, token: string) {
+  const value = new RegExp(`--${token}: light-dark\\((.*)\\);`).exec(css)?.[1] ?? "";
+  const pairs = [...value.matchAll(/var\(--accent\) (\d+)%, (#[a-f0-9]{6})/gi)].map(([, percent, base]) => ({ percent: Number(percent), base: base! }));
+  expect(pairs, token).toHaveLength(2);
+  return pairs;
+}
+
+// What the numbers allow; accent-states.ts reads what the page paints.
+test("selected items are readable and have a visible edge in every palette and scheme", async () => {
+  const css = await Bun.file(new URL("tokens.css", source)).text();
+  const base = tokenBlock(css, ":root");
+  const colored = tokenBlock(css, '[data-chats-palette]:not([data-chats-palette="graphite"])');
+  const [fills, edges, sidebar] = [mixes(css, "selected"), mixes(css, "selected-line"), colors("sidebar", base)];
+  const failures: string[] = [];
+  for (const palette of PALETTES) {
+    const block = tokenBlock(css, `[data-chats-palette="${palette}"]`);
+    const layers = palette === "graphite" ? [block, base] : [block, colored, base];
+    for (const [index, scheme] of schemes.entries()) {
+      const accent = colors("accent", ...layers)[index]!;
+      const fill = mixed(fills[index]!.percent, accent, fills[index]!.base);
+      const edge = contrast(mixed(edges[index]!.percent, accent, edges[index]!.base), sidebar[index]!);
+      if (edge < 3) failures.push(`${palette} edge (${scheme}): ${edge.toFixed(2)}`);
+      for (const token of ["text", "text-2", "muted", "amber", "green", "blue", "red"]) {
+        const ratio = contrast(colors(token, ...layers)[index]!, fill);
+        if (ratio < 4.5) failures.push(`${palette} ${token} on selected (${scheme}): ${ratio.toFixed(2)}`);
+      }
+      // A pressed header button shows its icon in the accent.
+      const icon = contrast(colors("accent-foreground", ...layers)[index]!, fill);
+      if (icon < 3) failures.push(`${palette} icon on selected (${scheme}): ${icon.toFixed(2)}`);
+    }
+  }
+  expect(failures).toEqual([]);
+});
+
+test("a text field has a visible edge on every surface that holds one", async () => {
+  const css = await Bun.file(new URL("tokens.css", source)).text();
+  const base = tokenBlock(css, ":root");
+  const [, light, rgb, alpha] = /--field: light-dark\((#[a-f0-9]{6}), rgba\(([\d, ]+), ([\d.]+)\)\);/.exec(base)!;
+  const dark = "#" + rgb!.split(", ").map((value) => Number(value).toString(16).padStart(2, "0")).join("");
+  for (const surface of ["bg", "panel", "float", "sidebar"]) {
+    const [onLight, onDark] = colors(surface, base);
+    expect(contrast(light!, onLight), `light ${surface}`).toBeGreaterThanOrEqual(3);
+    expect(contrast(mixed(Number(alpha) * 100, dark, onDark), onDark), `dark ${surface}`).toBeGreaterThanOrEqual(3);
+  }
 });
 
 test("web source has no declarations or reads of the retired tokens", async () => {

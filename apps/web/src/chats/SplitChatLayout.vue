@@ -62,8 +62,9 @@ function resize(width: number) {
   border-radius: var(--chats-radius-swatch);
   background: var(--line-strong);
 }
-.chats-view .panel-grip.chat-split-divider:is(:hover, :focus-visible, :active) { background: var(--hover); }
-.chat-split-divider:focus-visible::after { background: var(--accent); }
+.chats-view .panel-grip.chat-split-divider:is(:hover, :active) { background: var(--hover); }
+.chats-view .panel-grip.chat-split-divider:focus-visible { background: var(--accent); }
+.chat-split-divider:focus-visible::after { background: var(--on-accent); }
 .chat-split > .room-header[data-chat-focus] { box-shadow: inset 0 2px 0 var(--accent); }
 .chat-split > .room-header:not([data-chat-focus]) h2 { color: var(--muted); }
 .chat-split > .room-header:not([data-chat-focus]) .close-pane { visibility: hidden; }

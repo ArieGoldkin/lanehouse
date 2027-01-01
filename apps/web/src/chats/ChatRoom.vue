@@ -543,7 +543,12 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
 .codex-asks b { color: var(--amber); font-weight: 600; }
 .room-separator { flex: none; color: var(--muted); }
 .room-header .header-actions { flex: none; flex-wrap: nowrap; }
-.room-header .header-actions .chats-ghost[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+.room-header .header-actions .chats-ghost[aria-pressed="true"] { border-color: var(--selected-line); background: var(--selected); color: var(--accent-foreground); }
+/* With forced colors the focus ring replaces the outline of a pressed button, so its fill shows the state. */
+@media (forced-colors: active) {
+  .room-header .header-actions .chats-ghost[aria-pressed="true"] { border-color: Highlight; background: Highlight; color: HighlightText; }
+  .room-header .header-actions .chats-ghost[aria-pressed="true"]:focus-visible { outline-color: HighlightText; }
+}
 .room-header .solid.chats-ghost {
   min-height: var(--chats-compact-row-height);
   padding-inline: var(--chats-space-4);
@@ -562,7 +567,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
   color: var(--muted);
   font-size: var(--chats-text-small);
 }
-.terminal-choices select { border: 1px solid var(--input); border-radius: var(--chats-radius-control); }
+.terminal-choices select { border: 1px solid var(--field); border-radius: var(--chats-radius-control); }
 .room-content { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .room-content.with-details {
   --thread-gutter: var(--chats-space-24);
