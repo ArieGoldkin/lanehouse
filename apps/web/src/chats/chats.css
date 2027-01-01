@@ -18,7 +18,7 @@
 }
 .chats-view .header-actions :is(.ghost, .chats-ghost) { padding-inline: var(--chats-space-4); }
 /* A selected one keeps its own look under the mouse. */
-.chats-view :is(.ghost, .chats-ghost):not(:disabled, [aria-pressed='true'], [aria-current='true']):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
+.chats-view :is(.ghost, .chats-ghost):not(:disabled, [aria-pressed='true'], [aria-current='true'], [aria-current='step']):is(:hover, [aria-expanded='true']) { background: var(--hover); color: var(--text); }
 .chats-view :is(.ghost, .chats-ghost):disabled, .chats-view .queue-actions [aria-disabled] { opacity: 0.55; cursor: default; }
 .chats-view :is(.ghost, .chats-ghost) svg { flex: none; }
 .chats-view .solid { font: 500 13px var(--sans); min-height: 36px; padding: 0 12px; border-radius: var(--chats-radius-control); border: 0; background: var(--accent); color: var(--on-accent); cursor: pointer; }
@@ -63,7 +63,7 @@
     outline: 2px solid Highlight; outline-offset: -2px;
   }
   /* These show focus or their state by a fill or a shadow alone. */
-  .chats-view :is(.chat-search, .conversation-composer):focus-within, .chats-view .panel-grip:focus-visible { outline: 2px solid Highlight; }
+  .chats-view :is(.chat-search, .conversation-composer):focus-within { outline: 2px solid Highlight; }
   .chats-view .notification-switch i { border: 1px solid; }
   .chats-view .notification-switch i::after { background: CanvasText; }
   .chats-view .notification-switch[aria-checked="true"] i { background: Highlight; }
@@ -82,6 +82,8 @@
 }
 .chats-view .panel-grip { width: 5px; min-height: 0; cursor: col-resize; touch-action: none; z-index: 2; }
 .chats-view .panel-grip:is(:hover, :focus-visible, :active) { background: var(--accent); outline: none; }
+/* After the rule above, which takes the outline away. */
+@media (forced-colors: active) { .chats-view .panel-grip:focus-visible { outline: 2px solid Highlight; } }
 .chats-view .list-grip { grid-column: 2; grid-row: 1; width: var(--list-grip); }
 .chats-view .side-surface { grid-column: 4; min-width: 0; min-height: 0; display: flex; }
 .chats-view .side-grip { flex: none; }

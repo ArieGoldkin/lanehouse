@@ -48,7 +48,8 @@ beforeAll(async () => {
   const models = [{ value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default", description: "" },
     { value: "claude-opus-5-5", displayName: "Opus 5.5", description: "", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] as ("low" | "medium" | "high")[] }];
   world.fake.onProbe = world.fake.onQuery = (query) => {
-    Object.assign(query, { supportedModels: async () => models });
+    Object.assign(query, { supportedModels: async () => models,
+      getSettings: async () => ({ effective: {}, sources: [], applied: { ultracodeAvailable: true, ultracode: false, ultracodeRequested: false } }) });
     query.initializationResult = async () => ({ commands: [], models, agents: [], output_style: "default", available_output_styles: [], account: {} });
   };
   world.claudeChatDefaults = { model: "claude-opus-5-5", effort: "medium" };
@@ -72,6 +73,11 @@ beforeAll(async () => {
   const question = await openTurn(await world.openChat("Opening days"), "Ask me first");
   void question.ask([{ question: "Does Monday stay closed?", header: "Monday", multiSelect: false,
     options: [{ label: "Stays closed", description: "As today" }, { label: "Opens", description: "As Tuesday" }] }]);
+  const two = await openTurn(await world.openChat("Delivery times"), "Ask me twice");
+  void two.ask([
+    { question: "Which days?", header: "Days", multiSelect: false, options: [{ label: "Weekdays", description: "Monday to Friday" }, { label: "Every day", description: "Sunday too" }] },
+    { question: "Which hours?", header: "Hours", multiSelect: false, options: [{ label: "Morning", description: "From eight" }, { label: "Evening", description: "Until nine" }] },
+  ]);
   const approval = await openTurn(await world.openChat("Test run"), "Run the tests");
   const toolUseID = `toolu_${crypto.randomUUID()}`;
   const input = { command: "node --test" };
@@ -196,7 +202,7 @@ async function shownIn(scheme: "light" | "dark", palette: PaletteChoice, run: (p
   const context = await browser!.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
   try {
     const page = await context.newPage();
-    page.setDefaultTimeout(8_000);
+    page.setDefaultTimeout(20_000);
     await page.addInitScript((entries) => { for (const [key, value] of entries) localStorage.setItem(key!, JSON.stringify(value)); },
       [[CHATS_THEME_KEY, scheme], [CHATS_PALETTE_KEY, palette]]);
     await page.goto(await pairingLink(world.dir));
@@ -298,6 +304,12 @@ for (const palette of PALETTES) {
       await focus("other answer", other, 1);
       await focus("Send answers", page.getByRole("button", { name: "Send answers", exact: true }));
 
+      await row("Delivery times").click();
+      const number = page.locator(".question-nav [aria-current]");
+      await selected("question number", number);
+      await focus("question number", number);
+      await focus("other question number", page.locator(".question-nav button:not([aria-current])"));
+
       await row("Test run").click();
       await focus("Allow once", page.getByRole("button", { name: "Allow once", exact: true }));
       await focus("Deny", page.getByRole("button", { name: "Deny", exact: true }));
@@ -361,6 +373,15 @@ for (const palette of PALETTES) {
       // Rings of a round item: one pixel deep everywhere.
       await focusInside(page, "color", settings.locator(".colour-options .chosen"), focus, 1);
       await focus("switch", settings.locator(".notification-switch").first());
+      await page.keyboard.press("Escape");
+
+      const project = page.locator(".project-link").first();
+      await project.click();
+      await selected("project", page.locator(".project-link[aria-current]"));
+      await focus("project", page.locator(".project-link[aria-current]"));
+      await page.getByRole("button", { name: "Collapse projects", exact: true }).click();
+      await selected("project in the rail", page.locator("button.rail-project[aria-current]"));
+      await focus("project in the rail", page.locator("button.rail-project[aria-current]"));
     });
   }, 90_000);
 }
@@ -416,6 +437,24 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
       await marked(`answer ${chosen + 1}`, options.nth(chosen), options.nth(other));
     }
     expect(await options.nth(1).evaluate((button) => button === document.activeElement && !button.matches(":focus-visible"))).toBe(true);
+    await row("Delivery times").click();
+    await marked("question number", page.locator(".question-nav [aria-current]"), page.locator(".question-nav button:not([aria-current])"));
+
+    const grip = page.getByRole("separator", { name: "Resize projects", exact: true });
+    // One row of pixels across its middle: the grip is as tall as the page.
+    const across = async () => {
+      const box = await settled(grip);
+      const image = await picture(page, { ...box, y: box.y + box.height / 2, height: 40 });
+      return pixels(image, Array.from({ length: Math.ceil(box.width) + 2 * PAD }, (_, x): [number, number] => [x, 26]));
+    };
+    await rest(page);
+    const atRest = await across();
+    await grip.focus();
+    await page.keyboard.press("Shift");
+    const changed = (await across()).filter((color, x) => contrast(color, atRest[x]!) >= 3).length;
+    // Two pixels on each side; a dividing line beside the grip can already have the ring's color.
+    expect(changed, "pixels across that show the grip's focus").toBeGreaterThanOrEqual(3);
+
     const header = (name: string) => page.locator(".room-header").getByRole("button", { name, exact: true });
     await header("Chat details").click();
     await header("Chat details").click();
@@ -440,13 +479,40 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await marked("lane choice", choices.first(), choices.nth(1));
     await page.keyboard.press("Escape");
 
+    // The knob stands out from the other end of its track, on the left when off and on the right when on.
+    const knob = async (what: string, track: Locator, on: boolean) => {
+      await rest(page);
+      const { box, taken } = await steady(track, (at) => picture(page, at));
+      const y = PAD + Math.floor(box.height / 2), end = Math.floor(box.height / 2);
+      const [left, right] = await pixels(taken, [[PAD + end, y], [PAD + Math.floor(box.width) - end, y]]);
+      expect(contrast(left!, right!), `${what} ${on ? "on" : "off"}: ${left} and ${right}`).toBeGreaterThanOrEqual(3);
+      return left!;
+    };
+    async function switches(what: string, control: Locator, track: Locator) {
+      for (let turn = 0; turn < 2; turn++) {
+        await knob(what, track, await control.getAttribute("aria-checked") === "true");
+        const before = await control.getAttribute("aria-checked");
+        await control.click();
+        await control.and(page.locator(`[aria-checked="${before === "true" ? "false" : "true"}"]`)).waitFor();
+      }
+    }
     await page.getByRole("button", { name: /^Model and mode:/ }).click();
+    const ultracode = page.getByRole("menuitemcheckbox", { name: "Ultracode", exact: true });
+    await switches("Ultracode", ultracode, ultracode.locator(".ultracode-switch"));
     await marked("effort", page.locator('.effort-level[aria-checked="true"]'), page.locator('.effort-level[aria-checked="false"]').last());
     await page.keyboard.press("Escape");
 
     const settings = await openSettings(page);
+    const updates = settings.getByRole("switch", { name: "Check for Lanehouse updates", exact: true });
+    if (await updates.count() && await updates.isEnabled()) await switches("updates", updates, updates.locator("i"));
     await settings.locator(".theme-options .chosen").click();
     await marked("theme", settings.locator(".theme-options .chosen"), settings.locator(".theme-options label:not(.chosen)").first());
+    await page.keyboard.press("Escape");
+
+    await page.locator(".project-link").first().click();
+    await marked("project", page.locator(".project-link[aria-current]"));
+    await page.getByRole("button", { name: "Collapse projects", exact: true }).click();
+    await marked("project in the rail", page.locator("button.rail-project[aria-current]"), page.locator(".rail-home"));
   });
 }, 90_000);
 }

@@ -224,4 +224,8 @@ function leaveWithTab() {
   justify-content: end; border-color: var(--accent);
 }
 .ultracode-item[aria-checked="true"] .ultracode-switch::before { background: var(--accent); }
+/* Forced colors paint the knob like its track otherwise. */
+@media (forced-colors: active) {
+  .ultracode-switch::before, .ultracode-item[aria-checked="true"] .ultracode-switch::before { background: CanvasText; }
+}
 </style>
