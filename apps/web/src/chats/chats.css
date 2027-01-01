@@ -54,10 +54,14 @@
 .chats-view .solid:not(.chats-ghost):focus-visible { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
 /* A selected item already has an accent edge, so its focus ring takes the text color and sits inside that edge. */
 .chats-view :is([aria-current]:not([aria-current="false"]), [aria-pressed="true"]:not(.solid)):focus-visible { outline-color: var(--text); outline-offset: -3px; }
-/* Forced colors drop fills and shadows, so a selected item without a border gets an outline there. */
+/* Forced colors drop fills and shadows and give every border one color, so a selected item gets an outline there. */
 @media (forced-colors: active) {
-  .chats-view :is(.project-link[aria-current], .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
-    .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :focus-within) { outline: 1px solid Highlight; outline-offset: -1px; }
+  .chats-view :is(.chat-row[aria-current], .home-link[aria-current], .project-link[aria-current], .rail-project[aria-current], .it[aria-current],
+    .room-header [aria-pressed="true"], .question-option[aria-pressed="true"], .lane-card-option:has(> input:checked),
+    .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
+    .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :focus-within) {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
 }
 .chats-view .main {
   --thread-gutter: calc(2 * var(--chats-space-24));

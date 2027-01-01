@@ -105,10 +105,12 @@ p { color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anyw
 .theme-options { background: var(--hover); border-radius: var(--chats-radius-control); padding: 2px; }
 label { position: relative; display: grid; place-items: center; cursor: pointer; }
 label:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
-.theme-options .chosen:focus-within { outline-color: var(--text); }
+:is(.theme-options, .colour-options) .chosen:focus-within { outline-color: var(--text); }
+/* The chosen swatch has a ring of its own, so its focus ring leaves a gap. */
+.colour-options label:focus-within { outline-offset: 1px; }
 label input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .theme-options label { min-height: 28px; padding-inline: var(--chats-space-8); border-radius: var(--chats-radius-control); color: var(--muted); }
-.theme-options label.chosen { background: var(--active); color: var(--text); font-weight: 600; box-shadow: 0 0 0 1px var(--input); }
+.theme-options label.chosen { background: var(--selected); color: var(--text); font-weight: 600; box-shadow: 0 0 0 1px var(--accent); }
 .colour-options label { width: 30px; height: 30px; border-radius: var(--chats-radius-pill); }
 .colour-options i { width: 19px; height: 19px; border-radius: var(--chats-radius-pill); background: var(--accent); }
 .colour-options .chosen i { outline: 2px solid var(--accent); outline-offset: 2px; }

@@ -145,7 +145,7 @@
   /* The one you are in: a tint of the palette's accent and an edge that reaches 3:1 on the sidebar. A property keeps the
      accent of the element that declares it, so each palette declares them again. */
   --selected: light-dark(color-mix(in srgb, var(--accent) 11%, #f1f2f6), color-mix(in srgb, var(--accent) 20%, #20222a));
-  --selected-line: light-dark(color-mix(in srgb, var(--accent) 72%, #f1f2f6), color-mix(in srgb, var(--accent) 72%, #20222a));
+  --selected-line: light-dark(color-mix(in srgb, var(--accent) 76%, #f1f2f6), color-mix(in srgb, var(--accent) 76%, #20222a));
 }
 
 @source inline("bg-background text-muted-foreground border-border");

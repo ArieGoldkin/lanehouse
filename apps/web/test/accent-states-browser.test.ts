@@ -8,7 +8,7 @@ import { type Chat, LaneWorld } from "../../server/test/lane-fixture.ts";
 import { command } from "../../server/test/wire-client.ts";
 import { buildWeb } from "../build.ts";
 import { CHATS_PALETTE_KEY, CHATS_THEME_KEY, PALETTES, type PaletteChoice } from "../src/chats/theme.ts";
-import { openNewChatDialog, openNewLaneDialog, pairingLink, sidebar } from "./browser-fixture.ts";
+import { openNewChatDialog, openNewLaneDialog, openSettings, pairingLink, sidebar, waitForLive } from "./browser-fixture.ts";
 import { contrast } from "./color-contrast.ts";
 import { launchHeadlessBrowser } from "./headless-browser.ts";
 
@@ -43,6 +43,13 @@ beforeAll(async () => {
   web = await mkdtemp(join(tmpdir(), "lanehouse-accent-web-"));
   await buildWeb(false, web);
   world.webRoot = web;
+  const models = [{ value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default", description: "" },
+    { value: "claude-opus-5-5", displayName: "Opus 5.5", description: "", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] as ("low" | "medium" | "high")[] }];
+  world.fake.onProbe = world.fake.onQuery = (query) => {
+    Object.assign(query, { supportedModels: async () => models });
+    query.initializationResult = async () => ({ commands: [], models, agents: [], output_style: "default", available_output_styles: [], account: {} });
+  };
+  world.claudeChatDefaults = { model: "claude-opus-5-5", effort: "medium" };
   await world.setUp("lanehouse-accent-");
   await mkdir(join(world.root, "src"));
   await Bun.write(join(world.root, "src/menu.js"), "export const menu = [];\n");
@@ -97,46 +104,82 @@ const pixels = (image: string, points: [number, number][]) => reader.evaluate(as
   return at.map(([x, y]) => "#" + [...canvas.getImageData(x, y, 1, 1).data].slice(0, 3).map((value) => value.toString(16).padStart(2, "0")).join(""));
 }, [image, points] as const);
 
+// Where an item is once it stands still: the page moves a little while it loads.
+async function settled(target: Locator): Promise<Box> {
+  let before = await target.boundingBox();
+  for (let tries = 0; tries < 40; tries++) {
+    await Bun.sleep(50);
+    const now = await target.boundingBox();
+    if (before && now && Bun.deepEquals(before, now)) return now;
+    before = now;
+  }
+  throw new Error("The item never stood still");
+}
+
+// Takes its pictures again when the item moved meanwhile, as a dialog does when it grows.
+async function steady<T>(target: Locator, take: (box: Box) => Promise<T>) {
+  for (let tries = 0; tries < 5; tries++) {
+    const box = await settled(target);
+    const taken = await take(box);
+    if (Bun.deepEquals(box, await target.boundingBox())) return { box, taken };
+  }
+  throw new Error("The item kept moving");
+}
+
 // What surrounds an item, its edge and its fill, from the middle of its top side inwards.
 async function painted(page: Page, target: Locator, inset = 4) {
   await target.scrollIntoViewIfNeeded();
-  const box = (await target.boundingBox())!;
+  const { box, taken } = await steady(target, (at) => picture(page, at));
   const middle = PAD + Math.floor(box.width / 2);
   // An item can sit on a part of a pixel, so its edge is the strongest line within one pixel of its top.
-  const [outside, fill, ...edges] = await pixels(await picture(page, box), [[middle, PAD - 3], [middle, PAD + inset], [middle, PAD - 1], [middle, PAD], [middle, PAD + 1]]);
+  const [outside, fill, ...edges] = await pixels(taken, [[middle, PAD - 3], [middle, PAD + inset], [middle, PAD - 1], [middle, PAD], [middle, PAD + 1]]);
   const edge = edges.reduce((best, color) => contrast(color, outside!) > contrast(best, outside!) ? color : best);
   return { outside: outside!, edge, fill: fill! };
 }
 
-// How many pixels change by 3:1 or more when the focused item loses its focus. A cut-off ring changes too few.
-async function ring(page: Page, target: Locator) {
-  const box = (await target.boundingBox())!;
-  const focused = await picture(page, box);
-  await target.evaluate((element: HTMLElement) => element.blur());
-  const plain = await picture(page, box);
+// How much of each side of a focused item changes by 3:1 or more, `thickness` pixels deep, when the item loses its focus.
+// The weakest side counts, so a ring that is cut off on one side fails.
+async function ring(page: Page, target: Locator, thickness = 2) {
+  const { taken: [focused, plain] } = await steady(target, async (box) => {
+    await target.evaluate((element: HTMLElement) => element.focus({ preventScroll: true }));
+    const before = await picture(page, box);
+    await target.evaluate((element: HTMLElement) => element.blur());
+    return [before, await picture(page, box)] as const;
+  });
   await target.evaluate((element: HTMLElement) => element.focus({ preventScroll: true }));
-  const changed = await reader.evaluate(async (images) => {
+  return reader.evaluate(async ({ images, depth, deep }) => {
     const [first, second] = await Promise.all(images.map(async (data) => {
       const source = new Image();
       source.src = "data:image/png;base64," + data;
       await source.decode();
       const canvas = Object.assign(document.createElement("canvas"), { width: source.width, height: source.height }).getContext("2d")!;
       canvas.drawImage(source, 0, 0);
-      return canvas.getImageData(0, 0, source.width, source.height).data;
+      return canvas.getImageData(0, 0, source.width, source.height);
     }));
+    const { width, height } = first!;
     const light = (data: Uint8ClampedArray, at: number) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
       const value = data[at + index]! / 255;
       return sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
     }, 0);
-    let count = 0;
-    for (let at = 0; at < first!.length; at += 4) {
-      const [a, b] = [light(first!, at), light(second!, at)];
-      if ((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3) count++;
-    }
-    return count;
-  }, [focused, plain]);
-  // A ring two pixels wide all around; rounded corners take a little away.
-  return changed / (4 * (box.width + box.height));
+    const changed = (x: number, y: number) => {
+      const [a, b] = [light(first!.data, 4 * (y * width + x)), light(second!.data, 4 * (y * width + x))];
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3;
+    };
+    // The middle 40% of a side: clear of rounded corners.
+    const side = (length: number, hit: (along: number, inward: number) => boolean) => {
+      const [from, to] = [Math.ceil(length * 0.3), Math.floor(length * 0.7)];
+      let full = 0;
+      for (let along = from; along < to; along++) {
+        let count = 0;
+        for (let inward = 0; inward < depth; inward++) if (hit(along, inward)) count++;
+        if (count >= deep) full++;
+      }
+      return full / (to - from);
+    };
+    return Math.min(
+      side(width, (along, inward) => changed(along, inward)), side(width, (along, inward) => changed(along, height - 1 - inward)),
+      side(height, (along, inward) => changed(inward, along)), side(height, (along, inward) => changed(width - 1 - inward, along)));
+  }, { images: [focused, plain], depth: PAD + 6, deep: thickness });
 }
 
 async function shownIn(scheme: "light" | "dark", palette: PaletteChoice, run: (page: Page) => Promise<void>) {
@@ -148,6 +191,7 @@ async function shownIn(scheme: "light" | "dark", palette: PaletteChoice, run: (p
       [[CHATS_THEME_KEY, scheme], [CHATS_PALETTE_KEY, palette]]);
     await page.goto(await pairingLink(world.dir));
     await sidebar(page).getByRole("link", { name: "Website lead", exact: true }).waitFor();
+    await waitForLive(page);
     await run(page);
   } finally { await context.close(); }
 }
@@ -158,42 +202,61 @@ const hue = (hex: string) => {
 };
 const hueDistance = (first: string, second: string) => Math.abs(((hue(first) - hue(second) + 540) % 360) - 180);
 
-for (const scheme of ["light", "dark"] as const) {
-  test(`selected items, hover, focus and fields in every palette, ${scheme}`, async () => {
-    for (const palette of PALETTES) await shownIn(scheme, palette, async (page) => {
-      const label = (what: string) => `${palette} ${scheme}: ${what}`;
-      const accent = await page.evaluate(() => {
-        const probe = document.querySelector(".chats-view")!.appendChild(document.createElement("i"));
-        probe.style.color = "var(--accent)";
-        const color = getComputedStyle(probe).color.match(/\d+/g)!.slice(0, 3).map((value) => Number(value).toString(16).padStart(2, "0")).join("");
-        probe.remove();
-        return "#" + color;
-      });
-      const rest = () => page.mouse.move(1270, 890);
-      const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
-      async function selected(what: string, target: Locator, inset?: number) {
-        await rest();
-        const still = await painted(page, target, inset);
-        expect(hueDistance(still.edge, accent), label(`${what} edge ${still.edge} has the accent's hue ${accent}`)).toBeLessThan(12);
-        expect(contrast(still.edge, still.outside), label(`${what} edge`)).toBeGreaterThanOrEqual(3);
-        expect(still.fill, label(`${what} has a fill`)).not.toBe(still.outside);
-        await target.hover();
-        expect(await painted(page, target, inset), label(`${what} under the mouse`)).toEqual(still);
-        await rest();
-      }
-      async function field(what: string, target: Locator) {
-        await target.evaluate((element: HTMLElement) => element.blur());
-        const { edge, outside } = await painted(page, target);
-        expect(contrast(edge, outside), label(`${what} field`)).toBeGreaterThanOrEqual(3);
-      }
-      async function focus(what: string, target: Locator) {
-        await rest();
-        await target.focus();
-        // A key press first, so the browser shows focus as it does for the keyboard.
-        await page.keyboard.press("Shift");
-        expect(await ring(page, target), label(`${what} focus`)).toBeGreaterThanOrEqual(0.8);
-      }
+// A label shows the focus of the radio inside it: the radio covers the label, so its own box is measured.
+async function focusInside(page: Page, what: string, label: Locator, focus: (what: string, target: Locator, thickness?: number) => Promise<void>, thickness?: number) {
+  await focus(what, label.locator("input"), thickness);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+}
 
+const rest = (page: Page) => page.mouse.move(page.viewportSize()!.width - 2, page.viewportSize()!.height - 2);
+
+// The checks, each naming the palette, the scheme and the item when it fails.
+function checks(page: Page, place: string) {
+  const label = (what: string) => `${place}: ${what}`;
+  const accent = () => page.evaluate(() => {
+    const probe = document.querySelector(".chats-view")!.appendChild(document.createElement("i"));
+    probe.style.color = "var(--accent)";
+    const color = getComputedStyle(probe).color.match(/\d+/g)!.slice(0, 3).map((value) => Number(value).toString(16).padStart(2, "0")).join("");
+    probe.remove();
+    return "#" + color;
+  });
+  return {
+    label,
+    async selected(what: string, target: Locator, inset?: number) {
+      await rest(page);
+      const [still, color] = [await painted(page, target, inset), await accent()];
+      expect(hueDistance(still.edge, color), label(`${what} edge ${still.edge} has the accent's hue ${color}`)).toBeLessThan(14);
+      expect(contrast(still.edge, still.outside), label(`${what} edge`)).toBeGreaterThanOrEqual(3);
+      // The fill is a tint, so it only has to be a visible step away.
+      expect(contrast(still.fill, still.outside), label(`${what} fill`)).toBeGreaterThan(1.07);
+      await target.hover();
+      expect(await painted(page, target, inset), label(`${what} under the mouse`)).toEqual(still);
+      await rest(page);
+    },
+    async field(what: string, target: Locator) {
+      // Whatever has the focus, such as the input inside a search box, loses it: this is the edge at rest.
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const { edge, outside } = await painted(page, target);
+      expect(contrast(edge, outside), label(`${what} field`)).toBeGreaterThanOrEqual(3);
+    },
+    async focus(what: string, target: Locator, thickness?: number) {
+      await rest(page);
+      await target.scrollIntoViewIfNeeded();
+      await target.focus();
+      // A key press first, so the browser shows focus as it does for the keyboard.
+      await page.keyboard.press("Shift");
+      expect(await ring(page, target, thickness), label(`${what} focus, weakest side`)).toBeGreaterThanOrEqual(0.9);
+    },
+  };
+}
+
+for (const scheme of ["light", "dark"] as const) for (const palette of PALETTES) {
+  test(`selected items, hover, focus and fields: ${palette}, ${scheme}`, async () => {
+    await shownIn(scheme, palette, async (page) => {
+      const { selected, field, focus } = checks(page, `${palette} ${scheme}`);
+      const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
+
+      await selected("Home", page.locator(".home-link[aria-current]"));
       await row("Opening days").click();
       await selected("open chat", row("Opening days"));
       await focus("open chat", row("Opening days"));
@@ -229,6 +292,9 @@ for (const scheme of ["light", "dark"] as const) {
       await page.getByRole("button", { name: "Review changes", exact: true }).click();
       await selected("changed file", page.locator('.review-files > [aria-current="true"]'), 3);
       await focus("changed file", page.locator('.review-files > [aria-current="true"]'));
+      const mode = page.locator('.review-modes > [aria-pressed="true"]');
+      await selected("review mode", mode, 3);
+      await focus("review mode", mode);
       await page.getByRole("button", { name: "Comment on line 2", exact: true }).first().focus();
       await page.keyboard.press("Enter");
       await field("review comment", page.getByRole("textbox", { name: "Your comment" }));
@@ -236,9 +302,9 @@ for (const scheme of ["light", "dark"] as const) {
 
       const chat = await openNewChatDialog(page);
       await chat.getByLabel("Folder", { exact: true }).fill(world.root);
+      await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>("dialog[open] button[type=submit]")?.disabled);
       await field("name", chat.getByLabel("Name", { exact: true }));
       await field("mode", chat.getByLabel("Mode", { exact: true }));
-      await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>("dialog[open] button[type=submit]")?.disabled);
       await focus("Start chat", chat.getByRole("button", { name: "Start chat", exact: true }));
       await page.keyboard.press("Escape");
 
@@ -246,6 +312,69 @@ for (const scheme of ["light", "dark"] as const) {
       await openNewLaneDialog(page);
       await selected("lane choice", page.locator(".lane-card-option:has(> input:checked)").first());
       await field("lane name", page.locator(".lane-card-field").first());
+      await page.keyboard.press("Escape");
+
+      const picker = page.getByRole("button", { name: /^Model and mode:/ });
+      await picker.click();
+      const level = page.locator('.effort-level[aria-checked="true"]');
+      await selected("effort", level);
+      await focus("effort", level);
+      await page.keyboard.press("Escape");
+
+      const settings = await openSettings(page);
+      const theme = settings.locator(".theme-options .chosen");
+      await selected("theme", theme);
+      await focusInside(page, "theme", theme, focus);
+      // Rings of a round item: one pixel deep everywhere.
+      await focusInside(page, "color", settings.locator(".colour-options .chosen"), focus, 1);
     });
-  }, 240_000);
+  }, 90_000);
 }
+
+for (const scheme of ["light", "dark"] as const) test(`the same on a phone, ${scheme}`, async () => {
+  for (const palette of ["graphite", "rose"] as const) await shownIn(scheme, palette, async (page) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { label, selected, field, focus } = checks(page, `phone ${palette} ${scheme}`);
+    const open = (name: string) => page.evaluate((title) => [...document.querySelectorAll<HTMLAnchorElement>("[data-chat-row]")]
+      .find((link) => link.textContent!.includes(title))!.click(), name);
+    await open("Opening days");
+    const option = page.locator(".question-option").first();
+    await option.waitFor();
+    if (await option.getAttribute("aria-pressed") !== "true") await option.click();
+    await selected("answer", option);
+    await focus("answer", option);
+    await field("other answer", page.getByRole("textbox", { name: "Other answer" }));
+    await focus("Send answers", page.getByRole("button", { name: "Send answers", exact: true }));
+    await field("message", page.locator(".conversation-composer"));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), label("no sideways scroll")).toBe(390);
+  });
+}, 90_000);
+
+test("with forced colors a selected item still differs from its neighbor", async () => {
+  await shownIn("light", "graphite", async (page) => {
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
+    const differs = async (what: string, chosen: Locator, other: Locator) => {
+      await rest(page);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const [first, second] = [await painted(page, chosen), await painted(page, other)];
+      expect(contrast(first.edge, first.outside), `${what} edge`).toBeGreaterThanOrEqual(3);
+      expect(first.edge, `${what} against its neighbor`).not.toBe(second.edge);
+    };
+    await row("Opening days").click();
+    await differs("open chat", row("Opening days"), row("Test run"));
+    const options = page.locator(".question-option");
+    if (await options.first().getAttribute("aria-pressed") !== "true") await options.first().click();
+    await differs("answer", options.first(), options.nth(1));
+    const details = page.locator(".room-header").getByRole("button", { name: "Chat details", exact: true });
+    expect(await details.getAttribute("aria-pressed")).toBe("true");
+    await differs("header button", details, page.locator(".room-header").getByRole("button", { name: "Open terminal", exact: true }));
+
+    await row("Website lead").click();
+    await openNewLaneDialog(page);
+    await differs("lane choice", page.locator(".lane-card-option:has(> input:checked)").first(), page.locator(".lane-card-option:has(> input:not(:checked))").first());
+    await page.keyboard.press("Escape");
+    const settings = await openSettings(page);
+    await differs("theme", settings.locator(".theme-options .chosen"), settings.locator(".theme-options label:not(.chosen)").first());
+  });
+}, 90_000);

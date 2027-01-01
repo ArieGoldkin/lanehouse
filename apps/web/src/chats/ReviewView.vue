@@ -321,7 +321,7 @@ const editorIsAttached = computed(() => {
   padding: var(--chats-space-8) var(--chats-space-16); border-bottom: 1px solid var(--line); }
 .review-head h2 { flex: 1; min-width: 0; font-size: var(--chats-text-title); overflow-wrap: anywhere; }
 .review-modes { display: flex; gap: var(--chats-space-4); border: 1px solid var(--line); border-radius: var(--chats-radius-control); }
-.review-modes > [aria-pressed="true"] { background: var(--active); color: var(--text); font-weight: 600; }
+.review-modes > [aria-pressed="true"] { border-color: var(--selected-line); background: var(--selected); color: var(--text); font-weight: 600; }
 .review-files > [aria-current="true"] { border-color: var(--selected-line); background: var(--selected); color: var(--text); }
 .review-status, .review-empty, .file-caption, .muted, .review-send { color: var(--muted); font-size: var(--chats-text-small); }
 .review-empty { margin: var(--chats-space-16); }
