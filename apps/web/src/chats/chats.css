@@ -59,9 +59,15 @@
   .chats-view :is(.chat-row[aria-current], .home-link[aria-current], .project-link[aria-current], .rail-project[aria-current], .it[aria-current],
     .room-header [aria-pressed="true"], .question-option[aria-pressed="true"], .lane-card-option:has(> input:checked),
     .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
-    .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :focus-within) {
+    .question-nav [aria-current], .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :has(:focus-visible)) {
     outline: 2px solid Highlight; outline-offset: -2px;
   }
+  /* These show focus or their state by a fill or a shadow alone. */
+  .chats-view :is(.chat-search, .conversation-composer):focus-within, .chats-view .panel-grip:focus-visible { outline: 2px solid Highlight; }
+  .chats-view .notification-switch i { border: 1px solid; }
+  .chats-view .notification-switch i::after { background: CanvasText; }
+  .chats-view .notification-switch[aria-checked="true"] i { background: Highlight; }
+  .chats-view .colour-options i { forced-color-adjust: none; }
 }
 .chats-view .main {
   --thread-gutter: calc(2 * var(--chats-space-24));

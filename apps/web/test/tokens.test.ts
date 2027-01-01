@@ -70,7 +70,7 @@ function mixes(css: string, token: string) {
   return pairs;
 }
 
-// What the numbers allow; accent-states-browser.test.ts reads what the page paints.
+// What the numbers allow; accent-states.ts reads what the page paints.
 test("selected items are readable and have a visible edge in every palette and scheme", async () => {
   const css = await Bun.file(new URL("tokens.css", source)).text();
   const base = tokenBlock(css, ":root");

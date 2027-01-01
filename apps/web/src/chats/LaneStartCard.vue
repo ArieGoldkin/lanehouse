@@ -229,6 +229,7 @@ defineExpose({ focus: () => task.value?.focus() });
   border-color: var(--selected-line); background: var(--selected);
 }
 .lane-card-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lane-card-option:has(> input:checked):has(:focus-visible) { outline-color: var(--text); outline-offset: -3px; }
 .lane-card-option:has(:disabled) { cursor: default; }
 .lane-card-option.off { color: var(--muted); }
 .lane-card-changed { margin: 0; color: var(--amber); font: var(--chats-text-small)/1.45 var(--sans); overflow-wrap: anywhere; }

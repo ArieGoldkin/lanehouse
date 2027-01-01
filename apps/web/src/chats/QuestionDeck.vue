@@ -233,7 +233,7 @@ defineExpose({ focus, containsFocus, hasDraft });
 .question-topic, .question-position, .question-hint, .option-description { color: var(--muted); font-weight: 400; }
 .question-position { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .question-nav button { display: inline-flex; align-items: center; justify-content: center; gap: var(--chats-space-4); }
-.question-nav [aria-current] { border-color: var(--accent-foreground); color: var(--accent-foreground); }
+.question-nav [aria-current] { border-color: var(--selected-line); background: var(--selected); color: var(--text); }
 .question-body {
   display: grid;
   align-content: start;

@@ -174,6 +174,7 @@ function moveResult(event: KeyboardEvent, entry: PaletteEntry) {
 .command-option[data-disabled] { cursor: default; color: var(--muted); background: transparent; flex-wrap: wrap; }
 .command-reason { flex-basis: 100%; font-size: var(--chats-text-meta); }
 .command-option:focus-visible, .command-close:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.command-option[data-highlighted]:focus-visible { outline-color: var(--text); outline-offset: -3px; }
 .command-dot { align-self: center; flex: none; width: 8px; height: 8px; border-radius: var(--chats-radius-swatch); background: var(--blue); }
 .command-label, .command-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-label { font-size: 13px; font-weight: 500; }
