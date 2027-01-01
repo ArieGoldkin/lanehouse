@@ -1708,7 +1708,7 @@ const commandStatus = computed(() => {
   box-shadow: 0 1px 2px var(--shadow);
   backdrop-filter: blur(var(--chats-composer-blur));
 }
-.conversation-composer:focus-within { border-color: var(--compose-focus); }
+.conversation-composer:focus-within { border-color: var(--compose-focus); box-shadow: 0 0 0 1px var(--compose-focus), 0 1px 2px var(--shadow); }
 .conversation-question { margin-block: 0 var(--chats-space-4); }
 .conversation-question.restart-notice { margin-block-end: var(--chats-space-8); }
 .conversation-question:is(.question-deck, .approval-card) {
@@ -1802,7 +1802,7 @@ const commandStatus = computed(() => {
   border-radius: var(--chats-radius-surface);
   cursor: pointer;
 }
-.command-menu li[aria-selected="true"] { background: var(--hover); outline: 1px solid var(--input); outline-offset: -1px; }
+.command-menu li[aria-selected="true"] { background: var(--selected); outline: 1px solid var(--selected-line); outline-offset: -1px; }
 .command-name, .command-description, .composer-refusal { overflow-wrap: anywhere; }
 .command-name { font-size: var(--chats-text-meta); }
 .composer-refusal { font-size: var(--chats-text-small); margin: 0; }

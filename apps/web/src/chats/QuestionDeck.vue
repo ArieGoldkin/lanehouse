@@ -271,10 +271,10 @@ defineExpose({ focus, containsFocus, hasDraft });
   text-align: start;
   cursor: pointer;
 }
-.question-option:hover:enabled { background: var(--hover); }
+.question-option:not([aria-pressed="true"]):hover:enabled { background: var(--hover); }
 .question-option[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border-color: var(--selected-line);
+  background: var(--selected);
 }
 .question-option:disabled { cursor: default; }
 .option-mark {
@@ -330,7 +330,7 @@ kbd {
   min-width: 0;
   min-height: var(--chats-compact-row-height);
   padding-inline: var(--chats-space-8);
-  border: 1px solid var(--input);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-control);
   background: var(--panel);
   color: var(--text);

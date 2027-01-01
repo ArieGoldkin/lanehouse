@@ -195,7 +195,7 @@ function leaveWithTab() {
 .model-separator { position: absolute; inset-inline-start: calc(100% + var(--chats-space-4)); inset-block-end: 0; }
 .model-mode-note { margin: 0; padding-bottom: 6px; }
 .mode-two { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-block: 5px; line-height: 1.3; overflow-wrap: anywhere; }
-.mode-two small { color: var(--muted); font-size: var(--chats-text-meta); white-space: normal; }
+.mode-two small { color: var(--muted); font-weight: 400; font-size: var(--chats-text-meta); white-space: normal; }
 /* The segmented row on the chats tokens. */
 .effort-row {
   display: flex; flex-wrap: wrap; gap: 2px; width: fit-content; max-width: calc(100% - 28px); box-sizing: border-box;
@@ -208,7 +208,7 @@ function leaveWithTab() {
 .effort-note { margin: 2px 8px 6px 28px; color: var(--muted); font-size: var(--chats-text-meta); overflow-wrap: anywhere; }
 @media (max-width: 700px) { .effort-level { padding-block: 11px; } }
 .effort-level:hover { color: var(--text); }
-.effort-level[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow); }
+.effort-level[aria-checked="true"] { background: var(--active); color: var(--text); font-weight: 600; box-shadow: 0 0 0 1px var(--input); }
 .effort-level:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ultracode-item { justify-content: space-between; }
 .ultracode-note { margin-inline-start: 8px; }

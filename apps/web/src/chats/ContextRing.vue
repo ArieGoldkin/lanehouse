@@ -65,8 +65,8 @@ function leave(event: FocusEvent) { if (!root.value?.contains(event.relatedTarge
   padding: var(--chats-space-8) var(--chats-space-12);
   border: 1px solid var(--line);
   border-radius: var(--chats-radius-surface);
-  background: var(--panel);
-  box-shadow: 0 12px 32px var(--shadow);
+  background: var(--float);
+  box-shadow: var(--float-shadow);
   overflow-wrap: anywhere;
 }
 .context-details:focus { outline: none; }

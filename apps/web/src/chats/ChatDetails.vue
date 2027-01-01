@@ -104,8 +104,8 @@ const marker = computed(() => {
   width: min(var(--chat-details-width), calc(100% - 2 * var(--chats-space-12)));
   max-height: calc(100% - 2 * var(--chats-space-8)); overflow: auto;
   border: 1px solid var(--line); border-radius: var(--chats-radius-bubble);
-  background: var(--panel); color: var(--muted);
-  box-shadow: 0 8px 24px var(--shadow); font: var(--chats-text-small)/1.45 var(--sans);
+  background: var(--float); color: var(--muted);
+  box-shadow: var(--float-shadow); font: var(--chats-text-small)/1.45 var(--sans);
 }
 .details-section { padding: var(--chats-space-12); }
 .details-lanes-head, .details-fold { display: flex; align-items: center; gap: 6px; }

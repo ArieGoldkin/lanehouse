@@ -134,7 +134,7 @@ async function copy() {
 <style scoped>
 .push-dialog { position: fixed; inset: 0; width: min(560px, calc(100% - 24px)); height: fit-content; max-height: calc(100% - 24px);
   margin: auto; padding: var(--chats-space-16); overflow: hidden; border: 1px solid var(--line-strong);
-  border-radius: var(--chats-radius-bubble); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
+  border-radius: var(--chats-radius-bubble); background: var(--float); color: var(--text); box-shadow: var(--float-shadow); }
 .push-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 form, .push-body, footer, label { display: grid; gap: var(--chats-space-8); }
 form { grid-template-rows: auto minmax(0, 1fr) auto; max-height: calc(100dvh - 58px); font-size: var(--chats-text-label); overflow-wrap: anywhere; }

@@ -55,7 +55,7 @@ function goHome(event: MouseEvent) {
 }
 .rail-settings { position: sticky; bottom: 0; display: grid; place-items: center; margin-block-start: auto; background: var(--sidebar); }
 .rail-project:hover, .rail-expand:hover { background: var(--hover); }
-.rail-project[aria-current] { background: var(--active); border-color: var(--line); }
+.rail-project[aria-current] { border-color: var(--selected-line); background: var(--selected); }
 .rail-project::before {
   content: ""; position: absolute; inset-inline-start: var(--chats-space-4); height: var(--chats-space-12);
   width: 2px; border-radius: var(--chats-radius-swatch); background: var(--project-hue);

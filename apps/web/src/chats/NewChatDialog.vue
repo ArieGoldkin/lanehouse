@@ -383,9 +383,9 @@ function wrapTab(event: KeyboardEvent) {
   padding: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--chats-radius-bubble);
-  background: var(--panel);
+  background: var(--float);
   color: var(--text);
-  box-shadow: 0 22px 70px var(--shadow);
+  box-shadow: var(--float-shadow);
 }
 
 .new-chat-dialog::backdrop { background: rgb(0 0 0 / 45%); }
@@ -410,7 +410,7 @@ input {
   min-width: 0;
   min-height: 44px;
   padding: 8px 10px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--field);
   border-radius: var(--chats-radius-surface);
   background: var(--panel);
   color: var(--text);

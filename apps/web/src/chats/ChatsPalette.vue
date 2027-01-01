@@ -159,17 +159,18 @@ function moveResult(event: KeyboardEvent, entry: PaletteEntry) {
 </template>
 
 <style scoped>
-.command-palette { position: fixed; z-index: 31; outline: none; inset: 12vh 0 auto; width: 620px; max-width: calc(100% - 2em - 6px); max-height: 78vh; margin: 0 auto; padding: 0; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--panel); color: var(--text); box-shadow: 0 22px 70px var(--shadow); }
+.command-palette { position: fixed; z-index: 31; outline: none; inset: 12vh 0 auto; width: 620px; max-width: calc(100% - 2em - 6px); max-height: 78vh; margin: 0 auto; padding: 0; border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--float); color: var(--text); box-shadow: var(--float-shadow); }
 .command-backdrop { position: fixed; inset: 0; z-index: 30; background: rgb(0 0 0 / 45%); }
 .surface { position: relative; display: flex; flex-direction: column; max-height: 76vh; }
 .command-search { display: flex; align-items: center; gap: 10px; padding: 12px 46px 12px 16px; border-bottom: 1px solid var(--line); color: var(--muted); }
 .command-search svg { flex: none; }
-.command-search input { width: 100%; min-width: 0; padding: 4px 6px; border: 0; outline: none; background: none; color: var(--text); font: 15px/1.4 var(--sans); }
+.command-search input { width: 100%; min-width: 0; padding: 4px 6px; border: 0; border-radius: var(--chats-radius-surface); outline: none; background: none; color: var(--text); font: 15px/1.4 var(--sans); }
 .command-search input::placeholder { color: var(--muted); }
 .command-results { overflow-y: auto; padding: 6px 8px; }
 .command-section + .command-section { margin-block-start: 4px; }
 .command-option { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px; border-radius: var(--chats-radius-surface); cursor: pointer; }
-.command-option[data-highlighted], .command-option:hover { background: var(--active); }
+.command-option:hover { background: var(--hover); }
+.command-option[data-highlighted] { background: var(--selected); box-shadow: inset 0 0 0 1px var(--selected-line); }
 .command-option[data-disabled] { cursor: default; color: var(--muted); background: transparent; flex-wrap: wrap; }
 .command-reason { flex-basis: 100%; font-size: var(--chats-text-meta); }
 .command-option:focus-visible, .command-close:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }

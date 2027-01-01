@@ -1,46 +1,58 @@
 :root {
   color-scheme: light dark;
 
-  --bg: light-dark(#fcfcfc, #000000);
-  --sidebar: light-dark(#fafafa, #0f0f0f);
-  --panel: light-dark(#ffffff, #0f0f0f);
-  --agent-bg: light-dark(#fcfcfc, #0f0f0f);
-  --hover: light-dark(#f4f4f5, rgba(255, 255, 255, 0.04));
-  --active: light-dark(#ffffff, rgba(255, 255, 255, 0.07));
-  --message: light-dark(#ececee, #1b1b1b);
+  --bg: light-dark(#fbfbfd, #1b1d24);
+  --sidebar: light-dark(#f1f2f6, #20222a);
+  --panel: light-dark(#ffffff, #252932);
+  /* Menus, dialogs and cards that float over the page. */
+  --float: light-dark(#ffffff, #2a2e39);
+  --agent-bg: light-dark(#fbfbfd, #20222a);
+  --hover: light-dark(rgba(52, 72, 130, 0.07), rgba(178, 192, 230, 0.08));
+  --active: light-dark(#ffffff, rgba(178, 192, 230, 0.16));
+  /* The one you are in: a tint of the accent and an edge that reaches 3:1 on the sidebar. */
+  --selected: light-dark(color-mix(in srgb, var(--accent) 11%, #f1f2f6), color-mix(in srgb, var(--accent) 20%, #20222a));
+  --selected-line: light-dark(color-mix(in srgb, var(--accent) 72%, #f1f2f6), color-mix(in srgb, var(--accent) 72%, #20222a));
+  --message: light-dark(#e8ebf3, #2a2e39);
   --bubble: var(--message);
-  --glass: light-dark(rgba(255, 255, 255, 0.85), rgba(15, 15, 15, 0.82));
+  --glass: light-dark(rgba(255, 255, 255, 0.85), rgba(37, 41, 50, 0.86));
   --box: var(--glass);
-  --text: light-dark(#18181b, #f5f5f5);
-  --text-soft: light-dark(rgba(24, 24, 27, 0.9), rgba(245, 245, 245, 0.9));
+  --text: light-dark(#18191f, #f2f0eb);
+  --text-soft: light-dark(rgba(24, 24, 27, 0.9), rgba(242, 240, 235, 0.92));
+  /* Titles of quiet rows and headings: under the text, over the details. */
+  --text-2: light-dark(#373943, #dedcd8);
   /* Clear 4.5:1 even on the light message background. */
-  --muted: light-dark(#686871, #a3a3a3);
+  --muted: light-dark(#555761, #c6c5c6);
   --dim: var(--muted);
   --faint: var(--muted);
-  --border: light-dark(#e4e4e7, rgba(255, 255, 255, 0.08));
-  --border-soft: light-dark(#ececee, rgba(255, 255, 255, 0.06));
-  --input: light-dark(#d4d4d8, rgba(255, 255, 255, 0.11));
+  --border: light-dark(#d3d6df, rgba(242, 240, 235, 0.13));
+  --border-soft: light-dark(#e1e4ea, rgba(242, 240, 235, 0.09));
+  --input: light-dark(#a9aebd, rgba(242, 240, 235, 0.26));
+  /* The edge of a text field: 3:1 on every surface. */
+  --field: light-dark(#8388a0, rgba(242, 240, 235, 0.4));
   --line: var(--border);
   --line-strong: var(--input);
-  --amber: light-dark(#8a5200, #e0a94a);
-  --green: light-dark(#25703f, #6fcf8e);
-  --blue: light-dark(#006d93, #58c8ee);
-  --grey: light-dark(#7f7f78, #76766f);
-  --red: light-dark(#a83232, #f08a80);
+  --amber: light-dark(#855000, #e6b566);
+  --green: light-dark(#226b3b, #86d19f);
+  --blue: light-dark(#00668a, #7ccaeb);
+  --grey: light-dark(#7f7f78, #8b8d96);
+  --red: light-dark(#a83232, #f39c93);
   --shadow: light-dark(#0002, #0006);
+  --float-shadow: 0 1px 2px light-dark(#0000000a, #00000026), 0 6px 16px light-dark(#00000012, #0000002e), 0 20px 48px light-dark(#0000001a, #00000040);
   --cyan: light-dark(#17666e, #5ad2dd);
   --brass: light-dark(#7a5a1c, #b8924a);
   --brass-soft: light-dark(rgba(138, 82, 0, 0.1), rgba(232, 182, 74, 0.13));
   --purple: light-dark(#6b3fa0, #c89bff);
   --violet: light-dark(#3f4fb0, #94a3ff);
-  --code: light-dark(rgba(24, 24, 27, 0.07), rgba(255, 255, 255, 0.07));
+  --code: light-dark(rgba(52, 72, 130, 0.08), rgba(178, 192, 230, 0.09));
   --panel-2: var(--hover);
   --panel-3: var(--code);
   /* Match the background of the embedded terminal. */
-  --terminal-frame: light-dark(#fafafa, #171717);
+  --terminal-frame: light-dark(#fafafa, #16181e);
 
   /* ANSI slots can also be cell backgrounds, independent of the terminal surface. */
   --terminal-ansi-black: #000000;
+  /* Dim terminal text stays well under normal text. */
+  --terminal-ansi-bright-black: light-dark(#686871, #a3a3a3);
   --terminal-ansi-white: #d4d4d8;
   --terminal-ansi-bright-white: #f5f5f5;
   --terminal-ansi-bright-red: light-dark(#bd4141, #ffaaa0);
@@ -100,9 +112,9 @@
 
 /* The picker and the app share palette declarations. Graphite keeps its cyan working hue. */
 :root, [data-chats-palette="graphite"], [data-swatch="graphite"] {
-  --accent: light-dark(#2a4fd1, #3f66e8);
-  --on-accent: light-dark(#ffffff, #ffffff);
-  --accent-foreground: light-dark(#2a4fd1, #7d9bff);
+  --accent: light-dark(#3458c4, #7295ea);
+  --on-accent: light-dark(#ffffff, #14161c);
+  --accent-foreground: light-dark(#3458c4, #9db6f4);
 }
 [data-chats-palette]:not([data-chats-palette="graphite"]) {
   --blue: light-dark(#2456b8, #8fb8ff);

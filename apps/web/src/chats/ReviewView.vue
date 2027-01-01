@@ -321,7 +321,8 @@ const editorIsAttached = computed(() => {
   padding: var(--chats-space-8) var(--chats-space-16); border-bottom: 1px solid var(--line); }
 .review-head h2 { flex: 1; min-width: 0; font-size: var(--chats-text-title); overflow-wrap: anywhere; }
 .review-modes { display: flex; gap: var(--chats-space-4); border: 1px solid var(--line); border-radius: var(--chats-radius-control); }
-.review-modes > [aria-pressed="true"], .review-files > [aria-current="true"] { background: var(--active); color: var(--text); }
+.review-modes > [aria-pressed="true"] { background: var(--active); color: var(--text); font-weight: 600; }
+.review-files > [aria-current="true"] { background: var(--selected); color: var(--text); box-shadow: inset 0 0 0 1px var(--selected-line); }
 .review-status, .review-empty, .file-caption, .muted, .review-send { color: var(--muted); font-size: var(--chats-text-small); }
 .review-empty { margin: var(--chats-space-16); }
 .review-body { display: grid; grid-template-columns: minmax(8rem, 23%) minmax(0, 1fr); flex: 1; min-height: 0; }
@@ -345,6 +346,7 @@ const editorIsAttached = computed(() => {
 .review-line.deleted { background: color-mix(in srgb, var(--red) 16%, var(--bg)); }
 .line-plus { opacity: 0; justify-self: center; line-height: 1.25; padding: 0 var(--chats-space-4); border-radius: var(--chats-radius-control); background: var(--accent); color: var(--on-accent); }
 .review-line:hover .line-plus, .line-plus:focus-visible { opacity: 1; }
+.review-line .line-plus:focus-visible { outline: 2px solid var(--accent-foreground); outline-offset: 1px; }
 .review-note { margin: var(--chats-space-4) var(--chats-space-12) var(--chats-space-4) 3.75rem; padding: var(--chats-space-8);
   border: 1px solid var(--line); border-radius: var(--chats-radius-control); background: var(--panel); color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anywhere; }
 .review-note p { margin: var(--chats-space-4) 0 0; color: var(--text); white-space: pre-wrap; }

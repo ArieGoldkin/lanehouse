@@ -85,7 +85,7 @@ const id = useId();
   width: min(560px, calc(100% - 2 * var(--chats-space-16))); height: fit-content;
   max-height: calc(100dvh - 2 * var(--chats-space-16)); margin: auto; padding: var(--chats-space-20);
   overflow: auto; border: 1px solid var(--line); border-radius: var(--chats-radius-bubble);
-  background: var(--panel); color: var(--text); outline: none;
+  background: var(--float); color: var(--text); outline: none; box-shadow: var(--float-shadow);
 }
 header { display: flex; justify-content: space-between; align-items: center; }
 h2 { font-size: var(--chats-text-base); font-weight: 600; }
@@ -105,15 +105,16 @@ p { color: var(--muted); font-size: var(--chats-text-small); overflow-wrap: anyw
 .theme-options { background: var(--hover); border-radius: var(--chats-radius-control); padding: 2px; }
 label { position: relative; display: grid; place-items: center; cursor: pointer; }
 label:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.theme-options .chosen:focus-within { outline-color: var(--text); }
 label input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .theme-options label { min-height: 28px; padding-inline: var(--chats-space-8); border-radius: var(--chats-radius-control); color: var(--muted); }
-.theme-options label.chosen { background: var(--panel); color: var(--text); }
+.theme-options label.chosen { background: var(--active); color: var(--text); font-weight: 600; box-shadow: 0 0 0 1px var(--input); }
 .colour-options label { width: 30px; height: 30px; border-radius: var(--chats-radius-pill); }
 .colour-options i { width: 19px; height: 19px; border-radius: var(--chats-radius-pill); background: var(--accent); }
 .colour-options .chosen i { outline: 2px solid var(--accent); outline-offset: 2px; }
 .notification-switch { display: grid; place-items: center; min-width: 40px; min-height: 28px; border-radius: var(--chats-radius-control); }
-.notification-switch i { display: flex; align-items: center; width: 34px; height: 20px; padding: 2px; background: var(--hover); border-radius: var(--chats-radius-pill); }
-.notification-switch i::after { content: ""; width: 16px; height: 16px; border-radius: inherit; background: var(--text); }
+.notification-switch i { display: flex; align-items: center; width: 34px; height: 20px; padding: 2px; background: var(--hover); border-radius: var(--chats-radius-pill); box-shadow: inset 0 0 0 1px var(--field); }
+.notification-switch i::after { content: ""; width: 16px; height: 16px; border-radius: inherit; background: var(--muted); }
 .notification-switch[aria-checked="true"] i { justify-content: flex-end; background: var(--accent); }
 .notification-switch[aria-checked="true"] i::after { background: var(--on-accent); }
 @media (max-width: 700px) {

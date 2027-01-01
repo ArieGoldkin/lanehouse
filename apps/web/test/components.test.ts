@@ -4067,7 +4067,7 @@ test("the room terminal refreshes its opaque background and ANSI colors with the
     await browser.happyDOM.whenAsyncComplete();
     const dark = renderer?.options.theme;
     expect(dark?.background).toBe("#000000");
-    expect(dark?.yellow).toBe("#e0a94a");
+    expect(dark?.yellow).toBe("#e6b566");
 
     expect(renderer?.options.minimumContrastRatio).toBe(4.5);
     for (const theme of [light!, dark!]) {
@@ -4089,7 +4089,7 @@ test("the room terminal refreshes its opaque background and ANSI colors with the
       }
     }
 
-    expect(dark?.blue).toBe("#58c8ee");
+    expect(dark?.blue).toBe("#7ccaeb");
     chats.dataset.chatsPalette = "teal";
     await browser.happyDOM.whenAsyncComplete();
     expect(renderer?.options.theme?.blue).toBe("#8fb8ff");

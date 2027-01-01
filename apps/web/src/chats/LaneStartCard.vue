@@ -195,7 +195,7 @@ defineExpose({ focus: () => task.value?.focus() });
 .lane-card-label { font: 500 var(--chats-text-small) var(--sans); color: var(--muted); }
 .lane-card-field {
   box-sizing: border-box; width: 100%; padding: 8px 10px; resize: none; color: var(--text); background: var(--bg);
-  border: 1px solid var(--input); border-radius: var(--chats-radius-control); font: var(--chats-text-label)/1.5 var(--sans);
+  border: 1px solid var(--field); border-radius: var(--chats-radius-control); font: var(--chats-text-label)/1.5 var(--sans);
 }
 .lane-card-field:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .lane-card-choices, .lane-card-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--chats-space-16); }

@@ -4,12 +4,12 @@ import { BROWSER_APP_PATH } from "../../../packages/contracts/src/index.ts";
 // A browser without a session cannot load the app's assets, so this page carries its own stylesheet.
 // The values are copied from apps/web/src/tokens.css; signed-out-page.test.ts fails when they drift.
 export const SIGNED_OUT_TOKENS = {
-  bg: ["#fcfcfc", "#000000"],
-  panel: ["#ffffff", "#0f0f0f"],
-  text: ["#18181b", "#f5f5f5"],
-  muted: ["#686871", "#a3a3a3"],
-  border: ["#e4e4e7", "rgba(255, 255, 255, 0.08)"],
-  code: ["rgba(24, 24, 27, 0.07)", "rgba(255, 255, 255, 0.07)"],
+  bg: ["#fbfbfd", "#1b1d24"],
+  panel: ["#ffffff", "#252932"],
+  text: ["#18191f", "#f2f0eb"],
+  muted: ["#555761", "#c6c5c6"],
+  border: ["#d3d6df", "rgba(242, 240, 235, 0.13)"],
+  code: ["rgba(52, 72, 130, 0.08)", "rgba(178, 192, 230, 0.09)"],
 } as const;
 
 export const SIGNED_OUT_FONTS = {

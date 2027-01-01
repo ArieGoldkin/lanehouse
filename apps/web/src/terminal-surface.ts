@@ -126,13 +126,13 @@ export const createTerminalSurface: CreateSurface = (host, handlers) => {
 
 function theme(dark: boolean): ITheme {
   return dark
-    ? { background: "#171717", foreground: "#e5e5e5", cursor: "#e5e5e5", selectionBackground: "#414141" }
+    ? { background: "#16181e", foreground: "#f2f0eb", cursor: "#f2f0eb", selectionBackground: "#3a4050" }
     : { background: "#fafafa", foreground: "#262626", cursor: "#262626", selectionBackground: "#d4d4d4" };
 }
 
 function roomAnsiColors(style: CSSStyleDeclaration, dark: boolean): ITheme {
   const tokens = {
-    black: "--terminal-ansi-black", brightBlack: "--muted",
+    black: "--terminal-ansi-black", brightBlack: "--terminal-ansi-bright-black",
     red: "--red", brightRed: "--terminal-ansi-bright-red",
     green: "--green", brightGreen: "--terminal-ansi-bright-green",
     yellow: "--amber", brightYellow: "--terminal-ansi-bright-yellow",

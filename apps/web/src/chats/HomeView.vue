@@ -90,7 +90,7 @@ function follow(event: MouseEvent, go: () => void) {
 h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 .home-sub, .home-none, .home-line { color: var(--muted); }
 section { margin-block-start: 26px; }
-h2 { padding-block-end: 6px; border-block-end: 1px solid var(--line); color: var(--muted); font: 500 var(--chats-text-label)/1.5 var(--sans); }
+h2 { padding-block-end: 6px; border-block-end: 1px solid var(--line-strong); color: var(--text-2); font: 600 var(--chats-text-label)/1.5 var(--sans); }
 .home-none { padding: 11px 4px; font-size: var(--chats-text-label); }
 li {
   display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 6px 10px;
@@ -101,7 +101,7 @@ li {
 [data-home-group="finished"] .home-mark.lucide-check { color: var(--green); }
 .home-open { grid-column: 2; display: grid; min-width: 0; border-radius: var(--chats-radius-control); }
 .home-stops, .home-request { grid-column: 2; }
-.home-title { font-weight: 500; overflow-wrap: anywhere; }
+.home-title { font-weight: 600; overflow-wrap: anywhere; }
 .home-open:hover .home-title { text-decoration: underline; text-underline-offset: 3px; }
 .home-line { font-size: var(--chats-text-label); overflow-wrap: anywhere; }
 .home-answer {

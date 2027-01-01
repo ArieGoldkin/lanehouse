@@ -543,7 +543,7 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
 .codex-asks b { color: var(--amber); font-weight: 600; }
 .room-separator { flex: none; color: var(--muted); }
 .room-header .header-actions { flex: none; flex-wrap: nowrap; }
-.room-header .header-actions .chats-ghost[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+.room-header .header-actions .chats-ghost[aria-pressed="true"] { background: var(--selected); color: var(--accent-foreground); }
 .room-header .solid.chats-ghost {
   min-height: var(--chats-compact-row-height);
   padding-inline: var(--chats-space-4);

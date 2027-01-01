@@ -134,7 +134,7 @@ const lastActivity = computed(() => {
   display: grid; align-content: start; gap: var(--chats-space-8); width: min(400px, 100% - 2 * var(--chats-space-8));
   max-height: calc(100% - var(--peek-y) - var(--chats-space-8)); overflow: auto; overscroll-behavior: contain;
   padding: var(--chats-space-12) var(--chats-space-16) var(--chats-space-16);
-  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--panel); box-shadow: 0 18px 50px var(--shadow);
+  border: 1px solid var(--line-strong); border-radius: var(--chats-radius-bubble); background: var(--float); box-shadow: var(--float-shadow);
   color: var(--text); font-size: var(--chats-text-label); overflow-wrap: anywhere;
 }
 .peek-header { display: flex; align-items: flex-start; gap: var(--chats-space-8); }
@@ -167,7 +167,7 @@ const lastActivity = computed(() => {
 .peek-button svg { flex: none; }
 .peek-button.primary { border-color: transparent; background: var(--accent); color: var(--on-accent); }
 .peek-close:hover, .peek-button:not(.primary):enabled:hover { background: var(--hover); color: var(--text); }
-.peek-button.primary:focus-visible { outline-color: var(--on-accent); }
+.chats-view .peek-button.primary:focus-visible { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
 .peek-button:disabled { opacity: 0.55; cursor: default; }
 @media (max-width: 900px) {
   .chats-peek { inset: 0; z-index: 30; width: 100%; max-height: none; border: 0; border-radius: 0; box-shadow: none; }
