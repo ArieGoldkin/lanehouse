@@ -8,7 +8,6 @@
   --float: light-dark(#ffffff, #2a2e39);
   --agent-bg: light-dark(#fbfbfd, #20222a);
   --hover: light-dark(rgba(52, 72, 130, 0.07), rgba(178, 192, 230, 0.08));
-  --active: light-dark(#ffffff, rgba(178, 192, 230, 0.16));
   --message: light-dark(#e8ebf3, #2a2e39);
   --bubble: var(--message);
   --glass: light-dark(rgba(255, 255, 255, 0.85), rgba(37, 41, 50, 0.86));

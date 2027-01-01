@@ -297,6 +297,8 @@ defineExpose({ focus, containsFocus, hasDraft });
   background: currentColor;
   content: "";
 }
+/* Forced colors paint the dot like its background otherwise. */
+@media (forced-colors: active) { [aria-pressed="true"] .option-mark:not(.multiple)::after { background: CanvasText; } }
 .option-copy { flex: 1; min-width: 0; }
 .option-copy strong { font-weight: 600; }
 .option-recommended {

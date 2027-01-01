@@ -112,6 +112,13 @@ const pixels = (image: string, points: [number, number][]) => reader.evaluate(as
   return at.map(([x, y]) => "#" + [...canvas.getImageData(x, y, 1, 1).data].slice(0, 3).map((value) => value.toString(16).padStart(2, "0")).join(""));
 }, [image, points] as const);
 
+async function declaredAccent(palette: PaletteChoice, scheme: "light" | "dark") {
+  const css = await Bun.file(new URL("../src/tokens.css", import.meta.url)).text();
+  const block = css.slice(css.indexOf(palette === "graphite" ? ":root" : `[data-chats-palette="${palette}"]`));
+  const [, light, dark] = /--accent: light-dark\((#[0-9a-f]{6}), (#[0-9a-f]{6})\)/.exec(block)!;
+  return scheme === "light" ? light! : dark!;
+}
+
 // Where an item is once it stands still: the page moves a little while it loads.
 async function settled(target: Locator): Promise<Box> {
   let before = await target.boundingBox();
@@ -146,7 +153,11 @@ async function painted(page: Page, target: Locator, inset = 4) {
   const near = [-2, -1, 0, 1, 2];
   const sides: [number, number][][] = [near.map((at) => [middle, PAD + at]), near.map((at) => [middle, PAD + height - 1 + at]),
     near.map((at) => [PAD + at, center]), near.map((at) => [PAD + width - 1 + at, center])];
-  const [outside, fill, ...found] = await pixels(taken, [[middle, PAD - 4], [middle, PAD + inset], ...sides.flat()]);
+  const row = [0.2, 0.35, 0.5, 0.65, 0.8].map((part): [number, number] => [PAD + Math.floor(width * part), PAD + inset]);
+  const [outside, ...rest] = await pixels(taken, [[middle, PAD - 4], ...row, ...sides.flat()]);
+  const [fills, found] = [rest.slice(0, row.length), rest.slice(row.length)];
+  const often = (color: string) => fills.filter((other) => other === color).length;
+  const fill = fills.reduce((best, color) => often(color) > often(best) ? color : best);
   const from = (color: string) => contrast(color, outside!);
   const edges = sides.map((_, side) => found.slice(near.length * side, near.length * (side + 1)).reduce((best, color) => from(color) > from(best) ? color : best));
   const edge = edges.reduce((weakest, color) => from(color) < from(weakest) ? color : weakest);
@@ -203,11 +214,17 @@ async function shownIn(scheme: "light" | "dark", palette: PaletteChoice, run: (p
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "Notification", { configurable: true, value: class { static permission = "granted"; static requestPermission = async () => "granted"; close() {} } });
+    });
     await page.addInitScript((entries) => { for (const [key, value] of entries) localStorage.setItem(key!, JSON.stringify(value)); },
       [[CHATS_THEME_KEY, scheme], [CHATS_PALETTE_KEY, palette]]);
     await page.goto(await pairingLink(world.dir));
     await sidebar(page).getByRole("link", { name: "Website lead", exact: true }).waitFor();
     await waitForLive(page);
+    const shell = page.locator(".chats-view");
+    expect([await shell.getAttribute("data-chats-palette"), await shell.getAttribute("data-chats-theme")]).toEqual([palette, scheme]);
+    expect(await checks(page, palette).token("--accent"), `${palette} accent`).toBe(await declaredAccent(palette, scheme));
     await run(page);
   } finally { await context.close(); }
 }
@@ -246,6 +263,7 @@ function checks(page: Page, place: string) {
   }, name);
   return {
     label,
+    token,
     async selected(what: string, target: Locator, inset?: number) {
       await rest(page);
       const [still, color, base] = [await painted(page, target, inset), await token("--accent"), await token("--sidebar")];
@@ -417,6 +435,32 @@ test(`the same on a phone, ${scheme}`, async () => {
   });
 }, 90_000);
 
+test(`the divider between two chats shows its focus, ${scheme}`, async () => {
+  for (const palette of ["graphite", "olive"] as const) await shownIn(scheme, palette, async (page) => {
+    await sidebar(page).getByRole("link", { name: "Opening days", exact: true }).click();
+    await sidebar(page).getByRole("link", { name: "Website lead", exact: true }).hover();
+    await page.getByRole("button", { name: "Peek at Website lead", exact: true }).click();
+    await page.locator(".peek-button.primary").click();
+    const divider = page.locator(".chat-split-divider");
+    // One row of pixels across its upper part, away from the small bar in its middle.
+    const across = async () => {
+      const box = await settled(divider);
+      const image = await picture(page, { ...box, y: box.y + box.height / 4, height: 40 });
+      return pixels(image, Array.from({ length: Math.ceil(box.width) }, (_, x): [number, number] => [PAD + x, 26]));
+    };
+    for (const forcedColors of ["none", "active"] as const) {
+      await page.emulateMedia({ forcedColors, reducedMotion: "reduce" });
+      await rest(page);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const before = forcedColors === "none" ? await across() : [];
+      await divider.focus();
+      await page.keyboard.press("Shift");
+      if (forcedColors === "active") expect(await divider.evaluate((item) => getComputedStyle(item).outlineStyle), "divider ring with forced colors").toBe("solid");
+      else expect((await across()).filter((color, x) => contrast(color, before[x]!) >= 3).length, `${palette} ${scheme}: pixels across that show the divider's focus`).toBeGreaterThanOrEqual(3);
+    }
+  });
+}, 90_000);
+
 test(`with forced colors a selected item still differs from its neighbor, ${scheme}`, async () => {
   await shownIn(scheme, "graphite", async (page) => {
     await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
@@ -437,6 +481,19 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
       await marked(`answer ${chosen + 1}`, options.nth(chosen), options.nth(other));
     }
     expect(await options.nth(1).evaluate((button) => button === document.activeElement && !button.matches(":focus-visible"))).toBe(true);
+    const dot = async (option: Locator) => {
+      const mark = option.locator(".option-mark");
+      const { box, taken } = await steady(mark, (at) => picture(page, at));
+      const [center, beside] = await pixels(taken, [[PAD + Math.floor(box.width / 2), PAD + Math.floor(box.height / 2)], [PAD + 2, PAD + Math.floor(box.height / 2)]]);
+      return contrast(center!, beside!);
+    };
+    await options.nth(0).focus();
+    await page.keyboard.press("Space");
+    await options.nth(0).and(page.locator('[aria-pressed="true"]')).waitFor();
+    expect(await options.nth(0).evaluate((button) => button.matches(":focus-visible"))).toBe(true);
+    expect(await dot(options.nth(0)), "dot of the answer chosen by keyboard").toBeGreaterThanOrEqual(3);
+    expect(await dot(options.nth(1)), "dot of the other answer").toBeLessThan(1.5);
+
     await row("Delivery times").click();
     await marked("question number", page.locator(".question-nav [aria-current]"), page.locator(".question-nav button:not([aria-current])"));
 
@@ -503,8 +560,8 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await page.keyboard.press("Escape");
 
     const settings = await openSettings(page);
-    const updates = settings.getByRole("switch", { name: "Check for Lanehouse updates", exact: true });
-    if (await updates.count() && await updates.isEnabled()) await switches("updates", updates, updates.locator("i"));
+    const notifications = settings.getByRole("switch", { name: "Chat notifications", exact: true });
+    await switches("notifications", notifications, notifications.locator("i"));
     await settings.locator(".theme-options .chosen").click();
     await marked("theme", settings.locator(".theme-options .chosen"), settings.locator(".theme-options label:not(.chosen)").first());
     await page.keyboard.press("Escape");
