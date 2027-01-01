@@ -64,7 +64,7 @@
   }
   /* The focus ring would take the same color, and a theme can make its colors nearly equal. So they differ in shape: a
      chosen item is filled or keeps a highlighted border, and the focus ring is dashed. */
-  .chats-view :is(.chat-row, .home-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]),
+  .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]),
   .chats-view .lane-card-option:has(> input:checked) { border-color: Highlight; }
   .chats-view :is(.review-modes > [aria-pressed="true"], .question-nav [aria-current], .theme-options label.chosen, .effort-level[aria-checked="true"]) {
     forced-color-adjust: none; background: Highlight; box-shadow: none; color: HighlightText;
@@ -72,14 +72,15 @@
   .chats-view :is(button, a, [role^="menuitem"], [role="option"]):focus-visible, .chats-view label:has(> input:focus-visible) {
     outline: 2px dashed CanvasText !important;
   }
+  .chats-view .project-link { border: 1px solid; }
   /* Room between the highlighted border and the ring. */
-  .chats-view :is(.chat-row, .home-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]):focus-visible,
+  .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]):focus-visible,
   .chats-view .lane-card-option:has(> input:checked):has(> input:focus-visible) { outline-offset: -5px; }
   .chats-view :is(.room-header [aria-pressed="true"], .review-modes > [aria-pressed="true"], .question-nav [aria-current], .effort-level[aria-checked="true"]):focus-visible,
   .chats-view .theme-options .chosen:has(> input:focus-visible) { outline-color: HighlightText !important; }
   /* A filled button has no border, so without its fill it would look like plain text. */
-  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button:is([data-mode="send"], [data-mode="queue"])) { border: 1px solid; }
-  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button:is([data-mode="send"], [data-mode="queue"])):not(:disabled) {
+  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button, .line-plus) { border: 1px solid; }
+  .chats-view :is(.solid:not(.chats-ghost), .peek-button.primary, .composer-button, .line-plus):not(:disabled) {
     forced-color-adjust: none; border-color: ButtonText; background: ButtonText; color: ButtonFace;
   }
   /* These show focus or their state by a fill or a shadow alone. */
@@ -87,6 +88,7 @@
   .chats-view .notification-switch i { border: 1px solid; }
   .chats-view .notification-switch i::after { background: CanvasText; }
   .chats-view .notification-switch[aria-checked="true"] i { background: Highlight; }
+  .chats-view .notification-switch[aria-checked="true"] i::after { background: HighlightText; }
   .chats-view .colour-options i { forced-color-adjust: none; }
 }
 .chats-view :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }

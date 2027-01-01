@@ -493,7 +493,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
     const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
     // Focus stays where the mouse put it: a click focuses an item without showing a focus ring.
-    const highlight = await checks(page, scheme).system("Highlight");
+    const highlight = await checks(page, scheme).system("Highlight"), canvas = await checks(page, scheme).system("Canvas");
     const near = (color: string) => rgb(color).every((value, index) => Math.abs(value - rgb(highlight)[index]!) <= 24);
     const marked = async (what: string, chosen: Locator, other?: Locator) => {
       await rest(page);
@@ -530,10 +530,15 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     }
     const filled = async (what: string, button: Locator) => {
       await rest(page);
-      const { fill, outside } = await painted(page, button);
-      expect(contrast(fill, outside), `${what} is a filled button: ${fill} on ${outside}`).toBeGreaterThanOrEqual(3);
+      const { fill } = await painted(page, button);
+      expect(contrast(fill, canvas), `${what} is a filled button: ${fill} on ${canvas}`).toBeGreaterThanOrEqual(3);
     };
     await marked("Home", page.locator(".home-link[aria-current]"));
+    await focusedToo("Home", page.locator(".home-link[aria-current]"), undefined);
+    await row("Opening days").hover();
+    await page.getByRole("button", { name: "Peek at Opening days", exact: true }).click();
+    await filled("Peek", page.locator(".peek-button.primary"));
+    await page.keyboard.press("Escape");
     await row("Opening days").click();
     await marked("open chat", row("Opening days"), row("Test run"));
     await focusedToo("open chat", row("Opening days"), row("Test run"));
@@ -543,6 +548,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
       await marked(`answer ${chosen + 1}`, options.nth(chosen), options.nth(other));
     }
     expect(await options.nth(1).evaluate((button) => button === document.activeElement && !button.matches(":focus-visible"))).toBe(true);
+    await focusedToo("answer", options.nth(1), options.nth(0));
     const dot = async (option: Locator) => {
       const mark = option.locator(".option-mark");
       const { box, taken } = await steady(mark, (at) => picture(page, at));
@@ -599,9 +605,19 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await page.keyboard.press("Escape");
 
     await row("Menu filter").click();
+    // The lane is working: an empty message box offers Stop, a typed one offers to queue.
+    await filled("Stop", page.locator('.composer-button[data-mode="stop"]'));
+    await page.locator(".conversation-composer textarea").fill("Later");
+    await filled("Queue", page.locator('.composer-button[data-mode="queue"]'));
+    await page.locator(".conversation-composer textarea").fill("");
     await page.locator('button[title^="Show or hide what changed"]').click();
     await page.getByRole("button", { name: "Review changes", exact: true }).click();
     await marked("changed file", page.locator('.review-files > [aria-current="true"]'));
+    await focusedToo("changed file", page.locator('.review-files > [aria-current="true"]'), undefined);
+    const plus = page.getByRole("button", { name: "Comment on line 2", exact: true }).first();
+    await plus.focus();
+    await page.keyboard.press("Shift");
+    expect(await plus.evaluate((button) => getComputedStyle(button).forcedColorAdjust), "the plus button keeps its fill").toBe("none");
     await page.locator('.review-modes > [aria-pressed="true"]').click();
     await marked("review mode", page.locator('.review-modes > [aria-pressed="true"]'));
     await focusedToo("review mode", page.locator('.review-modes > [aria-pressed="true"]'), undefined);
@@ -611,6 +627,7 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     const choices = page.locator('.lane-card-option:has(> input[value="claude"], > input[value="codex"])');
     await choices.first().click();
     await marked("lane choice", choices.first(), choices.nth(1));
+    await focusedToo("lane choice", choices.first(), undefined, choices.first().locator("input"));
     await page.keyboard.press("Escape");
 
     // The knob stands out from the other end of its track, on the left when off and on the right when on.
@@ -647,8 +664,10 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
 
     await page.locator(".project-link").first().click();
     await marked("project", page.locator(".project-link[aria-current]"));
+    await focusedToo("project", page.locator(".project-link[aria-current]"), undefined);
     await page.getByRole("button", { name: "Collapse projects", exact: true }).click();
     await marked("project in the rail", page.locator("button.rail-project[aria-current]"), page.locator(".rail-home"));
+    await focusedToo("project in the rail", page.locator("button.rail-project[aria-current]"), page.locator(".rail-home"));
   });
 }, 90_000);
 }
