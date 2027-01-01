@@ -161,7 +161,7 @@ async function painted(page: Page, target: Locator, inset = 4) {
   const from = (color: string) => contrast(color, outside!);
   const edges = sides.map((_, side) => found.slice(near.length * side, near.length * (side + 1)).reduce((best, color) => from(color) > from(best) ? color : best));
   const edge = edges.reduce((weakest, color) => from(color) < from(weakest) ? color : weakest);
-  return { outside: outside!, edge, fill: fill! };
+  return { outside: outside!, edge, fill, top: found.slice(0, near.length) };
 }
 
 // How much of each side of a focused item changes by 3:1 or more, `thickness` pixels deep, when the item loses its focus.
@@ -264,6 +264,19 @@ function checks(page: Page, place: string) {
   return {
     label,
     token,
+    // A system color, from a patch painted for a moment.
+    async system(name: string) {
+      await page.evaluate((color) => {
+        const patch = document.querySelector(".chats-view")!.appendChild(document.createElement("i"));
+        patch.id = "system-color";
+        patch.style.cssText = `position: fixed; inset: 20px auto auto 20px; width: 20px; height: 20px; z-index: 99; background: Canvas`;
+        // On a plain background: a system color can be see-through.
+        patch.appendChild(document.createElement("i")).style.cssText = `display: block; height: 100%; background: ${color}`;
+      }, name);
+      const [color] = await pixels(await picture(page, { x: 20, y: 20, width: 20, height: 20 }), [[PAD + 10, PAD + 10]]);
+      await page.evaluate(() => document.querySelector("#system-color")!.remove());
+      return color!;
+    },
     async selected(what: string, target: Locator, inset?: number) {
       await rest(page);
       const [still, color, base] = [await painted(page, target, inset), await token("--accent"), await token("--sidebar")];
@@ -446,17 +459,17 @@ test(`the divider between two chats shows its focus, ${scheme}`, async () => {
     const across = async () => {
       const box = await settled(divider);
       const image = await picture(page, { ...box, y: box.y + box.height / 4, height: 40 });
-      return pixels(image, Array.from({ length: Math.ceil(box.width) }, (_, x): [number, number] => [PAD + x, 26]));
+      return pixels(image, Array.from({ length: Math.ceil(box.width) + 2 * PAD }, (_, x): [number, number] => [x, 26]));
     };
     for (const forcedColors of ["none", "active"] as const) {
       await page.emulateMedia({ forcedColors, reducedMotion: "reduce" });
       await rest(page);
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-      const before = forcedColors === "none" ? await across() : [];
+      const before = await across();
       await divider.focus();
       await page.keyboard.press("Shift");
-      if (forcedColors === "active") expect(await divider.evaluate((item) => getComputedStyle(item).outlineStyle), "divider ring with forced colors").toBe("solid");
-      else expect((await across()).filter((color, x) => contrast(color, before[x]!) >= 3).length, `${palette} ${scheme}: pixels across that show the divider's focus`).toBeGreaterThanOrEqual(3);
+      const changed = (await across()).filter((color, x) => contrast(color, before[x]!) >= 3).length;
+      expect(changed, `${palette} ${scheme}, forced colors ${forcedColors}: pixels across that show the divider's focus`).toBeGreaterThanOrEqual(3);
     }
   });
 }, 90_000);
@@ -466,10 +479,15 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
     const row = (name: string) => sidebar(page).getByRole("link", { name, exact: true });
     // Focus stays where the mouse put it: a click focuses an item without showing a focus ring.
+    const highlight = await checks(page, scheme).system("Highlight");
     const marked = async (what: string, chosen: Locator, other?: Locator) => {
       await rest(page);
       const first = await painted(page, chosen);
       expect(contrast(first.edge, first.outside), `${what} edge`).toBeGreaterThanOrEqual(3);
+      // The highlight can be see-through, so it is darker where it lies over a border, and it blends a little where an item
+      // sits between two pixels. A plain border is black or white.
+      const close = (color: string) => rgb(color).every((value, index) => Math.abs(value - rgb(highlight)[index]!) <= 24);
+      expect(first.top.some(close), `${what} has the highlight color ${highlight}: ${first.top.join(" ")}`).toBe(true);
       if (other) expect(first.edge, `${what} against its neighbor`).not.toBe((await painted(page, other)).edge);
     };
     await marked("Home", page.locator(".home-link[aria-current]"));
@@ -517,6 +535,16 @@ test(`with forced colors a selected item still differs from its neighbor, ${sche
     await header("Chat details").click();
     expect(await header("Chat details").getAttribute("aria-pressed")).toBe("true");
     await marked("header button", header("Chat details"), header("Open terminal"));
+    await header("Chat details").focus();
+    const fills: string[] = [];
+    for (const pressed of ["true", "false"]) {
+      await page.keyboard.press("Shift");
+      await header("Chat details").and(page.locator(`[aria-pressed="${pressed}"]`)).waitFor();
+      expect(await header("Chat details").evaluate((button) => button.matches(":focus-visible"))).toBe(true);
+      fills.push((await painted(page, header("Chat details"), 5)).fill);
+      await page.keyboard.press("Space");
+    }
+    expect(contrast(fills[0]!, fills[1]!), `header button switched by keyboard: ${fills.join(" and ")}`).toBeGreaterThanOrEqual(3);
 
     await page.keyboard.press("ControlOrMeta+k");
     await marked("search result", page.locator(".command-option[data-highlighted]"), page.locator(".command-option:not([data-highlighted], [data-disabled])").first());
