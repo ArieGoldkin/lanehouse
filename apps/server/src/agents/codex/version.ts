@@ -21,8 +21,9 @@ const CHAT = {
     TurnSteerParams: ["threadId", "expectedTurnId", "input"],
   },
 };
-// What a Codex project lead needs on top: role notices in an open thread. It runs lane commands in its shell.
-const LEAD = { methods: ["thread/inject_items"], requests: [], notifications: [], fields: {} };
+// What a Codex project lead needs on top: role notices in an open thread, and its own id on each message, which keeps a
+// lane's report a card. It runs lane commands in its shell.
+const LEAD = { methods: ["thread/inject_items"], requests: [], notifications: [], fields: { TurnStartParams: ["clientUserMessageId"] } };
 
 export type CodexSupport =
   | { state: "missing" }

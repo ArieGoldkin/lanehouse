@@ -141,8 +141,8 @@ does not try again by itself. If another chat became the lead in the meantime, t
 who leads. **Start a lead** always works in the project's own folder.
 
 A Codex lead needs **Full access**, the default for new chats. In the other modes Codex's sandbox blocks its `lanehouse`
-commands, so do not count on it to start or read lanes there. It still hears their reports. If your Codex version cannot be told its
-role in an open chat, Lanehouse does not make the chat the lead and asks you to update Codex.
+commands, so do not count on it to start or read lanes there. It still hears their reports. If your Codex version is too
+old to lead, Lanehouse does not make the chat the lead and asks you to update Codex.
 
 Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothing to install:
 

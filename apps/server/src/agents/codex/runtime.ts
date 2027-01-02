@@ -41,6 +41,8 @@ const RESUME_WAIT_MS = 500;
 const MAX_ASKS = 4;
 const ACTIVE = "Codex chat";
 const AUTH_MS = 4_000;
+// How long a role notice may hold up a turn.
+const ROLE_MS = 3_000;
 const AUTH_POLL_MS = 10_000;
 const SIGNED_OUT = { state: "signed_out", label: "Codex signed out", hint: "Run codex login in the shell, then retry." } as const;
 const SIGNED_IN = { state: "signed_in", label: "Codex signed in" } as const;
@@ -168,7 +170,7 @@ export type CodexOptions = {
   terminalStop?(): boolean;
   nativePlan?(): boolean;
   modeList?(): boolean;
-  // Whether this Codex takes a role notice in an open thread (thread/inject_items), which a project lead needs.
+  // Whether this Codex can lead a project (version.ts), and so takes a role notice in an open thread.
   canLead?(): boolean;
 };
 
@@ -748,9 +750,14 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
     runtime.fullAccess = sandbox === "danger-full-access";
     runtime.planning = collaborationMode?.mode === "plan";
-    await this.tellRole(room, runtime);
     const input = await this.turnInput(cwd, target.text);
+    // Last, so the role is the one the chat has as the turn starts.
+    await this.tellRole(room, runtime);
     if (!this.active(room, turn) || turn.interrupt) return;
+    if (turn.deliver && !turn.deliver()) {
+      this.finish(room, "failed", reject("STALE_REQUEST"));
+      return this.advance(room);
+    }
     const started = record(await runtime.server.request("turn/start", {
       threadId: runtime.threadId, input, clientUserMessageId: turn.commandId,
       ...named, collaborationMode,
@@ -1288,21 +1295,36 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   // Tells an open thread its role when a notice is due: a lead was chosen or stopped, or the thread may have lost the last
   // one. It counts as told once Codex took it; until then it stays due, and the turn goes on without it.
   private tellRole(room: Room, runtime: CodexRuntime) {
+    const end = performance.now() + ROLE_MS;
     return runtime.telling = (runtime.telling ?? Promise.resolve()).then(async () => {
-      if (!this.codex.canLead?.() || this.closed || room.runtime !== runtime || runtime.closing) return;
-      const again = !!runtime.roleLost;
-      runtime.roleLost = false;
+      let again = false;
       try {
-        const notice = this.roles.due(room.binding.agentId, again, runtime.fullAccess);
-        if (!notice) return;
-        await runtime.server.request("thread/inject_items", { threadId: runtime.threadId,
-          items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: notice.text }] }] }, REQUEST_MS);
-        this.saveTold(room, notice);
+        // Again after each one, as the role can change while Codex takes it.
+        while (this.codex.canLead?.() && !this.closed && room.runtime === runtime && !runtime.closing) {
+          again = !!runtime.roleLost;
+          const notice = this.roles.due(room.binding.agentId, again, runtime.fullAccess);
+          const left = end - performance.now();
+          if (notice && left <= 0) return;
+          runtime.roleLost = false;
+          if (!notice) return;
+          await runtime.server.request("thread/inject_items", { threadId: runtime.threadId,
+            items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: notice.text }] }] }, left);
+          this.saveTold(room, notice);
+        }
       } catch {
         // A compaction can have set it meanwhile.
         runtime.roleLost ||= again;
       }
     });
+  }
+
+  // Codex took the prompt. A lane's report is heard only once the model worked on it (modelProof) or the turn completed:
+  // a turn that fails before that, as at a usage limit, leaves the report waiting.
+  private took(room: Room, turn: Turn) {
+    if (!turn.laneReport && !this.store.lanes.restartLinks().some(({ restartReports }) =>
+      restartReports?.some(({ commandId }) => commandId === turn.commandId))) return this.confirm(room, turn);
+    this.started(turn);
+    this.observe(room, "working");
   }
 
   private saveTold(room: Room, { told, base }: Notice) {
@@ -1333,7 +1355,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           runtime.map.unfinishedSteps.clear();
           // Set here too: the turn's first events can be read before the turn/start answer is.
           if (typeof record(event.turn).id === "string") runtime.codexTurn = record(event.turn).id as string;
-          this.confirm(room, turn);
+          this.took(room, turn);
         }
         break;
       case "item/agentMessage/delta":
@@ -1377,7 +1399,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           runtime.roleLost = true;
           void this.tellRole(room, runtime);
         }
-        if (turn && !turn.delivered) this.confirm(room, turn);
+        if (turn && !turn.delivered) this.took(room, turn);
         runtime.map.item(item, turnId, false, false, method === "item/completed", typeof event.turnId === "string" ? event.turnId : undefined);
         if (item.type === "subAgentActivity" ||
             item.type === "commandExecution" && method === "item/completed") this.tasksChanged?.();
@@ -1415,6 +1437,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
         room.helpers?.finishTurn(id, runtime.map.unfinishedSteps);
         const completed = turn && ended === "completed";
+        if (completed && !turn.delivered) this.confirm(room, turn);
         const recheck = completed && runtime.signedOutTurn === turn.id;
         if (completed && !recheck) { delete runtime.authRead; this.signedIn(room); }
         if (recheck && room.queue && !room.queue.paused) {
@@ -1461,6 +1484,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   private modelProof(room: Room, runtime: CodexRuntime, turn: Turn) {
     delete turn.retry;
+    if (!turn.delivered) this.confirm(room, turn);
     if (runtime.provenTurn === turn.id || runtime.signedOutTurn === turn.id) return;
     runtime.provenTurn = turn.id;
     delete runtime.authRead;

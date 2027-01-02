@@ -116,7 +116,7 @@ export interface CommandOptions {
 const CONVERSATION_PROFILE: ChatProfile = { id: "conversation", label: CONVERSATION_PLACEHOLDER_TITLE };
 const CLAUDE_TERMINAL_PROFILE = { id: "first-chat", label: "Claude Code", role: "lead" } as const;
 export const CODEX_CHAT_PROFILE = { id: "codex-chat", label: "Codex" } as const;
-const CODEX_CANNOT_LEAD = "This Codex version cannot be told its role in an open chat. Update Codex, then try again.";
+const CODEX_CANNOT_LEAD = "This Codex version is too old to lead a project. Update Codex, then try again.";
 
 const reject = (code: ErrorCode): Receipt => ({ status: "rejected", code });
 const unknown = (): Receipt => ({ status: "outcome_unknown", code: "OUTCOME_UNKNOWN" });

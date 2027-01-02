@@ -381,8 +381,9 @@ export class LaneService implements AgentVerbs {
 
   // A lane the user starts, or cancels, from a card in the lead's chat. Nothing is opened or checked here but the
   // caller's role: the card's Start does what `lane start` does.
-  async draft(agentId: string, args: StartArgs): Promise<AgentReply> {
+  async draft(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply> {
     if (this.lead(agentId)) await this.readModels(agentId, args);
+    if (isCurrent?.() === false) return fail("FAILED", "this chat's access changed meanwhile, so no card was made: run the command again");
     if (!this.lead(agentId)) {
       const caller = this.scope(agentId);
       return caller.ok ? fail("NOT_LEAD", "not lead: only the project lead's chat shows lane cards: use lanehouse lane start") : caller.reply;

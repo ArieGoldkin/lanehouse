@@ -16,7 +16,7 @@ const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/c
 const FIELDS: Record<string, string[]> = {
   ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions"],
   ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
-  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"],
+  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy", "clientUserMessageId"],
   TurnSteerParams: ["threadId", "expectedTurnId", "input"],
 };
 
@@ -132,6 +132,12 @@ test("a schema without the call for role notices still runs chats, but cannot le
   expect(await codexSupport("codex", await stateDir(), exec)).toEqual({
     state: "supported", version: "0.177.4", lead: false, missingForLead: ["thread/inject_items"],
   });
+});
+
+test("a schema whose turns take no message id cannot lead, as a lane's report would lose its card", async () => {
+  const { exec } = fakeCodex(["TurnStartParams.clientUserMessageId"]);
+  expect(await codexSupport("codex", await stateDir(), exec))
+    .toMatchObject({ state: "supported", lead: false, missingForLead: ["TurnStartParams.clientUserMessageId"] });
 });
 
 test("a failed schema generation is unsupported", async () => {

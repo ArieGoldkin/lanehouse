@@ -246,7 +246,8 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   if (method === "thread/inject_items") {
     if (existsSync(`${statePath}.inject-fail`)) return send({ id, error: { code: -32000, message: "inject failed" } });
     record("inject", params);
-    return send({ id, result: {} });
+    const reply = () => send({ id, result: {} });
+    return existsSync(`${statePath}.inject-wait`) ? when("inject-release", reply) : reply();
   }
   if (method === "thread/items/list") {
     if (params.threadId === fixtureChild) {
@@ -318,6 +319,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, clientId: params.clientUserMessageId, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text.startsWith("Automatic ") && existsSync(`${statePath}.reports-fail`)) {
+    send({ method: "item/started", params: { threadId, turnId, item: saved.items.at(-1)!.item } });
+    const error = { message: "Quota refused", codexErrorInfo: "usageLimitExceeded" };
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    return save(saved);
+  }
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
   if (text.startsWith("Plan a garden") || text.startsWith("Keep planning.")) {
     const item = { type: "plan", id: `plan-${turnId}`, startedAtMs: 1, completedAtMs: 2,
@@ -377,7 +384,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       rateLimitReachedType: "rate_limit_reached", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1980000000 } } } });
     send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default", primary: null } } });
   }
-  if (text === "compact context") {
+  if (text.startsWith("compact context")) {
     const item = { type: "contextCompaction", id: "compact-item" };
     send({ method: "item/started", params: { threadId, turnId, item } });
     send({ method: "item/completed", params: { threadId, turnId, item } });

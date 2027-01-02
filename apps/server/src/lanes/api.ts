@@ -67,7 +67,7 @@ export type AgentVerbs = {
   role(agentId: string): AgentReply | Promise<AgentReply>;
   list(agentId: string): Promise<AgentReply>;
   start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply>;
-  draft(agentId: string, args: StartArgs): Promise<AgentReply>;
+  draft(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply>;
   send(agentId: string, lane: string, text: string, isCurrent?: () => boolean): Promise<AgentReply>;
   answer(agentId: string, args: LeadAnswer, isCurrent: () => boolean): Promise<AgentReply>;
   pass(agentId: string, args: LeadPass): AgentReply;
@@ -124,7 +124,7 @@ function dispatch(request: AgentRequest, agentId: string, verbs: AgentVerbs, sig
     }
     case "draft": {
       const { verb: _verb, ...args } = request;
-      return verbs.draft(agentId, args);
+      return verbs.draft(agentId, args, isCurrent);
     }
     case "send": return verbs.send(agentId, request.lane, request.text, isCurrent);
     case "answer": return verbs.answer(agentId, request, isCurrent);

@@ -72,6 +72,14 @@ async function send(chat: Chat, text: string, outcome: "completed" | "failed" | 
   await until(() => view(chat), ({ turn }) => turn?.id === turnId && (outcome === "delivered" ? !!turn?.delivered : turn?.outcome === outcome));
 }
 
+async function stop(chat: Chat) {
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation, turn } = await world.view(peer, chat);
+    await peer.command({ ...command("chat.interrupt", { ...chat, generation, turnId: turn!.id }), serverLaunchId });
+  });
+  await until(() => view(chat), ({ turn }) => turn?.outcome === "cancelled");
+}
+
 async function codexLead() {
   const lead = await codexChat("Lead");
   await send(lead, "hi");
@@ -115,11 +123,7 @@ test.each(["failed", "cancelled"] as const)("a %s turn of a Codex lead keeps a l
   if (outcome === "failed") await send(lead, "quota denied", "failed");
   else {
     await send(lead, "hang", "delivered");
-    await world.wire(async (peer, serverLaunchId) => {
-      const { generation, turn } = await world.view(peer, lead);
-      await peer.command({ ...command("chat.interrupt", { ...lead, generation, turnId: turn!.id }), serverLaunchId });
-    });
-    await until(() => view(lead), ({ turn }) => turn?.outcome === "cancelled");
+    await stop(lead);
   }
   await startLane(lead, "codex");
   await until(() => view(lead), ({ entries }) => entries.some(({ text }) => text.includes("is waiting. Open the lane's chat")));
@@ -130,6 +134,55 @@ test.each(["failed", "cancelled"] as const)("a %s turn of a Codex lead keeps a l
   await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
   await Bun.sleep(80);
   expect(reports()).toHaveLength(1);
+}, 20_000);
+
+test("a report whose turn fails before the model works waits for the user, and then arrives once more", async () => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.reports-fail`, "");
+  await startLane(lead, "codex");
+  await until(() => view(lead), ({ turn, entries }) => turn?.outcome === "failed" &&
+    entries.some(({ text }) => text.includes("is waiting. Open the lane's chat")));
+  // No retry by itself.
+  await Bun.sleep(80);
+  expect(reports()).toHaveLength(1);
+  await rm(`${leadState()}.reports-fail`);
+  await send(lead, "go on", "sent");
+  await until(reports, ({ length }) => length === 2);
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await send(lead, "thanks");
+  await Bun.sleep(80);
+  expect(reports()).toHaveLength(2);
+}, 20_000);
+
+test("a report the user continues after a restart waits again when that turn fails before the model works", async () => {
+  const lead = await codexLead();
+  await send(lead, "quota denied", "failed");
+  await startLane(lead, "codex");
+  await until(() => view(lead), ({ entries }) => entries.some(({ text }) => text.includes("is waiting. Open the lane's chat")));
+  await world.launch.stop();
+  await world.start();
+  await writeFile(`${leadState()}.reports-fail`, "");
+  const waiting = async () => (await until(() => view(lead), ({ restart }) => !!restart?.reports)).restart!.reports!;
+  const id = await waiting();
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.restart", { ...lead, generation, id, action: "continue" }), serverLaunchId }))
+      .toMatchObject({ status: "accepted" });
+  });
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "failed");
+  expect(await waiting()).toBe(id);
+}, 20_000);
+
+test("a lane question that expired while Codex took a role notice does not reach the lead", async () => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.inject-wait`, "");
+  await startLane(lead, "codex", "ask me");
+  await until(heads, ({ length }) => length === 1);
+  world.clock.advance(180_000);
+  await writeFile(`${leadState()}.inject-release`, "");
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await Bun.sleep(80);
+  expect(inputs()).toEqual(["hi"]);
 }, 20_000);
 
 test("a Codex chat made lead while open hears it once, and once that it no longer leads", async () => {
@@ -159,11 +212,36 @@ test("a Codex lead hears its role once more after a resume, in the thread and no
   expect(resumed.developerInstructions).toBeUndefined();
 }, 20_000);
 
-test("a Codex lead hears its role again after a compaction, during the same turn", async () => {
+test("a Codex lead hears its role again after a compaction, while the same turn still runs", async () => {
   const lead = await codexLead();
-  await send(lead, "compact context");
+  await send(lead, "compact context hang", "delivered");
   await until(heads, ({ length }) => length === 2);
+  expect((await view(lead)).turn?.outcome).toBe("running");
+  await stop(lead);
   await send(lead, "next");
+  expect(heads()).toEqual([LEADS, LEADS]);
+}, 20_000);
+
+test("a role that changes while Codex takes the notice is told before the turn starts", async () => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.inject-wait`, "");
+  await send(lead, "first", "sent");
+  await until(heads, ({ length }) => length === 1);
+  await world.setLead(null, lead);
+  await writeFile(`${leadState()}.inject-release`, "");
+  await until(inputs, (texts) => texts.includes("first"));
+  expect(heads()).toEqual([LEADS, ENDED]);
+}, 20_000);
+
+test("a notice Codex does not answer holds a turn for a few seconds only, and stays due", async () => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.inject-wait`, "");
+  await send(lead, "first", "sent");
+  await Bun.sleep(3_500);
+  await until(inputs, (texts) => texts.includes("first"));
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await writeFile(`${leadState()}.inject-release`, "");
+  await send(lead, "second");
   expect(heads()).toEqual([LEADS, LEADS]);
 }, 20_000);
 
@@ -282,6 +360,63 @@ test("when Claude names no models, the lane is refused, and a later try reads th
   expect(world.fake.queries).toHaveLength(0);
   world.fake.onProbe = models;
   expect(await claudeLane(lead, "start", "--effort", "low", "--model", "claude-small")).toMatchObject({ code: EXIT.ok, err: "" });
+});
+
+// The workspace check of the lead's folder, which a test can hold open.
+function heldCheck() {
+  const held = Promise.withResolvers<boolean>();
+  let holding = false, waiting = false;
+  world.chatWorkspaceGate = () => holding ? (waiting = true, held.promise) : true;
+  return { hold: () => { holding = true; }, waiting: () => waiting, release: () => { holding = false; held.resolve(true); } };
+}
+const refusedForNow = { code: EXIT.usage, err: expect.stringContaining("try again in a moment") };
+
+test("no model read starts in a folder whose check did not finish in time", async () => {
+  const check = heldCheck();
+  const lead = await codexLead();
+  check.hold();
+  const draft = claudeLane(lead, "draft", "--model", "claude-small");
+  await until(check.waiting, (waiting) => waiting);
+  world.clock.advance(25_000);
+  const reply = await Promise.race([draft, Bun.sleep(1_000)]);
+  check.release();
+  await Bun.sleep(40);
+  expect(world.fake.probes).toHaveLength(0);
+  expect(reply).toMatchObject(refusedForNow);
+});
+
+test("a lane command waits for the model read no longer than its deadline", async () => {
+  const check = heldCheck();
+  const lead = await codexLead();
+  // Claude names its models and then hangs, so the read ends at its deadline and checks the folder once more.
+  world.fake.onProbe = (query) => { models(query); Object.assign(query, { getContextUsage: () => new Promise(() => {}) }); };
+  const draft = claudeLane(lead, "draft", "--model", "claude-small");
+  await world.fake.probe(0);
+  await Bun.sleep(60);
+  check.hold();
+  world.clock.advance(25_000);
+  await until(check.waiting, (waiting) => waiting);
+  try { expect(await Promise.race([draft, Bun.sleep(2_000)])).toMatchObject({ code: EXIT.ok, err: "" }); }
+  finally { check.release(); }
+});
+
+test("a draft is not saved when the chat's access changed while the models were read", async () => {
+  const lead = await codexLead();
+  const list = Promise.withResolvers<void>();
+  world.fake.onProbe = (query) => {
+    models(query);
+    const { supportedModels } = query as unknown as { supportedModels(): Promise<unknown> };
+    Object.assign(query, { supportedModels: () => list.promise.then(supportedModels) });
+  };
+  const draft = claudeLane(lead, "draft", "--model", "claude-small");
+  await world.fake.probe(0);
+  await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation, mode: "bypass" }), serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  list.resolve();
+  expect((await draft).code).not.toBe(EXIT.ok);
+  expect((await view(lead)).laneDrafts).toBeUndefined();
 });
 
 test("lane draft from a Codex lead puts its card in the chat", async () => {
