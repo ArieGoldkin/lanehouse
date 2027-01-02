@@ -9293,6 +9293,9 @@ test("a stale Dismiss still explains its refusal on the reports notice", async (
   expect(host.querySelector(".restart-notice [role=alert]")?.textContent).toBe(detail);
 });
 
+// The tests share one chat id and one module, so no wait may reach the next test.
+afterEach(() => dropLeadStart(id));
+
 // Starting a lead: the forms, and the new chat until the roster says that it leads.
 const claudeOnly = [{ id: "conversation", label: "Claude chat" }];
 const bothAgents = [...claudeOnly, { id: "codex-chat", label: "Codex" }];
@@ -9662,7 +9665,6 @@ test.each([["another project", "/tmp/elsewhere", false], ["the named project", p
   await settleChatDialog();
   expect(window.location.hash).toBe("#/chat/" + id);
   expect(leadStart(id)).toBe(waits ? "setting" : undefined);
-  dropLeadStart(id);
   expect(host.querySelector(".action-error [role=alert]")?.textContent).toBe(waits ? undefined
     : "This chat was opened in /tmp/elsewhere, because the project’s folder leads there now. It is a single chat.");
 });
