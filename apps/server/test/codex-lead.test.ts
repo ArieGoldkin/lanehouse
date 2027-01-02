@@ -242,23 +242,47 @@ test("a lane question reaches an idle Codex lead while every Claude process is t
   } finally { capacity.mockRestore(); }
 });
 
+const models = (query: FakeQuery) => { Object.assign(query, { supportedModels: async () => [
+  { value: "default", displayName: "Default", description: "" },
+  { value: "claude-small", displayName: "Small", description: "", supportsEffort: true, supportedEffortLevels: ["low"] }] }); };
+const claudeLane = (lead: Chat, verb: "start" | "draft", ...flags: string[]) =>
+  lanehouse(lead, "lane", verb, "--role", "build", "--here", "--message", "hey", ...flags);
+
 test("a Codex lead names a Claude lane's model from the newest list Claude reported", async () => {
   const lead = await codexLead();
-  const start = (model: string) => lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "hey", "--model", model);
-  expect((await start("claude-small")).err).toContain("model list has not loaded yet");
-  const list = (query: FakeQuery) => { Object.assign(query, { supportedModels: async () => [
-    { value: "default", displayName: "Default", description: "" }, { value: "claude-small", displayName: "Small", description: "" }] }); };
-  world.fake.onProbe = list;
-  world.fake.onQuery = list;
+  world.fake.onProbe = models;
+  world.fake.onQuery = models;
   const claude = await world.wire(async (peer) => {
     const opened = await peer.command(command("session.open", { projectRoot: await mkdtemp(join(world.dir, "other-")), profile: "conversation" }));
     return { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
   });
   await world.say(claude, "hi");
   await until(() => view(claude), ({ availableModels }) => !!availableModels?.length);
-  expect((await start("claude-none")).err).toContain("is not in Claude's model list (claude-small)");
-  expect(await start("claude-small")).toMatchObject({ code: EXIT.ok, err: "" });
+  const probes = world.fake.probes.length;
+  expect((await claudeLane(lead, "start", "--model", "claude-none")).err).toContain("is not in Claude's model list (claude-small)");
+  expect(await claudeLane(lead, "start", "--model", "claude-small")).toMatchObject({ code: EXIT.ok, err: "" });
+  expect(world.fake.probes).toHaveLength(probes);
 }, 20_000);
+
+test.each(["start", "draft"] as const)("lane %s with a model and effort works before any Claude chat ran", async (verb) => {
+  const lead = await codexLead();
+  world.fake.onProbe = models;
+  // Two at once share one read.
+  const both = await Promise.all([claudeLane(lead, verb, "--model", "claude-small", "--effort", "low"), claudeLane(lead, verb, "--effort", "low", "--model", "claude-small")]);
+  for (const reply of both) expect(reply).toMatchObject({ code: EXIT.ok, err: "" });
+  expect(world.fake.probes).toHaveLength(1);
+  expect((await claudeLane(lead, verb, "--model", "claude-none")).err).toContain("is not in Claude's model list (claude-small)");
+});
+
+test("when Claude names no models, the lane is refused, and a later try reads the list again", async () => {
+  const lead = await codexLead();
+  world.fake.onProbe = (query) => { query.emit({ type: "system", subtype: "init", cwd: world.root, slash_commands: [] }); };
+  expect(await claudeLane(lead, "start", "--effort", "low", "--model", "claude-small"))
+    .toMatchObject({ code: EXIT.usage, err: expect.stringContaining("try again in a moment") });
+  expect(world.fake.queries).toHaveLength(0);
+  world.fake.onProbe = models;
+  expect(await claudeLane(lead, "start", "--effort", "low", "--model", "claude-small")).toMatchObject({ code: EXIT.ok, err: "" });
+});
 
 test("lane draft from a Codex lead puts its card in the chat", async () => {
   const lead = await codexLead();

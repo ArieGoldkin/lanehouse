@@ -683,6 +683,18 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
     return lead ? this.availableModels(lead, space.cwd) : this.catalogs.models(space.cwd);
   }
 
+  // For a lead that runs no Claude itself: with no list known yet, its folder's is read now. A Claude lead's own chat
+  // reports one.
+  async readLaneModels(leadAgentId: string) {
+    const agent = this.store.get("agent", leadAgentId);
+    const target = { agentId: leadAgentId, sessionId: agent?.sessionId ?? "" };
+    const space = this.workspace(target);
+    if (!space || space.agent.profile === this.profile || this.laneModels(leadAgentId)) return;
+    await this.catalogs.read({ cwd: space.cwd, order: 0, refresh: true,
+      eligible: () => !this.closed && !this.recoveryBlocked?.() && this.port.available(),
+      verify: () => this.verifyCommandTarget(target, space.cwd) });
+  }
+
   // The newest list any chat's CLI reported, else one a workspace check found, so the project list can name a
   // chat's model while that chat is closed. Absent until Claude has reported one.
   listedModels(): ChatModel[] | undefined {

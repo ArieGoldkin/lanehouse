@@ -463,6 +463,10 @@ export class CommandService {
       ?? "Claude is unavailable, so a lane's model and effort cannot be checked";
   }
 
+  async readLaneModels(leadAgentId: string) {
+    await this.conversations?.readLaneModels(leadAgentId);
+  }
+
   private claudeChatDefaults(): ChatSettings {
     return this.options.claudeChatDefaults ?? CLAUDE_CHAT_DEFAULT;
   }

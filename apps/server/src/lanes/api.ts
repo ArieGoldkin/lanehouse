@@ -67,7 +67,7 @@ export type AgentVerbs = {
   role(agentId: string): AgentReply | Promise<AgentReply>;
   list(agentId: string): Promise<AgentReply>;
   start(agentId: string, args: StartArgs, isCurrent?: () => boolean): Promise<AgentReply>;
-  draft(agentId: string, args: StartArgs): AgentReply;
+  draft(agentId: string, args: StartArgs): Promise<AgentReply>;
   send(agentId: string, lane: string, text: string, isCurrent?: () => boolean): Promise<AgentReply>;
   answer(agentId: string, args: LeadAnswer, isCurrent: () => boolean): Promise<AgentReply>;
   pass(agentId: string, args: LeadPass): AgentReply;

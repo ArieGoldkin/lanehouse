@@ -271,6 +271,15 @@ export class WorkspaceCommandCatalog {
     this.requestProbe(this.pending, watch, request);
   }
 
+  // A request for a caller that waits. It ends with the read, or at once when none can start now.
+  async read(request: ProbeRequest) {
+    this.request(request, request);
+    while (this.probe && !this.probe.unconfirmed && (this.probe.cwd === request.cwd || this.pending.has(request))) {
+      await this.probe.done;
+    }
+    this.unwatch(request);
+  }
+
   private requestProbe(pending: Map<object, ProbeRequest>, watch: object, request: ProbeRequest) {
     if (this.probe?.unconfirmed || this.probe?.cwd === request.cwd) return;
     const status = this.probeStatus(request);

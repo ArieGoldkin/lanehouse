@@ -49,7 +49,7 @@ function sameFolder(folder: string, other: string | undefined) {
 // Whose lanes a caller controls. The lead: every lane of its project. A lane (`parent` set): only the ones it started.
 type Scope = { projectId: string; worktreeRoot: string; parent?: string };
 type Lane = { link: LaneLink; sessionId: string; worktreeRoot: string };
-type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "laneOpened" | "claudeLaneCapacity" | "discardLaneWorktree" | "codexLaneSignedOut" |
+type Commands = Pick<CommandService, "run" | "chatView" | "chatLastReply" | "chatUnexpectedEnd" | "chatBusy" | "probeFolder" | "laneSettings" | "readLaneModels" | "laneOpened" | "claudeLaneCapacity" | "discardLaneWorktree" | "codexLaneSignedOut" |
   "laneDrafts" | "setLaneDrafts" | "chatProfiles" | "chatNotice" | "chatCommitNotice" | "canInheritFullAccess" | "runningChatMode" |
   "chatLeadAnswer" | "chatStopping" | "chatTasks" | "chatLaneApprovals">;
 type CardStart = Extract<Command, { op: "lane.start" }>["args"];
@@ -297,6 +297,7 @@ export class LaneService implements AgentVerbs {
     // Checked before anything opens, so a refusal leaves nothing behind. No flag: no settings, as before.
     const chosen = args.model !== undefined || args.effort !== undefined;
     const codex = args.agent === "codex";
+    await this.readModels(agentId, args);
     const modeForStart = () => this.chatMode(agentId, true);
     const atRequest = modeForStart();
     if (atRequest === null && page?.mode === undefined) return { reply: cannotInheritMode() };
@@ -372,9 +373,16 @@ export class LaneService implements AgentVerbs {
     return { sessionId, reply: { ok: true, text: `lane ${short(laneId)} started (${args.role}, ${codex ? "codex" : "claude"})\n${where}` } };
   }
 
+  // Claude's model list for a Claude lane whose model or effort cannot be checked yet.
+  private async readModels(agentId: string, { agent, model, effort }: StartArgs) {
+    if (agent === "codex" || (model === undefined && effort === undefined)) return;
+    if (typeof this.commands.laneSettings(agentId, { model, effort }) === "string") await this.commands.readLaneModels(agentId);
+  }
+
   // A lane the user starts, or cancels, from a card in the lead's chat. Nothing is opened or checked here but the
   // caller's role: the card's Start does what `lane start` does.
-  draft(agentId: string, args: StartArgs): AgentReply {
+  async draft(agentId: string, args: StartArgs): Promise<AgentReply> {
+    if (this.lead(agentId)) await this.readModels(agentId, args);
     if (!this.lead(agentId)) {
       const caller = this.scope(agentId);
       return caller.ok ? fail("NOT_LEAD", "not lead: only the project lead's chat shows lane cards: use lanehouse lane start") : caller.reply;
