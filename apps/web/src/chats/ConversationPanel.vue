@@ -1386,7 +1386,7 @@ const commandStatus = computed(() => {
           <h3>This chat leads {{ leads }}</h3>
           <p>Write what you want to reach. The lead does the rest with you:</p>
           <ol>
-            <li><b>It splits the work.</b> Each part gets its own agent, called a lane, in its own copy of the project.</li>
+            <li><b>It splits the work.</b> Each part gets its own agent, called a lane, usually in its own copy of the project.</li>
             <li><b>It answers the lanes.</b> Only what you must decide comes to you, with a suggestion.</li>
             <li><b>It checks the results</b> and tells you what is done.</li>
           </ol>
