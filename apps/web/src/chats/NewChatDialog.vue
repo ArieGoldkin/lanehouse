@@ -155,7 +155,7 @@ const chosenAccess = computed(() => access.value ?? (canonical.value ? projectCh
 const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
 const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat",
   props.profiles?.find(({ id }) => id === agent.value)?.nativePlan));
-const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
+const recoverFolder = computed(() => !movedTo.value && (missingOffered.value || props.problem?.code === "NOT_FOUND") ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");
 const copyBlocked = computed(() => where.value === "new_worktree" && !copyAvailable.value && !probePending.value && !missingRoot.value);

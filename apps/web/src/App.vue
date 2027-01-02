@@ -245,6 +245,8 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
 
 function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string, lead?: boolean) {
   if (!chatDialog.value || !canCreateChat.value) return;
+  // Start a lead names a project. Its folder can lead to another one by now, and that one gets no lead.
+  const named = chatDialog.value.lead ? chatDialog.value.root : undefined;
   void runAction(async () => {
     const receipt = await requestConversation(root, name ?? (lead ? "Lead" : undefined), where, profile, mode, remember, confirmedRoot);
     if (confirmedRoot && receipt.status === "rejected") {
@@ -273,9 +275,12 @@ function createChat(root: string, name?: string, where?: ChatWhere, profile?: st
     const opened = check(receipt, "Could not create the session");
     if (!opened && problem.value && receipt.detail) problem.value.detail = receipt.detail;
     if (opened) {
+      const openedIn = opened.result?.projectRoot;
       closeChatDialog(false);
       const id = visitCreatedChat(opened, true);
-      if (lead) startAsLead(id);
+      if (named && openedIn && openedIn !== named) {
+        problem.value = { message: `This chat was opened in ${openedIn}, because the project’s folder leads there now. It is a single chat.` };
+      } else if (lead) startAsLead(id);
     }
   });
 }

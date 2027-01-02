@@ -76,6 +76,7 @@ const { default: App } = await import("../src/App.vue");
 const { default: ConversationPanel } = await import("../src/chats/ConversationPanel.vue");
 const { default: ChatDetails } = await import("../src/chats/ChatDetails.vue");
 const { default: NewChatDialog } = await import("../src/chats/NewChatDialog.vue");
+const { dropLeadStart, leadStart } = await import("../src/chats/lead-start.ts");
 const { default: ToolRow } = await import("../src/chats/ToolRow.vue");
 
 test("the push dialog shows the reviewed commit and leaves opening the request to the browser", async () => {
@@ -9624,4 +9625,44 @@ test("offline, a chat that failed to lead does not point to buttons that are not
   expect(line()).toContain("Waiting for the server…");
   expect(line()).not.toContain("buttons");
   expect(input.value).toBe("Plan the garden");
+});
+
+test("Start a lead does not offer to create a folder that belongs somewhere else", async () => {
+  let moved = false;
+  const command = mock<ClientRuntime["command"]>(async () => { moved = true; return chatReceipt(id, { status: "rejected", code: "NOT_FOUND" }); });
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = command;
+    runtime.probeGit = async () => moved ? { state: "missing", root: "/tmp/elsewhere" } : { ...readyCopy, root: project.value.root };
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await probeWait();
+  const dialog = newChatDialog(host);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  await probeWait();
+  expect(dialog.querySelector("[role=alert]")?.textContent).toBe("This project’s folder now leads to /tmp/elsewhere. To work there, open that folder with New chat.");
+  expect(dialog.textContent).not.toContain("Create folder and start chat");
+  expect(dialog.textContent).not.toContain("Folder to create");
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
+test.each([["another project", "/tmp/elsewhere", false], ["the named project", project.value.root, true]] as const)(
+  "a chat from Start a lead that was opened in %s", async (_name, projectRoot, waits) => {
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = async (input) => input.op === "session.open" ? { ...openedChat, result: { sessionId: id, projectRoot } } : new Promise<never>(() => {});
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  submitNewChat(newChatDialog(host));
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(window.location.hash).toBe("#/chat/" + id);
+  expect(leadStart(id)).toBe(waits ? "setting" : undefined);
+  dropLeadStart(id);
+  expect(host.querySelector(".action-error [role=alert]")?.textContent).toBe(waits ? undefined
+    : "This chat was opened in /tmp/elsewhere, because the project’s folder leads there now. It is a single chat.");
 });
