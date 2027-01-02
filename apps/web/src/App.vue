@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch, watchEffect } from "vue";
 import { ChevronLeft, Settings, TriangleAlert } from "lucide-vue-next";
 import { AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogOverlay, AlertDialogRoot, AlertDialogTitle } from "reka-ui";
@@ -40,6 +40,7 @@ import { useWorkingClock, workingActivities } from "./chats/working-activity.ts"
 import { draftTextForStorage, loadDraftText, openConversation, storedDraftAgents, storeDraftText,
   type ChatWhere, type Draft } from "./chats/conversation.ts";
 import { paletteEntries, TERMINAL_ACTION_LABELS, type PaletteEntry } from "./chats/palette.ts";
+import { followLeadStarts, startAsLead } from "./chats/lead-start.ts";
 import { createChanges, hasChanges } from "./chats/use-changes.ts";
 import { panelShortcut, shortcutAvailable } from "./chats/keyboard.ts";
 import { rowGuard } from "./chats/row-moves.ts";
@@ -56,7 +57,7 @@ provide("laneRequests", computed(() => state.value.laneRequests));
 const pathNoticeDismissed = ref(false);
 const form = ref<SessionForm>();
 const projectInput = ref<HTMLInputElement>();
-const chatDialog = shallowRef<{ root: string; origin?: HTMLElement; profile?: string; projectParent?: string }>();
+const chatDialog = shallowRef<{ root: string; origin?: HTMLElement; profile?: string; projectParent?: string; lead?: boolean }>();
 const chatDialogView = ref<InstanceType<typeof NewChatDialog>>();
 const projectRoot = ref("");
 const title = ref("");
@@ -112,6 +113,20 @@ function newChat(origin?: HTMLElement, profile?: string) {
   chatDialog.value = { root: currentFolder.value ?? "", origin, profile };
 }
 
+// Start a lead, for a project that has none: New chat with the lead already chosen.
+function startLead(projectId: string) {
+  const root = roster.value.projects.get(projectId)?.root;
+  if (!root || !canCreateChat.value || chatDialog.value || showPalette.value) return;
+  problem.value = undefined;
+  chatDialog.value = { root, origin: openedFrom(), lead: true };
+}
+provide("start-lead", reactive({ start: startLead, disabled: computed(() => !canCreateChat.value) }));
+function leadOf(root: string) {
+  const found = projects.value.find((project) => project.root === root);
+  return found?.leadChat?.title ?? found?.lead?.name;
+}
+const leadlessProject = computed(() => focusedProject.value && !focusedProject.value.leadChat ? focusedProject.value : undefined);
+
 function newProject(origin?: HTMLElement) {
   if (!canCreateChat.value || chatDialog.value || showPalette.value) return;
   problem.value = undefined;
@@ -134,6 +149,7 @@ function defaultProjectParent() {
 // A + menu choice. A chat agent starts its chat at once in the current project. The folder actions open a dialog.
 function chooseNew(choice: NewChatChoice) {
   if ("action" in choice && choice.action === "lane") return openNewLane(choice.projectId);
+  if ("action" in choice && choice.action === "lead") return startLead(choice.projectId);
   if ("action" in choice && choice.action === "claude-terminal") return void showForm("terminal");
   if ("action" in choice && choice.action === "project") return newProject();
   if ("action" in choice && choice.action === "folder") return newChat();
@@ -227,10 +243,12 @@ async function requestConversation(root: string, name?: string, where?: ChatWher
   finally { creatingChat.value = false; }
 }
 
-function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string) {
+function createChat(root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string, lead?: boolean) {
   if (!chatDialog.value || !canCreateChat.value) return;
+  // Start a lead names a project. Its folder can lead to another one by now, and that one gets no lead.
+  const named = chatDialog.value.lead ? chatDialog.value.root : undefined;
   void runAction(async () => {
-    const receipt = await requestConversation(root, name, where, profile, mode, remember, confirmedRoot);
+    const receipt = await requestConversation(root, name ?? (lead ? "Lead" : undefined), where, profile, mode, remember, confirmedRoot);
     if (confirmedRoot && receipt.status === "rejected") {
       problem.value = projectCreationProblem(receipt);
       return;
@@ -257,8 +275,12 @@ function createChat(root: string, name?: string, where?: ChatWhere, profile?: st
     const opened = check(receipt, "Could not create the session");
     if (!opened && problem.value && receipt.detail) problem.value.detail = receipt.detail;
     if (opened) {
+      const openedIn = opened.result?.projectRoot;
       closeChatDialog(false);
-      visitCreatedChat(opened, true);
+      const id = visitCreatedChat(opened, true);
+      if (named && openedIn && openedIn !== named) {
+        problem.value = { message: `This chat was opened in ${openedIn}, because the project’s folder leads there now. It is a single chat.` };
+      } else if (lead) startAsLead(id);
     }
   });
 }
@@ -528,6 +550,8 @@ const activity = computed(() => workingActivities(roster.value.chats.values(), s
 const activityNow = useWorkingClock(() => activity.value.size > 0);
 const readActivityNow = () => activityNow.value;
 const currentFolder = computed(() => focusedProject.value?.root ?? state.value.startingProject);
+// A chat started as a lead becomes it as soon as the roster shows the chat.
+watchEffect(() => followLeadStarts(props.runtime, roster.value, live.value));
 const recentProjects = computed(() => [...roster.value.projects.values()].toSorted((a, b) =>
   (b.chats[0]?.updatedAt ?? "").localeCompare(a.chats[0]?.updatedAt ?? "") || a.label.localeCompare(b.label)));
 const folders = computed(() => {
@@ -1560,7 +1584,7 @@ onUnmounted(() => {
         :activity="activity" :read-activity-now="readActivityNow"
         :flyout="flyer" :inert="phone && !!peek"
         :can-create="canCreateChat" :opening-chat="creatingChat" :loading="!live && !projects.length" :actions="actionsForChat"
-        :profiles="state.chatProfiles ?? noProfiles" :project="project?.label" :lane-projects="laneProjects" @create="chooseNew" @palette="togglePalette" @collapse="toggleRail" @home="goHome"
+        :profiles="state.chatProfiles ?? noProfiles" :project="project?.label" :lane-projects="laneProjects" :leadless-project="leadlessProject" @create="chooseNew" @palette="togglePalette" @collapse="toggleRail" @home="goHome"
         @open-chat="openChat" @peek="openPeek" @action="chooseChatAction">
         <p v-if="phoneList && problem && !chatDialog" class="action-error" role="alert">{{ problem.message }}</p>
         <template #settings>
@@ -1659,7 +1683,8 @@ onUnmounted(() => {
                 </div>
                 <p class="home-install-note">If it does not appear after you install it, restart Lanehouse.</p>
               </template>
-              <p v-else>{{ live ? 'Open a new chat to get started.' : 'Loading chats…' }}</p>
+              <template v-else-if="live"><h1 class="home-hello">Start a project</h1><p>Work with one agent, or let a lead run several for you.</p></template>
+              <p v-else>Loading chats…</p>
               <div v-if="live" class="home-start">
                 <button class="solid" type="button" aria-haspopup="dialog" :disabled="!canCreateChat"
                   @click="newProject($event.currentTarget as HTMLElement)">New project</button>
@@ -1789,7 +1814,7 @@ onUnmounted(() => {
           </div>
         </AlertDialogContent>
       </AlertDialogRoot>
-      <NewChatDialog v-if="chatDialog" ref="chatDialogView" :initial-folder="chatDialog.root" :project-parent="chatDialog.projectParent" :profiles="state.chatProfiles ?? noProfiles" :initial-profile="chatDialog.profile" :folders="folders"
+      <NewChatDialog v-if="chatDialog" ref="chatDialogView" :initial-folder="chatDialog.root" :project-parent="chatDialog.projectParent" :profiles="state.chatProfiles ?? noProfiles" :initial-profile="chatDialog.profile" :initial-lead="chatDialog.lead" :lead-of="leadOf" :folders="folders"
         :probe="(root: string, projectFolder?: true) => props.runtime.probeGit(root, projectFolder)"
         :folder-was-disclosed="folderWasDisclosed" :can-start="canCreateChat" :busy="creatingChat" :problem="problem"
         :readiness-message="!live ? 'Waiting for the connection…' : undefined"
@@ -1804,6 +1829,8 @@ onUnmounted(() => {
   padding: var(--chats-space-24) var(--thread-gutter);
   font-size: var(--chats-text-label);
 }
+.home-hello { margin: 0; color: var(--text); font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.home-hello + p { margin: 2px 0 14px; }
 .home-start, .home-install { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .home-install { margin-block: 4px; column-gap: 16px; }
 .home-install a { color: var(--accent-foreground); }

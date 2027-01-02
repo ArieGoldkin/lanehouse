@@ -232,7 +232,7 @@ test("an empty app offers Start a new chat on Home, on a phone too", async () =>
   for (const small of [false, true]) {
     if (small) phone();
     const host = await open("", []);
-    expect(home(host)?.textContent).toContain("Open a new chat to get started.");
+    expect(home(host)?.textContent).toContain("Work with one agent, or let a lead run several for you.");
     button(home(host)!, "Start a new chat")!.click();
     await settle();
     expect(host.querySelector(".new-chat-dialog")).not.toBeNull();

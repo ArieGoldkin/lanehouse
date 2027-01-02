@@ -26,6 +26,8 @@ chat, the project's **lead**, start other chats, called **lanes**, each in its o
 - **Home**: every project's chats and lanes, with the ones that need you on top.
 - **Chats** with Claude Code and Codex: a message queue, questions and approvals as cards, plans you approve or send
   back, your own commands and skills under `/`, Stop, and the choice of model, effort and mode.
+- **A lead for your project**: **New project** starts with one by default when Claude is available. Tell it
+  the goal. For a project without a lead, choose **Start a lead** on its page. A single chat works without one.
 - **Lanes**: a lead starts them, and you can too. Each one reports back with a STATUS line. Its questions go to the lead
   first, and permission requests always come to you.
 - **Changes**: read what a lane changed, push it, open a pull or merge request, follow its checks and merge it, on

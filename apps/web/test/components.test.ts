@@ -76,6 +76,7 @@ const { default: App } = await import("../src/App.vue");
 const { default: ConversationPanel } = await import("../src/chats/ConversationPanel.vue");
 const { default: ChatDetails } = await import("../src/chats/ChatDetails.vue");
 const { default: NewChatDialog } = await import("../src/chats/NewChatDialog.vue");
+const { dropLeadStart, leadStart } = await import("../src/chats/lead-start.ts");
 const { default: ToolRow } = await import("../src/chats/ToolRow.vue");
 
 test("the push dialog shows the reviewed commit and leaves opening the request to the browser", async () => {
@@ -623,7 +624,7 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   });
   const command = spyOn(runtime, "command");
   const items = await newMenuItems(host);
-  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "New project", "Chat in another folder…", "New terminal", "New Claude terminal"]);
+  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "Start a lead in garden…Runs several agents for you", "New project", "Chat in another folder…", "New terminal", "New Claude terminal"]);
   items[1]!.click();
   await settleChatDialog();
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
@@ -5408,7 +5409,7 @@ test.each(["", "#/welcome"])("an empty launch from %j opens Chats and + still op
   // An old Welcome link lands on the Chats address; the (pairing) path is left alone.
   expect(browser.location.pathname + browser.location.hash).toBe(hash ? "/pair/#/" : "/pair/");
   expect(host.querySelector(".list-empty")?.textContent).toBe("No chats yet.");
-  expect(host.querySelector(".main")?.textContent).toContain("Open a new chat to get started.");
+  expect(host.querySelector(".main")?.textContent).toContain("Work with one agent, or let a lead run several for you.");
   expect(host.querySelector(".welcome, dialog")).toBeNull();
   const dialog = await openNewChat(host);
   expect(dialog.querySelector<HTMLInputElement>("#new-chat-folder")?.value).toBe(project.value.root);
@@ -5662,7 +5663,7 @@ test("an empty project offers its first agent, and opening the tower can return 
   };
   const { host } = chats("#/project/" + id, "live", [project, session, second, worktree, agent,
     { entity: "agent", value: { ...agent.value, id: crypto.randomUUID(), role: "tester" } }]);
-  expect(host.textContent).toContain("No lead");
+  expect(host.querySelector(".lead-offer")?.textContent).toContain("Let a lead run the work");
   named(host, "Open reviewer").click();
   await nextTick();
   expect(host.querySelector(".room-header h2")?.textContent).toBe("Seed catalog");
@@ -6458,7 +6459,7 @@ test.each(["new_worktree", "local"] as const)("a folder's saved Where applies un
   await folder("/tmp/saved");
   expect(whereChoice(dialog, pick).checked).toBe(true);
   submitNewChat(dialog);
-  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation", "bypass", false]]);
+  expect(start.mock.calls as unknown[][]).toEqual([["/tmp/saved", undefined, pick, "conversation", "bypass", false, undefined, false]]);
 });
 
 test.each([
@@ -9290,4 +9291,380 @@ test("a stale Dismiss still explains its refusal on the reports notice", async (
   receipt.resolve({ ...chatReceipt(id, { status: "rejected", code: "STALE_REQUEST" }), detail });
   await until(() => !!host.querySelector(".restart-notice [role=alert]"));
   expect(host.querySelector(".restart-notice [role=alert]")?.textContent).toBe(detail);
+});
+
+// The tests share one chat id and one module, so no wait may reach the next test.
+afterEach(() => dropLeadStart(id));
+
+// Starting a lead: the forms, and the new chat until the roster says that it leads.
+const claudeOnly = [{ id: "conversation", label: "Claude chat" }];
+const bothAgents = [...claudeOnly, { id: "codex-chat", label: "Codex" }];
+const noClaude = [{ id: "conversation", label: "Claude chat", unavailable: "Claude Code not found" }, { id: "codex-chat", label: "Codex" }];
+const work = (dialog: Element, lead: boolean) => dialog.querySelector<HTMLInputElement>(`input[name=new-chat-work][value=${lead}]`)!;
+const ledBy = (sessionId: string, name: string): Entity => ({ ...project, value: { ...project.value, lead: { sessionId, name } } });
+const actionButton = (dialog: Element) => dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+
+// Nothing answers set_lead until the test does, and the roster changes only when the test says so.
+async function startedLead() {
+  const agent = { ...chatAgent("ready").value, mode: "protocol" as const, profile: "conversation" };
+  const view: ChatView = { type: "chat.view", agentId: agent.id, sessionId: id, watchId: id, generation: id, revision: 1,
+    state: "ready", status: agent.status, entries: [], truncated: false };
+  const others: Entity[] = [worktree, second];
+  let publish!: Parameters<ClientRuntime["subscribe"]>[0];
+  const answers: PromiseWithResolvers<Awaited<ReturnType<ClientRuntime["command"]>>>[] = [];
+  const command = mock<ClientRuntime["command"]>(async (input) => {
+    if (input.op === "session.open") return openedChat;
+    const answer = Promise.withResolvers<Awaited<ReturnType<ClientRuntime["command"]>>>();
+    answers.push(answer);
+    return answer.promise;
+  });
+  const sendChat = mock(() => ({ id, receipt: new Promise<never>(() => {}) }));
+  const { host, runtime } = chats("#/project/" + id, "live", [project, ...others], (client) => {
+    client.state.chatProfiles = bothAgents;
+    client.command = command;
+    client.sendChat = sendChat;
+    client.subscribe = (listener) => { publish = listener; listener(client.state); return () => {}; };
+    client.watchChat = (_target, receive, onWatch) => { onWatch?.(id); receive(view); return () => {}; };
+  });
+  const roster = async (lead?: Entity, connection: ClientRuntime["state"]["connection"] = "live", chat = true) => {
+    runtime.state = { ...runtime.state, connection, rows: [lead ?? project, ...others, ...(chat ? [session, { entity: "agent", value: agent } as Entity] : [])] };
+    publish(runtime.state);
+    for (let i = 0; i < 5; i++) await nextTick();
+  };
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  const dialog = newChatDialog(host);
+  expect(dialog.querySelector("h2")?.textContent).toBe("Start a lead in garden");
+  submitNewChat(dialog);
+  await settleChatDialog();
+  const leadCalls = () => command.mock.calls.filter(([input]) => input.op === "project.set_lead").map(([input]) => input.args);
+  const answer = async (receipt: Parameters<typeof chatReceipt>[1] | Error) => {
+    const pending = answers.at(-1)!;
+    if (receipt instanceof Error) pending.reject(receipt); else pending.resolve(chatReceipt(id, receipt));
+    await settleChatDialog();
+  };
+  return { host, command, sendChat, roster, leadCalls, answer, state: () => host.querySelector(".lead-state") };
+}
+
+test("Start a lead on a project's page opens a Claude chat named Lead and sets it once the roster shows it", async () => {
+  const { command, roster, leadCalls, state, host } = await startedLead();
+  expect(command.mock.calls[0]![0]).toEqual({ op: "session.open", args: { projectRoot: project.value.root, profile: "conversation", mode: "bypass", title: "Lead" } });
+  expect(leadCalls()).toEqual([]);
+  await roster();
+  await roster();
+  expect(leadCalls()).toEqual([{ projectId: id, sessionId: id, expectedSessionId: null }]);
+  expect(state()?.querySelector("[role=status]")?.textContent).toBe("Making this chat the lead…");
+  expect(host.querySelector(".lead-start")).toBeNull();
+  await roster(ledBy(id, "Workbench"));
+  expect(state()).toBeNull();
+  expect(host.querySelector(".lead-start h3")?.textContent).toBe("This chat leads garden");
+  expect([...host.querySelectorAll(".composer-suggestions button")].map((button) => button.textContent))
+    .toEqual(["Suggest three lanes for this project", "Plan a goal and start the lanes"]);
+});
+
+test("the first message waits until the chat leads, and the typed text stays", async () => {
+  const { host, sendChat, roster } = await startedLead();
+  await roster();
+  const input = composer(host);
+  expect(host.querySelector(".composer-suggestions")).toBeNull();
+  fill(input, "Plan the garden");
+  await nextTick();
+  expect((named(host, "Send") as HTMLButtonElement).disabled).toBe(true);
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).not.toHaveBeenCalled();
+  expect(input.value).toBe("Plan the garden");
+  expect(host.querySelector(".composer-actions")?.textContent).toContain("This chat is still starting. Your draft was kept.");
+  await roster(ledBy(id, "Workbench"));
+  expect(input.value).toBe("Plan the garden");
+  expect(host.querySelector(".composer-actions")?.textContent).not.toContain("still starting");
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).toHaveBeenCalledTimes(1);
+});
+
+test.each([["a refusal", { status: "rejected", code: "CAPACITY" }], ["a dropped connection", new Error("lost")]] as const)(
+  "after %s the chat says it does not lead; Try again sets it once more", async (_name, outcome) => {
+  const { host, roster, leadCalls, answer, state } = await startedLead();
+  await roster();
+  const input = composer(host);
+  input.focus();
+  await answer(outcome);
+  expect(state()?.querySelector("[role=status]")?.textContent).toBe("This chat does not lead. Lanehouse could not set it.");
+  expect(document.activeElement).toBe(input);
+  expect(host.querySelector(".lead-start")).toBeNull();
+  // Without a connection the page does not know who leads, so it does not say it.
+  await roster(undefined, "reconnecting");
+  expect(state()).toBeNull();
+  await roster();
+  expect(leadCalls()).toHaveLength(1);
+  const retry = named(host, "Try again");
+  retry.focus();
+  retry.click();
+  await nextTick();
+  expect(leadCalls()).toHaveLength(2);
+  expect(state()?.textContent).toContain("Making this chat the lead…");
+  // The pressed button is gone; the message box has the focus, not the page.
+  expect(document.activeElement).toBe(input);
+  await roster(ledBy(id, "Workbench"));
+  expect(state()).toBeNull();
+});
+
+test("Continue as a single chat keeps the text and can send at once", async () => {
+  const { host, sendChat, roster, leadCalls, answer, state } = await startedLead();
+  await roster();
+  await answer({ status: "rejected", code: "CAPACITY" });
+  const input = composer(host);
+  fill(input, "Just you");
+  await nextTick();
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).not.toHaveBeenCalled();
+  named(host, "Continue as a single chat").click();
+  await nextTick();
+  expect(state()).toBeNull();
+  expect(input.value).toBe("Just you");
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).toHaveBeenCalledTimes(1);
+  await roster();
+  expect(leadCalls()).toHaveLength(1);
+});
+
+test("when another chat leads by then, the new chat stays a single chat and says who leads", async () => {
+  const { host, sendChat, roster, leadCalls, state } = await startedLead();
+  await roster(ledBy(secondId, "Seed catalog"));
+  expect(leadCalls()).toEqual([]);
+  expect(state()?.textContent?.trim()).toBe("Another chat leads this project: Seed catalog. This one is a single chat.");
+  expect(host.querySelector(".lead-start")).toBeNull();
+  const input = composer(host);
+  fill(input, "Hello");
+  await nextTick();
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).toHaveBeenCalledTimes(1);
+});
+
+test("New project starts with a lead, and Single chat is one click away", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles: bothAgents };
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(work(dialog, true).checked).toBe(true);
+  expect(actionButton(dialog).textContent?.trim()).toBe("Start project with a lead");
+  work(dialog, false).click();
+  await nextTick();
+  expect(actionButton(dialog).textContent?.trim()).toBe("Start project");
+  work(dialog, true).click();
+  await nextTick();
+  dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
+  await nextTick();
+  expect(work(dialog, true).disabled).toBe(true);
+  expect(work(dialog, false).checked).toBe(true);
+  expect(dialog.textContent).toContain("Only a Claude chat can lead for now.");
+});
+
+test.each([["only Codex", noClaude], ["no agent", noClaude.map((each) => ({ ...each, unavailable: "Not found" }))]])(
+  "with %s New project chooses Single chat by itself", async (_name, chatProfiles) => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles };
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(work(dialog, false).checked).toBe(true);
+  expect(work(dialog, true).disabled).toBe(true);
+  expect(actionButton(dialog).textContent?.trim()).toBe("Start project");
+});
+
+test("New chat starts a single chat, and a project with a lead offers no second one", async () => {
+  const setup = (runtime: ClientRuntime) => { runtime.state = { ...runtime.state, chatProfiles: bothAgents }; };
+  const plain = await openNewChat(chats("#/project/" + id, "live", [project, worktree, session], setup).host);
+  expect(work(plain, false).checked).toBe(true);
+  expect(actionButton(plain).textContent?.trim()).toBe("Start chat");
+  unmount!();
+  const { host } = chats("#/project/" + id, "live", [ledBy(id, "Workbench"), worktree, session], setup);
+  expect(host.querySelector(".lead-offer")).toBeNull();
+  expect((await newMenuItems(host)).some((item) => item.textContent?.includes("Start a lead"))).toBe(false);
+  key(document.activeElement!, "Escape");
+  await settleChatDialog();
+  const led = await openNewChat(host);
+  expect(work(led, true)).toBeNull();
+  expect(led.textContent).toContain("Workbench leads this project. To add a lane, ask it or choose New lane.");
+  expect(actionButton(led).textContent?.trim()).toBe("Start chat");
+});
+
+test("Start a lead never starts a Codex chat: without Claude it says why and cannot start", async () => {
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: noClaude };
+    runtime.command = command;
+  });
+  (await newMenuItems(host)).find((item) => item.textContent?.includes("Start a lead in garden…"))!.click();
+  for (let i = 0; i < 3; i++) await nextTick();
+  const dialog = newChatDialog(host);
+  expect(dialog.textContent).toContain("Only a Claude chat can lead for now.");
+  expect(dialog.textContent).toContain("Claude Code not found");
+  expect(dialog.querySelector('input[value="codex-chat"]')).toBeNull();
+  expect(actionButton(dialog).disabled).toBe(true);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["the parent folder is gone", { state: "unavailable", reason: "parent" }, undefined, "Choose an existing parent folder."],
+  ["the folder is gone", { state: "missing", root: "/tmp/garden" }, undefined, "This folder doesn’t exist. Create it and start a chat here?"],
+  ["the server refuses the folder", { state: "not_repo" }, "FORBIDDEN", "This folder is outside the permitted workspace. Choose a different location."],
+] as const)("Start a lead says it when %s", async (_name, probe, code, text) => {
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.probeGit = async () => probe as Awaited<ReturnType<ClientRuntime["probeGit"]>>;
+    runtime.command = async () => chatReceipt(id, { status: "rejected", code });
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  const dialog = newChatDialog(host);
+  await probeWait();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(dialog.querySelector("[role=alert]")?.textContent).toBe(text);
+  expect(document.activeElement).toBe(dialog.querySelector("#new-chat-name"));
+});
+
+test("a chat that waits to be the lead always has a way out", async () => {
+  const { host, sendChat, roster, answer, state } = await startedLead();
+  await roster();
+  const input = composer(host);
+  fill(input, "Plan the garden");
+  await nextTick();
+  // The receipt came, and no roster change follows on this connection.
+  await answer({ status: "applied" });
+  expect(state()?.textContent).toContain("Making this chat the lead…");
+  named(host, "Continue as a single chat").click();
+  await nextTick();
+  key(input, "Enter");
+  await nextTick();
+  expect(sendChat).toHaveBeenCalledTimes(1);
+});
+
+test("applied, reconnected, no lead in the roster: both buttons show and the draft stays", async () => {
+  const { host, roster, leadCalls, answer, state } = await startedLead();
+  await roster();
+  fill(composer(host), "Plan the garden");
+  await answer({ status: "applied" });
+  await roster(undefined, "reconnecting");
+  await roster();
+  expect(state()?.querySelector("[role=status]")?.textContent).toBe("This chat does not lead. Lanehouse could not set it.");
+  named(host, "Try again");
+  named(host, "Continue as a single chat");
+  expect(composer(host).value).toBe("Plan the garden");
+  expect(leadCalls()).toHaveLength(1);
+});
+
+test.each([["a repository", readyCopy], ["no repository", { state: "not_repo" }]] as const)(
+  "Start a lead uses the project's folder in %s and keeps the saved Where", async (_name, probe) => {
+  const saved = JSON.stringify({ [project.value.root]: "new_worktree" });
+  browser.localStorage.setItem(preferences + "where", saved);
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = command;
+    runtime.probeGit = async () => probe;
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await probeWait();
+  const dialog = newChatDialog(host);
+  expect(actionButton(dialog).disabled).toBe(false);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  const [sent] = command.mock.calls[0]!;
+  expect(sent).toMatchObject({ op: "session.open", args: { projectRoot: project.value.root } });
+  expect(sent.args).not.toHaveProperty("workspace");
+  expect(browser.localStorage.getItem(preferences + "where")).toBe(saved);
+});
+
+test.each(["before", "after"] as const)("Start a lead does not start in another project when the folder moved (submit %s the check)", async (when) => {
+  const command = mock<ClientRuntime["command"]>(async () => openedChat);
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = command;
+    runtime.probeGit = async () => ({ ...readyCopy, root: "/tmp/elsewhere" });
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  const dialog = newChatDialog(host);
+  if (when === "after") await probeWait();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(command).not.toHaveBeenCalled();
+  expect(dialog.querySelector("h2")?.textContent).toBe("Start a lead in garden");
+  expect(dialog.querySelector("[role=alert]")?.textContent).toBe("This project’s folder now leads to /tmp/elsewhere. To work there, open that folder with New chat.");
+});
+
+test("only a Claude chat is offered the lead for later", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => { runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles: bothAgents }; });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly. You can make it the lead later.");
+  dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
+  await nextTick();
+  expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly.");
+});
+
+test("offline, a chat that failed to lead does not point to buttons that are not there", async () => {
+  const { host, roster, answer } = await startedLead();
+  await roster();
+  await answer({ status: "rejected", code: "CAPACITY" });
+  const input = composer(host);
+  fill(input, "Plan the garden");
+  await nextTick();
+  key(input, "Enter");
+  await nextTick();
+  const line = () => host.querySelector(".composer-actions")?.textContent;
+  expect(line()).toContain("First choose one of the two buttons above.");
+  await roster(undefined, "reconnecting");
+  expect(line()).toContain("Waiting for the server…");
+  expect(line()).not.toContain("buttons");
+  expect(input.value).toBe("Plan the garden");
+});
+
+test("Start a lead does not offer to create a folder that belongs somewhere else", async () => {
+  let moved = false;
+  const command = mock<ClientRuntime["command"]>(async () => { moved = true; return chatReceipt(id, { status: "rejected", code: "NOT_FOUND" }); });
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = command;
+    runtime.probeGit = async () => moved ? { state: "missing", root: "/tmp/elsewhere" } : { ...readyCopy, root: project.value.root };
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await probeWait();
+  const dialog = newChatDialog(host);
+  submitNewChat(dialog);
+  await settleChatDialog();
+  await probeWait();
+  expect(dialog.querySelector("[role=alert]")?.textContent).toBe("This project’s folder now leads to /tmp/elsewhere. To work there, open that folder with New chat.");
+  expect(dialog.textContent).not.toContain("Create folder and start chat");
+  expect(dialog.textContent).not.toContain("Folder to create");
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
+test.each([["another project", "/tmp/elsewhere", false], ["the named project", project.value.root, true]] as const)(
+  "a chat from Start a lead that was opened in %s", async (_name, projectRoot, waits) => {
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.command = async (input) => input.op === "session.open" ? { ...openedChat, result: { sessionId: id, projectRoot } } : new Promise<never>(() => {});
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  submitNewChat(newChatDialog(host));
+  await settleChatDialog();
+  await settleChatDialog();
+  expect(window.location.hash).toBe("#/chat/" + id);
+  expect(leadStart(id)).toBe(waits ? "setting" : undefined);
+  expect(host.querySelector(".action-error [role=alert]")?.textContent).toBe(waits ? undefined
+    : "This chat was opened in /tmp/elsewhere, because the project’s folder leads there now. It is a single chat.");
 });

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { MessageSquare, Network } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermissionMode, type ChatProfile, type ErrorCode } from "@lanehouse/contracts";
 import { is } from "valibot";
@@ -13,6 +14,9 @@ const props = defineProps<{
   projectParent?: string;
   profiles?: readonly ChatProfile[];
   initialProfile?: string;
+  // The name of the lead a folder's project already has. With one, the form offers a plain chat only.
+  leadOf?(root: string): string | undefined;
+  initialLead?: boolean;
   folders: readonly { root: string; label: string }[];
   folderWasDisclosed(root: string): boolean;
   canStart: boolean;
@@ -21,13 +25,14 @@ const props = defineProps<{
   readinessMessage?: string;
   probe?: (root: string, projectFolder?: true) => Promise<GitProbe | undefined>;
 }>();
-const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string];
+const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string, lead?: boolean];
   dismiss: []; edit: [] }>();
-const agent = ref(props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
-const agentChosen = ref(props.initialProfile !== undefined);
+// Only a Claude chat can lead for now, so Start a lead offers no other agent.
+const agent = ref(props.initialLead ? "conversation" : props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
+const agentChosen = ref(props.initialLead || props.initialProfile !== undefined);
 const agentReasonId = useId();
 const agentChoices = computed(() => {
-  const profiles = props.profiles ?? [];
+  const profiles = (props.profiles ?? []).filter(({ id }) => !props.initialLead || id === "conversation");
   if (!agentChosen.value || profiles.some(({ id }) => id === agent.value)) return profiles;
   const label = agent.value === "codex-chat" ? "Codex" : agent.value;
   return [...profiles, { id: agent.value, label, unavailable: "This agent is unavailable." }];
@@ -51,6 +56,8 @@ const validName = computed(() => validProjectFolderName(folderName.value));
 const pathError = ref("");
 const missingOffered = ref(false);
 const access = ref<ChatPermissionMode>();
+// A new project starts with a lead unless the user picks a single chat; a chat in an existing folder stays a single chat.
+const wantsLead = ref(props.initialLead || project);
 const checkingFolder = ref(false);
 const probePending = ref(false);
 let pressedBackdrop = false;
@@ -81,7 +88,8 @@ function rememberWhere(path: string, choice: ChatWhere) {
 function folderWhere(path: string): ChatWhere {
   return savedWhere()[path] === "new_worktree" ? "new_worktree" : "local";
 }
-const where = ref<ChatWhere>(folderWhere(root.value));
+// A lead works in the project's own folder; the saved choice is for New chat.
+const where = ref<ChatWhere>(props.initialLead ? "local" : folderWhere(root.value));
 const wherePicked = ref(false);
 watch(root, (path) => { if (!wherePicked.value) where.value = folderWhere(path); });
 
@@ -134,11 +142,20 @@ const probe = computed(() => probed.value?.root === root.value ? probed.value?.r
 const missingRoot = computed(() => probe.value?.state === "missing" ? probe.value.root : undefined);
 const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
   props.folders.find((choice) => choice.root === root.value)?.root);
+// Start a lead names a project, so it must not open another one.
+const movedTo = computed(() => props.initialLead && probe.value?.root !== props.initialFolder ? probe.value?.root : undefined);
+const leadPlace = computed(() => props.folders.find((choice) => choice.root === props.initialFolder)?.label ?? props.initialFolder.split("/").at(-1));
+const currentLead = computed(() => project ? undefined : props.leadOf?.(props.initialLead ? root.value : canonical.value || root.value));
+const claude = computed(() => agent.value === "conversation");
+const leadPossible = computed(() => !currentLead.value && claude.value && !agentUnavailable.value);
+// Another window can give the project a lead while Start a lead is open: then the form starts a single chat.
+const leadForm = computed(() => props.initialLead && !currentLead.value);
+const asLead = computed(() => wantsLead.value && leadPossible.value);
 const chosenAccess = computed(() => access.value ?? (canonical.value ? projectChatMode(canonical.value) : "bypass"));
 const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
 const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat",
   props.profiles?.find(({ id }) => id === agent.value)?.nativePlan));
-const recoverFolder = computed(() => missingOffered.value || props.problem?.code === "NOT_FOUND" ? missingRoot.value : undefined);
+const recoverFolder = computed(() => !movedTo.value && (missingOffered.value || props.problem?.code === "NOT_FOUND") ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");
 const copyBlocked = computed(() => where.value === "new_worktree" && !copyAvailable.value && !probePending.value && !missingRoot.value);
@@ -167,12 +184,13 @@ const projectProblem = computed(() => {
 });
 const folderProblem = computed(() => {
   if (pathError.value) return pathError.value;
+  if (movedTo.value) return `This project’s folder now leads to ${movedTo.value}. To work there, open that folder with New chat.`;
   if (recoverFolder.value && (!props.problem?.code || props.problem.code === "NOT_FOUND")) return "This folder doesn’t exist. Create it and start a chat here?";
   if (props.problem?.code === "NOT_FOUND" || props.problem?.code === "FORBIDDEN") return props.problem.message;
 });
 const nameInvalid = computed(() => props.problem?.field === "name" || (project && !!name.value && !validName.value));
-const startLabel = computed(() => project ? "Start project"
-  : checkingFolder.value ? "Checking folder…" : props.busy && where.value === "new_worktree" ? "Creating separate copy…" : "Start chat");
+const startLabel = computed(() => project ? asLead.value ? "Start project with a lead" : "Start project"
+  : checkingFolder.value ? "Checking folder…" : props.busy && where.value === "new_worktree" ? "Creating separate copy…" : asLead.value ? "Start lead" : "Start chat");
 const canSubmit = computed(() => props.canStart && !agentUnavailable.value && !checkingFolder.value && (!project || !!missingRoot.value) &&
   !copyBlocked.value && !(probePending.value && wherePicked.value && where.value === "new_worktree"));
 
@@ -181,7 +199,8 @@ onMounted(() => {
   (project || props.initialFolder ? nameInput.value : folderInput.value)?.focus({ preventScroll: true });
 });
 
-function focusFolder() { folderInput.value?.focus({ preventScroll: true }); }
+// Start a lead has no folder field: its name field takes the focus.
+function focusFolder() { (folderInput.value ?? nameInput.value)?.focus({ preventScroll: true }); }
 function focusName() { nameInput.value?.focus({ preventScroll: true }); }
 defineExpose({ focusFolder, focusName });
 
@@ -207,7 +226,7 @@ function editFolder() {
 
 function createFolder(confirmedRoot: string) {
   emit("start", root.value, project ? folderName.value : cleanChatTitle(name.value) || undefined,
-    "local", agent.value, chosenAccess.value, !!access.value, confirmedRoot);
+    "local", agent.value, chosenAccess.value, !!access.value, confirmedRoot, asLead.value);
 }
 
 function confirmMissing(event: MouseEvent) {
@@ -231,7 +250,7 @@ async function submit() {
   const typed = root.value;
   const shown = chosenAccess.value;
   const chosenAgent = agent.value;
-  if (props.probe && !probed.value && (!canonical.value || where.value === "new_worktree")) {
+  if (props.probe && !probed.value && (props.initialLead || !canonical.value || where.value === "new_worktree")) {
     const seq = probeSeq;
     checkingFolder.value = true;
     await readProbe(typed, seq).finally(() => { checkingFolder.value = false; });
@@ -242,6 +261,7 @@ async function submit() {
       return;
     }
   }
+  if (movedTo.value) return focusFolder();
   if (missingRoot.value) {
     missingOffered.value = true;
     focusFolder();
@@ -254,8 +274,8 @@ async function submit() {
     return;
   }
   if (where.value === "new_worktree" && !copyAvailable.value) return;
-  if (copyAvailable.value || wherePicked.value) rememberWhere(typed, where.value);
-  emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, where.value, agent.value, chosenAccess.value, !!access.value);
+  if (!props.initialLead && (copyAvailable.value || wherePicked.value)) rememberWhere(typed, where.value);
+  emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, where.value, agent.value, chosenAccess.value, !!access.value, undefined, asLead.value);
 }
 
 function wrapTab(event: KeyboardEvent) {
@@ -276,92 +296,115 @@ function wrapTab(event: KeyboardEvent) {
     @cancel.prevent="emit('dismiss')" @pointerdown="notePointerDown" @pointercancel="pressedBackdrop = false"
     @click="dismissFromBackdrop">
     <form :aria-busy="busy" @submit.prevent="submit">
-      <h2 id="new-chat-heading">{{ project ? "New project" : "New chat" }}</h2>
-      <div v-if="!project" class="field">
-        <label for="new-chat-folder">Folder</label>
-        <input id="new-chat-folder" ref="folderInput" v-model="folder" list="new-chat-folders"
-          maxlength="1024" placeholder="/path/to/project" autocomplete="off" spellcheck="false" :readonly="busy"
-          :aria-invalid="folderProblem ? true : undefined" :aria-describedby="folderProblem ? 'new-chat-folder-error' : undefined"
-          @input="editFolder">
-        <datalist id="new-chat-folders">
-          <option v-for="choice in folders" :key="choice.root" :value="choice.root" :label="choice.label" />
-        </datalist>
-        <p v-if="folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
-      </div>
-      <div class="field">
-        <label for="new-chat-name">{{ project ? "Project name" : "Name" }}</label>
-        <input id="new-chat-name" ref="nameInput" v-model="name" :maxlength="project ? 160 : 128"
-          :placeholder="project ? 'Garden Notes' : 'Optional'" autocomplete="off" :readonly="busy"
-          :aria-invalid="nameInvalid || undefined" :aria-describedby="nameInvalid ? 'new-chat-error' : undefined"
-          @input="(project || nameInvalid) && emit('edit')">
-      </div>
-      <template v-if="project">
-        <div v-if="missingRoot" class="field">
-          <label for="new-project-path">Folder to create</label>
-          <output id="new-project-path" class="folder-path">{{ missingRoot }}</output>
+      <div class="form-fields">
+        <h2 id="new-chat-heading">{{ project ? "New project" : leadForm ? `Start a lead in ${leadPlace}` : "New chat" }}</h2>
+        <p v-if="leadForm" class="muted">You give it the goal. It starts other agents for the parts, answers their questions and checks their work.</p>
+        <div v-if="!project && !initialLead" class="field">
+          <label for="new-chat-folder">Folder</label>
+          <input id="new-chat-folder" ref="folderInput" v-model="folder" list="new-chat-folders"
+            maxlength="1024" placeholder="/path/to/project" autocomplete="off" spellcheck="false" :readonly="busy"
+            :aria-invalid="folderProblem ? true : undefined" :aria-describedby="folderProblem ? 'new-chat-folder-error' : undefined"
+            @input="editFolder">
+          <datalist id="new-chat-folders">
+            <option v-for="choice in folders" :key="choice.root" :value="choice.root" :label="choice.label" />
+          </datalist>
+          <p v-if="folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
         </div>
-        <details :open="locationOpen" @toggle="locationOpen = ($event.target as HTMLDetailsElement).open">
-          <summary>Change location</summary>
-          <div class="field location">
-            <label for="new-project-parent">Parent folder</label>
-            <input id="new-project-parent" v-model="parent" maxlength="1024" autocomplete="off" spellcheck="false" :readonly="busy" @input="editFolder">
+        <div class="field">
+          <label for="new-chat-name">{{ project ? "Project name" : "Name" }}</label>
+          <input id="new-chat-name" ref="nameInput" v-model="name" :maxlength="project ? 160 : 128"
+            :placeholder="project ? 'Garden Notes' : leadForm ? 'Lead' : 'Optional'" autocomplete="off" :readonly="busy"
+            :aria-invalid="nameInvalid || undefined" :aria-describedby="nameInvalid ? 'new-chat-error' : undefined"
+            @input="(project || nameInvalid) && emit('edit')">
+        </div>
+        <template v-if="project">
+          <div v-if="missingRoot" class="field">
+            <label for="new-project-path">Folder to create</label>
+            <output id="new-project-path" class="folder-path">{{ missingRoot }}</output>
           </div>
-        </details>
-      </template>
-      <div v-else-if="recoverFolder" class="field">
-        <label for="new-chat-create-path">Folder to create</label>
-        <output id="new-chat-create-path" class="folder-path">{{ recoverFolder }}</output>
-      </div>
-      <p v-if="project || recoverFolder" class="muted">{{ savedVersion }}</p>
-      <p v-if="(project || recoverFolder) && probe?.state === 'missing' && probe.insideProject" class="muted">
-        This place is inside another project. That project will not include the new files.
-      </p>
-      <fieldset v-if="agentChoices.length > 1 || agentUnavailable" class="field where" :disabled="busy">
-        <legend>Agent</legend>
-        <div class="where-choices">
-          <div v-for="profile in agentChoices" :key="profile.id" class="agent-choice">
-            <label><input v-model="agent" type="radio" name="new-chat-agent" :value="profile.id"
-              @click="agentChosen = true" @change="agentChosen = true"
-              :disabled="!!profile.unavailable" :aria-describedby="profile.unavailable ? `${agentReasonId}-${profile.id}` : undefined">
-              {{ profileLabel(profile) }}</label>
-            <p v-if="profile.unavailable" :id="`${agentReasonId}-${profile.id}`" class="muted">{{ profile.unavailable }}</p>
-            <a v-if="agentInstallLink(profile)" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
-              Install {{ profileLabel(profile) }}
-            </a>
-          </div>
-        </div>
-      </fieldset>
-      <div v-if="!project" class="field">
-        <label for="new-chat-mode">Mode</label>
-        <select id="new-chat-mode" :value="chosenAccess" :disabled="busy" aria-describedby="new-chat-mode-note"
-          @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
-          <option v-for="[id, label] in chatModeChoices" :key="id" :value="id">{{ label }}</option>
-        </select>
-        <p id="new-chat-mode-note" class="muted">{{ modeNote }}</p>
-      </div>
-      <p v-else class="muted">{{ modeLabel }}. {{ modeNote }}</p>
-      <fieldset v-if="!project && !recoverFolder" class="field where" :disabled="busy">
-        <legend>Where</legend>
-        <div v-if="copyAvailable" class="where-choices">
-          <label><input v-model="where" type="radio" name="new-chat-where" value="local" @click="wherePicked = true"> {{ startInFolder }}</label>
-          <label><input v-model="where" type="radio" name="new-chat-where" value="new_worktree" @click="wherePicked = true"> In a separate copy</label>
-        </div>
-        <template v-else-if="where === 'new_worktree'">
-          <p>A separate copy is selected.</p>
-          <button class="chats-ghost where-switch" type="button" @click="useThisFolder">Use this folder</button>
+          <details :open="locationOpen" @toggle="locationOpen = ($event.target as HTMLDetailsElement).open">
+            <summary>Change location</summary>
+            <div class="field location">
+              <label for="new-project-parent">Parent folder</label>
+              <input id="new-project-parent" v-model="parent" maxlength="1024" autocomplete="off" spellcheck="false" :readonly="busy" @input="editFolder">
+            </div>
+          </details>
         </template>
-        <p v-else>{{ startInFolder }}</p>
-        <p v-if="copyNote" class="muted" aria-live="polite" data-where-note>{{ copyNote }}</p>
-      </fieldset>
-      <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
-      <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
-      <p v-if="(problem && !folderProblem) || projectProblem" id="new-chat-error" role="alert">{{ problem?.message || projectProblem }}</p>
-      <details v-if="problem?.code || (!project && probeDetail)">
-        <summary>Technical details</summary>
-        <code v-if="problem?.code">{{ problem.code }}</code>
-        <p v-if="problem?.detail" class="detail">{{ problem.detail }}</p>
-        <p v-if="!project && probeDetail" class="detail" data-where-base>{{ probeDetail }}</p>
-      </details>
+        <div v-else-if="recoverFolder" class="field">
+          <label for="new-chat-create-path">Folder to create</label>
+          <output id="new-chat-create-path" class="folder-path">{{ recoverFolder }}</output>
+        </div>
+        <p v-if="project || recoverFolder" class="muted">{{ savedVersion }}</p>
+        <p v-if="(project || recoverFolder) && probe?.state === 'missing' && probe.insideProject" class="muted">
+          This place is inside another project. That project will not include the new files.
+        </p>
+        <fieldset v-if="agentChoices.length > 1 || agentUnavailable" class="field where" :disabled="busy">
+          <legend>Agent</legend>
+          <div class="where-choices">
+            <div v-for="profile in agentChoices" :key="profile.id" class="agent-choice">
+              <label><input v-model="agent" type="radio" name="new-chat-agent" :value="profile.id"
+                @click="agentChosen = true" @change="agentChosen = true"
+                :disabled="!!profile.unavailable" :aria-describedby="profile.unavailable ? `${agentReasonId}-${profile.id}` : undefined">
+                {{ profileLabel(profile) }}</label>
+              <p v-if="profile.unavailable" :id="`${agentReasonId}-${profile.id}`" class="muted">{{ profile.unavailable }}</p>
+              <a v-if="agentInstallLink(profile)" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
+                Install {{ profileLabel(profile) }}
+              </a>
+            </div>
+          </div>
+        </fieldset>
+        <p v-if="leadForm && agentUnavailable" class="muted">Only a Claude chat can lead for now.</p>
+        <p v-if="currentLead" class="muted">{{ currentLead }} leads this project. To add a lane, ask it or choose New lane.</p>
+        <fieldset v-else-if="!initialLead" class="field work" :disabled="busy">
+          <legend>How do you want to work?</legend>
+          <label class="work-card" :class="{ chosen: asLead, off: !leadPossible }">
+            <input type="radio" name="new-chat-work" :value="true" :checked="asLead" :disabled="!leadPossible"
+              aria-describedby="work-lead-note" @change="wantsLead = true">
+            <Network :size="18" :stroke-width="1.75" aria-hidden="true" />
+            <span class="work-copy"><span class="work-title">With a lead</span>
+              <span id="work-lead-note" class="work-note">{{ leadPossible ? "You give one chat the goal. It starts other agents for the parts, answers their questions and checks their work."
+                : "Only a Claude chat can lead for now." }}</span></span>
+          </label>
+          <label class="work-card" :class="{ chosen: !asLead }">
+            <input type="radio" name="new-chat-work" :value="false" :checked="!asLead" aria-describedby="work-chat-note" @change="wantsLead = false">
+            <MessageSquare :size="18" :stroke-width="1.75" aria-hidden="true" />
+            <span class="work-copy"><span class="work-title">Single chat</span>
+              <span id="work-chat-note" class="work-note">One agent works with you directly.{{ claude ? " You can make it the lead later." : "" }}</span></span>
+          </label>
+        </fieldset>
+        <div v-if="!project" class="field">
+          <label for="new-chat-mode">Mode</label>
+          <select id="new-chat-mode" :value="chosenAccess" :disabled="busy" aria-describedby="new-chat-mode-note"
+            @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
+            <option v-for="[id, label] in chatModeChoices" :key="id" :value="id">{{ label }}</option>
+          </select>
+          <p id="new-chat-mode-note" class="muted">{{ modeNote }}</p>
+        </div>
+        <p v-else class="muted">{{ modeLabel }}. {{ modeNote }}</p>
+        <fieldset v-if="!project && !initialLead && !recoverFolder" class="field where" :disabled="busy">
+          <legend>Where</legend>
+          <div v-if="copyAvailable" class="where-choices">
+            <label><input v-model="where" type="radio" name="new-chat-where" value="local" @click="wherePicked = true"> {{ startInFolder }}</label>
+            <label><input v-model="where" type="radio" name="new-chat-where" value="new_worktree" @click="wherePicked = true"> In a separate copy</label>
+          </div>
+          <template v-else-if="where === 'new_worktree'">
+            <p>A separate copy is selected.</p>
+            <button class="chats-ghost where-switch" type="button" @click="useThisFolder">Use this folder</button>
+          </template>
+          <p v-else>{{ startInFolder }}</p>
+          <p v-if="copyNote" class="muted" aria-live="polite" data-where-note>{{ copyNote }}</p>
+        </fieldset>
+        <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
+        <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
+        <p v-if="initialLead && folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
+        <p v-else-if="(problem && !folderProblem) || projectProblem" id="new-chat-error" role="alert">{{ problem?.message || projectProblem }}</p>
+        <details v-if="problem?.code || (!project && probeDetail)">
+          <summary>Technical details</summary>
+          <code v-if="problem?.code">{{ problem.code }}</code>
+          <p v-if="problem?.detail" class="detail">{{ problem.detail }}</p>
+          <p v-if="!project && probeDetail" class="detail" data-where-base>{{ probeDetail }}</p>
+        </details>
+      </div>
       <div class="actions">
         <button v-if="recoverFolder" key="create-folder" class="solid" type="button" :disabled="!canSubmit"
           :aria-describedby="showTrustNotice ? 'new-chat-trust' : undefined" @click="confirmMissing">Create folder and start chat</button>
@@ -378,9 +421,9 @@ function wrapTab(event: KeyboardEvent) {
   position: fixed;
   inset: 0;
   width: min(420px, calc(100% - 32px));
-  max-height: calc(100% - 32px);
   margin: auto;
   padding: 0;
+  overflow: hidden;
   border: 1px solid var(--line-strong);
   border-radius: var(--chats-radius-bubble);
   background: var(--float);
@@ -389,12 +432,29 @@ function wrapTab(event: KeyboardEvent) {
 }
 
 .new-chat-dialog::backdrop { background: rgb(0 0 0 / 45%); }
-form { display: grid; gap: 14px; padding: 20px; }
+form { display: grid; grid-template-rows: minmax(0, 1fr) auto; max-height: calc(100dvh - 34px); }
+.form-fields { display: grid; align-content: start; gap: 14px; padding: 20px; overflow: auto; }
 h2 { margin: 0; font-size: 20px; font-weight: 600; }
 .field { display: grid; gap: 5px; min-width: 0; }
 label { font-size: 13px; font-weight: 600; }
 .where { margin: 0; padding: 0; border: 0; }
 .where legend { margin-bottom: 5px; padding: 0; font-size: 13px; font-weight: 600; }
+.work { gap: 8px; margin: 0; padding: 0; border: 0; }
+.work legend { margin-bottom: 7px; padding: 0; font-size: 13px; font-weight: 600; }
+.work-card {
+  position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; padding: 11px 12px;
+  border: 1px solid var(--field); border-radius: var(--chats-radius-surface); cursor: pointer;
+}
+.work-card:hover:not(.off, .chosen) { background: var(--hover); }
+.work-card.chosen { border-color: var(--selected-line); background: var(--selected); }
+.work-card.chosen :is(svg, .work-note) { color: var(--text-soft); }
+.work-card.off { border-style: dashed; cursor: default; }
+.work-card.off :is(svg, .work-title) { color: var(--muted); }
+.work-card.off .work-note { color: var(--text-soft); }
+.work-card:has(> input:focus-visible) { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
+.work-card input { position: absolute; width: 1px; min-height: 0; height: 1px; margin: 0; padding: 0; border: 0; opacity: 0; }
+.work-copy { display: grid; gap: 2px; }
+.work-note { color: var(--muted); font-weight: 400; line-height: 1.45; }
 .folder-path { overflow-wrap: anywhere; font: 13px/1.5 var(--mono); }
 .location { margin-top: 6px; }
 summary { cursor: pointer; width: fit-content; }
@@ -417,7 +477,7 @@ input, select {
 }
 p, a, details { margin: 0; font-size: 13px; }
 a { justify-self: start; }
-.actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 0 20px max(20px, env(safe-area-inset-bottom)); background: var(--float); }
 .actions button { min-height: 44px; }
 .actions button:disabled { opacity: .55; cursor: default; }
 
@@ -429,6 +489,5 @@ a { justify-self: start; }
     margin: 0;
     border-radius: var(--chats-radius-bubble) var(--chats-radius-bubble) 0 0;
   }
-  form { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
 }
 </style>

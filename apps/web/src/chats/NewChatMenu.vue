@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from "vue";
-import { ExternalLink, Folder, FolderPlus, ListPlus, MessageSquare, Plus, SquareTerminal } from "lucide-vue-next";
+import { ExternalLink, Folder, FolderPlus, ListPlus, MessageSquare, Network, Plus, SquareTerminal } from "lucide-vue-next";
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import type { ChatProfile } from "@lanehouse/contracts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
@@ -11,9 +11,9 @@ import { TERMINAL_ACTION_LABELS } from "./palette.ts";
 // The + menu. Each chat agent starts a chat at once in the current project (keys 1, 2, … in list order); an
 // agent that cannot start one is greyed with its reason. The folder actions open a dialog.
 // New lane in… opens the New lane dialog; only a project with a lead has lanes.
-export type NewChatChoice = { profile: string } | { action: "folder" | "project" | "terminal" | "claude-terminal" } | { action: "lane"; projectId: string };
+export type NewChatChoice = { profile: string } | { action: "folder" | "project" | "terminal" | "claude-terminal" } | { action: "lane" | "lead"; projectId: string };
 
-const props = defineProps<{ project?: string; laneProjects?: readonly { id: string; label: string }[]; profiles: readonly ChatProfile[]; disabled?: boolean }>();
+const props = defineProps<{ project?: string; laneProjects?: readonly { id: string; label: string }[]; leadlessProject?: { id: string; label: string }; profiles: readonly ChatProfile[]; disabled?: boolean }>();
 const emit = defineEmits<{ choose: [choice: NewChatChoice] }>();
 const open = ref(false);
 const button = ref<InstanceType<typeof DropdownMenuTrigger>>();
@@ -65,6 +65,10 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key, true));
       <DropdownMenuSeparator class="separator" />
       <DropdownMenuItem v-for="{ id, label } in laneProjects" :key="id" class="item" @select="choose({ action: 'lane', projectId: id })">
         <ListPlus :size="15" :stroke-width="1.75" aria-hidden="true" /><span class="new-lane-item">New lane in {{ label }}…</span>
+      </DropdownMenuItem>
+      <DropdownMenuItem v-if="leadlessProject" class="item" @select="choose({ action: 'lead', projectId: leadlessProject.id })">
+        <Network :size="15" :stroke-width="1.75" aria-hidden="true" />
+        <span class="new-chat-two"><span>Start a lead in {{ leadlessProject.label }}…</span><small>Runs several agents for you</small></span>
       </DropdownMenuItem>
       <DropdownMenuItem class="item" @select="choose({ action: 'project' })">
         <FolderPlus :size="15" :stroke-width="1.75" aria-hidden="true" />New project

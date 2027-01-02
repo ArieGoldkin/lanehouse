@@ -162,7 +162,7 @@ test("the empty view opens New chat, and Settings shows the current appearance",
     await settings.getByRole("button", { name: "Close Settings" }).click();
 
     const empty = page.locator(".home-empty");
-    await empty.getByText("Open a new chat to get started.", { exact: true }).waitFor();
+    await empty.getByText("Work with one agent, or let a lead run several for you.", { exact: true }).waitFor();
     await empty.getByRole("button", { name: "Start a new chat", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "New chat" });
     await dialog.waitFor();

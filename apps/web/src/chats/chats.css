@@ -57,7 +57,7 @@
 /* Forced colors drop fills and shadows and give every border one color, so a selected item gets an outline there. */
 @media (forced-colors: active) {
   .chats-view :is(.chat-row[aria-current], .home-link[aria-current], .project-link[aria-current], .rail-project[aria-current], .it[aria-current],
-    .room-header [aria-pressed="true"], .question-option[aria-pressed="true"], .lane-card-option:has(> input:checked),
+    .room-header [aria-pressed="true"], .question-option[aria-pressed="true"], .lane-card-option:has(> input:checked), .work-card.chosen,
     .helper-list [aria-pressed="true"], .review-files > [aria-current="true"], .review-modes > [aria-pressed="true"],
     .question-nav [aria-current], .theme-options .chosen, .effort-level[aria-checked="true"], .command-option[data-highlighted]):not(:focus-visible, :has(:focus-visible)) {
     outline: 2px solid Highlight; outline-offset: -2px;
@@ -65,7 +65,8 @@
   /* The focus ring would take the same color, and a theme can make its colors nearly equal. So they differ in shape: a
      chosen item is filled or keeps a highlighted border, and the focus ring is dashed. */
   .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]),
-  .chats-view .lane-card-option:has(> input:checked) { border-color: Highlight; }
+  .chats-view :is(.lane-card-option:has(> input:checked), .work-card.chosen) { border-color: Highlight; }
+  .chats-view .work-card:hover:not(.chosen, .off) { border-color: Highlight; }
   .chats-view :is(.review-modes > [aria-pressed="true"], .question-nav [aria-current], .theme-options label.chosen, .effort-level[aria-checked="true"]) {
     forced-color-adjust: none; background: Highlight; box-shadow: none; color: HighlightText;
   }
@@ -75,7 +76,7 @@
   .chats-view .project-link { border: 1px solid; }
   /* Room between the highlighted border and the ring. */
   .chats-view :is(.chat-row, .home-link, .project-link, .rail-project, .it, .helper-list button, .review-files > button, .question-option):is([aria-current="true"], [aria-current="page"], [aria-pressed="true"]):focus-visible,
-  .chats-view .lane-card-option:has(> input:checked):has(> input:focus-visible) { outline-offset: -5px; }
+  .chats-view :is(.lane-card-option:has(> input:checked), .work-card.chosen):has(> input:focus-visible) { outline-offset: -5px; }
   .chats-view :is(.room-header [aria-pressed="true"], .review-modes > [aria-pressed="true"], .question-nav [aria-current], .effort-level[aria-checked="true"]):focus-visible,
   .chats-view .theme-options .chosen:has(> input:focus-visible) { outline-color: HighlightText !important; }
   /* A filled button has no border, so without its fill it would look like plain text. */
