@@ -256,7 +256,7 @@ test("the starting project is still where + starts a chat from Home", async () =
     runtime.command = command;
     runtime.state = { ...runtime.state, startingProject: "/tmp/new-folder", chatProfiles: [{ id: "conversation", label: "Claude chat" }] };
   });
-  await choose(host, "New Claude Code chat");
+  await choose(host, "New Claude chat");
   expect(command.mock.calls[0]?.[0]).toMatchObject({ op: "session.open", args: { projectRoot: "/tmp/new-folder", profile: "conversation" } });
 });
 
@@ -416,7 +416,7 @@ test("the palette opens Home", async () => {
 
 const agents: ChatProfile[] = [{ id: "conversation", label: "Claude chat" }, { id: "codex-chat", label: "Codex" }];
 
-test.each([["New Claude Code chat", { profile: "conversation", title: "Claude chat" }], ["New Codex chat", { profile: "codex-chat", title: "Codex chat" }]] as const)(
+test.each([["New Claude chat", { profile: "conversation", title: "Claude chat" }], ["New Codex chat", { profile: "codex-chat", title: "Codex chat" }]] as const)(
   "the palette's %s starts at once in the current project, as + does", async (label, sent) => {
     // A saved Plan from an earlier version is no default: the chat starts in Full access.
     for (const [saved, mode] of [[undefined, "bypass"], ["auto", "auto"], ["acceptEdits", "acceptEdits"], ["plan", "bypass"]] as const) {

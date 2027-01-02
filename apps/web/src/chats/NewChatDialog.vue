@@ -5,7 +5,7 @@ import { cleanChatTitle, RootSchema, validProjectFolderName, type ChatPermission
 import { is } from "valibot";
 import type { ChatWhere } from "./conversation.ts";
 import type { GitProbe } from "../runtime.ts";
-import { agentInstallLink } from "./agent-install.ts";
+import { agentInstallLabel, agentInstallLink } from "./agent-install.ts";
 import { profileLabel } from "./model.ts";
 import { chatModeChoices, modeDescription, projectChatMode, readPreference, writePreference } from "./preferences.ts";
 
@@ -347,7 +347,7 @@ function wrapTab(event: KeyboardEvent) {
                 {{ profileLabel(profile) }}</label>
               <p v-if="profile.unavailable" :id="`${agentReasonId}-${profile.id}`" class="muted">{{ profile.unavailable }}</p>
               <a v-if="agentInstallLink(profile)" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
-                Install {{ profileLabel(profile) }}
+                {{ agentInstallLabel(profile) }}
               </a>
             </div>
           </div>

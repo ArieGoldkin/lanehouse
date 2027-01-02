@@ -363,7 +363,7 @@ test("a project without a lead offers no New lane, in its chat, the + menu or th
   await page.getByRole("button", { name: "Open terminal", exact: true }).waitFor();
   expect(await page.getByRole("button", { name: "New lane", exact: true }).count()).toBe(0);
   await page.getByRole("button", { name: "New chat", exact: true }).first().click();
-  await page.getByRole("menuitem", { name: /Claude Code/u }).waitFor();
+  await page.getByRole("menuitem", { name: /^Claude/u }).waitFor();
   expect(await page.getByRole("menuitem", { name: /New lane/u }).count()).toBe(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Command palette" }).click();

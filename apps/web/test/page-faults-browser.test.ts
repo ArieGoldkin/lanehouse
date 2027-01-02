@@ -741,7 +741,7 @@ test("#71 the palette uses one hue for the project and actions in that project",
     const search = await openPalette(page);
     await search.fill("workspace");
     const project = page.getByRole("option", { name: "workspace", exact: true });
-    const nextChat = page.getByRole("option", { name: /New Claude Code chat.*workspace/u });
+    const nextChat = page.getByRole("option", { name: /New Claude chat.*workspace/u });
     const colour = (option: Locator) => option.locator(".command-dot").evaluate((el) => getComputedStyle(el).backgroundColor);
     expect(await colour(nextChat)).toBe(await colour(project));
   });

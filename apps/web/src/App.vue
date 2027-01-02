@@ -18,7 +18,7 @@ import SettingsDialog from "./chats/SettingsDialog.vue";
 import ChatsTower from "./chats/ChatsTower.vue";
 import CliCompatibilityNotice from "./chats/CliCompatibilityNotice.vue";
 import HomeView from "./chats/HomeView.vue";
-import { agentInstallLink } from "./chats/agent-install.ts";
+import { agentInstallLabel, agentInstallLink } from "./chats/agent-install.ts";
 import NewChatDialog from "./chats/NewChatDialog.vue";
 import NewLaneDialog from "./chats/NewLaneDialog.vue";
 import { openHandCard, type LaneCard } from "./chats/lane-cards.ts";
@@ -31,7 +31,7 @@ import MergeDialog from "./chats/MergeDialog.vue";
 import SplitChatLayout from "./chats/SplitChatLayout.vue";
 import { useChatsNavigation } from "./chats/navigation.ts";
 import { commitProjectHues, readProjectHueStore, stickyHues } from "./chats/project-hue.ts";
-import { canRemoveWorktree, countChats, laneDone, pendingRequest, profileLabel, terminalForChat, type Chat } from "./chats/model.ts";
+import { canRemoveWorktree, countChats, laneDone, pendingRequest, terminalForChat, type Chat } from "./chats/model.ts";
 import BrandMark from "./chats/BrandMark.vue";
 import { buildChatActionMenu, closesWithTerminal, type ChatActionId } from "./chats/chat-actions.ts";
 import { noteLeadChange } from "./chats/lead-hints.ts";
@@ -1680,7 +1680,7 @@ onUnmounted(() => {
                 <p>Install Claude Code or Codex to start a chat.</p>
                 <div class="home-install">
                   <a v-for="profile in missingAgents" :key="profile.id" :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
-                    Install {{ profileLabel(profile) }}
+                    {{ agentInstallLabel(profile) }}
                   </a>
                 </div>
                 <p class="home-install-note">If it does not appear after you install it, restart Lanehouse.</p>

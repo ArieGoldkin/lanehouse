@@ -173,7 +173,7 @@ test("New chat stays open after text drags, works at phone width, and the palett
     const plus = page.getByRole("button", { name: "New chat", exact: true });
     await plus.focus();
     await plus.press("Enter");
-    // Enter opens the + menu on its first row, Claude Code, which opens the dialog while no project is chosen.
+    // Enter opens the + menu on its first row, Claude, which opens the dialog while no project is chosen.
     await page.getByRole("menu").waitFor();
     await page.keyboard.press("Enter");
     const picker = page.getByRole("dialog", { name: "New chat" });
@@ -191,7 +191,7 @@ test("New chat stays open after text drags, works at phone width, and the palett
     expect(await plus.evaluate((button) => document.activeElement === button)).toBe(true);
 
     await plus.click();
-    await page.getByRole("menuitem", { name: /Claude Code/ }).click();
+    await page.getByRole("menuitem", { name: /^Claude/ }).click();
     await picker.waitFor();
     for (const field of [folder, name]) {
       await field.fill("Select this text");
@@ -220,7 +220,7 @@ test("New chat stays open after text drags, works at phone width, and the palett
     await page.setViewportSize({ width: 390, height: 800 });
     await page.getByRole("link", { name: "Projects", exact: true }).click();
     await plus.click();
-    await page.getByRole("menuitem", { name: /Claude Code/ }).click();
+    await page.getByRole("menuitem", { name: /^Claude/ }).click();
     await picker.waitFor();
     // The dialog scales in; measure it once it has landed.
     await picker.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
@@ -986,7 +986,7 @@ test.each(["Claude", "Codex"] as const)("%s question deck advances through three
     const dialog = await openNewChatDialog(page);
     await dialog.getByLabel("Folder", { exact: true }).fill(project);
     await dialog.getByLabel("Name", { exact: true }).fill("Order questions");
-    await dialog.getByRole("radio", { name: agent === "Claude" ? "Claude Code" : "Codex", exact: true }).check();
+    await dialog.getByRole("radio", { name: agent, exact: true }).check();
     await dialog.getByRole("button", { name: "Start chat", exact: true }).click();
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     const questions = [fruitQuestion, { question: "How should it be packed?", options: [{ label: "Paper" }, { label: "Cloth" }] },
@@ -1564,7 +1564,7 @@ test("live results follow ranking until the keyboard moves the highlight", async
       await peer.snapshot();
       await trigger.press("Enter");
       await search.and(page.locator(":focus")).waitFor();
-      expect((await highlightedOption(search)).title).toBe("New Claude Code chat");
+      expect((await highlightedOption(search)).title).toBe("New Claude chat");
       await peer.command(command("session.open", { projectRoot: project, title: "Fresh arrival" }));
       await option(/^Fresh arrival/).waitFor();
       expect((await highlightedOption(search)).title).toBe("ReviewProject");

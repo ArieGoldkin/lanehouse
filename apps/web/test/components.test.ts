@@ -624,7 +624,7 @@ test("the + menu starts a Codex chat at once in the current project", async () =
   });
   const command = spyOn(runtime, "command");
   const items = await newMenuItems(host);
-  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude Code1", "Codex2", "Start a lead in garden…Runs several agents for you", "New project", "Chat in another folder…", "New terminal", "New Claude terminal"]);
+  expect(items.map((item) => item.textContent?.trim())).toEqual(["Claude1", "Codex2", "Start a lead in garden…Runs several agents for you", "New project", "Chat in another folder…", "New terminal", "New Claude terminal"]);
   items[1]!.click();
   await settleChatDialog();
   expect(command.mock.calls).toEqual([[{ op: "session.open", args: { projectRoot: project.value.root, profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]]);
@@ -8851,7 +8851,7 @@ test("with no project, + then Codex opens New chat with Codex picked, and it sta
   await settleChatDialog();
   const dialog = newChatDialog(host);
   const agents = [...dialog.querySelectorAll<HTMLInputElement>("input[name=new-chat-agent]")];
-  expect(agents.map((input) => [input.parentElement!.textContent!.trim(), input.checked])).toEqual([["Claude Code", false], ["Codex", true]]);
+  expect(agents.map((input) => [input.parentElement!.textContent!.trim(), input.checked])).toEqual([["Claude", false], ["Codex", true]]);
   fill(dialog.querySelector<HTMLInputElement>("#new-chat-folder")!, "/tmp/studio");
   await nextTick();
   submitNewChat(dialog);
@@ -8859,7 +8859,7 @@ test("with no project, + then Codex opens New chat with Codex picked, and it sta
   expect(command.mock.calls.at(-1)).toEqual([{ op: "session.open", args: { projectRoot: "/tmp/studio", profile: "codex-chat", mode: "bypass", title: "Codex chat" } }]);
 });
 
-test("the New chat dialog lets you change the agent: Claude Code starts a Claude chat", async () => {
+test("the New chat dialog lets you change the agent: Claude starts a Claude chat", async () => {
   const { host, runtime } = chats("#/", "live", [project, worktree, session], (runtime) => {
     runtime.command = async () => openedChat;
     runtime.state.chatProfiles = [{ id: "conversation", label: "Claude chat" }, { id: "codex-chat", label: "Codex" }];
