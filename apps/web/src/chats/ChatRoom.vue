@@ -17,6 +17,7 @@ import ChatDetails from "./ChatDetails.vue";
 import { withHelpersAction, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
+import { dropLeadStart, leadStart, retryLeadStart } from "./lead-start.ts";
 import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 import { observeDraft, type Draft } from "./conversation.ts";
 import { codexAsks, laneKind, statusLabels, stoppedConversation, terminalStatus, worktreeWord, type Chat, type ChatProject } from "./model.ts";
@@ -469,7 +470,9 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         :viewing="viewing && showChatBody && showConversation" :visit="visit" :latest-reply="chat.latestReply" :project-root="project.root"
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"
-        :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane"
+        :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" :leads="leadRoom ? project.label : undefined"
+        :lead-start="leadRoom ? undefined : leadStart(chat.id)" :project-lead="project.leadChat?.title ?? project.lead?.name"
+        @retry-lead="retryLeadStart(chat.id)" @single-chat="dropLeadStart(chat.id)"
         :sign-in-terminal="{ open: activeShell, disabled: !live || busy }" @sign-in="requestTerminal(true)"
         @open-lane="emit('openChat', $event)" @helpers="(origin, id) => emit('helpers', origin, id)">
         <template v-if="laneCards.length" #cards>

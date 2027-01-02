@@ -38,6 +38,7 @@ import UserMessage from "./UserMessage.vue";
 import { laneRowId, placeLaneRows, type LaneThreadRow } from "./lane-rows.ts";
 import { laneDescription, laneStage, type Chat } from "./model.ts";
 import type { TurnActivityPhase } from "./working-activity.ts";
+import type { leadStart } from "./lead-start.ts";
 import { clearLeadHint, leadHint, leadHintGeneration, leadHintTold } from "./lead-hints.ts";
 import { rememberChatMode } from "./preferences.ts";
 
@@ -58,9 +59,15 @@ const props = withDefaults(defineProps<{
   codex?: boolean;
   profile?: ChatProfile;
   lane?: boolean;
+  // The project this chat leads.
+  leads?: string;
+  // This chat was started as the lead, and the roster does not say yet that it leads.
+  leadStart?: ReturnType<typeof leadStart>;
+  // Who leads the project.
+  projectLead?: string;
   projectRoot?: string;
 }>(), { tasksReady: true });
-const emit = defineEmits<{ signIn: []; openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
+const emit = defineEmits<{ signIn: []; retryLead: []; singleChat: []; openLane: [sessionId: string]; helpers: [origin?: HTMLElement, id?: string] }>();
 const view = toRef(props, "view");
 const tasksLive = computed(() => props.live && props.tasksReady);
 const trayTasks = computed<Chat["tasks"]>((last) => props.tasks ?? (tasksLive.value ? undefined : last));
@@ -110,7 +117,8 @@ const rejectedSend = {
   STALE_FRESH_INTENT: "The fresh session selection changed. Review your draft and send it again.",
 };
 const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
-const suggestions = ["Explain this project", "Help me plan a change"];
+const suggestions = computed(() => props.leads ? ["Suggest three lanes for this project", "Plan a goal and start the lanes"]
+  : ["Explain this project", "Help me plan a change"]);
 const numbers = new Intl.NumberFormat();
 const signedOut = computed(() => view.value?.auth?.state === "signed_out");
 
@@ -142,8 +150,13 @@ const canUseConversation = computed(() => view.value?.state === "ready" || !!vie
   (!!view.value?.canRecoverFresh && !!view.value.freshIntentId));
 const chatStarting = computed(() => props.live && !props.readOnly && !props.rejectedView &&
   !canUseConversation.value && (!view.value || view.value.state === "loading"));
+// Its first message waits, so that the agent gets it as the lead.
+const waitsForLead = computed(() => props.leadStart === "setting" || props.leadStart === "failed");
+const leadLine = computed(() => props.leadStart === "setting" ? "Making this chat the lead…"
+  : props.leadStart === "failed" ? "This chat does not lead. Lanehouse could not set it."
+  : props.leadStart === "taken" && props.projectLead && !shownRows.value.length ? `${props.projectLead} leads this project. This is a single chat.` : "");
 const earlyEnter = ref(false);
-watch([chatStarting, () => props.draft.text], () => { earlyEnter.value = false; });
+watch([chatStarting, () => props.leadStart, () => props.draft.text], () => { earlyEnter.value = false; });
 const shownRunningTurn = computed(() => view.value?.turn?.outcome === "running" ? view.value.turn.id : undefined);
 // A refused view is still readable history. Only the roster describes its live turn.
 const runningTurn = computed(() => props.rejectedView ? props.agentTurnId : shownRunningTurn.value);
@@ -389,7 +402,7 @@ const voice = useDictation(undefined, undefined, {
     else finishSpeech();
   },
 });
-const canSubmit = computed(() => canWrite.value && !voice.active.value &&
+const canSubmit = computed(() => canWrite.value && !waitsForLead.value && !voice.active.value &&
   !props.draft.composing && !settingsPending.value);
 const restoredUnconfirmed = computed(() => Boolean(unconfirmedRestore(props.draft)));
 const canSend = computed(() => canSubmit.value && !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing &&
@@ -409,7 +422,7 @@ const queueResuming = ref(false);
 const queueFull = computed(() => (view.value?.queue?.items.length ?? 0) >= CHAT_QUEUE_LIMIT);
 // Only a turn Claude really has (the server says it was delivered): while its prompt is pending, or a fresh session
 // is still being prepared, Enter neither queues nor clears the draft.
-const canQueueDraft = computed(() => canCompose.value && !pendingQuestion.value && !voice.active.value &&
+const canQueueDraft = computed(() => canCompose.value && !waitsForLead.value && !pendingQuestion.value && !voice.active.value &&
   !props.draft.composing && !settingsPending.value &&
   !restoredUnconfirmed.value && !queueSending.value && !props.draft.queueEditing && !queueFull.value &&
   props.draft.text.length <= MAX_DRAFT && !!props.draft.text.trim());
@@ -467,7 +480,7 @@ function enter(dictated = false) {
     return;
   }
   if (!enterHeld.value) {
-    if (chatStarting.value && props.draft.text.trim()) earlyEnter.value = true;
+    if ((chatStarting.value || waitsForLead.value) && props.draft.text.trim()) earlyEnter.value = true;
     else if (dictated && props.draft.text.trim() && !(running.value ? canQueue.value : canSend.value)) {
       if (props.live && running.value && queueFull.value) queueError.value = queueRefusal.value.CAPACITY!;
       else composerFeedback.value = !props.live ? OFFLINE_MESSAGE
@@ -1368,7 +1381,18 @@ const commandStatus = computed(() => {
     <div class="conversation-thread" ref="thread" @scroll.passive="scroll" @scrollend="glideEnded"
       tabindex="0" :data-following="following ? '' : undefined" @wheel.passive="wheel">
       <div v-if="!view || view.state === 'loading'" class="conversation-empty" role="status">Loading conversation…</div>
-      <div v-else-if="view.state === 'ready' && !shownRows.length && !view.truncated && !$slots.cards" class="conversation-empty">Write a message to start the conversation.</div>
+      <div v-else-if="view.state === 'ready' && !shownRows.length && !view.truncated && !$slots.cards" class="conversation-empty" :class="{ 'lead-start': leads }">
+        <template v-if="leads">
+          <h3>This chat leads {{ leads }}</h3>
+          <p>Write what you want to reach. The lead does the rest with you:</p>
+          <ol>
+            <li><b>It splits the work.</b> Each part gets its own agent, called a lane, in its own copy of the project.</li>
+            <li><b>It answers the lanes.</b> Only what you must decide comes to you, with a suggestion.</li>
+            <li><b>It checks the results</b> and tells you what is done.</li>
+          </ol>
+        </template>
+        <template v-else-if="!waitsForLead">Write a message to start the conversation.</template>
+      </div>
       <div v-if="gap || (view?.truncated && !before && !exhausted)" class="conversation-banner" role="status">
         Some conversation history is unavailable.
       </div>
@@ -1431,7 +1455,7 @@ const commandStatus = computed(() => {
       </ol>
       <!-- The lead room's Start a lane cards. -->
       <div v-if="$slots.cards" class="conversation-cards"><slot name="cards" /></div>
-      <p v-if="leadHintNow" class="conversation-banner lead-hint" role="status">{{ leadHintNow }}</p>
+      <p v-if="leadHintNow && !(leads && !shownRows.length)" class="conversation-banner lead-hint" role="status">{{ leadHintNow }}</p>
       <p v-if="failedUnexplained && draft.feedback !== 'failed' && !(answerDelivery.turnId && answerFeedback === 'failed')"
         class="conversation-banner" data-turn="failed" role="status">
         <TriangleAlert :size="14" :stroke-width="1.75" aria-hidden="true" />
@@ -1518,7 +1542,14 @@ const commandStatus = computed(() => {
         </p>
       </div>
       <p v-if="view?.auth?.hint && !signedOut" class="composer-message" role="status">{{ view.auth.hint }}</p>
-      <div v-if="canWrite && !entries.length && !draft.text" class="composer-suggestions">
+      <div v-if="leadLine" class="lead-state">
+        <span role="status">{{ leadLine }}</span>
+        <template v-if="leadStart === 'failed'">
+          <button class="solid" type="button" :disabled="!live" @click="focusComposer(); emit('retryLead')">Try again</button>
+          <button class="chats-ghost" type="button" @click="focusComposer(); emit('singleChat')">Continue as a single chat</button>
+        </template>
+      </div>
+      <div v-if="canWrite && !waitsForLead && !entries.length && !draft.text" class="composer-suggestions">
         <button v-for="suggestion in suggestions" :key="suggestion" class="chats-ghost" type="button"
           @click="suggest(suggestion)">{{ suggestion }}</button>
       </div>
@@ -1549,7 +1580,7 @@ const commandStatus = computed(() => {
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
         <span v-else-if="composerFeedback" class="composer-message" role="status" data-feedback="failed">{{ composerFeedback }}</span>
-        <span v-else-if="earlyEnter" class="composer-message" role="status">This chat is still starting. Your draft was kept.</span>
+        <span v-else-if="earlyEnter" class="composer-message" role="status">{{ leadStart === 'failed' ? 'Your draft was kept. First choose one of the two buttons above.' : 'This chat is still starting. Your draft was kept.' }}</span>
         <!-- With no queue yet there is no strip to carry the queue error. -->
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
@@ -1650,6 +1681,11 @@ const commandStatus = computed(() => {
 @media (min-width: 701px) { .conversation:has(> .step-output-panel[open]) { margin-inline-end: min(410px, 38vw); } }
 @media (max-width: 700px) { .work-summary { min-height: 40px; } }
 .conversation-empty { margin: auto; color: var(--muted); text-align: center; }
+.lead-start { max-width: 460px; text-align: start; line-height: 1.55; }
+.lead-start h3 { margin: 0 0 4px; color: var(--text); font-size: 18px; font-weight: 600; }
+.lead-start p { margin: 0; }
+.lead-start ol { display: grid; gap: 8px; margin: 12px 0 0; padding-inline-start: 20px; }
+.lead-start b { color: var(--text); font-weight: 600; }
 .conversation-banner {
   display: flex;
   align-items: center;
@@ -1806,6 +1842,8 @@ const commandStatus = computed(() => {
 .command-name, .command-description, .composer-refusal { overflow-wrap: anywhere; }
 .command-name { font-size: var(--chats-text-meta); }
 .composer-refusal { font-size: var(--chats-text-small); margin: 0; }
+.lead-state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-soft); font-size: var(--chats-text-label); }
+.lead-state span { overflow-wrap: anywhere; }
 @media (max-width: 700px) {
   .command-menu li { grid-template-columns: minmax(0, 1fr); min-height: 44px; }
 }

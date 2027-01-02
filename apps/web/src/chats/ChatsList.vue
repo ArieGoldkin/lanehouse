@@ -36,6 +36,7 @@ const props = defineProps<{
   project?: string;
   // The projects + can start a lane in: each has a lead.
   laneProjects?: readonly { id: string; label: string }[];
+  leadlessProject?: { id: string; label: string };
 }>();
 const emit = defineEmits<{
   create: [choice: NewChatChoice]; palette: [origin: HTMLButtonElement]; collapse: []; home: []; select: [id: string];
@@ -231,7 +232,7 @@ function rowProps(chat: Chat, lanes: readonly Chat[] = []) {
   <aside ref="panel" class="list" :class="{ 'list-flyout': flyout }" aria-label="Projects and chats" @keydown="onKey" @click.capture="guardClick(guard, $event)">
     <div class="brand">
       <a class="wordmark" :href="routeHref(sessionsRoute)" @click="goHome"><BrandMark />Lanehouse</a>
-      <NewChatMenu ref="newChatMenu" :project="project" :lane-projects="laneProjects" :profiles="profiles" :disabled="!canCreate || openingChat"
+      <NewChatMenu ref="newChatMenu" :project="project" :lane-projects="laneProjects" :leadless-project="leadlessProject" :profiles="profiles" :disabled="!canCreate || openingChat"
         @choose="(choice) => emit('create', choice)" />
       <button ref="paletteButton" class="icon-button palette-trigger" type="button" aria-label="Command palette"
         title="Command palette" aria-keyshortcuts="Control+K Meta+K"
