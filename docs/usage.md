@@ -518,7 +518,7 @@ deletes the branch. It waits while another open chat uses the folder. In the con
 started has one row where it started, showing its live state.
 
 **New lane** starts a lane yourself from the **+** menu (for the open project or, on Home, for every project with a lead)
-or the command palette. Lanes need a lead, so a project without one offers **Start a lead** instead. The form is the
+or the command palette. Lanes need a lead, so a project without one offers **Start a lead** on its page and in its **+** menu. The form is the
 same one a lead's drafts have in its conversation. Escape or a click outside closes it and keeps what you typed; after a
 reload of the page the name and the task are still there. **Cancel** discards it. If the project gets another lead
 meanwhile, a form set to the lead's own folder goes back

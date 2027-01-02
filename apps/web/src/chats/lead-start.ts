@@ -65,10 +65,13 @@ async function setLead(runtime: ClientRuntime, projectId: string, sessionId: str
   start.state = "sent";
   const input = { op: "project.set_lead" as const, args: { projectId, sessionId, expectedSessionId: null } };
   // After a lost receipt the same id goes out again: the server then repeats its answer instead of doing it twice.
+  const repeated = !!start.commandId;
   const { id, receipt } = start.commandId ? { id: start.commandId, receipt: runtime.command(input, start.commandId) } : runtime.startCommand(input);
   start.commandId = id;
   const status = await receipt.then((answer) => answer.status, () => "outcome_unknown" as const);
-  if (status === "applied" || start.state !== "sent") return;
-  if (status === "rejected") start.commandId = undefined;
-  start.state = "failed";
+  if (start.state !== "sent") return;
+  if (status !== "outcome_unknown") start.commandId = undefined;
+  // A repeated answer can be an old one: the chat led, and that was stopped since. So the roster is asked again.
+  if (status === "applied") start.state = repeated ? "waiting" : "sent";
+  else start.state = "failed";
 }

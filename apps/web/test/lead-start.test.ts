@@ -100,6 +100,22 @@ test("a receipt lost after the server set the lead needs no second try", async (
   expect(sent).toHaveLength(1);
 });
 
+test("a repeated old answer does not leave the chat waiting when that lead was stopped since", async () => {
+  const leads = await load();
+  const { runtime, sent } = fakeRuntime();
+  leads.startAsLead(chatId);
+  leads.followLeadStarts(runtime, roster(), true);
+  await sent[0]!.answer(new Error("lost"));
+  leads.retryLeadStart(chatId);
+  leads.followLeadStarts(runtime, roster(), true);
+  await sent[1]!.answer({ status: "applied" });
+  leads.followLeadStarts(runtime, roster(), true);
+  expect(sent).toHaveLength(3);
+  expect(sent[2]!.id).not.toBe(sent[0]!.id);
+  leads.followLeadStarts(runtime, roster(chatId), true);
+  expect(leads.leadStart(chatId)).toBeUndefined();
+});
+
 test("a reload checks the roster first, then tries once", async () => {
   (await load()).startAsLead(chatId);
   const led = await load();

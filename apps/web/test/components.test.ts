@@ -9430,7 +9430,7 @@ test("when another chat leads by then, the new chat stays a single chat and says
   const { host, sendChat, roster, leadCalls, state } = await startedLead();
   await roster(ledBy(secondId, "Seed catalog"));
   expect(leadCalls()).toEqual([]);
-  expect(state()?.textContent?.trim()).toBe("Seed catalog leads this project. This is a single chat.");
+  expect(state()?.textContent?.trim()).toBe("Another chat leads this project: Seed catalog. This one is a single chat.");
   expect(host.querySelector(".lead-start")).toBeNull();
   const input = composer(host);
   fill(input, "Hello");
@@ -9505,4 +9505,24 @@ test("Start a lead never starts a Codex chat: without Claude it says why and can
   submitNewChat(dialog);
   await settleChatDialog();
   expect(command).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["the parent folder is gone", { state: "unavailable", reason: "parent" }, undefined, "Choose an existing parent folder."],
+  ["the folder is gone", { state: "missing", root: "/tmp/garden" }, undefined, "This folder doesn’t exist. Create it and start a chat here?"],
+  ["the server refuses the folder", { state: "not_repo" }, "FORBIDDEN", "This folder is outside the permitted workspace. Choose a different location."],
+] as const)("Start a lead says it when %s", async (_name, probe, code, text) => {
+  const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
+    runtime.state = { ...runtime.state, chatProfiles: claudeOnly };
+    runtime.probeGit = async () => probe as Awaited<ReturnType<ClientRuntime["probeGit"]>>;
+    runtime.command = async () => chatReceipt(id, { status: "rejected", code });
+  });
+  named(host.querySelector(".lead-offer")!, "Start a lead").click();
+  await nextTick();
+  const dialog = newChatDialog(host);
+  await probeWait();
+  submitNewChat(dialog);
+  await settleChatDialog();
+  expect(dialog.querySelector("[role=alert]")?.textContent).toBe(text);
+  expect(document.activeElement).toBe(dialog.querySelector("#new-chat-name"));
 });

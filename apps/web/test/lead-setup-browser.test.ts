@@ -200,7 +200,7 @@ test("a second window gives the project a lead first: the new chat stays single 
     await startLead(page);
     await state(page).getByText("Making this chat the lead…", { exact: true }).waitFor();
     await chooseRowAction(other, "First chat", "Make project lead");
-    await state(page).getByText("First chat leads this project. This is a single chat.", { exact: true }).waitFor();
+    await state(page).getByText("Another chat leads this project: First chat. This one is a single chat.", { exact: true }).waitFor();
     expect(await leads(page, "Garden").count()).toBe(0);
     await message(page).fill("Hello");
     await page.getByRole("button", { name: "Send", exact: true, disabled: false }).waitFor();

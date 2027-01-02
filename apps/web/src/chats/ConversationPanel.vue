@@ -154,7 +154,7 @@ const chatStarting = computed(() => props.live && !props.readOnly && !props.reje
 const waitsForLead = computed(() => props.leadStart === "setting" || props.leadStart === "failed");
 const leadLine = computed(() => props.leadStart === "setting" ? "Making this chat the lead…"
   : props.leadStart === "failed" ? "This chat does not lead. Lanehouse could not set it."
-  : props.leadStart === "taken" && props.projectLead && !shownRows.value.length ? `${props.projectLead} leads this project. This is a single chat.` : "");
+  : props.leadStart === "taken" && props.projectLead && !shownRows.value.length ? `Another chat leads this project: ${props.projectLead}. This one is a single chat.` : "");
 const earlyEnter = ref(false);
 watch([chatStarting, () => props.leadStart, () => props.draft.text], () => { earlyEnter.value = false; });
 const shownRunningTurn = computed(() => view.value?.turn?.outcome === "running" ? view.value.turn.id : undefined);

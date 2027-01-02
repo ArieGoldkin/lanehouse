@@ -230,7 +230,7 @@ test("standalone chat shortlists live models, gates Auto and reviews a Claude pl
     page.setDefaultTimeout(8_000);
     await page.goto(await pairingLink(dir));
     await waitForLive(page);
-    await visible(page, "Open a new chat to get started.");
+    await visible(page, "Work with one agent, or let a lead run several for you.");
     const preference = `lanehouse.chats.mode.${projectRoot}`;
     await page.evaluate((key) => localStorage.setItem(key, "plan"), preference);
     await openNewChatDialog(page);

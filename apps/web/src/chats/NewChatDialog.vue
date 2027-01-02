@@ -194,7 +194,8 @@ onMounted(() => {
   (project || props.initialFolder ? nameInput.value : folderInput.value)?.focus({ preventScroll: true });
 });
 
-function focusFolder() { folderInput.value?.focus({ preventScroll: true }); }
+// Start a lead has no folder field: its name field takes the focus.
+function focusFolder() { (folderInput.value ?? nameInput.value)?.focus({ preventScroll: true }); }
 function focusName() { nameInput.value?.focus({ preventScroll: true }); }
 defineExpose({ focusFolder, focusName });
 
@@ -389,7 +390,8 @@ function wrapTab(event: KeyboardEvent) {
         </fieldset>
         <p v-if="showTrustNotice" id="new-chat-trust" class="muted">Conversation profiles can run project settings and hooks. Use them in projects you trust.</p>
         <p v-if="readinessMessage" class="muted" role="status">{{ readinessMessage }}</p>
-        <p v-if="(problem && !folderProblem) || projectProblem" id="new-chat-error" role="alert">{{ problem?.message || projectProblem }}</p>
+        <p v-if="initialLead && folderProblem" id="new-chat-folder-error" role="alert">{{ folderProblem }}</p>
+        <p v-else-if="(problem && !folderProblem) || projectProblem" id="new-chat-error" role="alert">{{ problem?.message || projectProblem }}</p>
         <details v-if="problem?.code || (!project && probeDetail)">
           <summary>Technical details</summary>
           <code v-if="problem?.code">{{ problem.code }}</code>
