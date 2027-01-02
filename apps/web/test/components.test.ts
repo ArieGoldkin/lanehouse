@@ -9608,3 +9608,20 @@ test("only a Claude chat is offered the lead for later", async () => {
   await nextTick();
   expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly.");
 });
+
+test("offline, a chat that failed to lead does not point to buttons that are not there", async () => {
+  const { host, roster, answer } = await startedLead();
+  await roster();
+  await answer({ status: "rejected", code: "CAPACITY" });
+  const input = composer(host);
+  fill(input, "Plan the garden");
+  await nextTick();
+  key(input, "Enter");
+  await nextTick();
+  const line = () => host.querySelector(".composer-actions")?.textContent;
+  expect(line()).toContain("First choose one of the two buttons above.");
+  await roster(undefined, "reconnecting");
+  expect(line()).toContain("Waiting for the server…");
+  expect(line()).not.toContain("buttons");
+  expect(input.value).toBe("Plan the garden");
+});

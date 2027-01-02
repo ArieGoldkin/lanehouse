@@ -1578,7 +1578,7 @@ const commandStatus = computed(() => {
         <span v-else-if="interruptFeedback" class="composer-message" role="status">{{ interruptFeedback }}</span>
         <span v-else-if="settingsPending && draft.text" class="composer-message" role="status">Applying chat settings. Your draft is ready to send afterward.</span>
         <span v-else-if="composerFeedback" class="composer-message" role="status" data-feedback="failed">{{ composerFeedback }}</span>
-        <span v-else-if="earlyEnter" class="composer-message" role="status">{{ leadStart === 'failed' ? 'Your draft was kept. First choose one of the two buttons above.' : 'This chat is still starting. Your draft was kept.' }}</span>
+        <span v-else-if="earlyEnter && live" class="composer-message" role="status">{{ leadStart === 'failed' ? 'Your draft was kept. First choose one of the two buttons above.' : 'This chat is still starting. Your draft was kept.' }}</span>
         <!-- With no queue yet there is no strip to carry the queue error. -->
         <span v-else-if="queueError && !view?.queue" class="composer-message queue-feedback" role="status">{{ queueError }}</span>
         <span v-else-if="draft.feedback && draft.feedback !== 'sending' && (draft.feedback !== 'sent' || (!readOnly && !workingWithDraft))"
