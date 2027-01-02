@@ -35,6 +35,8 @@ const SKILLS_CACHE_MS = 300_000;
 const SKILLS_FOLDER_LIMIT = 16;
 const SKILL_PATH_BYTES = 4096;
 const HISTORY_ITEMS = 100;
+// How many pages one request for older messages reads while nothing on them is shown.
+const HISTORY_PAGES = 5;
 const PEEK_ITEMS = 20;
 const READER_IDLE_MS = 300_000;
 const RESUME_TRIES = 10;
@@ -190,7 +192,8 @@ export function diffSide(diff: string, side: "-" | "+") {
 
 // A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
-// oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
+// oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page). Returns how many
+// items it showed.
 function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page: string | null, after = -1,
   saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string>;
     undelivered(item: Record<string, unknown>): boolean }) {
@@ -204,8 +207,8 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
     const entry = items[index]!;
     timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
     const item = record(entry.item);
-    count++;
     if (saved?.undelivered(item)) continue;
+    count++;
     const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
     const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
     replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs ?? item.completedAtMs }, turnId, true,
@@ -295,7 +298,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
         if (this.closed || room.history !== history || room.runtime !== runtime) return;
         if (room.plan) this.restorePlan(room, listed);
-        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding)) > 0;
+        replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding));
+        timeline.hasSavedHistory = Array.isArray(listed.data) && listed.data.length > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -467,12 +471,17 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
     const replay = new CodexTimeline(timeline, cwd, (this.rooms.get(binding.agentId) as Room | undefined)?.helpers);
-    const listed = await list(page);
     const saved = this.savedDecisions(binding);
     let outputPage = page;
-    if (!replayPage(replay, listed, page, index, saved) && typeof listed.nextCursor === "string") {
+    for (let read = 1, after = index; ; read++, after = -1) {
+      const listed = await list(outputPage);
+      if (replayPage(replay, listed, outputPage, after, saved) || typeof listed.nextCursor !== "string") break;
       outputPage = listed.nextCursor;
-      replayPage(replay, await list(outputPage), outputPage, -1, saved);
+      if (read < HISTORY_PAGES) continue;
+      // Nothing to show yet: the next request goes on from here.
+      timeline.hasEarlierRows = true;
+      timeline.historyHead = { offset: 1, uuid: JSON.stringify([outputPage, -1]) };
+      break;
     }
     if (outputPage) {
       for (const row of timeline.rows) {
