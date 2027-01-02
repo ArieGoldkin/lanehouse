@@ -143,7 +143,7 @@ test("empty Home and both start forms explain missing agents and update when age
     await form.getByRole("radio", { name: "Claude Code", exact: true, disabled: false }).waitFor();
     await form.getByText("Codex not found", { exact: true }).waitFor();
     await form.getByRole("button", { name: "Cancel", exact: true }).click();
-    await home.getByText("Open a new chat to get started.", { exact: true }).waitFor();
+    await home.getByText("Work with one agent, or let a lead run several for you.", { exact: true }).waitFor();
     await home.getByRole("button", { name: "New project", exact: true }).click();
     const project = page.getByRole("dialog", { name: "New project", exact: true });
     const local = join(parent, "..", ".local", "bin");
@@ -164,7 +164,7 @@ test("New project previews the named folder, creates on confirmation, and starts
     const root = join(parent, "Garden Notes");
     await dialog.getByText(root, { exact: true }).waitFor();
     expect(existsSync(root)).toBe(false);
-    await dialog.getByRole("button", { name: "Start project", exact: true }).click();
+    await dialog.getByRole("button", { name: "Start project with a lead", exact: true }).click();
     await page.getByRole("heading", { name: "Garden Notes", exact: true }).waitFor();
     expect(existsSync(join(root, ".git", "HEAD"))).toBe(true);
     const next = await newProject(page);

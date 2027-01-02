@@ -335,7 +335,7 @@ test("Chats assigns, replaces and clears the project lead using the shared chat 
     await clickRow(leadInbox, () => page.locator(".room-header").getByRole("heading", { name: "Demo lead", exact: true }).isVisible());
     await room.getByRole("heading", { name: "Demo lead", exact: true }).waitFor();
     await room.getByRole("button", { name: /^Model and mode:/ }).waitFor();
-    await room.getByText("Write a message to start the conversation.", { exact: true }).waitFor();
+    await room.getByRole("heading", { name: /^This chat leads /u }).waitFor();
     const composer = room.getByRole("textbox", { name: "Message", exact: true });
     await composer.fill("Check the demo plan");
     await room.getByRole("button", { name: "Send", exact: true }).click();
