@@ -88,7 +88,8 @@ function rememberWhere(path: string, choice: ChatWhere) {
 function folderWhere(path: string): ChatWhere {
   return savedWhere()[path] === "new_worktree" ? "new_worktree" : "local";
 }
-const where = ref<ChatWhere>(folderWhere(root.value));
+// A lead works in the project's own folder; the saved choice is for New chat.
+const where = ref<ChatWhere>(props.initialLead ? "local" : folderWhere(root.value));
 const wherePicked = ref(false);
 watch(root, (path) => { if (!wherePicked.value) where.value = folderWhere(path); });
 
@@ -141,9 +142,12 @@ const probe = computed(() => probed.value?.root === root.value ? probed.value?.r
 const missingRoot = computed(() => probe.value?.state === "missing" ? probe.value.root : undefined);
 const canonical = computed(() => probe.value?.state !== "missing" && probe.value?.root ||
   props.folders.find((choice) => choice.root === root.value)?.root);
+// Start a lead names a project, so it must not open another one.
+const movedTo = computed(() => props.initialLead && probe.value?.root !== props.initialFolder ? probe.value?.root : undefined);
 const leadPlace = computed(() => props.folders.find((choice) => choice.root === props.initialFolder)?.label ?? props.initialFolder.split("/").at(-1));
-const currentLead = computed(() => project ? undefined : props.leadOf?.(canonical.value || root.value));
-const leadPossible = computed(() => !currentLead.value && agent.value !== "codex-chat" && !agentUnavailable.value);
+const currentLead = computed(() => project ? undefined : props.leadOf?.(props.initialLead ? root.value : canonical.value || root.value));
+const claude = computed(() => agent.value === "conversation");
+const leadPossible = computed(() => !currentLead.value && claude.value && !agentUnavailable.value);
 // Another window can give the project a lead while Start a lead is open: then the form starts a single chat.
 const leadForm = computed(() => props.initialLead && !currentLead.value);
 const asLead = computed(() => wantsLead.value && leadPossible.value);
@@ -180,6 +184,7 @@ const projectProblem = computed(() => {
 });
 const folderProblem = computed(() => {
   if (pathError.value) return pathError.value;
+  if (movedTo.value) return `This project’s folder now leads to ${movedTo.value}. To work there, open that folder with New chat.`;
   if (recoverFolder.value && (!props.problem?.code || props.problem.code === "NOT_FOUND")) return "This folder doesn’t exist. Create it and start a chat here?";
   if (props.problem?.code === "NOT_FOUND" || props.problem?.code === "FORBIDDEN") return props.problem.message;
 });
@@ -245,7 +250,7 @@ async function submit() {
   const typed = root.value;
   const shown = chosenAccess.value;
   const chosenAgent = agent.value;
-  if (props.probe && !probed.value && (!canonical.value || where.value === "new_worktree")) {
+  if (props.probe && !probed.value && (props.initialLead || !canonical.value || where.value === "new_worktree")) {
     const seq = probeSeq;
     checkingFolder.value = true;
     await readProbe(typed, seq).finally(() => { checkingFolder.value = false; });
@@ -256,6 +261,7 @@ async function submit() {
       return;
     }
   }
+  if (movedTo.value) return focusFolder();
   if (missingRoot.value) {
     missingOffered.value = true;
     focusFolder();
@@ -268,7 +274,7 @@ async function submit() {
     return;
   }
   if (where.value === "new_worktree" && !copyAvailable.value) return;
-  if (copyAvailable.value || wherePicked.value) rememberWhere(typed, where.value);
+  if (!props.initialLead && (copyAvailable.value || wherePicked.value)) rememberWhere(typed, where.value);
   emit("start", canonical.value || typed, cleanChatTitle(name.value) || undefined, where.value, agent.value, chosenAccess.value, !!access.value, undefined, asLead.value);
 }
 
@@ -363,7 +369,7 @@ function wrapTab(event: KeyboardEvent) {
             <input type="radio" name="new-chat-work" :value="false" :checked="!asLead" aria-describedby="work-chat-note" @change="wantsLead = false">
             <MessageSquare :size="18" :stroke-width="1.75" aria-hidden="true" />
             <span class="work-copy"><span class="work-title">Single chat</span>
-              <span id="work-chat-note" class="work-note">One agent works with you directly. You can make it the lead later.</span></span>
+              <span id="work-chat-note" class="work-note">One agent works with you directly.{{ claude ? " You can make it the lead later." : "" }}</span></span>
           </label>
         </fieldset>
         <div v-if="!project" class="field">

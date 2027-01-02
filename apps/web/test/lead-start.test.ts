@@ -65,7 +65,7 @@ test("the lead is set once, when the roster shows the chat and the page is live"
   expect(leads.leadStart(chatId)).toBe("setting");
   leads.followLeadStarts(runtime, roster(chatId), true);
   expect(leads.leadStart(chatId)).toBeUndefined();
-  expect(kept.size).toBe(0);
+  expect((await load()).leadStart(chatId)).toBeUndefined();
 });
 
 test.each([["a refusal", { status: "rejected", code: "CAPACITY" }, false], ["a lost receipt", new Error("lost"), true],
@@ -100,7 +100,7 @@ test("a receipt lost after the server set the lead needs no second try", async (
   expect(sent).toHaveLength(1);
 });
 
-test("a repeated old answer does not leave the chat waiting when that lead was stopped since", async () => {
+test("an old success repeated by Try again is no lead: the buttons stay, and nothing is sent by itself", async () => {
   const leads = await load();
   const { runtime, sent } = fakeRuntime();
   leads.startAsLead(chatId);
@@ -110,27 +110,40 @@ test("a repeated old answer does not leave the chat waiting when that lead was s
   leads.followLeadStarts(runtime, roster(), true);
   await sent[1]!.answer({ status: "applied" });
   leads.followLeadStarts(runtime, roster(), true);
-  expect(sent).toHaveLength(3);
+  expect(leads.leadStart(chatId)).toBe("failed");
+  expect(sent).toHaveLength(2);
+  // The next try is a new decision of the user, and a new command.
+  leads.retryLeadStart(chatId);
+  leads.followLeadStarts(runtime, roster(), true);
   expect(sent[2]!.id).not.toBe(sent[0]!.id);
-  leads.followLeadStarts(runtime, roster(chatId), true);
-  expect(leads.leadStart(chatId)).toBeUndefined();
 });
 
-test("a reload checks the roster first, then tries once", async () => {
-  (await load()).startAsLead(chatId);
-  const led = await load();
-  const first = fakeRuntime();
-  expect(led.leadStart(chatId)).toBe("setting");
-  led.followLeadStarts(first.runtime, roster(chatId), true);
-  expect(led.leadStart(chatId)).toBeUndefined();
-  expect(first.sent).toHaveLength(0);
+test("applied, reconnected, and the roster shows no lead: the chat has failed to lead", async () => {
+  const leads = await load();
+  const { runtime, sent } = fakeRuntime();
+  leads.startAsLead(chatId);
+  leads.followLeadStarts(runtime, roster(), true);
+  await sent[0]!.answer({ status: "applied" });
+  leads.followLeadStarts(runtime, roster(), false);
+  leads.followLeadStarts(runtime, roster(), true);
+  expect(leads.leadStart(chatId)).toBe("failed");
+  expect(sent).toHaveLength(1);
+});
 
-  (await load()).startAsLead(chatId);
-  const again = await load();
-  const second = fakeRuntime();
-  again.followLeadStarts(second.runtime, roster(), true);
-  again.followLeadStarts(second.runtime, roster(), true);
-  expect(second.sent).toHaveLength(1);
+test("after a reload the page reads the roster and sets nothing by itself", async () => {
+  for (const [lead, state] of [[chatId, undefined], [otherId, "taken"], [undefined, "failed"]] as const) {
+    const before = await load();
+    const first = fakeRuntime();
+    before.startAsLead(chatId);
+    before.followLeadStarts(first.runtime, roster(), true);
+    await first.sent[0]!.answer(new Error("lost"));
+    const after = await load();
+    const { runtime, sent } = fakeRuntime();
+    after.followLeadStarts(runtime, roster(lead), true);
+    after.followLeadStarts(runtime, roster(lead), true);
+    expect(after.leadStart(chatId)).toBe(state);
+    expect(sent).toHaveLength(0);
+  }
 });
 
 test("another lead is never replaced: the chat becomes a single chat", async () => {

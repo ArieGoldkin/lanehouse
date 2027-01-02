@@ -153,7 +153,7 @@ const chatStarting = computed(() => props.live && !props.readOnly && !props.reje
 // Its first message waits, so that the agent gets it as the lead.
 const waitsForLead = computed(() => props.leadStart === "setting" || props.leadStart === "failed");
 const leadLine = computed(() => props.leadStart === "setting" ? "Making this chat the lead…"
-  : props.leadStart === "failed" ? "This chat does not lead. Lanehouse could not set it."
+  : props.leadStart === "failed" ? props.live ? "This chat does not lead. Lanehouse could not set it." : "" // Offline, the roster can be old.
   : props.leadStart === "taken" && props.projectLead && !shownRows.value.length ? `Another chat leads this project: ${props.projectLead}. This one is a single chat.` : "");
 const earlyEnter = ref(false);
 watch([chatStarting, () => props.leadStart, () => props.draft.text], () => { earlyEnter.value = false; });
@@ -1544,10 +1544,8 @@ const commandStatus = computed(() => {
       <p v-if="view?.auth?.hint && !signedOut" class="composer-message" role="status">{{ view.auth.hint }}</p>
       <div v-if="leadLine" class="lead-state">
         <span role="status">{{ leadLine }}</span>
-        <template v-if="leadStart === 'failed'">
-          <button class="solid" type="button" :disabled="!live" @click="focusComposer(); emit('retryLead')">Try again</button>
-          <button class="chats-ghost" type="button" @click="focusComposer(); emit('singleChat')">Continue as a single chat</button>
-        </template>
+        <button v-if="leadStart === 'failed'" class="solid" type="button" @click="focusComposer(); emit('retryLead')">Try again</button>
+        <button v-if="waitsForLead" class="chats-ghost" type="button" @click="focusComposer(); emit('singleChat')">Continue as a single chat</button>
       </div>
       <div v-if="canWrite && !waitsForLead && !entries.length && !draft.text" class="composer-suggestions">
         <button v-for="suggestion in suggestions" :key="suggestion" class="chats-ghost" type="button"

@@ -28,8 +28,8 @@ afterAll(async () => {
   if (webRoot) await rm(webRoot, { recursive: true, force: true });
 });
 
-// `lose` drops this page's set_lead on its way to the server; `cut` closes the page's connection.
-type Link = { lose: boolean; lost: number; cut(): Promise<void> };
+// `lose` drops this page's set_lead on its way to the server, or what the server says after it. `cut` closes the connection.
+type Link = { lose?: "command" | "answer"; lost: number; cut(): Promise<void> };
 type World = { page: Page; link: Link; fake: FakeClaude; folder: string; window(): Promise<Page> };
 async function withPage(run: (world: World) => Promise<void>, viewport = { width: 1280, height: 800 }) {
   const scratch = await realpath(await mkdtemp(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "lanehouse-lead-")));
@@ -44,10 +44,16 @@ async function withPage(run: (world: World) => Promise<void>, viewport = { width
     page.setDefaultTimeout(8_000);
     if (link) await page.routeWebSocket(/\/ws\?/u, (socket) => {
       const upstream = socket.connectToServer();
+      let silent = false;
       link.cut = () => socket.close();
+      upstream.onMessage((message) => { if (!silent) socket.send(message); });
       socket.onMessage((message) => {
-        if (link.lose && String(message).includes('"project.set_lead"')) link.lost++;
-        else upstream.send(message);
+        if (link.lose && String(message).includes('"project.set_lead"')) {
+          link.lost++;
+          if (link.lose === "command") return;
+          silent = true;
+        }
+        upstream.send(message);
       });
     });
     await page.goto(await pairingLink(stateDir));
@@ -59,7 +65,7 @@ async function withPage(run: (world: World) => Promise<void>, viewport = { width
     await mkdir(folder, { recursive: true });
     const fake = new FakeClaude();
     server = await startServer({ stateDir, webRoot, ...ports.range, commands: { claude: fake } });
-    const link: Link = { lose: false, lost: 0, cut: async () => {} };
+    const link: Link = { lost: 0, cut: async () => {} };
     await run({ page: await open(link), link, fake, folder, window: () => open() });
   } finally {
     for (const context of contexts) await context.close();
@@ -152,41 +158,60 @@ test("on a phone: a single chat first, then Start a lead on the project's page",
   }, { width: 390, height: 600 });
 }, 60_000);
 
-test("a connection lost while the lead is set: the chat says so, and a reload puts it right", async () => {
-  await withPage(async ({ page, link, folder }) => {
+test("the server set the lead and its answer was lost: a reload shows the lead and the draft", async () => {
+  await withPage(async ({ page, link, folder, window }) => {
     await singleChat(page, folder, "First chat");
-    link.lose = true;
+    const other = await window();
+    link.lose = "answer";
     await startLead(page);
     await state(page).getByText("Making this chat the lead…", { exact: true }).waitFor();
     await message(page).fill("Plan the beds");
     expect(await page.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
-    expect(link.lost).toBe(1);
-    await link.cut();
-    await state(page).getByText("This chat does not lead. Lanehouse could not set it.", { exact: true }).waitFor();
-    await waitForLive(page);
-    expect(await leads(page, "Garden").count()).toBe(0);
-    expect(link.lost).toBe(1);
-
-    link.lose = false;
+    // The command did reach the server.
+    await sidebar(other).getByText("Lead", { exact: true }).nth(1).waitFor();
     await page.reload();
     await leads(page, "Garden").waitFor();
     expect(await state(page).count()).toBe(0);
     expect(await message(page).inputValue()).toBe("Plan the beds");
+    expect(link.lost).toBe(1);
+  });
+}, 60_000);
 
+test("that lead was stopped before the page came back: it does not lead again until the user says so", async () => {
+  await withPage(async ({ page, link, folder, window }) => {
+    await singleChat(page, folder, "First chat");
+    const other = await window();
+    link.lose = "answer";
+    await startLead(page);
+    await state(page).getByText("Making this chat the lead…", { exact: true }).waitFor();
+    await chooseRowAction(other, "Lead", "Stop being lead");
+    await sidebar(other).getByText("Lead", { exact: true }).nth(1).waitFor({ state: "detached" });
+    link.lose = undefined;
+    await link.cut();
+    const failed = state(page).getByText("This chat does not lead. Lanehouse could not set it.", { exact: true });
+    await failed.waitFor();
     await page.reload();
+    await failed.waitFor();
+    expect(await leads(page, "Garden").count()).toBe(0);
+    await state(page).getByRole("button", { name: "Try again", exact: true }).click();
     await leads(page, "Garden").waitFor();
   });
 }, 60_000);
 
-test("Try again sets the lead after a lost connection", async () => {
+test("the command never reached the server: after a reload Try again sets the lead", async () => {
   await withPage(async ({ page, link, folder }) => {
     await singleChat(page, folder, "First chat");
-    link.lose = true;
+    link.lose = "command";
     await startLead(page);
     await state(page).getByText("Making this chat the lead…", { exact: true }).waitFor();
     await link.cut();
-    link.lose = false;
-    await state(page).getByRole("button", { name: "Try again", exact: true }).click();
+    const again = state(page).getByRole("button", { name: "Try again", exact: true });
+    await again.waitFor();
+    await page.reload();
+    await again.waitFor();
+    expect(link.lost).toBe(1);
+    link.lose = undefined;
+    await again.click();
     await leads(page, "Garden").waitFor();
     expect(await state(page).count()).toBe(0);
   });
@@ -196,7 +221,7 @@ test("a second window gives the project a lead first: the new chat stays single 
   await withPage(async ({ page, link, folder, window }) => {
     await singleChat(page, folder, "First chat");
     const other = await window();
-    link.lose = true;
+    link.lose = "command";
     await startLead(page);
     await state(page).getByText("Making this chat the lead…", { exact: true }).waitFor();
     await chooseRowAction(other, "First chat", "Make project lead");

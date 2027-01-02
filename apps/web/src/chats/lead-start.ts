@@ -2,13 +2,13 @@ import { reactive } from "vue";
 import type { ClientRuntime } from "../runtime.ts";
 import type { projectChats } from "./model.ts";
 
-// The new chats this tab started as a lead, until the roster says who leads. The server makes a chat and its lead in two
-// steps, so a page can close or lose its connection in between. Session storage keeps the chat ids over a reload; without
-// it, a reloaded page shows an ordinary single chat.
+// The new chats this tab started as a lead, until the roster says who leads. The page sets the lead by itself once, right
+// after the chat was created; every later try is the user's choice. Session storage keeps the chat ids over a reload;
+// without it, a reloaded page shows an ordinary single chat.
 const KEY = "lanehouse.lead-starts";
-// "taken": another chat leads, so this one is a single chat. Only this page says so; nothing waits any more.
+// "taken": another chat leads, so this one is a single chat.
 type LeadStart = { state: "waiting" | "sent" | "failed" | "taken"; commandId?: string };
-const starts = reactive(new Map<string, LeadStart>(savedIds().map((id) => [id, { state: "waiting" }])));
+const starts = reactive(new Map<string, LeadStart>(savedIds().map((id) => [id, { state: "failed" }])));
 
 function savedIds(): string[] {
   try {
@@ -19,10 +19,7 @@ function savedIds(): string[] {
 
 function save() {
   const ids = [...starts].flatMap(([id, { state }]) => state === "taken" ? [] : [id]);
-  try {
-    if (ids.length) window.sessionStorage.setItem(KEY, JSON.stringify(ids));
-    else window.sessionStorage.removeItem(KEY);
-  } catch { /* Only a reload needs it. */ }
+  try { window.sessionStorage.setItem(KEY, JSON.stringify(ids)); } catch { /* Only a reload needs it. */ }
 }
 
 export function startAsLead(sessionId: string) {
@@ -46,12 +43,13 @@ export function dropLeadStart(sessionId: string) {
   save();
 }
 
-// Called on every roster or connection change. The roster decides first; only then is the lead set, once per try.
+// Called on every roster or connection change. The roster decides; a receipt alone never says that the chat leads.
 export function followLeadStarts(runtime: ClientRuntime, roster: ReturnType<typeof projectChats>, live: boolean) {
-  if (!live) return;
   for (const [sessionId, start] of starts) {
+    // The roster after a reconnect is newer than any answer from before it.
+    if (!live && start.state === "sent") start.state = "failed";
     const projectId = roster.chats.get(sessionId)?.projectId;
-    if (!projectId || start.state === "taken") continue;
+    if (!live || !projectId || start.state === "taken") continue;
     const lead = roster.projects.get(projectId)?.lead?.sessionId;
     if (lead === sessionId) dropLeadStart(sessionId);
     else if (lead) {
@@ -64,14 +62,11 @@ export function followLeadStarts(runtime: ClientRuntime, roster: ReturnType<type
 async function setLead(runtime: ClientRuntime, projectId: string, sessionId: string, start: LeadStart) {
   start.state = "sent";
   const input = { op: "project.set_lead" as const, args: { projectId, sessionId, expectedSessionId: null } };
-  // After a lost receipt the same id goes out again: the server then repeats its answer instead of doing it twice.
-  const repeated = !!start.commandId;
-  const { id, receipt } = start.commandId ? { id: start.commandId, receipt: runtime.command(input, start.commandId) } : runtime.startCommand(input);
+  // After a lost receipt the same id goes out again, so the server does not do it twice. Its answer can be an old one.
+  const old = start.commandId;
+  const { id, receipt } = old ? { id: old, receipt: runtime.command(input, old) } : runtime.startCommand(input);
   start.commandId = id;
   const status = await receipt.then((answer) => answer.status, () => "outcome_unknown" as const);
-  if (start.state !== "sent") return;
   if (status !== "outcome_unknown") start.commandId = undefined;
-  // A repeated answer can be an old one: the chat led, and that was stopped since. So the roster is asked again.
-  if (status === "applied") start.state = repeated ? "waiting" : "sent";
-  else start.state = "failed";
+  if (start.state === "sent" && (old || status !== "applied")) start.state = "failed";
 }
