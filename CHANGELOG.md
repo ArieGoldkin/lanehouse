@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0
+
+### New
+
+- Lanehouse has new colors, whichever accent you use. Dark is a deep charcoal with warm white text, and Light sets the sidebar, the page and floating windows more clearly apart. The dark terminal matches.
+
+### Better
+
+- The selected chat and project, and the answer you choose to a question, share one clear look in your accent color, and keep it while you point at them.
+- You can see where the keyboard is on every filled button, selected item and grip, and on the divider between two chats.
+- Text fields have a visible edge, and the hint in an empty field is easier to read.
+- With high contrast colors, selected items, focus, buttons and switches can be told apart.
+- The text and buttons of question and permission cards line up.
+- The README has new pictures. The usage guide is corrected on which model a new chat starts with, and who hears the questions of a lane that another lane started.
+
+### After the update
+
+- The Mac app's start screen gets the new colors when you install the app again. See "Desktop app" in the README.
+
 ## 0.5.0
 
 ### New
