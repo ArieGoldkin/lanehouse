@@ -430,8 +430,8 @@ function chatPhrase(chat: Chat, working: string): string {
   return group === "idle" && chat.latestReply?.seen === false ? "New reply" : statusLabels[status];
 }
 
-/** A chat agent's name in the + menu and the palette. */
-export const profileLabel = (profile: ChatProfile) => profile.id === "conversation" ? "Claude Code" : profile.label;
+/** A chat agent's name where you choose it: the + menu, the palette and the New chat and New project forms. */
+export const profileLabel = (profile: ChatProfile) => profile.id === "conversation" ? "Claude" : profile.label;
 
 export function countChats(chats: Iterable<Chat>): ChatCounts {
   const counts = { needs: 0, working: 0, idle: 0 };

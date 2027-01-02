@@ -4,7 +4,7 @@ import { ExternalLink, Folder, FolderPlus, ListPlus, MessageSquare, Network, Plu
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "reka-ui";
 import type { ChatProfile } from "@lanehouse/contracts";
 import DropdownMenu from "./ui/DropdownMenu.vue";
-import { agentInstallLink } from "./agent-install.ts";
+import { agentInstallLabel, agentInstallLink } from "./agent-install.ts";
 import { profileLabel } from "./model.ts";
 import { TERMINAL_ACTION_LABELS } from "./palette.ts";
 
@@ -58,7 +58,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key, true));
         </DropdownMenuItem>
         <DropdownMenuItem v-if="agentInstallLink(profile)" as-child class="item">
           <a :href="agentInstallLink(profile)" target="_blank" rel="noreferrer">
-            <ExternalLink :size="15" :stroke-width="1.75" aria-hidden="true" />Install {{ profileLabel(profile) }}
+            <ExternalLink :size="15" :stroke-width="1.75" aria-hidden="true" />{{ agentInstallLabel(profile) }}
           </a>
         </DropdownMenuItem>
       </template>

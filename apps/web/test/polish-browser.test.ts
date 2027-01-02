@@ -97,7 +97,7 @@ test("a new chat puts the cursor in the message box, and it stays there", async 
       return sheet.insertRule('.new-chat-menu[data-state="closed"] { animation-play-state: paused !important; }', sheet.cssRules.length);
     });
     await plus(page).click();
-    await page.getByRole("menuitem", { name: /^Claude Code/u }).click();
+    await page.getByRole("menuitem", { name: /^Claude/u }).click();
     await inBox(page);
     expect(await page.locator(".new-chat-menu").count()).toBe(1);
     // The menu gives the focus back to its button as it leaves.
@@ -113,7 +113,7 @@ test("on a phone a new chat leaves the box alone, so no keyboard opens", async (
   await launch(phone, async (page) => {
     await page.locator("[data-home]").getByRole("link", { name: "Projects", exact: true }).click();
     await plus(page).click();
-    await page.getByRole("menuitem", { name: /^Claude Code/u }).click();
+    await page.getByRole("menuitem", { name: /^Claude/u }).click();
     // Lanehouse knows no project to start in here, so it asks.
     const dialog = page.getByRole("dialog", { name: "New chat" });
     await dialog.locator("#new-chat-folder").fill(garden);

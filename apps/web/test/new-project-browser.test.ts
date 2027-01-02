@@ -90,8 +90,8 @@ test("empty Home and both start forms explain missing agents and update when age
     const home = page.locator(".home-empty");
     const help = home.getByText("Install Claude Code or Codex to start a chat.", { exact: true });
     const profiles = [
-      { name: "Claude Code", url: "https://code.claude.com/docs/en/quickstart#step-1-install-claude-code" },
-      { name: "Codex", url: "https://learn.chatgpt.com/docs/codex/cli" },
+      { name: "Claude", program: "Claude Code", url: "https://code.claude.com/docs/en/quickstart#step-1-install-claude-code" },
+      { name: "Codex", program: "Codex", url: "https://learn.chatgpt.com/docs/codex/cli" },
     ];
     const shots = process.env.LANEHOUSE_FIRST_START_SHOTS;
     const shot = async (name: string, width: number, folder = shots) => {
@@ -107,8 +107,8 @@ test("empty Home and both start forms explain missing agents and update when age
     await home.getByText("If it does not appear after you install it, restart Lanehouse.", { exact: true }).waitFor();
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 880 });
-      for (const { name, url } of profiles) {
-        expect(await home.getByRole("link", { name: `Install ${name}`, exact: true }).getAttribute("href")).toBe(url);
+      for (const { program, url } of profiles) {
+        expect(await home.getByRole("link", { name: `Install ${program}`, exact: true }).getAttribute("href")).toBe(url);
       }
       const copy = (await help.boundingBox())!;
       const actions = (await home.locator(".home-start").boundingBox())!;
@@ -122,10 +122,10 @@ test("empty Home and both start forms explain missing agents and update when age
         await home.getByRole("button", { name: trigger, exact: true }).click();
         const dialog = page.getByRole("dialog", { name: title, exact: true });
         await dialog.waitFor();
-        for (const { name, url } of profiles) {
+        for (const { name, program, url } of profiles) {
           expect(await dialog.getByRole("radio", { name, exact: true }).isDisabled()).toBe(true);
-          await dialog.getByText(`${name} not found`, { exact: true }).waitFor();
-          expect(await dialog.getByRole("link", { name: `Install ${name}`, exact: true }).getAttribute("href")).toBe(url);
+          await dialog.getByText(`${program} not found`, { exact: true }).waitFor();
+          expect(await dialog.getByRole("link", { name: `Install ${program}`, exact: true }).getAttribute("href")).toBe(url);
         }
         if (shots && title === "New project") {
           await changeParent(dialog, parent);
@@ -140,7 +140,7 @@ test("empty Home and both start forms explain missing agents and update when age
     const form = page.getByRole("dialog", { name: "New chat", exact: true });
     const path = join(parent, "..", "bin");
     await writeFile(join(path, "claude"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    await form.getByRole("radio", { name: "Claude Code", exact: true, disabled: false }).waitFor();
+    await form.getByRole("radio", { name: "Claude", exact: true, disabled: false }).waitFor();
     await form.getByText("Codex not found", { exact: true }).waitFor();
     await form.getByRole("button", { name: "Cancel", exact: true }).click();
     await home.getByText("Work with one agent, or let a lead run several for you.", { exact: true }).waitFor();

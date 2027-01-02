@@ -290,6 +290,8 @@ terminal and Close…. A plain terminal has Close… too: it stops the terminal,
 The chat stays usable, and closing it stops its shell after confirmation if anything is still running.
 When a chat says that you are signed out, press **Sign in**. A terminal opens beside the chat with the command ready; press
 Enter to run it, then retry your message. If a shell is already open there, run `claude auth login` or `codex login` in it.
+To use an Anthropic Console account instead of a Claude subscription, run `claude auth login --console`. Console accounts
+are billed by use.
 
 While an agent retries a request, the conversation shows why it is waiting. It shows the time and try number when the
 agent supplies them. The chat stays Working, and **Stop** still works. A reached usage limit appears above the message
