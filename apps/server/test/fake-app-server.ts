@@ -47,7 +47,7 @@ const statePath = process.env.FAKE_STATE;
 const threadId = process.env.FAKE_THREAD_ID ?? "thread-1";
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "skills" | "input" | "steer-input" | "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "skills" | "input" | "steer-input" | "init" | "launch" | "start" | "thread" | "inject" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -243,6 +243,11 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return send({ id, result: { thread: { id: threadId }, ...settings } });
   }
   if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
+  if (method === "thread/inject_items") {
+    if (existsSync(`${statePath}.inject-fail`)) return send({ id, error: { code: -32000, message: "inject failed" } });
+    record("inject", params);
+    return send({ id, result: {} });
+  }
   if (method === "thread/items/list") {
     if (params.threadId === fixtureChild) {
       record("helper-child", params);
@@ -310,7 +315,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return send({ id, error: { code: -32602, message: "Turn refused" } });
   }
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
-  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
+  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, clientId: params.clientUserMessageId, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);

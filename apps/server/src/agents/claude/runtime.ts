@@ -672,11 +672,13 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   // The lead's own list: its chat's, else its workspace's cached one, so a lead with no chat open (after a restart)
-  // is still checked. Never another chat's or workspace's list.
+  // is still checked. Never another chat's or workspace's list, except for a Codex lead, which has none of its own:
+  // without a cached one it gets the newest Claude reported.
   private laneModels(leadAgentId: string) {
     const agent = this.store.get("agent", leadAgentId);
     const space = agent && this.workspace({ agentId: leadAgentId, sessionId: agent.sessionId });
     if (!space) return;
+    if (agent.profile !== this.profile) return this.catalogs.models(space.cwd) ?? this.reported ?? this.catalogs.anyModels();
     const lead = this.rooms.get(leadAgentId);
     return lead ? this.availableModels(lead, space.cwd) : this.catalogs.models(space.cwd);
   }

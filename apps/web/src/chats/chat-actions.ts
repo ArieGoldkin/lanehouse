@@ -34,14 +34,13 @@ export function buildChatActionMenu(
   if (closesWithTerminal(chat) || !protocol) return [...reading, { id: "close", label: "Close…", disabledReason: unavailable }];
 
   const isLead = project.lead?.sessionId === chat.id;
-  // A Codex chat has the same menu without Make project lead, as a Codex chat cannot lead yet.
-  const lead: ChatAction[] = protocol.profile === "codex-chat" ? [] : [isLead
+  const lead: ChatAction = isLead
     ? { id: "clear-lead", label: "Stop being lead", disabledReason: unavailable }
     // Open lanes do not block a new lead, who takes them over (the server allows it).
-    : { id: "make-lead", label: "Make project lead", disabledReason: unavailable }];
+    : { id: "make-lead", label: "Make project lead", disabledReason: unavailable };
   return [
     ...reading,
-    ...lead,
+    lead,
     { id: "open-terminal", label: "Open terminal", disabledReason: unavailable },
     { id: "close", label: "Close…", disabledReason: unavailable ?? closeBlocked(chat) ?? (queued || chat.queuePaused ? CLOSE_QUEUE_REASON : undefined) },
   ];

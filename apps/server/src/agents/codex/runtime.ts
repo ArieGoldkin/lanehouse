@@ -18,7 +18,7 @@ import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.
 import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
-import { RoleNotices } from "../../roles/notices.ts";
+import { type Notice, RoleNotices } from "../../roles/notices.ts";
 import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, visibleReviewText, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, displayedCommand, requestReview,
@@ -54,6 +54,10 @@ export type CodexRuntime = CoreRuntime & {
   map: CodexTimeline;
   // The thread this process has loaded (started or resumed).
   threadId?: string;
+  // The thread may have lost its role notice (a resume, a compaction), so the current one is due again.
+  roleLost?: boolean;
+  // The role notice being sent now, so two never overlap.
+  telling?: Promise<void>;
   fullAccess?: boolean;
   // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
   // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
@@ -164,6 +168,8 @@ export type CodexOptions = {
   terminalStop?(): boolean;
   nativePlan?(): boolean;
   modeList?(): boolean;
+  // Whether this Codex takes a role notice in an open thread (thread/inject_items), which a project lead needs.
+  canLead?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -742,10 +748,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     const { sandbox, approvalPolicy, approvalsReviewer } = this.mode(room, turn);
     runtime.fullAccess = sandbox === "danger-full-access";
     runtime.planning = collaborationMode?.mode === "plan";
+    await this.tellRole(room, runtime);
     const input = await this.turnInput(cwd, target.text);
     if (!this.active(room, turn) || turn.interrupt) return;
     const started = record(await runtime.server.request("turn/start", {
-      threadId: runtime.threadId, input,
+      threadId: runtime.threadId, input, clientUserMessageId: turn.commandId,
       ...named, collaborationMode,
       approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
@@ -1240,15 +1247,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   // Starts the chat's thread on its first prompt, or resumes it, once per process.
-  // The chat's role notice (a lane's, a lead's) goes in as the thread's developer instructions, at every start and
-  // resume, so Codex always has the current one; it counts as told once Codex took it.
+  // The chat's role notice (a lane's, a lead's) goes in as a new thread's developer instructions. Codex ignores those at
+  // a resume, so a resumed thread hears its role before its next turn (tellRole).
   private async thread(room: Room, runtime: CodexRuntime, cwd: string, turn?: Turn) {
     if (runtime.threadId) return;
     const mode = this.mode(room, turn);
     runtime.fullAccess = mode.sandbox === "danger-full-access";
-    const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
-    const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
-    const fields = { cwd, ...mode, ...(notice && { developerInstructions: notice.text }) };
+    const fields = { cwd, ...mode };
     if (room.binding.delivered) {
       // After an abrupt server exit, the previous app server can still be saving after stdin closes.
       // Codex refuses resume until that process releases its writer.
@@ -1263,10 +1268,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         }
       }
       runtime.threadId = room.binding.nativeId;
-      told();
+      runtime.roleLost = true;
       return;
     }
-    const started = record(await runtime.server.request("thread/start", fields, REQUEST_MS));
+    const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
+    const started = record(await runtime.server.request("thread/start",
+      { ...fields, ...(notice && { developerInstructions: notice.text }) }, REQUEST_MS));
     const threadId = record(started.thread).id;
     if (typeof threadId !== "string" || !turn) throw new Error(`${ACTIVE} could not start its thread`);
     if (!this.store.write(() => this.store.conversations.replaceEmptyNativeId(room.binding, threadId))) {
@@ -1275,7 +1282,31 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     room.binding.nativeId = threadId;
     runtime.thread = { model: word(started.model), effort: word(started.reasoningEffort), left: false };
     runtime.threadId = threadId;
-    told();
+    if (notice) this.saveTold(room, notice);
+  }
+
+  // Tells an open thread its role when a notice is due: a lead was chosen or stopped, or the thread may have lost the last
+  // one. It counts as told once Codex took it; until then it stays due, and the turn goes on without it.
+  private tellRole(room: Room, runtime: CodexRuntime) {
+    return runtime.telling = (runtime.telling ?? Promise.resolve()).then(async () => {
+      if (!this.codex.canLead?.() || this.closed || room.runtime !== runtime || runtime.closing) return;
+      const again = !!runtime.roleLost;
+      runtime.roleLost = false;
+      try {
+        const notice = this.roles.due(room.binding.agentId, again, runtime.fullAccess);
+        if (!notice) return;
+        await runtime.server.request("thread/inject_items", { threadId: runtime.threadId,
+          items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: notice.text }] }] }, REQUEST_MS);
+        this.saveTold(room, notice);
+      } catch {
+        // A compaction can have set it meanwhile.
+        runtime.roleLost ||= again;
+      }
+    });
+  }
+
+  private saveTold(room: Room, { told, base }: Notice) {
+    this.store.write(() => this.roles.save(room.binding.agentId, told, base));
   }
 
   private event(room: Room, runtime: CodexRuntime, method: string, params: unknown) {
@@ -1340,6 +1371,11 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
               kind: String(typeof change.kind === "string" ? change.kind : record(change.kind).type ?? ""),
               // An update with a destination is a move: its card would name only the source.
               moved: record(change.kind).move_path != null })));
+        }
+        // Its summary drops an injected notice. Told at once, as the turn goes on.
+        if (item.type === "contextCompaction" && method === "item/completed") {
+          runtime.roleLost = true;
+          void this.tellRole(room, runtime);
         }
         if (turn && !turn.delivered) this.confirm(room, turn);
         runtime.map.item(item, turnId, false, false, method === "item/completed", typeof event.turnId === "string" ? event.turnId : undefined);

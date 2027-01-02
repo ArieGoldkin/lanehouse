@@ -14,7 +14,7 @@ const REQUESTS = ["item/commandExecution/requestApproval", "item/fileChange/requ
 const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
   "serverRequest/resolved", "thread/tokenUsage/updated", "account/updated"];
 const FIELDS: Record<string, string[]> = {
-  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions", "dynamicTools"],
+  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions"],
   ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
   TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"],
   TurnSteerParams: ["threadId", "expectedTurnId", "input"],
@@ -31,7 +31,7 @@ function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4", nativePla
     const out = args.at(-1)!;
     await mkdir(join(out, "v2"), { recursive: true });
     await writeFile(join(out, "ClientRequest.json"), JSON.stringify(union([...CHAT_METHODS, "thread/inject_items", ...extraMethods])));
-    await writeFile(join(out, "ServerRequest.json"), JSON.stringify(union([...REQUESTS, "item/tool/call"])));
+    await writeFile(join(out, "ServerRequest.json"), JSON.stringify(union(REQUESTS)));
     await writeFile(join(out, "ServerNotification.json"), JSON.stringify(union(NOTIFICATIONS)));
     for (const [type, fields] of Object.entries(FIELDS)) {
       const properties = Object.fromEntries(fields.filter((field) => !drop.includes(`${type}.${field}`)).map((field) => [field, {}]));
@@ -127,10 +127,10 @@ test("a Codex whose threads and turns cannot name a permission profile runs no c
     missing: ["ThreadStartParams.sandbox", "ThreadResumeParams.sandbox", "TurnStartParams.sandboxPolicy"] });
 });
 
-test("a schema without dynamic tools still runs chats, but cannot lead", async () => {
-  const { exec } = fakeCodex(["ThreadStartParams.dynamicTools", "item/tool/call"]);
+test("a schema without the call for role notices still runs chats, but cannot lead", async () => {
+  const { exec } = fakeCodex(["thread/inject_items"]);
   expect(await codexSupport("codex", await stateDir(), exec)).toEqual({
-    state: "supported", version: "0.177.4", lead: false, missingForLead: ["item/tool/call", "ThreadStartParams.dynamicTools"],
+    state: "supported", version: "0.177.4", lead: false, missingForLead: ["thread/inject_items"],
   });
 });
 

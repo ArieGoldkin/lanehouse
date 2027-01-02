@@ -591,7 +591,7 @@ test("a completed Codex plan stays with the user and cannot restore more access 
   expect(fakeRecords(join(world.dir, "fake-codex-state.json"), "start").at(-1)).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
 }, 25_000);
 
-// Seed the binding directly. This checkout's project.set_lead only selects Claude chats.
+// Seeded in the store together with its identity, which the fixture's Codex env does not have.
 async function codexLead() {
   const lead = await world.wire(async (peer) => {
     const opened = await peer.command(command("session.open", { projectRoot: world.root, profile: "codex-chat", title: "Lead" }));

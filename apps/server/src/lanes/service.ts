@@ -1205,7 +1205,8 @@ export class LaneService implements AgentVerbs {
       if (sending.has(to) || [...this.waiting].some((wait) => wait.caller === to) ||
           this.store.conversations.get(to)?.outcome === "running" || this.awaitingApproval(to)) continue;
       const sent = this.wakes.get(to)?.get(ask.agentId) ?? 0;
-      if (!agent || this.closing.has(to) || sent >= WAKE_LIMIT || this.commands.chatBusy(agent.sessionId) || this.commands.claudeLaneCapacity()) {
+      if (!agent || this.closing.has(to) || sent >= WAKE_LIMIT || this.commands.chatBusy(agent.sessionId) ||
+          (agent.profile === "conversation" && this.commands.claudeLaneCapacity())) {
         ask.released = true;
         continue;
       }

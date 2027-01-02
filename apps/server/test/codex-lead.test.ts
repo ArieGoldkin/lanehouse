@@ -1,0 +1,280 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { CommandService } from "../src/commands.ts";
+import { EXIT, runAgentCli } from "../src/lanes/cli.ts";
+import { AgentIdentities } from "../src/lanes/identity.ts";
+import { StateStore } from "../src/store.ts";
+import { fakeRecords } from "./fake-app-server-log.ts";
+import { type Chat, LaneWorld } from "./lane-fixture.ts";
+import { command } from "./wire-client.ts";
+import type { FakeQuery } from "./fake-claude.ts";
+
+// A Codex chat as project lead, on the fake app server.
+let world: LaneWorld;
+beforeEach(async () => {
+  world = new LaneWorld();
+  await world.setUp("lanehouse-codex-lead-");
+});
+afterEach(async () => { await world.tearDown(); });
+
+const leadState = () => join(world.dir, "fake-lead.json");
+const inputs = () => fakeRecords<{ text?: string }[]>(leadState(), "input").map((items) => items.map(({ text }) => text).join(""));
+const reports = () => inputs().filter((text) => text.startsWith("Automatic report from Lanehouse"));
+type Item = { role: string; content: { text: string }[] };
+// The role notices Codex took in an open thread, in order.
+const notices = () => fakeRecords<{ items: Item[] }>(leadState(), "inject").flatMap(({ items }) => items)
+  .map(({ role, content }) => `${role}: ${content.map(({ text }) => text).join("")}`);
+const LEADS = "developer: ## Lanehouse role: project lead";
+const ENDED = "developer: ## Lanehouse role: none";
+const heads = () => notices().map((text) => text.split("\n")[0]);
+const view = (chat: Chat) => world.wire((peer) => world.view(peer, chat));
+
+async function lanehouse(chat: Chat, ...args: string[]) {
+  const io = world.io(chat);
+  const code = await runAgentCli(args, io);
+  return { code, out: io.stdout.join("\n"), err: io.stderr.join("\n") };
+}
+
+async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean) {
+  for (let i = 0; i < 300; i++) {
+    const value = await read();
+    if (done(value)) return value;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out on ${JSON.stringify(await read())}`);
+}
+
+async function codexChat(title = "Codex") {
+  const chat = await world.wire(async (peer) => {
+    const opened = await peer.command(command("session.open", { projectRoot: world.root, profile: "codex-chat", title }));
+    expect(opened.status).toBe("applied");
+    return { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+  });
+  // The fixture's Codex env has no identity, so its token is written here. Its thread and log are its own.
+  await world.launch.stop();
+  const store = new StateStore(world.dir);
+  try { new AgentIdentities(store, world.dir).ensureToken(chat.agentId); }
+  finally { store.close(); }
+  world.codexLeadId = chat.agentId;
+  await world.start();
+  return chat;
+}
+
+async function send(chat: Chat, text: string, outcome: "completed" | "failed" | "delivered" | "sent" = "completed") {
+  const turnId = await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, chat);
+    const sent = await peer.command({ ...command("chat.send", { ...chat, generation, text, effort: "default", approvals: true }), serverLaunchId });
+    expect(sent.status).toBe("accepted");
+    return sent.result!.turnId;
+  }, true);
+  if (outcome === "sent") return;
+  await until(() => view(chat), ({ turn }) => turn?.id === turnId && (outcome === "delivered" ? !!turn?.delivered : turn?.outcome === outcome));
+}
+
+async function codexLead() {
+  const lead = await codexChat("Lead");
+  await send(lead, "hi");
+  await world.setLead(lead, null);
+  return lead;
+}
+
+async function startLane(lead: Chat, agent: "claude" | "codex", message = "Count the menus") {
+  const before = world.fake.queries.length;
+  const started = await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--agent", agent, "--message", message);
+  expect(started).toMatchObject({ code: EXIT.ok, err: "" });
+  const id = /^lane ([0-9a-f]{8}) started/u.exec(started.out)![1]!;
+  const lane = await world.wire(async (_peer, _launchId, rows) => {
+    const row = rows.flatMap((entry) => entry.entity === "lane" ? [entry.value] : []).find((entry) => entry.id.startsWith(id))!;
+    return { agentId: row.id, sessionId: row.sessionId };
+  });
+  if (agent === "claude") await world.reply(lane, "STATUS: DONE counted", before);
+  return { id, lane };
+}
+
+test.each(["claude", "codex"] as const)("a %s lane's report is a Codex lead's next turn, exactly once", async (agent) => {
+  const lead = await codexLead();
+  const { id } = await startLane(lead, agent);
+  await until(reports, (texts) => texts.length > 0);
+  expect(reports()[0]).toContain(`Lane ${id} `);
+  expect(reports()[0]).toContain("DONE");
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await send(lead, "thanks");
+  await Bun.sleep(80);
+  expect(reports()).toHaveLength(1);
+  // Nor after a restart.
+  await world.launch.stop();
+  await world.start();
+  await send(lead, "hello again");
+  await Bun.sleep(80);
+  expect(reports()).toHaveLength(1);
+}, 20_000);
+
+test.each(["failed", "cancelled"] as const)("a %s turn of a Codex lead keeps a lane's report waiting until the user writes", async (outcome) => {
+  const lead = await codexLead();
+  if (outcome === "failed") await send(lead, "quota denied", "failed");
+  else {
+    await send(lead, "hang", "delivered");
+    await world.wire(async (peer, serverLaunchId) => {
+      const { generation, turn } = await world.view(peer, lead);
+      await peer.command({ ...command("chat.interrupt", { ...lead, generation, turnId: turn!.id }), serverLaunchId });
+    });
+    await until(() => view(lead), ({ turn }) => turn?.outcome === "cancelled");
+  }
+  await startLane(lead, "codex");
+  await until(() => view(lead), ({ entries }) => entries.some(({ text }) => text.includes("is waiting. Open the lane's chat")));
+  expect(reports()).toHaveLength(0);
+  // The report follows at once, so this turn is soon not the last one.
+  await send(lead, "go on", "sent");
+  await until(reports, (texts) => texts.length > 0);
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await Bun.sleep(80);
+  expect(reports()).toHaveLength(1);
+}, 20_000);
+
+test("a Codex chat made lead while open hears it once, and once that it no longer leads", async () => {
+  const lead = await codexLead();
+  expect(heads()).toEqual([]);
+  await send(lead, "first");
+  expect(heads()).toEqual([LEADS]);
+  expect(notices()[0]).toContain("These commands need Full access in this chat.");
+  await send(lead, "second");
+  expect(heads()).toEqual([LEADS]);
+  await world.setLead(null, lead);
+  await send(lead, "third");
+  await send(lead, "fourth");
+  expect(heads()).toEqual([LEADS, ENDED]);
+}, 20_000);
+
+test("a Codex lead hears its role once more after a resume, in the thread and not in the resume call", async () => {
+  const lead = await codexLead();
+  await send(lead, "first");
+  await world.launch.stop();
+  await world.start();
+  await send(lead, "second");
+  await send(lead, "third");
+  expect(heads()).toEqual([LEADS, LEADS]);
+  const resumed = fakeRecords<{ method: string; developerInstructions?: string }>(leadState(), "thread").at(-1)!;
+  expect(resumed.method).toBe("thread/resume");
+  expect(resumed.developerInstructions).toBeUndefined();
+}, 20_000);
+
+test("a Codex lead hears its role again after a compaction, during the same turn", async () => {
+  const lead = await codexLead();
+  await send(lead, "compact context");
+  await until(heads, ({ length }) => length === 2);
+  await send(lead, "next");
+  expect(heads()).toEqual([LEADS, LEADS]);
+}, 20_000);
+
+test("a notice Codex did not take is not counted as told, and the turn still runs", async () => {
+  const lead = await codexLead();
+  const refuse = `${leadState()}.inject-fail`;
+  await writeFile(refuse, "");
+  await send(lead, "first");
+  await rm(refuse);
+  await send(lead, "second");
+  expect(heads()).toEqual([LEADS]);
+  // The same for the one after a compaction.
+  await writeFile(refuse, "");
+  await send(lead, "compact context");
+  await Bun.sleep(40);
+  await rm(refuse);
+  await send(lead, "third");
+  await send(lead, "fourth");
+  expect(heads()).toEqual([LEADS, LEADS]);
+}, 20_000);
+
+test("a Codex chat made lead before its first message starts its thread with the role", async () => {
+  const lead = await codexChat("Lead");
+  await world.setLead(lead, null);
+  await send(lead, "first");
+  const started = fakeRecords<{ method: string; developerInstructions?: string }>(leadState(), "thread");
+  expect(started).toMatchObject([{ method: "thread/start", developerInstructions: expect.stringContaining("Lanehouse role: project lead") }]);
+  expect(heads()).toEqual([]);
+});
+
+test("a plain Codex chat hears no role, also after a compaction and a resume", async () => {
+  const chat = await codexChat();
+  await send(chat, "compact context");
+  await world.launch.stop();
+  await world.start();
+  await send(chat, "hello");
+  expect(heads()).toEqual([]);
+}, 20_000);
+
+test("a Codex without the call for role notices cannot lead, and the refusal says why", async () => {
+  world.codexCanLead = false;
+  const chat = await codexChat();
+  const projectId = await world.projectId();
+  const lead = () => world.wire((peer) => peer.command(command("project.set_lead", { projectId, sessionId: chat.sessionId, expectedSessionId: null })));
+  expect(await lead()).toMatchObject({ status: "rejected", code: "UNSUPPORTED_OPERATION", detail: expect.stringContaining("Update Codex") });
+  world.codexReason = "Codex not found";
+  expect(await lead()).toMatchObject({ status: "rejected", detail: "Codex not found" });
+});
+
+test("only the Codex chat that leads may run lane commands, also after its access changed", async () => {
+  const lead = await codexChat("Lead");
+  await send(lead, "hi");
+  expect((await lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "x")).code).toBe(EXIT.notLead);
+  await world.setLead(lead, null);
+  for (const mode of ["bypass", "default"] as const) await world.wire(async (peer, serverLaunchId) => {
+    const { generation } = await world.view(peer, lead);
+    expect(await peer.command({ ...command("chat.configure", { ...lead, generation, mode }), serverLaunchId })).toMatchObject({ status: "applied" });
+  }, true);
+  const { id } = await startLane(lead, "codex", "ask me");
+  expect((await lanehouse(lead, "lane", "list")).out).toContain(id);
+  const asked = await lanehouse(lead, "lane", "wait", id, "--timeout", "5");
+  const request = /Request: ([^.\s]+)/u.exec(asked.out)![1]!;
+  expect(await lanehouse(lead, "lane", "answer", id, request, "--pick", "q1=o2")).toMatchObject({ code: EXIT.ok, err: "" });
+  await until(async () => (await lanehouse(lead, "lane", "read", id)).out, (out) => out.includes("chosen "));
+  expect((await lanehouse(lead, "lane", "close", id)).code).toBe(EXIT.ok);
+  await world.setLead(null, lead);
+  expect((await lanehouse(lead, "lane", "list")).code).toBe(EXIT.notLead);
+}, 20_000);
+
+test("a lane question reaches an idle Codex lead while every Claude process is taken", async () => {
+  const lead = await codexLead();
+  const capacity = spyOn(CommandService.prototype, "claudeLaneCapacity").mockReturnValue({ status: "rejected", code: "CAPACITY" });
+  try {
+    await startLane(lead, "codex", "ask me");
+    await until(inputs, (texts) => texts.some((text) => text.startsWith("Automatic question from Lanehouse")));
+  } finally { capacity.mockRestore(); }
+});
+
+test("a Codex lead names a Claude lane's model from the newest list Claude reported", async () => {
+  const lead = await codexLead();
+  const start = (model: string) => lanehouse(lead, "lane", "start", "--role", "build", "--here", "--message", "hey", "--model", model);
+  expect((await start("claude-small")).err).toContain("model list has not loaded yet");
+  const list = (query: FakeQuery) => { Object.assign(query, { supportedModels: async () => [
+    { value: "default", displayName: "Default", description: "" }, { value: "claude-small", displayName: "Small", description: "" }] }); };
+  world.fake.onProbe = list;
+  world.fake.onQuery = list;
+  const claude = await world.wire(async (peer) => {
+    const opened = await peer.command(command("session.open", { projectRoot: await mkdtemp(join(world.dir, "other-")), profile: "conversation" }));
+    return { agentId: opened.result!.agentId!, sessionId: opened.result!.sessionId! };
+  });
+  await world.say(claude, "hi");
+  await until(() => view(claude), ({ availableModels }) => !!availableModels?.length);
+  expect((await start("claude-none")).err).toContain("is not in Claude's model list (claude-small)");
+  expect(await start("claude-small")).toMatchObject({ code: EXIT.ok, err: "" });
+}, 20_000);
+
+test("lane draft from a Codex lead puts its card in the chat", async () => {
+  const lead = await codexLead();
+  expect((await lanehouse(lead, "lane", "draft", "--role", "build", "--here", "--message", "Count the menus")).code).toBe(EXIT.ok);
+  expect((await view(lead)).laneDrafts).toMatchObject([{ role: "build", task: "Count the menus" }]);
+});
+
+test("a lane's report stays a card in a Codex lead's chat after a restart; the user's own message stays text", async () => {
+  const lead = await codexLead();
+  const { id } = await startLane(lead, "codex");
+  const report = async () => (await view(lead)).entries.find((entry) => entry.report)?.report;
+  await until(report, (card) => !!card);
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  await world.launch.stop();
+  await world.start();
+  expect(await report()).toMatchObject({ lane: id, word: "DONE" });
+  const users = (await view(lead)).entries.filter(({ role }) => role === "user");
+  expect(users.map(({ text, report: card }) => [text.split(" ")[0], !!card])).toEqual([["hi", false], ["Automatic", true]]);
+}, 20_000);

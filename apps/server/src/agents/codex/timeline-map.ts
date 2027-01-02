@@ -105,7 +105,8 @@ export class CodexTimeline {
         const typed = (name ? parts.slice(1) : parts).map((part) => text(part.text)).join("\n");
         const separator = typed && !/^[\r\n]/u.test(typed) ? " " : "";
         const words = name ? "/" + name + separator + typed : typed;
-        this.timeline.user(id, words, turnId, at);
+        // Codex keeps the id Lanehouse sent a message under, which marks a lane's report (report-prompt.ts).
+        this.timeline.user(text(item.clientId) || id, words, turnId, at);
         return;
       }
       case "agentMessage": {
