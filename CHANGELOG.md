@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+### New
+
+- A Codex chat can lead a project too. It starts Claude and Codex lanes, answers their questions and checks their work. Choose Codex when you start a lead, or **Make project lead** in the menu of a Codex chat you already have. A Codex lead needs Full access, the default for new chats.
+- **New project** starts with a lead when Claude or Codex is available. **Single chat** is one click away, and **New chat** still starts a single chat unless you choose a lead.
+- A project without a lead offers **Start a lead** on its page and in the **+** menu.
+
+### Better
+
+- The first page begins with “Start a project” and says in one sentence what a lead does.
+- A new lead’s empty chat says how it works with you and suggests two first messages.
+- Your first message to a new lead waits until the chat really leads, and your text is kept. If that fails, the chat says so and offers **Try again** or **Continue as a single chat**.
+- Codex lanes are told their role again when Codex shortens a long conversation.
+
 ## 0.6.0
 
 ### New
