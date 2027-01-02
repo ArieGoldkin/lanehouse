@@ -18,6 +18,7 @@ import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.
 import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
+import { reportOf } from "../../lanes/report-prompt.ts";
 import { type Notice, RoleNotices } from "../../roles/notices.ts";
 import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, visibleReviewText, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
@@ -170,8 +171,10 @@ export type CodexOptions = {
   terminalStop?(): boolean;
   nativePlan?(): boolean;
   modeList?(): boolean;
-  // Whether this Codex can lead a project (version.ts), and so takes a role notice in an open thread.
+  // Whether this Codex can lead a project (version.ts).
   canLead?(): boolean;
+  // Whether it takes a role notice in an open thread, which a lane needs too.
+  takesNotices?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -189,7 +192,8 @@ export function diffSide(diff: string, side: "-" | "+") {
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
 // oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
 function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page: string | null, after = -1,
-  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string> }) {
+  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string>;
+    undelivered(item: Record<string, unknown>): boolean }) {
   const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
   const more = typeof listed.nextCursor === "string" ? 1 : 0;
   const { timeline } = replay;
@@ -200,6 +204,8 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
     const entry = items[index]!;
     timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
     const item = record(entry.item);
+    count++;
+    if (saved?.undelivered(item)) continue;
     const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
     const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
     replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs ?? item.completedAtMs }, turnId, true,
@@ -209,7 +215,6 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
       const tool = timeline.rows.find((row) => row.id === id)?.tool;
       if (tool) timeline.approval(id, { tool: tool.name, state: "denied", summary: tool.inputSummary }, turnId);
     }
-    count++;
   }
   timeline.historySource = undefined;
   return count;
@@ -417,6 +422,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return {
       approvals: (ids: string[]) => this.store.conversations.approvals(binding, ids),
       interrupted: (ids: string[]) => this.store.conversations.interruptedTurns(binding.agentId, ids),
+      // A lane's report whose turn failed before it was heard. Codex keeps it, and Lanehouse sends it again as a new message.
+      undelivered: ({ type, clientId, content }: Record<string, unknown>) => {
+        const words = Array.isArray(content) ? record(content[0]).text : undefined;
+        if (type !== "userMessage" || typeof clientId !== "string" || typeof words !== "string" || !reportOf(clientId, words)) return false;
+        const status = this.store.receipt(clientId)?.receipt.status;
+        return status === "rejected" || status === "outcome_unknown";
+      },
     };
   }
 
@@ -1300,7 +1312,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       let again = false;
       try {
         // Again after each one, as the role can change while Codex takes it.
-        while (this.codex.canLead?.() && !this.closed && room.runtime === runtime && !runtime.closing) {
+        while (this.codex.takesNotices?.() && !this.closed && room.runtime === runtime && !runtime.closing) {
           again = !!runtime.roleLost;
           const notice = this.roles.due(room.binding.agentId, again, runtime.fullAccess);
           const left = end - performance.now();
@@ -1374,6 +1386,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           turn.proposal = { ref: { id: crypto.randomUUID(), agentId: room.binding.agentId, nativeId: room.binding.nativeId,
             turnId: turn.id, providerTurn: runtime.codexTurn!, itemId: item.id, askedAt: room.timeline.timestamp() },
             review: planReview(item.text) };
+        }
+        // The turn's own call to a helper. A helper that ends reports here too, and proves nothing about this turn.
+        if (current && event.threadId && item.type === "subAgentActivity" && (item.kind === "started" || item.kind === "interacted")) {
+          this.modelProof(room, runtime, turn);
         }
         if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {

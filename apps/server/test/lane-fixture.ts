@@ -32,7 +32,7 @@ export class LaneWorld {
   // Why a Codex chat cannot start here; undefined: it can.
   codexReason: string | undefined;
   codexTerminalStop = true;
-  // Whether this Codex takes role notices in an open chat, which a Codex lead needs.
+  // Whether this Codex can lead. Here every Codex takes role notices in an open chat.
   codexCanLead = true;
   codexLeadId?: string;
   // The built page, for a browser test.
@@ -70,6 +70,7 @@ export class LaneWorld {
           terminalStop: () => this.codexTerminalStop,
           nativePlan: () => true,
           canLead: () => this.codexCanLead,
+          takesNotices: () => true,
           // A fixed isolation; codex-isolation.test.ts reads the real one.
           env: (id) => ({ PATH: process.env.PATH ?? "", FAKE_STATE: join(this.dir, "fake-codex-state.json"),
             ...(id && id === this.codexLeadId && { FAKE_THREAD_ID: id, FAKE_STATE: join(this.dir, "fake-lead.json") }),

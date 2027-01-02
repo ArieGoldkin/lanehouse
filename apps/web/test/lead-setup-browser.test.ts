@@ -66,7 +66,7 @@ async function withPage(run: (world: World) => Promise<void>, viewport = { width
     const fake = new FakeClaude();
     server = await startServer({ stateDir, webRoot, ...ports.range, commands: { claude: fake,
       codexChat: { command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "../../server/test/fake-app-server.ts")],
-        unavailable: () => undefined, canLead: () => true, env: () => ({ FAKE_STATE: join(scratch, "codex.json") }) } } });
+        unavailable: () => undefined, canLead: () => true, takesNotices: () => true, env: () => ({ FAKE_STATE: join(scratch, "codex.json") }) } } });
     const link: Link = { lost: 0, cut: async () => {} };
     await run({ page: await open(link), link, fake, folder, window: () => open() });
   } finally {

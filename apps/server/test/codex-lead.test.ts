@@ -154,6 +154,47 @@ test("a report whose turn fails before the model works waits for the user, and t
   expect(reports()).toHaveLength(2);
 }, 20_000);
 
+test.each([["started", 1], ["interacted", 1], ["completed", 2]] as const)(
+  "a report's turn that fails after a helper %s: the report is sent %d times in all", async (kind, times) => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.reports-fail`, kind);
+  await startLane(lead, "codex");
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "failed");
+  await rm(`${leadState()}.reports-fail`);
+  await send(lead, "go on", "sent");
+  await until(inputs, (texts) => texts.includes("go on"));
+  await Bun.sleep(150);
+  expect(reports()).toHaveLength(times);
+}, 20_000);
+
+test("after a restart a report that had to be sent twice is one card", async () => {
+  const lead = await codexLead();
+  await writeFile(`${leadState()}.reports-fail`, "");
+  await startLane(lead, "codex");
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "failed");
+  await rm(`${leadState()}.reports-fail`);
+  await send(lead, "go on", "sent");
+  await until(reports, ({ length }) => length === 2);
+  await until(() => view(lead), ({ turn }) => turn?.outcome === "completed");
+  const users = async () => (await view(lead)).entries.filter(({ role }) => role === "user").map(({ text, report }) => report ? "card" : text);
+  const before = await users();
+  expect(before).toEqual(["hi", "go on", "card"]);
+  await world.launch.stop();
+  await world.start();
+  expect(await users()).toEqual(before);
+}, 20_000);
+
+test("a Codex lane hears its role after a compaction also where Codex cannot lead", async () => {
+  world.codexCanLead = false;
+  const lead = await world.openChat("Lead");
+  await world.say(lead, "hi");
+  await world.setLead(lead, null);
+  await startLane(lead, "codex", "compact context");
+  const taken = () => fakeRecords<{ items: Item[] }>(join(world.dir, "fake-codex-state.json"), "inject").map(({ items }) => items[0]!.content[0]!.text);
+  await until(taken, ({ length }) => length > 0);
+  expect(taken()).toEqual([expect.stringContaining("## Lanehouse role: build lane")]);
+});
+
 test("a report the user continues after a restart waits again when that turn fails before the model works", async () => {
   const lead = await codexLead();
   await send(lead, "quota denied", "failed");

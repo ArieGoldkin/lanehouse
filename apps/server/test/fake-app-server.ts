@@ -321,6 +321,10 @@ function codex(id: number | string, method: string, params: Record<string, unkno
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (text.startsWith("Automatic ") && existsSync(`${statePath}.reports-fail`)) {
     send({ method: "item/started", params: { threadId, turnId, item: saved.items.at(-1)!.item } });
+    // The file can name a helper event that comes before the failure.
+    const kind = readFileSync(`${statePath}.reports-fail`, "utf8");
+    if (kind) send({ method: "item/started", params: { threadId, turnId,
+      item: { type: "subAgentActivity", kind, id: "report-helper", agentThreadId: fixtureChild, agentPath: "shed_note" } } });
     const error = { message: "Quota refused", codexErrorInfo: "usageLimitExceeded" };
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
     return save(saved);

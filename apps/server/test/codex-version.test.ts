@@ -140,6 +140,18 @@ test("a schema whose turns take no message id cannot lead, as a lane's report wo
     .toMatchObject({ state: "supported", lead: false, missingForLead: ["TurnStartParams.clientUserMessageId"] });
 });
 
+test("a Codex without the message id cannot lead, but its chats still take role notices", async () => {
+  const state = await stateDir();
+  const bin = join(state, "bin");
+  await mkdir(bin);
+  await codexSupport("fixture", state, fakeCodex(["TurnStartParams.clientUserMessageId"]).exec);
+  await writeFile(join(bin, "codex"), '#!/bin/sh\nprintf "%s\\n" "codex-cli 0.177.4"\n', { mode: 0o700 });
+  const options = codexChatOptions(state, { PATH: bin, HOME: state }, () => ({}));
+  const until = Date.now() + 3_000;
+  while (options.unavailable() && Date.now() < until) await Bun.sleep(10);
+  expect([options.unavailable(), options.canLead(), options.takesNotices()]).toEqual([undefined, false, true]);
+});
+
 test("a failed schema generation is unsupported", async () => {
   const exec: Run = async (_command, args) => args[0] === "--version" ? { code: 0, stdout: "codex-cli 0.200.0" } : { code: 2, stdout: "" };
   expect(await codexSupport("codex", await stateDir(), exec))
