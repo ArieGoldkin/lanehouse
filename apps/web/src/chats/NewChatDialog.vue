@@ -27,12 +27,11 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ start: [root: string, name?: string, where?: ChatWhere, profile?: string, mode?: ChatPermissionMode, remember?: boolean, confirmedRoot?: string, lead?: boolean];
   dismiss: []; edit: [] }>();
-// Only a Claude chat can lead for now, so Start a lead offers no other agent.
-const agent = ref(props.initialLead ? "conversation" : props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
-const agentChosen = ref(props.initialLead || props.initialProfile !== undefined);
+const agent = ref(props.initialProfile ?? props.profiles?.find(({ unavailable }) => !unavailable)?.id ?? "conversation");
+const agentChosen = ref(props.initialProfile !== undefined);
 const agentReasonId = useId();
 const agentChoices = computed(() => {
-  const profiles = (props.profiles ?? []).filter(({ id }) => !props.initialLead || id === "conversation");
+  const profiles = props.profiles ?? [];
   if (!agentChosen.value || profiles.some(({ id }) => id === agent.value)) return profiles;
   const label = agent.value === "codex-chat" ? "Codex" : agent.value;
   return [...profiles, { id: agent.value, label, unavailable: "This agent is unavailable." }];
@@ -146,8 +145,7 @@ const canonical = computed(() => probe.value?.state !== "missing" && probe.value
 const movedTo = computed(() => props.initialLead && probe.value?.root !== props.initialFolder ? probe.value?.root : undefined);
 const leadPlace = computed(() => props.folders.find((choice) => choice.root === props.initialFolder)?.label ?? props.initialFolder.split("/").at(-1));
 const currentLead = computed(() => project ? undefined : props.leadOf?.(props.initialLead ? root.value : canonical.value || root.value));
-const claude = computed(() => agent.value === "conversation");
-const leadPossible = computed(() => !currentLead.value && claude.value && !agentUnavailable.value);
+const leadPossible = computed(() => !currentLead.value && !agentUnavailable.value);
 // Another window can give the project a lead while Start a lead is open: then the form starts a single chat.
 const leadForm = computed(() => props.initialLead && !currentLead.value);
 const asLead = computed(() => wantsLead.value && leadPossible.value);
@@ -155,6 +153,7 @@ const chosenAccess = computed(() => access.value ?? (canonical.value ? projectCh
 const modeLabel = computed(() => chatModeChoices.find(([mode]) => mode === chosenAccess.value)?.[1]);
 const modeNote = computed(() => modeDescription(chosenAccess.value, agent.value === "codex-chat",
   props.profiles?.find(({ id }) => id === agent.value)?.nativePlan));
+const leadNeedsAccess = computed(() => asLead.value && agent.value === "codex-chat" && chosenAccess.value !== "bypass");
 const recoverFolder = computed(() => !movedTo.value && (missingOffered.value || props.problem?.code === "NOT_FOUND") ? missingRoot.value : undefined);
 const showTrustNotice = computed(() => !props.folderWasDisclosed(canonical.value || root.value));
 const copyAvailable = computed(() => probe.value?.state === "repo");
@@ -353,7 +352,6 @@ function wrapTab(event: KeyboardEvent) {
             </div>
           </div>
         </fieldset>
-        <p v-if="leadForm && agentUnavailable" class="muted">Only a Claude chat can lead for now.</p>
         <p v-if="currentLead" class="muted">{{ currentLead }} leads this project. To add a lane, ask it or choose New lane.</p>
         <fieldset v-else-if="!initialLead" class="field work" :disabled="busy">
           <legend>How do you want to work?</legend>
@@ -363,13 +361,13 @@ function wrapTab(event: KeyboardEvent) {
             <Network :size="18" :stroke-width="1.75" aria-hidden="true" />
             <span class="work-copy"><span class="work-title">With a lead</span>
               <span id="work-lead-note" class="work-note">{{ leadPossible ? "You give one chat the goal. It starts other agents for the parts, answers their questions and checks their work."
-                : "Only a Claude chat can lead for now." }}</span></span>
+                : "Choose an available agent first." }}</span></span>
           </label>
           <label class="work-card" :class="{ chosen: !asLead }">
             <input type="radio" name="new-chat-work" :value="false" :checked="!asLead" aria-describedby="work-chat-note" @change="wantsLead = false">
             <MessageSquare :size="18" :stroke-width="1.75" aria-hidden="true" />
             <span class="work-copy"><span class="work-title">Single chat</span>
-              <span id="work-chat-note" class="work-note">One agent works with you directly.{{ claude ? " You can make it the lead later." : "" }}</span></span>
+              <span id="work-chat-note" class="work-note">One agent works with you directly. You can make it the lead later.</span></span>
           </label>
         </fieldset>
         <div v-if="!project" class="field">
@@ -378,7 +376,7 @@ function wrapTab(event: KeyboardEvent) {
             @change="access = ($event.target as HTMLSelectElement).value as ChatPermissionMode">
             <option v-for="[id, label] in chatModeChoices" :key="id" :value="id">{{ label }}</option>
           </select>
-          <p id="new-chat-mode-note" class="muted">{{ modeNote }}</p>
+          <p id="new-chat-mode-note" class="muted">{{ modeNote }}{{ leadNeedsAccess ? " A Codex lead needs Full access to start lanes." : "" }}</p>
         </div>
         <p v-else class="muted">{{ modeLabel }}. {{ modeNote }}</p>
         <fieldset v-if="!project && !initialLead && !recoverFolder" class="field where" :disabled="busy">

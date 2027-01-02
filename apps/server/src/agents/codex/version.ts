@@ -21,13 +21,9 @@ const CHAT = {
     TurnSteerParams: ["threadId", "expectedTurnId", "input"],
   },
 };
-// What a Codex project lead needs on top, which is not built yet: Lanehouse calls as tools, and role notices.
-const LEAD = {
-  methods: ["thread/inject_items"],
-  requests: ["item/tool/call"],
-  notifications: [],
-  fields: { ThreadStartParams: ["dynamicTools"] },
-};
+// What a Codex project lead needs on top: role notices in an open thread, and its own id on each message, which keeps a
+// lane's report a card. It runs lane commands in its shell.
+const LEAD = { methods: ["thread/inject_items"], requests: [], notifications: [], fields: { TurnStartParams: ["clientUserMessageId"] } };
 
 export type CodexSupport =
   | { state: "missing" }
@@ -90,7 +86,7 @@ function missingFrom(schema: Schema, needs: Needs) {
 
 async function readSchema(dir: string): Promise<Schema> {
   const fields = new Map<string, Set<string>>();
-  for (const type of new Set([...Object.keys(CHAT.fields), ...Object.keys(LEAD.fields)])) {
+  for (const type of Object.keys(CHAT.fields)) {
     const json = await readJson(join(dir, "v2", `${type}.json`));
     const properties = json && typeof json === "object" ? (json as { properties?: object }).properties : undefined;
     fields.set(type, new Set(properties ? Object.keys(properties) : []));

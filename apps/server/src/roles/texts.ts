@@ -1,4 +1,4 @@
-// The text Lanehouse gives its Claude chats, fixed per build. It says only what Lanehouse alone knows: that the
+// The text Lanehouse gives its chats, fixed per build. It says only what Lanehouse alone knows: that the
 // chat runs in Lanehouse, its role, and the commands for that role. How to reply, house style and how to run a
 // project belong to the user's own instructions and plugins (which can ask `lanehouse role`).
 // The contract goes in systemPrompt.append once per conversation; role texts arrive as hook notices because a role
@@ -24,7 +24,7 @@ What you do
 
 Lanes (\`{lanehouse} lane --help\`)
 - A lane is a chat Lanehouse starts for you, a Claude one or with \`--agent codex\` a Codex one; by default in a new
-  worktree. You get its questions first. Permission cards go to the user.
+  worktree. You get its questions first. Permission cards go to the user.{access}
 - \`{lanehouse} lane start --role <role> [--agent claude|codex] (--task <file> | --message <text>) [--here | --worktree new|<path>]\`
   Add \`--name "<name>"\`, two to four words, so the user can tell the lanes apart.
 - \`{lanehouse} lane draft\`, with the same options, puts the lane in this chat as a card the user edits and starts.
@@ -38,6 +38,11 @@ Lanes (\`{lanehouse} lane --help\`)
 - The user can start lanes in this project from the app too. You lead those as well: \`lane list\` shows them and their reports come to you.
 
 If a lanehouse call exits 3 with "not lead", you are no longer the lead: stop and tell the user.`;
+
+// A Codex chat's shell reaches Lanehouse only without Codex's sandbox.
+export const CODEX_LEAD_ACCESS_TEXT = `
+- These commands need Full access in this chat. If one cannot reach Lanehouse, ask the user to choose Full access under
+  Model and mode. Do not look for another way.`;
 
 export const LEAD_ENDED_TEXT = `## Lanehouse role: none
 You no longer lead project "{project}" (revision {revision}; {reason}).

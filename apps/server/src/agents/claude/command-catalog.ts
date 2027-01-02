@@ -271,6 +271,19 @@ export class WorkspaceCommandCatalog {
     this.requestProbe(this.pending, watch, request);
   }
 
+  // A request for a caller that waits: until the read ends, at once when none can start now, and never past one deadline.
+  async read(request: ProbeRequest) {
+    const late = Promise.withResolvers<void>();
+    let waiting = true;
+    const cancel = this.clock.after(CATALOG_DISCOVERY_MS, () => { waiting = false; late.resolve(); });
+    this.request(request, request);
+    while (waiting && this.probe && !this.probe.unconfirmed && (this.probe.cwd === request.cwd || this.pending.has(request))) {
+      await Promise.race([this.probe.done, late.promise]);
+    }
+    cancel();
+    this.unwatch(request);
+  }
+
   private requestProbe(pending: Map<object, ProbeRequest>, watch: object, request: ProbeRequest) {
     if (this.probe?.unconfirmed || this.probe?.cwd === request.cwd) return;
     const status = this.probeStatus(request);
@@ -428,7 +441,7 @@ export class WorkspaceCommandCatalog {
       return valid;
     };
     try {
-      if (!await Promise.race([verifyCurrent(), ended])) return;
+      if (await Promise.race([verifyCurrent(), ended.then(() => false)]) !== true) return;
       if (user) {
         // Use the system temporary root, independent of the workspace and configurable state location.
         privateFolder = await mkdtemp(join(await realpath("/tmp"), "lanehouse-commands-"));

@@ -7,7 +7,7 @@ import type { projectChats } from "./model.ts";
 // without it, a reloaded page shows an ordinary single chat.
 const KEY = "lanehouse.lead-starts";
 // "taken": another chat leads, so this one is a single chat.
-type LeadStart = { state: "waiting" | "sent" | "failed" | "taken"; commandId?: string };
+type LeadStart = { state: "waiting" | "sent" | "failed" | "taken"; commandId?: string; reason?: string };
 const starts = reactive(new Map<string, LeadStart>(savedIds().map((id) => [id, { state: "failed" }])));
 
 function savedIds(): string[] {
@@ -30,6 +30,11 @@ export function startAsLead(sessionId: string) {
 export function leadStart(sessionId: string | undefined) {
   const state = sessionId ? starts.get(sessionId)?.state : undefined;
   return state === "waiting" || state === "sent" ? "setting" : state;
+}
+
+// Why the server refused, where it said so.
+export function leadStartReason(sessionId: string | undefined) {
+  return sessionId ? starts.get(sessionId)?.reason : undefined;
 }
 
 export function retryLeadStart(sessionId: string) {
@@ -66,7 +71,8 @@ async function setLead(runtime: ClientRuntime, projectId: string, sessionId: str
   const old = start.commandId;
   const { id, receipt } = old ? { id: old, receipt: runtime.command(input, old) } : runtime.startCommand(input);
   start.commandId = id;
-  const status = await receipt.then((answer) => answer.status, () => "outcome_unknown" as const);
+  const { status, detail } = await receipt.catch(() => ({ status: "outcome_unknown" as const, detail: undefined }));
+  start.reason = detail;
   if (status !== "outcome_unknown") start.commandId = undefined;
   if (start.state === "sent" && (old || status !== "applied")) start.state = "failed";
 }

@@ -14,9 +14,9 @@ const REQUESTS = ["item/commandExecution/requestApproval", "item/fileChange/requ
 const NOTIFICATIONS = ["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
   "serverRequest/resolved", "thread/tokenUsage/updated", "account/updated"];
 const FIELDS: Record<string, string[]> = {
-  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions", "dynamicTools"],
+  ThreadStartParams: ["cwd", "model", "approvalPolicy", "approvalsReviewer", "sandbox", "developerInstructions"],
   ThreadResumeParams: ["threadId", "cwd", "excludeTurns", "sandbox", "approvalPolicy", "approvalsReviewer"],
-  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy"],
+  TurnStartParams: ["threadId", "input", "model", "effort", "approvalPolicy", "approvalsReviewer", "sandboxPolicy", "clientUserMessageId"],
   TurnSteerParams: ["threadId", "expectedTurnId", "input"],
 };
 
@@ -31,7 +31,7 @@ function fakeCodex(drop: string[] = [], version = "codex-cli 0.177.4", nativePla
     const out = args.at(-1)!;
     await mkdir(join(out, "v2"), { recursive: true });
     await writeFile(join(out, "ClientRequest.json"), JSON.stringify(union([...CHAT_METHODS, "thread/inject_items", ...extraMethods])));
-    await writeFile(join(out, "ServerRequest.json"), JSON.stringify(union([...REQUESTS, "item/tool/call"])));
+    await writeFile(join(out, "ServerRequest.json"), JSON.stringify(union(REQUESTS)));
     await writeFile(join(out, "ServerNotification.json"), JSON.stringify(union(NOTIFICATIONS)));
     for (const [type, fields] of Object.entries(FIELDS)) {
       const properties = Object.fromEntries(fields.filter((field) => !drop.includes(`${type}.${field}`)).map((field) => [field, {}]));
@@ -127,11 +127,29 @@ test("a Codex whose threads and turns cannot name a permission profile runs no c
     missing: ["ThreadStartParams.sandbox", "ThreadResumeParams.sandbox", "TurnStartParams.sandboxPolicy"] });
 });
 
-test("a schema without dynamic tools still runs chats, but cannot lead", async () => {
-  const { exec } = fakeCodex(["ThreadStartParams.dynamicTools", "item/tool/call"]);
+test("a schema without the call for role notices still runs chats, but cannot lead", async () => {
+  const { exec } = fakeCodex(["thread/inject_items"]);
   expect(await codexSupport("codex", await stateDir(), exec)).toEqual({
-    state: "supported", version: "0.177.4", lead: false, missingForLead: ["item/tool/call", "ThreadStartParams.dynamicTools"],
+    state: "supported", version: "0.177.4", lead: false, missingForLead: ["thread/inject_items"],
   });
+});
+
+test("a schema whose turns take no message id cannot lead, as a lane's report would lose its card", async () => {
+  const { exec } = fakeCodex(["TurnStartParams.clientUserMessageId"]);
+  expect(await codexSupport("codex", await stateDir(), exec))
+    .toMatchObject({ state: "supported", lead: false, missingForLead: ["TurnStartParams.clientUserMessageId"] });
+});
+
+test("a Codex without the message id cannot lead, but its chats still take role notices", async () => {
+  const state = await stateDir();
+  const bin = join(state, "bin");
+  await mkdir(bin);
+  await codexSupport("fixture", state, fakeCodex(["TurnStartParams.clientUserMessageId"]).exec);
+  await writeFile(join(bin, "codex"), '#!/bin/sh\nprintf "%s\\n" "codex-cli 0.177.4"\n', { mode: 0o700 });
+  const options = codexChatOptions(state, { PATH: bin, HOME: state }, () => ({}));
+  const until = Date.now() + 3_000;
+  while (options.unavailable() && Date.now() < until) await Bun.sleep(10);
+  expect([options.unavailable(), options.canLead(), options.takesNotices()]).toEqual([undefined, false, true]);
 });
 
 test("a failed schema generation is unsupported", async () => {

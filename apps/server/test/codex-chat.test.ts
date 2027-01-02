@@ -9,6 +9,7 @@ import { CODEX_SHELL_ENV } from "../src/agents/codex/options.ts";
 import { CodexChats } from "../src/agents/codex/runtime.ts";
 import { CommandService } from "../src/commands.ts";
 import { HolderProjection } from "../src/holder.ts";
+import { reportPromptId } from "../src/lanes/report-prompt.ts";
 import { StateStore } from "../src/store.ts";
 import { fakeRecords } from "./fake-app-server-log.ts";
 import { FakeClaude, FakeClock } from "./fake-claude.ts";
@@ -1316,6 +1317,40 @@ test("older history pages follow on from the oldest entry shown, with nothing sk
     before = page!.history.before;
   }
   expect(texts).toEqual(items.map(({ item }) => item.text));
+});
+
+// Of 150 messages the newest 100 are the first page, so 50 is its oldest.
+test.each([["the oldest of its page", 150, [50]], ["in the middle of a page", 150, [20, 100]],
+  ["a run of more pages than one request reads", 900, Array.from({ length: 750 }, (_, i) => 100 + i)]] as const)(
+  "a report that was sent again and is not shown hides nothing older: %s", async (_name, total, refused) => {
+  const { target, driver } = await chat();
+  const first = driver();
+  const { generation } = await until(() => first.view({ ...target, watchId: "w" }), (shown) => shown.state === "ready");
+  store.write(() => first.reserve({ ...target, generation, text: "start", effort: "default" }, crypto.randomUUID())).dispatch?.();
+  await until(() => store.conversations.get(target.agentId)?.outcome, (outcome) => outcome === "completed");
+  await first.close();
+  const hidden = new Set<number>(refused);
+  const items = Array.from({ length: total }, (_, i) => {
+    if (!hidden.has(i)) return { turnId: `t${i}`, item: { type: "agentMessage", id: `m${i}`, text: `message ${i}`, startedAtMs: 1, completedAtMs: 2 } };
+    const text = `Lane 0a1b2c3d "Count" ended its turn with: STATUS: DONE ${i}`;
+    const clientId = reportPromptId(text);
+    store.write(() => store.saveReceipt({ id: clientId, fingerprint: "", expiresAt: Date.now() + 60_000,
+      receipt: { status: "outcome_unknown", code: "OUTCOME_UNKNOWN" } }));
+    return { turnId: `t${i}`, item: { type: "userMessage", id: `m${i}`, clientId, content: [{ type: "text", text }] } };
+  });
+  await Bun.write(join(dir, "fake-state.json"), JSON.stringify({ items, turns: 1 }));
+
+  const chats = driver();
+  const shown = await until(() => chats.view({ ...target, watchId: "w2" }), (view) => view.state === "ready");
+  const texts = shown.entries.map(({ text }) => text);
+  let before = shown.history?.before;
+  for (let pages = 0; before && pages < 10; pages++) {
+    const page = await chats.historyPage({ ...target, watchId: "w2", before });
+    expect(page?.gap).toBe(false);
+    texts.unshift(...page!.entries.map(({ text }) => text));
+    before = page!.history.before;
+  }
+  expect(texts).toEqual(Array.from({ length: total }, (_, i) => i).filter((i) => !hidden.has(i)).map((i) => `message ${i}`));
 });
 
 test("a saved command page identifies output cut by the app server", async () => {

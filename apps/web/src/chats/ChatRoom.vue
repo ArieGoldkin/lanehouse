@@ -17,7 +17,7 @@ import ChatDetails from "./ChatDetails.vue";
 import { withHelpersAction, type ChatActionId, type ChatActionMenu as ActionsForChat } from "./chat-actions.ts";
 import { hasChanges, useChangesOf, type Changes } from "./use-changes.ts";
 import { activeChatRequest } from "./approvals.ts";
-import { dropLeadStart, leadStart, retryLeadStart } from "./lead-start.ts";
+import { dropLeadStart, leadStart, leadStartReason, retryLeadStart } from "./lead-start.ts";
 import { readReviewDraft, reviewDraftKey } from "./diff.ts";
 import { observeDraft, type Draft } from "./conversation.ts";
 import { codexAsks, laneKind, statusLabels, stoppedConversation, terminalStatus, worktreeWord, type Chat, type ChatProject } from "./model.ts";
@@ -257,6 +257,9 @@ const status = computed(() => {
     protocol.value ? terminalAgent(shell.value) : props.agent ?? terminalAgent(shell.value));
   return props.agent?.status.value ?? props.chat?.status ?? "unknown";
 });
+// For the Claude lanes a lead drafts. A Codex lead's own list is Codex's.
+const claudeModels = computed(() => props.agent?.profile === "codex-chat"
+  ? props.profiles?.find(({ id }) => id === "conversation")?.models : chatView.value?.availableModels);
 // A Codex chat takes a few seconds to start the first time. Until then it cannot send, so it is not ready.
 const opening = computed(() => props.live && showConversation.value && props.agent?.profile === "codex-chat" && status.value === "ready" &&
   (!chatView.value || chatView.value.state === "loading"));
@@ -471,13 +474,13 @@ defineExpose({ focusHeading, requestTerminal, focusChanges: () => changesButton.
         :room-heading="heading" :watch-id="chatWatchId" :command-catalog="commandCatalog" :pane-focused="!split || paneFocused" :id-suffix="idSuffix"
         :waiting-question="agent.status.value === 'waiting_question'"
         :waiting-approval="agent.status.value === 'waiting_approval'" :lanes="leadLanes" :project-lanes="projectLanes" :codex="agent.profile === 'codex-chat'" :lane="!!chat.lane" :leads="leadRoom ? project.label : undefined"
-        :lead-start="leadRoom ? undefined : leadStart(chat.id)" :project-lead="project.leadChat?.title ?? project.lead?.name"
+        :lead-start="leadRoom ? undefined : leadStart(chat.id)" :lead-start-reason="leadStartReason(chat.id)" :project-lead="project.leadChat?.title ?? project.lead?.name"
         @retry-lead="retryLeadStart(chat.id)" @single-chat="dropLeadStart(chat.id)"
         :sign-in-terminal="{ open: activeShell, disabled: !live || busy }" @sign-in="requestTerminal(true)"
         @open-lane="emit('openChat', $event)" @helpers="(origin, id) => emit('helpers', origin, id)">
         <template v-if="laneCards.length" #cards>
           <LaneStartCard v-for="card in laneCards" :key="card.draftId" :card="card" :runtime="runtime"
-            :project-root="project.root" :lead-root="leadRoot" :worktrees="project.worktrees" :profiles="profiles ?? []" :models="chatView?.availableModels" :disabled="!live" />
+            :project-root="project.root" :lead-root="leadRoot" :worktrees="project.worktrees" :profiles="profiles ?? []" :models="claudeModels" :disabled="!live" />
         </template>
       </ConversationPanel>
       <!-- A room switch keeps the last few terminals' screens, so coming back shows the current screen at once. -->

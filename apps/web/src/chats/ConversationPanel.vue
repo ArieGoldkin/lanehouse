@@ -63,6 +63,7 @@ const props = withDefaults(defineProps<{
   leads?: string;
   // This chat was started as the lead, and the roster does not say yet that it leads.
   leadStart?: ReturnType<typeof leadStart>;
+  leadStartReason?: string;
   // Who leads the project.
   projectLead?: string;
   projectRoot?: string;
@@ -71,8 +72,8 @@ const emit = defineEmits<{ signIn: []; retryLead: []; singleChat: []; openLane: 
 const view = toRef(props, "view");
 const tasksLive = computed(() => props.live && props.tasksReady);
 const trayTasks = computed<Chat["tasks"]>((last) => props.tasks ?? (tasksLive.value ? undefined : last));
-const leadHintNow = computed(() => leadHint(view.value?.sessionId));
-// A lane's report can be the message that tells Claude, so nothing was sent from here.
+const leadHintNow = computed(() => leadHint(view.value?.sessionId, props.codex ? "Codex" : "Claude"));
+// A lane's report can be the message that tells the agent, so nothing was sent from here.
 watch(() => {
   const { turn, entries, sessionId } = view.value ?? {};
   return (turn?.delivered || turn?.outcome === "completed") && leadHintTold(sessionId, entries?.findLast(({ role }) => role === "user")?.at);
@@ -153,7 +154,7 @@ const chatStarting = computed(() => props.live && !props.readOnly && !props.reje
 // Its first message waits, so that the agent gets it as the lead.
 const waitsForLead = computed(() => props.leadStart === "setting" || props.leadStart === "failed");
 const leadLine = computed(() => props.leadStart === "setting" ? "Making this chat the lead…"
-  : props.leadStart === "failed" ? props.live ? "This chat does not lead. Lanehouse could not set it." : "" // Offline, the roster can be old.
+  : props.leadStart === "failed" ? props.live ? `This chat does not lead. ${props.leadStartReason ?? "Lanehouse could not set it."}` : "" // Offline, the roster can be old.
   : props.leadStart === "taken" && props.projectLead && !shownRows.value.length ? `Another chat leads this project: ${props.projectLead}. This one is a single chat.` : "");
 const earlyEnter = ref(false);
 watch([chatStarting, () => props.leadStart, () => props.draft.text], () => { earlyEnter.value = false; });

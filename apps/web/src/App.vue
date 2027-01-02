@@ -1213,7 +1213,9 @@ function saveLead(change: LeadChange) {
       problem.value = { message: "The project lead changed. Open the chat actions to try again." };
       return;
     }
-    check(receipt, "Could not change the project lead");
+    if (!check(receipt, "Could not change the project lead") && problem.value && receipt.detail) {
+      problem.value.message = `Could not change the project lead. ${receipt.detail}`;
+    }
     const project = roster.value.projects.get(change.projectId);
     if (receipt.status === "applied" && project) noteLeadChange(project.label, change.sessionId, change.expectedSessionId);
   });

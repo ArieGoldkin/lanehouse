@@ -2892,7 +2892,7 @@ const settledButton = (host: Element) => until(() => !roundButton(host).hasAttri
 function composer(host: HTMLElement) { return host.querySelector<HTMLTextAreaElement>("#conversation-message")!; }
 
 function chatReceipt(commandId: string, receipt: Pick<
-  Awaited<ReturnType<ClientRuntime["command"]>>, "status" | "code" | "result"
+  Awaited<ReturnType<ClientRuntime["command"]>>, "status" | "code" | "result" | "detail"
 >) {
   return { type: "command.ack" as const, requestId: id, commandId, ...receipt };
 }
@@ -7712,6 +7712,15 @@ test("an older chosen model missing from the shortlist still shows in the menu w
   await settle();
 });
 
+test("after Make lead a Codex chat says that Codex is told", async () => {
+  const { clearLeadHint, leadHintGeneration, noteLeadChange } = await import("../src/chats/lead-hints.ts");
+  noteLeadChange("demo-app", id, null);
+  const { host } = protocolRoom([], "ready", "codex-chat");
+  await nextTick();
+  expect(host.querySelector(".lead-hint")?.textContent).toBe("This chat now leads demo-app. Codex is told on your next message.");
+  clearLeadHint(id, leadHintGeneration(id));
+});
+
 test("after Make lead the chat shows when Claude is told, and the hint stays until a send is applied", async () => {
   const { leadHintText, noteLeadChange } = await import("../src/chats/lead-hints.ts");
   const previous = crypto.randomUUID();
@@ -8896,13 +8905,16 @@ test("a Codex question card says Codex asks", async () => {
   expect(claude.textContent).toContain("Claude asks");
 });
 
-test("a Codex chat card has the chat menu without Make project lead; an old terminal lane offers Close alone", () => {
+test("a Codex chat card has the whole chat menu, and the lead one can stop; an old terminal lane offers Close alone", () => {
   const agent = chatAgent("ready");
   const codexAgent = { ...agent, value: { ...agent.value, mode: "protocol" as const, profile: "codex-chat" } };
   const { projects, chats } = projectChats([project, session, codexAgent]);
   const available = { available: true };
   expect(buildChatActionMenu(projects.get(id)!, chats.get(id)!, available).map(({ id: action }) => action))
-    .toEqual(["open-terminal", "close"]);
+    .toEqual(["make-lead", "open-terminal", "close"]);
+  const led = projectChats([{ ...project, value: { ...project.value, lead: { sessionId: id, name: "Workbench" } } }, session, codexAgent]);
+  expect(buildChatActionMenu(led.projects.get(id)!, led.chats.get(id)!, available).map(({ id: action }) => action))
+    .toEqual(["clear-lead", "open-terminal", "close"]);
   const terminalLane = { ...chats.get(id)!, lane: { id, sessionId: id, projectId: id, worktreeId: id, title: "Lane", role: "build",
     provider: "terminal" as const, state: "working" as const, startedAt: stamp } };
   expect(buildChatActionMenu(projects.get(id)!, terminalLane, available).map(({ id: action }) => action)).toEqual(["close"]);
@@ -9410,6 +9422,24 @@ test.each([["a refusal", { status: "rejected", code: "CAPACITY" }], ["a dropped 
   expect(state()).toBeNull();
 });
 
+test("a refusal that says why shows its reason in the new chat", async () => {
+  const { roster, answer, state } = await startedLead();
+  await roster();
+  await answer({ status: "rejected", code: "UNSUPPORTED_OPERATION", detail: "Update Codex, then try again." });
+  expect(state()?.querySelector("[role=status]")?.textContent).toBe("This chat does not lead. Update Codex, then try again.");
+});
+
+test("a Claude lane's card in a Codex lead's chat lists Claude's models", async () => {
+  const model = (name: string) => ({ id: name, label: name, supportsAutoMode: true });
+  const { host, runtime, update } = protocolRoom([ledBy(id, "Workbench")], "ready", "codex-chat");
+  runtime.state.chatProfiles = [{ ...claudeOnly[0]!, models: [model("claude-small")] }, { ...bothAgents[1]!, models: [model("gpt-a")] }];
+  await update({ availableModels: [model("gpt-a")], laneDrafts: [{ id, role: "build", agent: "claude", task: "Water it", worktree: "new" }] });
+  await nextTick();
+  const names = [...host.querySelectorAll(".lane-card option")].map((option) => option.textContent?.trim());
+  expect(names).toContain("claude-small");
+  expect(names).not.toContain("gpt-a");
+});
+
 test("Continue as a single chat keeps the text and can send at once", async () => {
   const { host, sendChat, roster, leadCalls, answer, state } = await startedLead();
   await roster();
@@ -9460,15 +9490,24 @@ test("New project starts with a lead, and Single chat is one click away", async 
   await nextTick();
   dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
   await nextTick();
-  expect(work(dialog, true).disabled).toBe(true);
-  expect(work(dialog, false).checked).toBe(true);
-  expect(dialog.textContent).toContain("Only a Claude chat can lead for now.");
+  expect(work(dialog, true).checked).toBe(true);
+  expect(actionButton(dialog).textContent?.trim()).toBe("Start project with a lead");
 });
 
-test.each([["only Codex", noClaude], ["no agent", noClaude.map((each) => ({ ...each, unavailable: "Not found" }))]])(
-  "with %s New project chooses Single chat by itself", async (_name, chatProfiles) => {
+test("with only Codex, New project starts with a Codex lead", async () => {
   const { host } = chats("#/", "live", [], (runtime) => {
-    runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles };
+    runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles: noClaude };
+  });
+  await chooseFromNewMenu(host, ["New project"]);
+  const dialog = newChatDialog(host);
+  expect(dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.checked).toBe(true);
+  expect(work(dialog, true).checked).toBe(true);
+  expect(actionButton(dialog).textContent?.trim()).toBe("Start project with a lead");
+});
+
+test("with no agent New project chooses Single chat by itself", async () => {
+  const { host } = chats("#/", "live", [], (runtime) => {
+    runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles: noClaude.map((each) => ({ ...each, unavailable: "Not found" })) };
   });
   await chooseFromNewMenu(host, ["New project"]);
   const dialog = newChatDialog(host);
@@ -9494,7 +9533,7 @@ test("New chat starts a single chat, and a project with a lead offers no second 
   expect(actionButton(led).textContent?.trim()).toBe("Start chat");
 });
 
-test("Start a lead never starts a Codex chat: without Claude it says why and cannot start", async () => {
+test("without Claude, Start a lead opens a Codex chat named Lead, and says which mode its lane commands need", async () => {
   const command = mock<ClientRuntime["command"]>(async () => openedChat);
   const { host } = chats("#/project/" + id, "live", [project, worktree, session], (runtime) => {
     runtime.state = { ...runtime.state, chatProfiles: noClaude };
@@ -9503,13 +9542,19 @@ test("Start a lead never starts a Codex chat: without Claude it says why and can
   (await newMenuItems(host)).find((item) => item.textContent?.includes("Start a lead in garden…"))!.click();
   for (let i = 0; i < 3; i++) await nextTick();
   const dialog = newChatDialog(host);
-  expect(dialog.textContent).toContain("Only a Claude chat can lead for now.");
   expect(dialog.textContent).toContain("Claude Code not found");
-  expect(dialog.querySelector('input[value="codex-chat"]')).toBeNull();
-  expect(actionButton(dialog).disabled).toBe(true);
+  const note = "A Codex lead needs Full access to start lanes.";
+  expect(dialog.textContent).not.toContain(note);
+  const mode = dialog.querySelector<HTMLSelectElement>("#new-chat-mode")!;
+  for (const [value, shown] of [["default", true], ["bypass", false]] as const) {
+    mode.value = value;
+    mode.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await nextTick();
+    expect(dialog.textContent!.includes(note)).toBe(shown);
+  }
   submitNewChat(dialog);
   await settleChatDialog();
-  expect(command).not.toHaveBeenCalled();
+  expect(command.mock.calls[0]![0]).toMatchObject({ op: "session.open", args: { profile: "codex-chat", title: "Lead" } });
 });
 
 test.each([
@@ -9603,14 +9648,14 @@ test.each(["before", "after"] as const)("Start a lead does not start in another 
   expect(dialog.querySelector("[role=alert]")?.textContent).toBe("This project’s folder now leads to /tmp/elsewhere. To work there, open that folder with New chat.");
 });
 
-test("only a Claude chat is offered the lead for later", async () => {
+test("a Claude and a Codex chat are both offered the lead for later", async () => {
   const { host } = chats("#/", "live", [], (runtime) => { runtime.state = { ...runtime.state, projectHome: "/tmp/Projects", chatProfiles: bothAgents }; });
   await chooseFromNewMenu(host, ["New project"]);
   const dialog = newChatDialog(host);
   expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly. You can make it the lead later.");
   dialog.querySelector<HTMLInputElement>('input[value="codex-chat"]')!.click();
   await nextTick();
-  expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly.");
+  expect(dialog.querySelector("#work-chat-note")?.textContent).toBe("One agent works with you directly. You can make it the lead later.");
 });
 
 test("offline, a chat that failed to lead does not point to buttons that are not there", async () => {

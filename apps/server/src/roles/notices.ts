@@ -2,7 +2,7 @@ import { basename, join } from "node:path";
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import type { StateStore } from "../store.ts";
 import type { UnexpectedEnd } from "../agents/chat-core.ts";
-import { CODEX_COMMITS_TEXT, CUT_CAUSE_TEXT, CUT_WAKE_TEXT, FULL_ACCESS_LANE_TEXT, LANE_TEXT, LAST_WAKE_TEXT, LEAD_ENDED_TEXT, LEAD_TEXT, MAY_START_LANES_TEXT, NO_LANES_TEXT, REPORTS_TEXT, WAKE_TEXT } from "./texts.ts";
+import { CODEX_COMMITS_TEXT, CODEX_LEAD_ACCESS_TEXT, CUT_CAUSE_TEXT, CUT_WAKE_TEXT, FULL_ACCESS_LANE_TEXT, LANE_TEXT, LAST_WAKE_TEXT, LEAD_ENDED_TEXT, LEAD_TEXT, MAY_START_LANES_TEXT, NO_LANES_TEXT, REPORTS_TEXT, WAKE_TEXT } from "./texts.ts";
 
 // A chat's role is Lanehouse data. A chat starts with none; a lane is a chat a lead started (lanes/).
 export type Role = { kind: "none" } | { kind: "lead"; projectId: string; revision: number }
@@ -49,9 +49,9 @@ export function isUserPrompt(input: HookInput, sessionId: string, sent: string |
 
 // `cli` is the command the lead runs: the server's own shim, by path, so another `lanehouse` on the PATH is never
 // the one that answers.
-export function renderLead(input: { root: string; revision: number }, cli = "lanehouse") {
+export function renderLead(input: { root: string; revision: number; codex?: boolean }, cli = "lanehouse") {
   return fill(LEAD_TEXT, { project: projectName(input.root), root: input.root, revision: String(input.revision), lanehouse: cli,
-    reports: REPORTS_TEXT });
+    reports: REPORTS_TEXT, access: input.codex ? CODEX_LEAD_ACCESS_TEXT : "" });
 }
 
 export function renderLeadEnded(input: { root?: string; revision: number; newLead?: string }) {
@@ -117,7 +117,8 @@ export class RoleNotices {
     if (kind === "lead" && current.kind === "lead") {
       const project = this.store.projectLeadState(current.projectId);
       if (!project) return;
-      return notice(renderLead({ root: project.root, revision: current.revision }, this.shim()),
+      return notice(renderLead({ root: project.root, revision: current.revision,
+        codex: this.store.get("agent", agentId)?.profile === CODEX_PROFILE }, this.shim()),
         { role: "lead", projectId: current.projectId, revision: current.revision });
     }
     if (kind === "lane" && current.kind === "lane") {
@@ -130,7 +131,7 @@ export class RoleNotices {
       const link = this.store.lanes.link(agentId)!;
       return notice(renderLane({ role: current.role, root: project.root, lead, worktree: worktree.root,
         depth: this.store.lanes.depth(link), startsLanes: this.store.lanes.startsLanes(link, agent.profile),
-        codex: agent.profile === CODEX_LANE_PROFILE, fullAccess }, this.shim()),
+        codex: agent.profile === CODEX_PROFILE, fullAccess }, this.shim()),
         { role: "lane", projectId: current.projectId, revision: 0 });
     }
     if (kind === "none") {
@@ -150,7 +151,7 @@ export class RoleNotices {
 
 // CODEX_CHAT_PROFILE.id. commands.ts reaches this file through the chat runtimes, so it is repeated here to keep
 // imports one-way; lanes-commit.test.ts checks that a Codex lane really hears the commit line.
-const CODEX_LANE_PROFILE = "codex-chat";
+const CODEX_PROFILE = "codex-chat";
 
 // The server's own `lanehouse`, by path.
 export function shimWord(stateDir: string) { return shellWord(join(stateDir, "bin", "lanehouse")); }

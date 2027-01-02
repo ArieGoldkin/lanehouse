@@ -11,13 +11,15 @@ import type { ChatProject } from "./model.ts";
 // A lane the user starts, from anywhere. The form is the one the lead's drafts use. Escape and a click
 // outside only close the dialog: what was typed is there the next time. Cancel lets it go.
 const props = defineProps<{ project: ChatProject; card: LaneCard; runtime: ClientRuntime; profiles: readonly ChatProfile[]; live: boolean;
-  // The lead's own list, where its chat is open. Else the newest one any Claude chat has.
+  // The lead's own list, where its chat is open.
   leadModels?: readonly ChatModel[];
 }>();
 const emit = defineEmits<{ dismiss: []; starting: [started: Promise<string | undefined>] }>();
 const form = ref<InstanceType<typeof LaneStartCard>>();
 const leadRoot = computed(() => props.project.worktrees.find(({ id }) => id === props.project.leadChat?.worktreeId)?.root);
-const models = computed(() => props.leadModels ?? props.profiles.find(({ id }) => id === "conversation")?.models);
+// A Claude lane's models: a Claude lead's own, else the newest list any Claude chat has.
+const codexLead = computed(() => props.project.leadChat?.agents.some(({ profile }) => profile === "codex-chat"));
+const models = computed(() => (codexLead.value ? undefined : props.leadModels) ?? props.profiles.find(({ id }) => id === "conversation")?.models);
 </script>
 
 <template>

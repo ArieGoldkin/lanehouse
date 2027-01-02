@@ -129,16 +129,20 @@ require plain terminals.
 
 To get a lead, do one of these:
 
-- **New project** starts with a lead by default when Claude is available. Choose **Single chat** there if you want to
+- **New project** starts with a lead by default when Claude or Codex is available. Choose **Single chat** there if you want to
   work with one agent.
 - In a project without a lead, choose **Start a lead** on the project's page or in the **+** menu.
-- In the **⋯** menu of a Claude chat you already have, choose **Make project lead**.
+- In the **⋯** menu of a Claude or Codex chat you already have, choose **Make project lead**.
 
-A project has one lead at a time, and only a Claude chat can lead for now. Write to the lead what you want to reach. It
+A project has one lead at a time, a Claude or a Codex chat. Write to the lead what you want to reach. It
 starts the lanes, answers their questions and checks their work. You can send the first message as soon as the chat leads.
 If Lanehouse could not make it the lead, the chat says so: choose **Try again** or **Continue as a single chat**. Lanehouse
 does not try again by itself. If another chat became the lead in the meantime, the new one stays a single chat and says
 who leads. **Start a lead** always works in the project's own folder.
+
+A Codex lead needs **Full access**, the default for new chats. In the other modes Codex's sandbox blocks its `lanehouse`
+commands, so do not count on it to start or read lanes there. It still hears their reports. If your Codex version is too
+old to lead, Lanehouse does not make the chat the lead and asks you to update Codex.
 
 Each chat Lanehouse starts finds a `lanehouse` command on its `PATH`, with nothing to install:
 
@@ -361,7 +365,7 @@ message, or the task file's name.
 
 ## Chats
 
-**With or without a lead.** A single chat needs no lead: **New chat** starts one. You can make a Claude chat the lead later.
+**With or without a lead.** A single chat needs no lead: **New chat** starts one. You can make it the lead later.
 When a project already has a lead, **New chat** says who leads and starts a single chat.
 
 **Access mode.** Claude and Codex chats you start default to **Full access**. Use the model and mode menu to

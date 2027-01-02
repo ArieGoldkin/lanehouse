@@ -47,7 +47,7 @@ const statePath = process.env.FAKE_STATE;
 const threadId = process.env.FAKE_THREAD_ID ?? "thread-1";
 // What a test reads back (fake-app-server-log.ts): each app server's launch arguments and each turn's permission
 // fields, one JSON line each. Appended, so app servers running at once never overwrite each other's lines.
-const record = (kind: "skills" | "input" | "steer-input" | "init" | "launch" | "start" | "thread" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
+const record = (kind: "skills" | "input" | "steer-input" | "init" | "launch" | "start" | "thread" | "inject" | "model" | "modes" | "collaboration" | "interrupt" | "group" | "approval-decision" | "account" | "helper-child" | "helper-stop" | "helper-list", value: unknown) =>
   statePath && appendFileSync(`${statePath}.log`, JSON.stringify({ kind, value }) + "\n");
 const load = (): Saved => statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { items: [] };
 const save = (saved: Saved) => statePath && writeFileSync(statePath, JSON.stringify(saved));
@@ -243,6 +243,12 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return send({ id, result: { thread: { id: threadId }, ...settings } });
   }
   if (method === "thread/resume") return send({ id, result: { thread: { id: params.threadId }, ...settings } });
+  if (method === "thread/inject_items") {
+    if (existsSync(`${statePath}.inject-fail`)) return send({ id, error: { code: -32000, message: "inject failed" } });
+    record("inject", params);
+    const reply = () => send({ id, result: {} });
+    return existsSync(`${statePath}.inject-wait`) ? when("inject-release", reply) : reply();
+  }
   if (method === "thread/items/list") {
     if (params.threadId === fixtureChild) {
       record("helper-child", params);
@@ -310,9 +316,19 @@ function codex(id: number | string, method: string, params: Record<string, unkno
     return send({ id, error: { code: -32602, message: "Turn refused" } });
   }
   if (text === "start group child") record("group", { server: process.pid, child: spawn("sleep", ["60"], { stdio: "ignore" }).pid });
-  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
+  saved.items.push({ turnId, item: { type: "userMessage", id: `u-${turnId}`, clientId: params.clientUserMessageId, content: input.map(({ type, text, ...fields }) => type === "text" ? { type, text } : { type, ...fields }) } });
   send({ id, result: { turn: { id: turnId } } });
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (text.startsWith("Automatic ") && existsSync(`${statePath}.reports-fail`)) {
+    send({ method: "item/started", params: { threadId, turnId, item: saved.items.at(-1)!.item } });
+    // The file can name a helper event that comes before the failure.
+    const kind = readFileSync(`${statePath}.reports-fail`, "utf8");
+    if (kind) send({ method: "item/started", params: { threadId, turnId,
+      item: { type: "subAgentActivity", kind, id: "report-helper", agentThreadId: fixtureChild, agentPath: "shed_note" } } });
+    const error = { message: "Quota refused", codexErrorInfo: "usageLimitExceeded" };
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error } } });
+    return save(saved);
+  }
   if (text.startsWith("Helper fixture ")) return helperFixture(text, turnId, saved, threadId);
   if (text.startsWith("Plan a garden") || text.startsWith("Keep planning.")) {
     const item = { type: "plan", id: `plan-${turnId}`, startedAtMs: 1, completedAtMs: 2,
@@ -372,7 +388,7 @@ function codex(id: number | string, method: string, params: Record<string, unkno
       rateLimitReachedType: "rate_limit_reached", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1980000000 } } } });
     send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "default", primary: null } } });
   }
-  if (text === "compact context") {
+  if (text.startsWith("compact context")) {
     const item = { type: "contextCompaction", id: "compact-item" };
     send({ method: "item/started", params: { threadId, turnId, item } });
     send({ method: "item/completed", params: { threadId, turnId, item } });

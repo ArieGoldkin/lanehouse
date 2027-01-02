@@ -64,7 +64,9 @@ async function withPage(run: (world: World) => Promise<void>, viewport = { width
     const folder = join(scratch, "Projects", "Garden");
     await mkdir(folder, { recursive: true });
     const fake = new FakeClaude();
-    server = await startServer({ stateDir, webRoot, ...ports.range, commands: { claude: fake } });
+    server = await startServer({ stateDir, webRoot, ...ports.range, commands: { claude: fake,
+      codexChat: { command: process.execPath, args: ["--no-env-file", join(import.meta.dir, "../../server/test/fake-app-server.ts")],
+        unavailable: () => undefined, canLead: () => true, takesNotices: () => true, env: () => ({ FAKE_STATE: join(scratch, "codex.json") }) } } });
     const link: Link = { lost: 0, cut: async () => {} };
     await run({ page: await open(link), link, fake, folder, window: () => open() });
   } finally {
@@ -130,6 +132,27 @@ test("by keyboard alone: from the first page to a lead that takes its first mess
     await page.getByRole("button", { name: "New chat", exact: true }).first().press("Enter");
     await page.getByRole("menuitem", { name: "New lane in Field Notes…", exact: true }).waitFor();
     expect(await page.getByRole("menuitem", { name: /^Start a lead/u }).count()).toBe(0);
+  });
+}, 60_000);
+
+test("a Codex chat leads a new project, and stops and leads again from its menu", async () => {
+  await withPage(async ({ page, folder }) => {
+    await page.locator(".home-empty").getByRole("button", { name: "New project", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "New project", exact: true });
+    await dialog.getByLabel("Project name", { exact: true }).fill("Field Notes");
+    await dialog.getByText("Change location", { exact: true }).click();
+    await dialog.getByLabel("Parent folder", { exact: true }).fill(join(folder, ".."));
+    await dialog.getByText(join(folder, "..", "Field Notes"), { exact: true }).waitFor();
+    await dialog.getByRole("radio", { name: "Codex", exact: true }).check();
+    await dialog.getByRole("button", { name: "Start project with a lead", exact: true }).click();
+    await leads(page, "Field Notes").waitFor();
+    await message(page).fill("Plan the notes");
+    await message(page).press("Enter");
+    await page.getByText("Reply to Plan the notes", { exact: false }).first().waitFor();
+    await chooseRowAction(page, "Field Notes", "Stop being lead");
+    await page.getByText("This chat no longer leads Field Notes. Codex is told on your next message.", { exact: true }).waitFor();
+    await chooseRowAction(page, "Field Notes", "Make project lead");
+    await page.getByText("This chat now leads Field Notes. Codex is told on your next message.", { exact: true }).waitFor();
   });
 }, 60_000);
 

@@ -116,6 +116,7 @@ export interface CommandOptions {
 const CONVERSATION_PROFILE: ChatProfile = { id: "conversation", label: CONVERSATION_PLACEHOLDER_TITLE };
 const CLAUDE_TERMINAL_PROFILE = { id: "first-chat", label: "Claude Code", role: "lead" } as const;
 export const CODEX_CHAT_PROFILE = { id: "codex-chat", label: "Codex" } as const;
+const CODEX_CANNOT_LEAD = "This Codex version is too old to lead a project. Update Codex, then try again.";
 
 const reject = (code: ErrorCode): Receipt => ({ status: "rejected", code });
 const unknown = (): Receipt => ({ status: "outcome_unknown", code: "OUTCOME_UNKNOWN" });
@@ -462,6 +463,10 @@ export class CommandService {
       ?? "Claude is unavailable, so a lane's model and effort cannot be checked";
   }
 
+  async readLaneModels(leadAgentId: string) {
+    await this.conversations?.readLaneModels(leadAgentId);
+  }
+
   private claudeChatDefaults(): ChatSettings {
     return this.options.claudeChatDefaults ?? CLAUDE_CHAT_DEFAULT;
   }
@@ -493,9 +498,9 @@ export class CommandService {
       this.pushes.size || this.merges.busy);
   }
 
-  // Claude chats only; a Codex chat gets no notice (false).
+  // That a lane's report waits, in the chat that hears it. False when that chat cannot show it now.
   chatNotice(target: { sessionId: string; agentId: string }, text: string) {
-    return this.chats(target.agentId) === this.conversations && !!this.conversations?.laneNotice(target, text);
+    return this.chats(target.agentId)?.laneNotice(target, text) ?? false;
   }
 
   // What Lanehouse committed for a Codex lane, in that lane's own chat.
@@ -1116,10 +1121,14 @@ export class CommandService {
       return { receipt: applied() };
     }
     const agent = this.store.conversationAgent(sessionId, session!.worktreeId);
-    if (agent?.mode !== "protocol" || agent.profile !== CONVERSATION_PROFILE.id) {
+    const codex = agent?.profile === CODEX_CHAT_PROFILE.id;
+    if (agent?.mode !== "protocol" || (!codex && agent.profile !== CONVERSATION_PROFILE.id)) {
       return { receipt: reject("UNSUPPORTED_OPERATION") };
     }
     if (current?.id === sessionId) return { receipt: applied({ sessionId, agentId: agent.id }) };
+    if (codex && !this.options.codexChat?.canLead?.()) {
+      return { receipt: { ...reject("UNSUPPORTED_OPERATION"), detail: this.options.codexChat?.unavailable() ?? CODEX_CANNOT_LEAD } };
+    }
     this.store.setProjectLead(projectId, agent.id);
     // A lane chosen as lead is a lead from now on, not also a lane: no chat may be both.
     this.store.lanes.dropLink(agent.id);

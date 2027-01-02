@@ -18,7 +18,8 @@ import { CodexTimeline, savedCommandPartial, toolEntryId } from "./timeline-map.
 import { childDetails, CodexHelpers } from "./helpers.ts";
 import { codexPermissions, codexSandboxPolicy, codexTrustArgs } from "./permissions.ts";
 import { CODEX_SHELL_ARGS } from "./options.ts";
-import { RoleNotices } from "../../roles/notices.ts";
+import { reportOf } from "../../lanes/report-prompt.ts";
+import { type Notice, RoleNotices } from "../../roles/notices.ts";
 import { APPROVAL_BYTES, APPROVAL_REFUSAL, PLAN_EXIT_TOOL, approvalForBudget, approvalReview, approvalRow, fallback, visibleReviewText, type ApprovalBody } from "../claude/approvals.ts";
 import { heldQuestions, replyAnswers } from "../claude/requests.ts";
 import { COMMAND_APPROVAL, EDIT_APPROVAL, PERMISSIONS_APPROVAL, commandDetails, displayedCommand, requestReview,
@@ -34,6 +35,8 @@ const SKILLS_CACHE_MS = 300_000;
 const SKILLS_FOLDER_LIMIT = 16;
 const SKILL_PATH_BYTES = 4096;
 const HISTORY_ITEMS = 100;
+// How many pages one request for older messages reads while nothing on them is shown.
+const HISTORY_PAGES = 5;
 const PEEK_ITEMS = 20;
 const READER_IDLE_MS = 300_000;
 const RESUME_TRIES = 10;
@@ -41,6 +44,8 @@ const RESUME_WAIT_MS = 500;
 const MAX_ASKS = 4;
 const ACTIVE = "Codex chat";
 const AUTH_MS = 4_000;
+// How long a role notice may hold up a turn.
+const ROLE_MS = 3_000;
 const AUTH_POLL_MS = 10_000;
 const SIGNED_OUT = { state: "signed_out", label: "Codex signed out", hint: "Run codex login in the shell, then retry." } as const;
 const SIGNED_IN = { state: "signed_in", label: "Codex signed in" } as const;
@@ -54,6 +59,10 @@ export type CodexRuntime = CoreRuntime & {
   map: CodexTimeline;
   // The thread this process has loaded (started or resumed).
   threadId?: string;
+  // The thread may have lost its role notice (a resume, a compaction), so the current one is due again.
+  roleLost?: boolean;
+  // The role notice being sent now, so two never overlap.
+  telling?: Promise<void>;
   fullAccess?: boolean;
   // The model and effort the thread runs: what Codex said when it started or resumed it, then what each turn named.
   // `left`: it may be off Codex's defaults. A thread started here is on them until a turn names something.
@@ -164,6 +173,10 @@ export type CodexOptions = {
   terminalStop?(): boolean;
   nativePlan?(): boolean;
   modeList?(): boolean;
+  // Whether this Codex can lead a project (version.ts).
+  canLead?(): boolean;
+  // Whether it takes a role notice in an open thread, which a lane needs too.
+  takesNotices?(): boolean;
 };
 
 // One side of a unified diff: its context lines and the lines removed ("-") or added ("+"), without the headers.
@@ -179,9 +192,11 @@ export function diffSide(diff: string, side: "-" | "+") {
 
 // A page of thread/items/list (newest first) replayed oldest first, only the items older than `after` (an index in
 // the page). Each entry is anchored at its page and index, so the view's next history page starts right before the
-// oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page).
+// oldest entry it showed; the anchor's offset is how many items are older (0: none, no further page). Returns how many
+// items it showed.
 function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page: string | null, after = -1,
-  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string> }) {
+  saved?: { approvals(ids: string[]): ReadonlyMap<string, ApprovalOutcome>; interrupted(ids: string[]): ReadonlySet<string>;
+    undelivered(item: Record<string, unknown>): boolean }) {
   const items = Array.isArray(listed.data) ? (listed.data as unknown[]).map(record) : [];
   const more = typeof listed.nextCursor === "string" ? 1 : 0;
   const { timeline } = replay;
@@ -192,6 +207,8 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
     const entry = items[index]!;
     timeline.historySource = { offset: items.length - 1 - index + more, uuid: JSON.stringify([page, index]) };
     const item = record(entry.item);
+    if (saved?.undelivered(item)) continue;
+    count++;
     const turnId = typeof entry.turnId === "string" ? entry.turnId : undefined;
     const outcome = typeof item.id === "string" ? outcomes?.get(item.id) : undefined;
     replay.item({ ...item, completedAtMs: item.completedAtMs ?? entry.completedAtMs ?? item.completedAtMs }, turnId, true,
@@ -201,7 +218,6 @@ function replayPage(replay: CodexTimeline, listed: Record<string, unknown>, page
       const tool = timeline.rows.find((row) => row.id === id)?.tool;
       if (tool) timeline.approval(id, { tool: tool.name, state: "denied", summary: tool.inputSummary }, turnId);
     }
-    count++;
   }
   timeline.historySource = undefined;
   return count;
@@ -282,7 +298,8 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           { threadId: room.binding.nativeId, sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS));
         if (this.closed || room.history !== history || room.runtime !== runtime) return;
         if (room.plan) this.restorePlan(room, listed);
-        timeline.hasSavedHistory = replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding)) > 0;
+        replayPage(new CodexTimeline(timeline, cwd, room.helpers), listed, null, -1, this.savedDecisions(room.binding));
+        timeline.hasSavedHistory = Array.isArray(listed.data) && listed.data.length > 0;
       }
       if (this.closed || room.history !== history) return;
       // A prompt being sent stays on the new timeline, as a Claude chat's does (a lane's opening message).
@@ -409,6 +426,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     return {
       approvals: (ids: string[]) => this.store.conversations.approvals(binding, ids),
       interrupted: (ids: string[]) => this.store.conversations.interruptedTurns(binding.agentId, ids),
+      // A lane's report whose turn failed before it was heard. Codex keeps it, and Lanehouse sends it again as a new message.
+      undelivered: ({ type, clientId, content }: Record<string, unknown>) => {
+        const words = Array.isArray(content) ? record(content[0]).text : undefined;
+        if (type !== "userMessage" || typeof clientId !== "string" || typeof words !== "string" || !reportOf(clientId, words)) return false;
+        const status = this.store.receipt(clientId)?.receipt.status;
+        return status === "rejected" || status === "outcome_unknown";
+      },
     };
   }
 
@@ -447,12 +471,17 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
       ...(cursor !== null && { cursor }), sortDirection: "desc", limit: HISTORY_ITEMS }, REQUEST_MS).then(record);
     const timeline = new Timeline(this.clock.now);
     const replay = new CodexTimeline(timeline, cwd, (this.rooms.get(binding.agentId) as Room | undefined)?.helpers);
-    const listed = await list(page);
     const saved = this.savedDecisions(binding);
     let outputPage = page;
-    if (!replayPage(replay, listed, page, index, saved) && typeof listed.nextCursor === "string") {
+    for (let read = 1, after = index; ; read++, after = -1) {
+      const listed = await list(outputPage);
+      if (replayPage(replay, listed, outputPage, after, saved) || typeof listed.nextCursor !== "string") break;
       outputPage = listed.nextCursor;
-      replayPage(replay, await list(outputPage), outputPage, -1, saved);
+      if (read < HISTORY_PAGES) continue;
+      // Nothing to show yet: the next request goes on from here.
+      timeline.hasEarlierRows = true;
+      timeline.historyHead = { offset: 1, uuid: JSON.stringify([outputPage, -1]) };
+      break;
     }
     if (outputPage) {
       for (const row of timeline.rows) {
@@ -743,9 +772,15 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     runtime.fullAccess = sandbox === "danger-full-access";
     runtime.planning = collaborationMode?.mode === "plan";
     const input = await this.turnInput(cwd, target.text);
+    // Last, so the role is the one the chat has as the turn starts.
+    await this.tellRole(room, runtime);
     if (!this.active(room, turn) || turn.interrupt) return;
+    if (turn.deliver && !turn.deliver()) {
+      this.finish(room, "failed", reject("STALE_REQUEST"));
+      return this.advance(room);
+    }
     const started = record(await runtime.server.request("turn/start", {
-      threadId: runtime.threadId, input,
+      threadId: runtime.threadId, input, clientUserMessageId: turn.commandId,
       ...named, collaborationMode,
       approvalPolicy, approvalsReviewer, sandboxPolicy: codexSandboxPolicy(sandbox),
     }, REQUEST_MS));
@@ -1240,15 +1275,13 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
   }
 
   // Starts the chat's thread on its first prompt, or resumes it, once per process.
-  // The chat's role notice (a lane's, a lead's) goes in as the thread's developer instructions, at every start and
-  // resume, so Codex always has the current one; it counts as told once Codex took it.
+  // The chat's role notice (a lane's, a lead's) goes in as a new thread's developer instructions. Codex ignores those at
+  // a resume, so a resumed thread hears its role before its next turn (tellRole).
   private async thread(room: Room, runtime: CodexRuntime, cwd: string, turn?: Turn) {
     if (runtime.threadId) return;
     const mode = this.mode(room, turn);
     runtime.fullAccess = mode.sandbox === "danger-full-access";
-    const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
-    const told = () => { if (notice) this.store.write(() => this.roles.save(room.binding.agentId, notice.told, notice.base)); };
-    const fields = { cwd, ...mode, ...(notice && { developerInstructions: notice.text }) };
+    const fields = { cwd, ...mode };
     if (room.binding.delivered) {
       // After an abrupt server exit, the previous app server can still be saving after stdin closes.
       // Codex refuses resume until that process releases its writer.
@@ -1263,10 +1296,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         }
       }
       runtime.threadId = room.binding.nativeId;
-      told();
+      runtime.roleLost = true;
       return;
     }
-    const started = record(await runtime.server.request("thread/start", fields, REQUEST_MS));
+    const notice = this.roles.due(room.binding.agentId, true, runtime.fullAccess);
+    const started = record(await runtime.server.request("thread/start",
+      { ...fields, ...(notice && { developerInstructions: notice.text }) }, REQUEST_MS));
     const threadId = record(started.thread).id;
     if (typeof threadId !== "string" || !turn) throw new Error(`${ACTIVE} could not start its thread`);
     if (!this.store.write(() => this.store.conversations.replaceEmptyNativeId(room.binding, threadId))) {
@@ -1275,7 +1310,46 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
     room.binding.nativeId = threadId;
     runtime.thread = { model: word(started.model), effort: word(started.reasoningEffort), left: false };
     runtime.threadId = threadId;
-    told();
+    if (notice) this.saveTold(room, notice);
+  }
+
+  // Tells an open thread its role when a notice is due: a lead was chosen or stopped, or the thread may have lost the last
+  // one. It counts as told once Codex took it; until then it stays due, and the turn goes on without it.
+  private tellRole(room: Room, runtime: CodexRuntime) {
+    const end = performance.now() + ROLE_MS;
+    return runtime.telling = (runtime.telling ?? Promise.resolve()).then(async () => {
+      let again = false;
+      try {
+        // Again after each one, as the role can change while Codex takes it.
+        while (this.codex.takesNotices?.() && !this.closed && room.runtime === runtime && !runtime.closing) {
+          again = !!runtime.roleLost;
+          const notice = this.roles.due(room.binding.agentId, again, runtime.fullAccess);
+          const left = end - performance.now();
+          if (notice && left <= 0) return;
+          runtime.roleLost = false;
+          if (!notice) return;
+          await runtime.server.request("thread/inject_items", { threadId: runtime.threadId,
+            items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: notice.text }] }] }, left);
+          this.saveTold(room, notice);
+        }
+      } catch {
+        // A compaction can have set it meanwhile.
+        runtime.roleLost ||= again;
+      }
+    });
+  }
+
+  // Codex took the prompt. A lane's report is heard only once the model worked on it (modelProof) or the turn completed:
+  // a turn that fails before that, as at a usage limit, leaves the report waiting.
+  private took(room: Room, turn: Turn) {
+    if (!turn.laneReport && !this.store.lanes.restartLinks().some(({ restartReports }) =>
+      restartReports?.some(({ commandId }) => commandId === turn.commandId))) return this.confirm(room, turn);
+    this.started(turn);
+    this.observe(room, "working");
+  }
+
+  private saveTold(room: Room, { told, base }: Notice) {
+    this.store.write(() => this.roles.save(room.binding.agentId, told, base));
   }
 
   private event(room: Room, runtime: CodexRuntime, method: string, params: unknown) {
@@ -1302,7 +1376,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           runtime.map.unfinishedSteps.clear();
           // Set here too: the turn's first events can be read before the turn/start answer is.
           if (typeof record(event.turn).id === "string") runtime.codexTurn = record(event.turn).id as string;
-          this.confirm(room, turn);
+          this.took(room, turn);
         }
         break;
       case "item/agentMessage/delta":
@@ -1321,6 +1395,10 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
           turn.proposal = { ref: { id: crypto.randomUUID(), agentId: room.binding.agentId, nativeId: room.binding.nativeId,
             turnId: turn.id, providerTurn: runtime.codexTurn!, itemId: item.id, askedAt: room.timeline.timestamp() },
             review: planReview(item.text) };
+        }
+        // The turn's own call to a helper. A helper that ends reports here too, and proves nothing about this turn.
+        if (current && event.threadId && item.type === "subAgentActivity" && (item.kind === "started" || item.kind === "interacted")) {
+          this.modelProof(room, runtime, turn);
         }
         if (item.type === "subAgentActivity" && (!event.threadId || item.kind === "interacted")) return;
         if (item.type === "commandExecution" && typeof item.id === "string") {
@@ -1341,7 +1419,12 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
               // An update with a destination is a move: its card would name only the source.
               moved: record(change.kind).move_path != null })));
         }
-        if (turn && !turn.delivered) this.confirm(room, turn);
+        // Its summary drops an injected notice. Told at once, as the turn goes on.
+        if (item.type === "contextCompaction" && method === "item/completed") {
+          runtime.roleLost = true;
+          void this.tellRole(room, runtime);
+        }
+        if (turn && !turn.delivered) this.took(room, turn);
         runtime.map.item(item, turnId, false, false, method === "item/completed", typeof event.turnId === "string" ? event.turnId : undefined);
         if (item.type === "subAgentActivity" ||
             item.type === "commandExecution" && method === "item/completed") this.tasksChanged?.();
@@ -1379,6 +1462,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
         if (runtime.codexTurn && typeof id === "string" && id !== runtime.codexTurn) return;
         room.helpers?.finishTurn(id, runtime.map.unfinishedSteps);
         const completed = turn && ended === "completed";
+        if (completed && !turn.delivered) this.confirm(room, turn);
         const recheck = completed && runtime.signedOutTurn === turn.id;
         if (completed && !recheck) { delete runtime.authRead; this.signedIn(room); }
         if (recheck && room.queue && !room.queue.paused) {
@@ -1425,6 +1509,7 @@ export class CodexChats extends ChatCore<CodexRuntime, CodexAnswer> {
 
   private modelProof(room: Room, runtime: CodexRuntime, turn: Turn) {
     delete turn.retry;
+    if (!turn.delivered) this.confirm(room, turn);
     if (runtime.provenTurn === turn.id || runtime.signedOutTurn === turn.id) return;
     runtime.provenTurn = turn.id;
     delete runtime.authRead;

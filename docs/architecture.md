@@ -65,7 +65,7 @@ notification boundary becomes a short wake notice above the saved reply and step
 A lane keeps its previous report across a standalone wake unless the wake produces a new STATUS line.
 Chats use the agent's own permission modes. [Chat access and Git](isolation.md) describes the app's Git safeguards.
 
-**Lanes.** Each chat's agent gets a token file of its own, and the `lanehouse` command in a Claude chat uses it to call
+**Lanes.** Each chat's agent gets a token file of its own, and the `lanehouse` command in a chat uses it to call
 the server. The server checks on every call whether that chat may control the lane. A lane usually works in a git
 worktree inside the state folder, on its own branch.
 

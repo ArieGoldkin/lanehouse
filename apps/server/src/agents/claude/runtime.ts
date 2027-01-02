@@ -672,13 +672,27 @@ export class ClaudeChats extends ChatCore<Runtime, PermissionResult> {
   }
 
   // The lead's own list: its chat's, else its workspace's cached one, so a lead with no chat open (after a restart)
-  // is still checked. Never another chat's or workspace's list.
+  // is still checked. Never another chat's or workspace's list, except for a Codex lead, which has none of its own:
+  // without a cached one it gets the newest Claude reported.
   private laneModels(leadAgentId: string) {
     const agent = this.store.get("agent", leadAgentId);
     const space = agent && this.workspace({ agentId: leadAgentId, sessionId: agent.sessionId });
     if (!space) return;
+    if (agent.profile !== this.profile) return this.catalogs.models(space.cwd) ?? this.reported ?? this.catalogs.anyModels();
     const lead = this.rooms.get(leadAgentId);
     return lead ? this.availableModels(lead, space.cwd) : this.catalogs.models(space.cwd);
+  }
+
+  // For a lead that runs no Claude itself: with no list known yet, its folder's is read now. A Claude lead's own chat
+  // reports one.
+  async readLaneModels(leadAgentId: string) {
+    const agent = this.store.get("agent", leadAgentId);
+    const target = { agentId: leadAgentId, sessionId: agent?.sessionId ?? "" };
+    const space = this.workspace(target);
+    if (!space || space.agent.profile === this.profile || this.laneModels(leadAgentId)) return;
+    await this.catalogs.read({ cwd: space.cwd, order: 0, refresh: true,
+      eligible: () => !this.closed && !this.recoveryBlocked?.() && this.port.available(),
+      verify: () => this.verifyCommandTarget(target, space.cwd) });
   }
 
   // The newest list any chat's CLI reported, else one a workspace check found, so the project list can name a
